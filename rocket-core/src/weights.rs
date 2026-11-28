@@ -1131,6 +1131,76 @@ mod tests {
         assert_eq!(plan.dense_bytes().unwrap(), 3 * 3 * 96 * 2);
     }
 
+    /// The packed weight stream does not depend on the feature map's spatial
+    /// extent, or a matmul's row count -- only on the kernel, the channels,
+    /// the element width and the zero point. `rocket-pack-weights` relies on
+    /// this to pack a dispatch whose H/W or M is symbolic at compile time,
+    /// with a placeholder extent (agent-docs/runtime-shapes-design.md,
+    /// Phase 2), and the driver's weight cache already keys on the same
+    /// fields. A spatial dependence appearing here would make those packs
+    /// wrong silently, so it fails here first.
+    #[test]
+    fn the_packed_stream_is_independent_of_the_spatial_extent() {
+        let pack = |plan: &WeightPlan| {
+            let dense: Vec<u8> = (0..plan.dense_bytes().unwrap())
+                .map(|i| (i % 249 + 1) as u8)
+                .collect();
+            let mut packed = vec![0u8; plan.packed_bytes().unwrap()];
+            plan.pack(&dense, &mut packed).unwrap();
+            packed
+        };
+        let extents = [(1, 1), (7, 7), (56, 56), (113, 225), (224, 224)];
+        for (cin, cout, k, stride, precision, depthwise) in [
+            (64, 256, 1, 1, Precision::Fp16, false),
+            (24, 88, 3, 1, Precision::Fp16, false),
+            (64, 64, 3, 2, Precision::Fp16, false),
+            (3, 32, 3, 2, Precision::Fp16, false),
+            (96, 96, 3, 1, Precision::Fp16, true),
+            (144, 144, 3, 2, Precision::Fp16, true),
+            (20, 40, 1, 1, int8(), false),
+            (64, 128, 3, 1, int8(), false),
+            (32, 32, 3, 1, int8(), true),
+        ] {
+            let plans: Vec<Vec<u8>> = extents
+                .iter()
+                .map(|&(w, h)| {
+                    let mut shape =
+                        conv::Shape::try_with_precision(w, h, stride, cin, cout, precision)
+                            .unwrap();
+                    if depthwise {
+                        shape = shape.try_with_depthwise().unwrap();
+                    }
+                    pack(&WeightPlan::for_conv(shape, [k, k]))
+                })
+                .collect();
+            for (packed, &(w, h)) in plans.iter().zip(&extents).skip(1) {
+                assert!(
+                    *packed == plans[0],
+                    "{cin}->{cout} k{k} s{stride} {precision:?} depthwise={depthwise}: the \
+                     stream packed at {w}x{h} differs from the one at 1x1"
+                );
+            }
+        }
+        for (k, n, precision) in [
+            (768, 768, Precision::Fp16),
+            (768, 3072, Precision::Fp16),
+            (64, 64, int8()),
+        ] {
+            let streams: Vec<Vec<u8>> = [1, 17, 128, 512, 4096]
+                .iter()
+                .map(|&m| {
+                    pack(&WeightPlan::for_matmul(fc::Shape::new(m, k, n, precision)).unwrap())
+                })
+                .collect();
+            for packed in &streams[1..] {
+                assert!(
+                    *packed == streams[0],
+                    "{k}x{n} {precision:?}: the stream depends on M"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_plan_picks_the_packer_the_driver_did() {
         // fp16 dense: the plain packer, byte for byte.

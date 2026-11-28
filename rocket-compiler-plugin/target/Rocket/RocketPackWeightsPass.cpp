@@ -99,8 +99,15 @@ std::optional<PackRequest> readRequest(DictionaryAttr config,
     quantization.weight_zero_point = static_cast<int32_t>(zeroPoint.getInt());
   }
   llvm::raw_string_ostream key(request.key);
+  // A symbolic spatial extent or row count is packed at a placeholder: the
+  // stream depends on the kernel, channels, element width and zero point
+  // only (rocket-core weights.rs,
+  // `the_packed_stream_is_independent_of_the_spatial_extent`). The extent
+  // stays out of the memo key for the same reason, so a filter shared by a
+  // static and a symbolic dispatch is packed once.
+  bool symbolic = false;
   if (kernel.getValue() == "matmul") {
-    auto m = dimension(config, arguments, "m");
+    auto m = spatialDimension(config, arguments, "m", symbolic);
     auto k = dimension(config, arguments, "k");
     auto n = dimension(config, arguments, "n");
     if (!m || !k || !n) {
@@ -114,14 +121,14 @@ std::optional<PackRequest> readRequest(DictionaryAttr config,
     request.matmul_desc.n = static_cast<uint64_t>(*n);
     request.matmul_desc.activation = ROCKET_PLAN_ACTIVATION_NONE;
     request.matmul_desc.quantization = quantization;
-    key << "matmul|" << *precision << "|" << *m << "x" << *k << "x" << *n;
+    key << "matmul|" << *precision << "|" << *k << "x" << *n;
     return request;
   }
   if (kernel.getValue() != "conv2d") {
     return std::nullopt;
   }
-  auto width = dimension(config, arguments, "input_width");
-  auto height = dimension(config, arguments, "input_height");
+  auto width = spatialDimension(config, arguments, "input_width", symbolic);
+  auto height = spatialDimension(config, arguments, "input_height", symbolic);
   auto cin = dimension(config, arguments, "input_channels");
   auto cout = dimension(config, arguments, "output_channels");
   auto kw = dimension(config, arguments, "weights_width");
@@ -150,8 +157,8 @@ std::optional<PackRequest> readRequest(DictionaryAttr config,
   request.conv.activation = ROCKET_PLAN_ACTIVATION_NONE;
   request.conv.depthwise = depthwise ? 1 : 0;
   request.conv.quantization = quantization;
-  key << "conv2d|" << *precision << "|" << (depthwise ? "dw|" : "") << *width
-      << "x" << *height << "x" << *cin << "->" << *cout << "|k" << *kh << "x"
+  key << "conv2d|" << *precision << "|" << (depthwise ? "dw|" : "") << *cin
+      << "->" << *cout << "|k" << *kh << "x"
       << *kw << "|s" << *stride << "|zp" << quantization.weight_zero_point;
   return request;
 }

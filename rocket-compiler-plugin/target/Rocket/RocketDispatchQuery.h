@@ -118,6 +118,43 @@ inline std::optional<int64_t> dimension(DictionaryAttr config, OperandRange argu
   return value.getInt();
 }
 
+// Whether `name` is one of the dispatch's runtime dimensions: a push constant
+// the target lists, filled in per invocation.
+inline bool isRuntimeDimension(DictionaryAttr config, StringRef name) {
+  auto runtimeDims = dyn_cast_or_null<ArrayAttr>(config.get("runtime_dimensions"));
+  if (!runtimeDims) {
+    return false;
+  }
+  return llvm::any_of(runtimeDims, [&](Attribute attr) {
+    auto listed = dyn_cast<StringAttr>(attr);
+    return listed && listed.getValue() == name;
+  });
+}
+
+// A *spatial* extent of the dispatch -- a feature map's width or height, a
+// matmul's row count -- for the passes that need only facts the extent does
+// not change. Its constant when it has one; otherwise, when it is a runtime
+// dimension whose push constant is computed (a model with symbolic H/W or
+// sequence length), a placeholder of 1 with `symbolic` set, so the caller
+// can evaluate everything that depends on channels, kernel and element
+// width, and must treat anything that depends on the extent itself as
+// unknown. Nullopt when the dimension is neither.
+//
+// Only spatial extents may go through here. A channel count or kernel
+// decides the register program, the packed weights and the cube's pixel
+// width, and a placeholder for one would be a wrong answer, not an unknown.
+inline std::optional<int64_t> spatialDimension(DictionaryAttr config, OperandRange arguments,
+                                               StringRef name, bool &symbolic) {
+  if (std::optional<int64_t> value = dimension(config, arguments, name)) {
+    return value;
+  }
+  if (!isRuntimeDimension(config, name)) {
+    return std::nullopt;
+  }
+  symbolic = true;
+  return 1;
+}
+
 // The wire's precision spellings, to the ABI's codes: the three rungs the
 // transform spec programs.
 inline std::optional<uint32_t> precisionCode(DictionaryAttr config) {

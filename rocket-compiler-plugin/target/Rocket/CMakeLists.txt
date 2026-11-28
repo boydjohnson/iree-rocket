@@ -123,6 +123,7 @@ set(_ROCKET_DEPS
   MLIRSupport
   MLIRTensorDialect
   MLIRTransforms
+  MLIRMemRefTransforms
   MLIRValueBoundsOpInterface
   iree::compiler::Dialect::Flow::IR
   iree::compiler::Dialect::HAL::IR
