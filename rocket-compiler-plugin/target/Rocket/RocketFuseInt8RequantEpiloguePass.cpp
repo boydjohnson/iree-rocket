@@ -564,8 +564,13 @@ struct FuseInt8RequantEpilogue : public OpRewritePattern<ConvOp> {
     // matcher expects to see.
     Value zero = arith::ConstantOp::create(
         rewriter, loc, rewriter.getI32IntegerAttr(0));
-    Value accEmpty = tensor::EmptyOp::create(
-        rewriter, loc, accType.getShape(), accType.getElementType());
+    // Every new tensor has the accumulator's extents. Take them from the
+    // convolution's init, which dominates this insertion point and, unlike
+    // the type's static shape, carries a symbolic extent as a value.
+    SmallVector<OpFoldResult> accSizes =
+        tensor::getMixedSizes(rewriter, loc, convOp.getDpsInits()[0]);
+    Value accEmpty = tensor::EmptyOp::create(rewriter, loc, accSizes,
+                                             accType.getElementType());
     Value accInit =
         linalg::FillOp::create(rewriter, loc, ValueRange{zero},
                                ValueRange{accEmpty})
@@ -627,8 +632,8 @@ struct FuseInt8RequantEpilogue : public OpRewritePattern<ConvOp> {
 
     auto int8Type =
         RankedTensorType::get(accType.getShape(), rewriter.getI8Type());
-    Value outEmpty = tensor::EmptyOp::create(
-        rewriter, loc, int8Type.getShape(), int8Type.getElementType());
+    Value outEmpty = tensor::EmptyOp::create(rewriter, loc, accSizes,
+                                             int8Type.getElementType());
 
     unsigned rank = accType.getRank();
     AffineMap identity = rewriter.getMultiDimIdentityMap(rank);
@@ -667,8 +672,8 @@ struct FuseInt8RequantEpilogue : public OpRewritePattern<ConvOp> {
         });
 
     // Back to the unsigned encoding the rest of the graph reads.
-    Value shiftEmpty = tensor::EmptyOp::create(
-        rewriter, loc, int8Type.getShape(), int8Type.getElementType());
+    Value shiftEmpty = tensor::EmptyOp::create(rewriter, loc, accSizes,
+                                               int8Type.getElementType());
     SmallVector<AffineMap> shiftMaps{identity, identity};
     auto shifted = linalg::GenericOp::create(
         rewriter, loc, TypeRange{int8Type}, ValueRange{requant.getResult(0)},
@@ -684,10 +689,14 @@ struct FuseInt8RequantEpilogue : public OpRewritePattern<ConvOp> {
     Value result = shifted.getResult(0);
     if (epilogue->transpose) {
       // The layout change now moves i8, not i32.
-      auto transposedType = cast<RankedTensorType>(
-          epilogue->transpose.getResult()[0].getType());
+      // Result dimension i is input dimension permutation[i].
+      ArrayRef<int64_t> permutation = epilogue->transpose.getPermutation();
+      SmallVector<OpFoldResult> transposedSizes;
+      for (int64_t source : permutation) {
+        transposedSizes.push_back(accSizes[source]);
+      }
       Value transposeEmpty = tensor::EmptyOp::create(
-          rewriter, loc, transposedType.getShape(), rewriter.getI8Type());
+          rewriter, loc, transposedSizes, rewriter.getI8Type());
       result = linalg::TransposeOp::create(
                    rewriter, loc, result, transposeEmpty,
                    epilogue->transpose.getPermutation())

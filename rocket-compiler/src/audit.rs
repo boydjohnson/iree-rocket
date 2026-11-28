@@ -324,11 +324,21 @@ impl fmt::Display for PlacementAudit {
         write!(f, "{}", self.placement)?;
         writeln!(f)?;
         writeln!(f, "Reconciliation:")?;
-        writeln!(
-            f,
-            "  {} accepted candidate(s) -> {} Rocket dispatch site(s) running {} hardware job(s)",
-            r.accepted, r.rocket_dispatches, r.hardware_jobs
-        )?;
+        let deferred = self.decisions.count_of("deferred");
+        if deferred > 0 {
+            writeln!(
+                f,
+                "  {} accepted candidate(s) ({deferred} deferred to runtime planning) -> {} Rocket \
+                 dispatch site(s) running at least {} hardware job(s)",
+                r.accepted, r.rocket_dispatches, r.hardware_jobs
+            )?;
+        } else {
+            writeln!(
+                f,
+                "  {} accepted candidate(s) -> {} Rocket dispatch site(s) running {} hardware job(s)",
+                r.accepted, r.rocket_dispatches, r.hardware_jobs
+            )?;
+        }
         if r.unclaimed() > 0 {
             writeln!(
                 f,
@@ -432,6 +442,45 @@ mod tests {
             LayoutRecord::default(),
             PlacementReport::scan(PLACEMENT_IR),
         )
+    }
+
+    /// A symbolic model: the one candidate was admitted with `?` spatial
+    /// extents and left to the runtime to plan, and a Rocket site claimed it.
+    const DEFERRED_IR: &str = r#"
+  util.func public @main(%arg0: tensor<1xf16>) -> tensor<1xf16> attributes {rocket.plan_decisions = [{columns = 0 : i64, decision = "deferred", detail = "dynamic extents; admitted, the runtime plans this at dispatch", jobs = 0 : i64, kind = "dense_conv2d", layout = "nhwc", limit = "none", loc = loc("m.mlir":10:3), precision = "fp16", shape = "?x? Cin 3 Cout 32 k3x3 s2", status = "dynamic"}]} {
+    util.return %arg0 : tensor<1xf16>
+  }
+"#;
+
+    /// Deferred is accepted: it owes a Rocket site, the site it got is not
+    /// "beyond the candidates" (which would blame pooling and element-wise),
+    /// and `--strict-offload` does not fail on it.
+    #[test]
+    fn a_deferred_candidate_is_accounted_as_accepted() {
+        let rocket_only = PLACEMENT_IR
+            .split("  hal.executable private @main$async_dispatch_9")
+            .next()
+            .unwrap()
+            .to_string()
+            + "  util.func public @main$async() {\n    %0 = stream.cmd.execute with() {\n      \
+               stream.cmd.dispatch @rocket_dynamic_executable::@rocket_dynamic_conv2d_v1::@rocket_dynamic_conv2d() {\n      }\n    } => !stream.timepoint\n    util.return\n  }\n";
+        let audit = PlacementAudit::new(
+            DecisionRecord::scan(DEFERRED_IR),
+            LayoutRecord::default(),
+            PlacementReport::scan(&rocket_only),
+        );
+        let r = audit.reconciliation();
+        assert_eq!(r.accepted, 1);
+        assert_eq!(r.rocket_dispatches, 1);
+        assert_eq!(r.unclaimed(), 0);
+        assert_eq!(r.beyond_candidates(), 0);
+        assert_eq!(audit.strict_offload_failure(), None);
+        let text = audit.to_string();
+        assert!(
+            text.contains("1 accepted candidate(s) (1 deferred to runtime planning) -> 1 Rocket"),
+            "{text}"
+        );
+        assert!(text.contains("?x? Cin 3 Cout 32 k3x3 s2"), "{text}");
     }
 
     #[test]

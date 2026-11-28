@@ -240,13 +240,86 @@ uint32_t admitAt(const RocketCandidate &c, uint32_t precision, char *message,
   return rocket_admit_conv(&desc, message, capacity);
 }
 
+/// A candidate with a symbolic extent. The planner cannot run without every
+/// extent, so an op that passes is `deferred`: the runtime plans it per
+/// dispatch. Everything that does *not* need the extents is still asked
+/// first -- the op's form, the batch, the precision and the admission
+/// envelope (channels, kernel and stride, never H or W) -- so that a
+/// candidate no matcher will claim is recorded as `cpu` with its reason, not
+/// as deferred work that never reaches the NPU.
+///
+/// None of these refusals tags. Tagging is how this pass *changes* placement,
+/// and for a symbolic op the matchers already decline every case below on
+/// their own (`dims_equal %batch, [1]`, `match.admitted`'s dynamic-channel
+/// refusal); the record only has to say so.
+Decision decideDynamic(const RocketCandidate &c) {
+  if (!c.formProblem.empty()) {
+    return refuse("form", c.formProblem, /*tag=*/false);
+  }
+  if (ShapedType::isDynamic(c.batch)) {
+    return refuse("form", "symbolic batch; the Rocket ABI fixes batch at one",
+                  /*tag=*/false);
+  }
+  if (c.batch != 1) {
+    return refuse("form",
+                  "batch " + std::to_string(c.batch) +
+                      "; the Rocket ABI fixes batch at one",
+                  /*tag=*/false);
+  }
+  if (c.strideH != c.strideW) {
+    return refuse("form",
+                  "anisotropic stride " + std::to_string(c.strideH) + "x" +
+                      std::to_string(c.strideW) +
+                      "; the CNA programs one stride",
+                  /*tag=*/false);
+  }
+  if (c.dilationH != 1 || c.dilationW != 1) {
+    return refuse("form", "dilation; not expressed by the lowering",
+                  /*tag=*/false);
+  }
+  if (c.channelsDynamic) {
+    // `transform.rocket.match.admitted` declines these with this wording.
+    return refuse("dynamic",
+                  c.matmul ? "dynamic row, inner or output extent: the "
+                             "admission envelope cannot be checked"
+                           : "dynamic channel counts or kernel extents: the "
+                             "admission envelope cannot be checked",
+                  /*tag=*/false);
+  }
+  std::string why;
+  std::optional<uint32_t> derived = rocketPrecisionFor(c, why);
+  if (!derived) {
+    return refuse("form", why, /*tag=*/false);
+  }
+  uint32_t rung = *derived;
+  std::array<char, 512> admitMessage{};
+  uint32_t admitStatus =
+      admitAt(c, rung, admitMessage.data(), admitMessage.size());
+  if (admitStatus != ROCKET_PLAN_OK &&
+      *derived == ROCKET_PLAN_PRECISION_INT8_ACCUMULATOR) {
+    std::array<char, 512> requantMessage{};
+    if (admitAt(c, ROCKET_PLAN_PRECISION_INT8, requantMessage.data(),
+                requantMessage.size()) == ROCKET_PLAN_OK) {
+      rung = ROCKET_PLAN_PRECISION_INT8;
+      admitStatus = ROCKET_PLAN_OK;
+    }
+  }
+  StringRef rungName(rocket_plan_precision_name(rung));
+  if (admitStatus != ROCKET_PLAN_OK) {
+    return refuse(rocket_plan_status_name(admitStatus),
+                  std::string(admitMessage.data()), /*tag=*/false, rungName);
+  }
+  Decision decision;
+  decision.decision = "deferred";
+  decision.status = "dynamic";
+  decision.precision = rungName;
+  decision.detail = "dynamic extents; admitted, the runtime plans this at dispatch";
+  return decision;
+}
+
 Decision decide(const RocketCandidate &c) {
   if (c.dynamic) {
-    Decision decision;
-    decision.decision = "deferred";
-    decision.status = "dynamic";
-    decision.detail = "dynamic extents; the runtime plans this at dispatch";
-    return decision;
+    return decideDynamic(c);
   }
   if (!c.formProblem.empty()) {
     return refuse("form", c.formProblem, /*tag=*/true);

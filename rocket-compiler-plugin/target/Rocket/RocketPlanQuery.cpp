@@ -190,14 +190,27 @@ std::optional<uint32_t> rocketPrecisionFor(const RocketCandidate &c,
 std::string rocketShapeSummary(const RocketCandidate &c) {
   std::string s;
   llvm::raw_string_ostream os(s);
+  // A symbolic extent prints as `?`, the way MLIR spells it in a type, not as
+  // ShapedType::kDynamic's int64 minimum.
+  auto extent = [&](int64_t value) -> llvm::raw_ostream & {
+    if (ShapedType::isDynamic(value)) {
+      return os << "?";
+    }
+    return os << value;
+  };
   if (c.matmul) {
-    os << c.width << "x" << c.inChannels << " x " << c.inChannels << "x"
-       << c.outChannels;
+    extent(c.width) << "x";
+    extent(c.inChannels) << " x ";
+    extent(c.inChannels) << "x";
+    extent(c.outChannels);
     return s;
   }
-  os << c.width << "x" << c.height << " Cin " << c.inChannels << " Cout "
-     << c.outChannels << " k" << c.kernelHeight << "x" << c.kernelWidth << " s"
-     << c.strideH;
+  extent(c.width) << "x";
+  extent(c.height) << " Cin ";
+  extent(c.inChannels) << " Cout ";
+  extent(c.outChannels) << " k";
+  extent(c.kernelHeight) << "x";
+  extent(c.kernelWidth) << " s" << c.strideH;
   if (c.strideW != c.strideH) {
     os << "x" << c.strideW;
   }

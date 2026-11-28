@@ -18,6 +18,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # debian/rules builds out of the developer's way, in its own obj- directory.
 BUILD_DIR="${IREE_BUILD_DIR:-${ROOT}/build}"
 
+# The compiler carries an MLIR fix we need for symbolic shapes (see
+# apply-iree-patches.sh), so every compiler build applies patches/ first.
+"${ROOT}/apply-iree-patches.sh" "${ROOT}/iree-src"
+
 cmake -S "${ROOT}/iree-src" -B "${BUILD_DIR}" -G Ninja \
   -DIREE_BUILD_COMPILER=ON \
   -DIREE_CMAKE_PLUGIN_PATHS="${ROOT}/../rocket-compiler-plugin" \

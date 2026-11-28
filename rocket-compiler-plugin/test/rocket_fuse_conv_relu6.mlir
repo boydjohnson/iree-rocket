@@ -600,3 +600,200 @@ util.func public @conv_relu6_f16_import(
   } -> tensor<1x1x14x14x576xf16>
   util.return %clamped : tensor<1x1x14x14x576xf16>
 }
+
+// Symbolic spatial extents, as a model imported with `height`/`width`
+// dim_params arrives: every empty is sized from `tensor.dim`, and the expand
+// after the convolution spells its `output_shape` as `tensor.dim` of the
+// convolution's own result. Those two dims used to count as consumers, so no
+// fusion found a sole consumer and only the bias pattern fired -- and it
+// sized its new empties from the convolution's result while building in front
+// of the convolution, which failed verification ("operand #0 does not
+// dominate this use"). Now the dims are shape queries, re-pointed at the
+// init, and the original convolution dies: one convolution is left.
+
+// CHECK-LABEL: util.func public @conv_relu_f16_import_symbolic
+// CHECK-NOT: linalg.conv_2d_nhwc_hwcf
+// CHECK: %[[FILL:.+]] = linalg.fill
+// CHECK: %[[CONV:.+]] = linalg.conv_2d_nhwc_hwcf
+// CHECK-SAME: outs(%[[FILL]]
+// CHECK: linalg.generic
+// CHECK-SAME: ins(%[[CONV]], %{{.+}}, %{{.+}} : tensor<1x?x?x64xf32>, tensor<64xf32>, f32)
+// CHECK: arith.addf
+// CHECK-NEXT: arith.maximumf
+// CHECK: tensor.expand_shape
+// CHECK: arith.truncf
+// CHECK-NOT: arith.select
+// CHECK-NOT: linalg.conv_2d_nhwc_hwcf
+// CHECK: util.return
+util.func public @conv_relu_f16_import_symbolic(%input: tensor<1x?x?x64xf16>,
+                                                %filter: tensor<1x1x64x64xf16>,
+                                                %bias: tensor<64xf32>)
+    -> tensor<1x1x?x?x64xf16> {
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c3 = arith.constant 3 : index
+  %cst = arith.constant 0.000000e+00 : f16
+  %h = tensor.dim %input, %c1 : tensor<1x?x?x64xf16>
+  %w = tensor.dim %input, %c2 : tensor<1x?x?x64xf16>
+  %nchw_empty = tensor.empty(%h, %w) : tensor<1x64x?x?xf32>
+  %bias_nchw = linalg.broadcast ins(%bias : tensor<64xf32>)
+      outs(%nchw_empty : tensor<1x64x?x?xf32>) dimensions = [0, 2, 3]
+  %bh = tensor.dim %bias_nchw, %c2 : tensor<1x64x?x?xf32>
+  %bw = tensor.dim %bias_nchw, %c3 : tensor<1x64x?x?xf32>
+  %init_empty = tensor.empty(%bh, %bw) : tensor<1x?x?x64xf32>
+  %init = linalg.transpose ins(%bias_nchw : tensor<1x64x?x?xf32>)
+      outs(%init_empty : tensor<1x?x?x64xf32>) permutation = [0, 2, 3, 1]
+  %conv = linalg.conv_2d_nhwc_hwcf
+      {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>}
+      ins(%input, %filter : tensor<1x?x?x64xf16>, tensor<1x1x64x64xf16>)
+      outs(%init : tensor<1x?x?x64xf32>) -> tensor<1x?x?x64xf32>
+  %oh = tensor.dim %conv, %c1 : tensor<1x?x?x64xf32>
+  %ow = tensor.dim %conv, %c2 : tensor<1x?x?x64xf32>
+  %expanded = tensor.expand_shape %conv [[0], [1, 2], [3], [4]]
+      output_shape [1, 1, %oh, %ow, 64]
+      : tensor<1x?x?x64xf32> into tensor<1x1x?x?x64xf32>
+  %narrow_empty = tensor.empty(%h, %w) : tensor<1x1x?x?x64xf16>
+  %narrowed = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3, d4)>,
+                       affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3, d4)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel", "parallel"]}
+      ins(%expanded : tensor<1x1x?x?x64xf32>)
+      outs(%narrow_empty : tensor<1x1x?x?x64xf16>) {
+  ^bb0(%in: f32, %out: f16):
+    %0 = arith.truncf %in : f32 to f16
+    linalg.yield %0 : f16
+  } -> tensor<1x1x?x?x64xf16>
+  %relu_empty = tensor.empty(%h, %w) : tensor<1x1x?x?x64xf16>
+  %relu = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3, d4)>,
+                       affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3, d4)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel", "parallel"]}
+      ins(%narrowed : tensor<1x1x?x?x64xf16>)
+      outs(%relu_empty : tensor<1x1x?x?x64xf16>) {
+  ^bb0(%in: f16, %out: f16):
+    %0 = arith.cmpf ugt, %in, %cst : f16
+    %1 = arith.select %0, %in, %cst : f16
+    linalg.yield %1 : f16
+  } -> tensor<1x1x?x?x64xf16>
+  util.return %relu : tensor<1x1x?x?x64xf16>
+}
+
+// The bias-only pattern on symbolic extents: it builds in front of the
+// convolution, so its empties must be sized from the init (which is there)
+// and not from the convolution's result (which is not yet).
+
+// CHECK-LABEL: util.func public @conv_bias_only_symbolic
+// CHECK-NOT: linalg.conv_2d_nhwc_hwcf
+// CHECK: %[[FILL:.+]] = linalg.fill
+// CHECK: %[[CONV:.+]] = linalg.conv_2d_nhwc_hwcf
+// CHECK-SAME: outs(%[[FILL]]
+// CHECK: linalg.generic
+// CHECK-SAME: ins(%[[CONV]], %{{.+}} : tensor<1x?x?x256xf32>, tensor<256xf32>)
+// CHECK: arith.addf
+// CHECK-NEXT: linalg.yield
+// CHECK: tensor.expand_shape
+// CHECK-NOT: linalg.conv_2d_nhwc_hwcf
+// CHECK: util.return
+util.func public @conv_bias_only_symbolic(%input: tensor<1x?x?x64xf16>,
+                                          %filter: tensor<1x1x64x256xf16>,
+                                          %bias: tensor<256xf32>)
+    -> tensor<1x1x?x?x256xf32> {
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c3 = arith.constant 3 : index
+  %h = tensor.dim %input, %c1 : tensor<1x?x?x64xf16>
+  %w = tensor.dim %input, %c2 : tensor<1x?x?x64xf16>
+  %nchw_empty = tensor.empty(%h, %w) : tensor<1x256x?x?xf32>
+  %bias_nchw = linalg.broadcast ins(%bias : tensor<256xf32>)
+      outs(%nchw_empty : tensor<1x256x?x?xf32>) dimensions = [0, 2, 3]
+  %bh = tensor.dim %bias_nchw, %c2 : tensor<1x256x?x?xf32>
+  %bw = tensor.dim %bias_nchw, %c3 : tensor<1x256x?x?xf32>
+  %init_empty = tensor.empty(%bh, %bw) : tensor<1x?x?x256xf32>
+  %init = linalg.transpose ins(%bias_nchw : tensor<1x256x?x?xf32>)
+      outs(%init_empty : tensor<1x?x?x256xf32>) permutation = [0, 2, 3, 1]
+  %conv = linalg.conv_2d_nhwc_hwcf
+      {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>}
+      ins(%input, %filter : tensor<1x?x?x64xf16>, tensor<1x1x64x256xf16>)
+      outs(%init : tensor<1x?x?x256xf32>) -> tensor<1x?x?x256xf32>
+  %oh = tensor.dim %conv, %c1 : tensor<1x?x?x256xf32>
+  %ow = tensor.dim %conv, %c2 : tensor<1x?x?x256xf32>
+  %expanded = tensor.expand_shape %conv [[0], [1, 2], [3], [4]]
+      output_shape [1, 1, %oh, %ow, 256]
+      : tensor<1x?x?x256xf32> into tensor<1x1x?x?x256xf32>
+  util.return %expanded : tensor<1x1x?x?x256xf32>
+}
+
+// The residual tail on symbolic extents. The skip's relayout is decided from
+// the types before anything is built, and sized with values.
+
+// CHECK-LABEL: util.func public @conv_residual_relu_f16_import_symbolic
+// CHECK-NOT: linalg.conv_2d_nhwc_hwcf
+// CHECK: tensor.collapse_shape %[[SKIP:.+]] {{\[}}[0], [1, 2], [3], [4]]
+// CHECK: %[[FILL:.+]] = linalg.fill
+// CHECK: %[[CONV:.+]] = linalg.conv_2d_nhwc_hwcf
+// CHECK-SAME: outs(%[[FILL]]
+// CHECK: linalg.generic
+// CHECK-SAME: ins(%[[CONV]], %{{.+}}, %{{.+}}, %{{.+}} : tensor<1x?x?x256xf32>, tensor<256xf32>, tensor<1x?x?x256xf16>, f32)
+// CHECK: arith.addf
+// CHECK-NEXT: arith.extf
+// CHECK-NEXT: arith.addf
+// CHECK-NEXT: arith.maximumf
+// CHECK: tensor.expand_shape
+// CHECK: arith.truncf
+// CHECK-NOT: arith.select
+// CHECK-NOT: linalg.conv_2d_nhwc_hwcf
+// CHECK: util.return
+util.func public @conv_residual_relu_f16_import_symbolic(
+    %input: tensor<1x?x?x64xf16>, %filter: tensor<1x1x64x256xf16>,
+    %bias: tensor<256xf32>, %skip: tensor<1x1x?x?x256xf16>)
+    -> tensor<1x1x?x?x256xf16> {
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c3 = arith.constant 3 : index
+  %cst = arith.constant 0.000000e+00 : f16
+  %h = tensor.dim %input, %c1 : tensor<1x?x?x64xf16>
+  %w = tensor.dim %input, %c2 : tensor<1x?x?x64xf16>
+  %nchw_empty = tensor.empty(%h, %w) : tensor<1x256x?x?xf32>
+  %bias_nchw = linalg.broadcast ins(%bias : tensor<256xf32>)
+      outs(%nchw_empty : tensor<1x256x?x?xf32>) dimensions = [0, 2, 3]
+  %bh = tensor.dim %bias_nchw, %c2 : tensor<1x256x?x?xf32>
+  %bw = tensor.dim %bias_nchw, %c3 : tensor<1x256x?x?xf32>
+  %init_empty = tensor.empty(%bh, %bw) : tensor<1x?x?x256xf32>
+  %init = linalg.transpose ins(%bias_nchw : tensor<1x256x?x?xf32>)
+      outs(%init_empty : tensor<1x?x?x256xf32>) permutation = [0, 2, 3, 1]
+  %conv = linalg.conv_2d_nhwc_hwcf
+      {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>}
+      ins(%input, %filter : tensor<1x?x?x64xf16>, tensor<1x1x64x256xf16>)
+      outs(%init : tensor<1x?x?x256xf32>) -> tensor<1x?x?x256xf32>
+  %oh = tensor.dim %conv, %c1 : tensor<1x?x?x256xf32>
+  %ow = tensor.dim %conv, %c2 : tensor<1x?x?x256xf32>
+  %expanded = tensor.expand_shape %conv [[0], [1, 2], [3], [4]]
+      output_shape [1, 1, %oh, %ow, 256]
+      : tensor<1x?x?x256xf32> into tensor<1x1x?x?x256xf32>
+  %narrow_empty = tensor.empty(%h, %w) : tensor<1x1x?x?x256xf16>
+  %narrowed = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3, d4)>,
+                       affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3, d4)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel", "parallel"]}
+      ins(%expanded : tensor<1x1x?x?x256xf32>)
+      outs(%narrow_empty : tensor<1x1x?x?x256xf16>) {
+  ^bb0(%in: f32, %out: f16):
+    %0 = arith.truncf %in : f32 to f16
+    linalg.yield %0 : f16
+  } -> tensor<1x1x?x?x256xf16>
+  %sum_empty = tensor.empty(%h, %w) : tensor<1x1x?x?x256xf16>
+  %sum = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3, d4)>,
+                       affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3, d4)>,
+                       affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3, d4)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel", "parallel"]}
+      ins(%narrowed, %skip : tensor<1x1x?x?x256xf16>, tensor<1x1x?x?x256xf16>)
+      outs(%sum_empty : tensor<1x1x?x?x256xf16>) {
+  ^bb0(%a: f16, %b: f16, %out: f16):
+    %0 = arith.addf %a, %b : f16
+    %1 = arith.cmpf ugt, %0, %cst : f16
+    %2 = arith.select %1, %0, %cst : f16
+    linalg.yield %2 : f16
+  } -> tensor<1x1x?x?x256xf16>
+  util.return %sum : tensor<1x1x?x?x256xf16>
+}

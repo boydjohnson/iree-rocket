@@ -1,0 +1,45 @@
+From: Rocket <noreply@iree-rocket>
+Subject: [mlir][linalg] PushDownUnPackThroughPadOp: size the unpack destination
+ from the pad's reified result shape
+
+The pattern built the new linalg.unpack's destination with
+`tensor.empty` over `padOp.getResultType().getShape()`, which passes no
+size operands. When the pad's result has a dynamic extent (a `?` spatial
+dim from a model imported with symbolic height/width), the empty fails
+verification with "incorrect number of dynamic sizes". Reify the pad's
+result sizes instead, so static extents fold to constants as before and
+dynamic ones get their `tensor.dim`-derived size.
+
+Reached from IREE's iree-preprocessing-convert-conv-to-channels-last,
+which runs linalg's data-layout propagation patterns: every padded conv or
+pool in a ResNet50 or MobileNetV2 imported with symbolic H/W hits it.
+Still unfixed on llvm-project main as of 2026-11-28.
+
+--- a/mlir/lib/Dialect/Linalg/Transforms/DataLayoutPropagation.cpp
++++ b/mlir/lib/Dialect/Linalg/Transforms/DataLayoutPropagation.cpp
+@@ -1348,6 +1348,13 @@
+       applyPermutationToVector<OpFoldResult>(lowPad, outerDimsPerm);
+       applyPermutationToVector<OpFoldResult>(highPad, outerDimsPerm);
+     }
++    // The unpack's destination has the pad's result shape. Reify it before
++    // creating anything, so a dynamic extent gets its size operand and a
++    // failure leaves the IR untouched.
++    ReifiedRankedShapedTypeDims reified;
++    if (failed(reifyResultShapes(rewriter, padOp, reified)))
++      return failure();
++
+     // Add zero padding for the point loops.
+     size_t pointLoopsSize = innerDimsPos.size();
+     lowPad.append(pointLoopsSize, rewriter.getIndexAttr(0));
+@@ -1358,9 +1365,8 @@
+                                           paddingVal, padOp.getNofold());
+ 
+     // Inject the linalg.unpack right after the packed padOp.
+-    Value outputUnPack =
+-        tensor::EmptyOp::create(rewriter, loc, padOp.getResultType().getShape(),
+-                                padOp.getResultType().getElementType());
++    Value outputUnPack = tensor::EmptyOp::create(
++        rewriter, loc, reified[0], padOp.getResultType().getElementType());
+ 
+     UnPackOp replacement = linalg::UnPackOp::create(
+         rewriter, loc, newPadOp.getResult(), outputUnPack, innerDimsPos,

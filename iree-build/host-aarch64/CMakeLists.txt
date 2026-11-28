@@ -55,9 +55,11 @@ set(IREE_HAL_DRIVER_VULKAN ${ROCKET_WITH_VULKAN} CACHE BOOL "" FORCE)
 # which overruns the rocket allocator's 4 GB IOVA window on Qwen3's CPU arm.
 # The second one matters with Vulkan off, so every build applies them, to
 # IREE_SOURCE_DIR on every configure: ones already applied are skipped, and
-# the configure fails if one no longer applies.
+# the configure fails if one no longer applies. The compiler-only patches under
+# ../patches/third_party are skipped when that submodule is not checked out,
+# which it is not in a runtime-only tree.
 set(_rocket_patch_dir "${CMAKE_CURRENT_SOURCE_DIR}/../patches")
-file(GLOB _rocket_iree_patches CONFIGURE_DEPENDS "${_rocket_patch_dir}/*.patch")
+file(GLOB_RECURSE _rocket_iree_patches CONFIGURE_DEPENDS "${_rocket_patch_dir}/*.patch")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/../apply-iree-patches.sh" ${_rocket_iree_patches})
 execute_process(

@@ -56,9 +56,14 @@ pub struct Decision {
 }
 
 impl Decision {
-    /// Whether the compiler expects this candidate on the NPU.
+    /// Whether the compiler expects this candidate on the NPU: planned
+    /// (`direct`, `tiled`), or admitted with symbolic extents for the runtime
+    /// to plan at dispatch (`deferred`). rocket-plan-candidates records a
+    /// symbolic candidate no matcher will claim -- a symbolic batch or
+    /// channel count, an out-of-envelope class -- as `cpu`, so a deferred one
+    /// is owed a Rocket dispatch site just as a planned one is.
     pub fn accepted(&self) -> bool {
-        self.decision == "direct" || self.decision == "tiled"
+        self.decision == "direct" || self.decision == "tiled" || self.decision == "deferred"
     }
 
     /// The one sentence that turns a status into something a reader can act
@@ -119,6 +124,8 @@ impl DecisionRecord {
 
     /// Standalone hardware jobs across the accepted candidates. Deliberately
     /// not a dispatch-site count: one dispatch already runs several jobs.
+    /// A floor when any candidate is deferred: those are planned at dispatch
+    /// and contribute nothing here.
     pub fn hardware_jobs(&self) -> i64 {
         self.decisions.iter().map(|d| d.jobs).sum()
     }
