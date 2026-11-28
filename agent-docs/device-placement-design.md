@@ -1,7 +1,10 @@
 # rocket-compiler's end goal: ONNX in, devices chosen, a deterministic vmfb out (2026-11-28)
 
-Status: **design plan, nothing built.** It builds on
-[quantize-in-compiler-design.md](quantize-in-compiler-design.md) (#133).
+Status: **Phase 0 done** ([results](#phase-0-results-2026-11-28)): the same
+model compiled from any path, working directory or thread count gives the
+same bytes, the module carries a build record, and the audit names ONNX
+nodes. A CI job gates it on every pull request. Phases 1-5 are plans. It
+builds on [quantize-in-compiler-design.md](quantize-in-compiler-design.md) (#133).
 
 The goal: a user runs
 
@@ -53,7 +56,8 @@ is enforced, and in what order to build them.
   the hardware.
 - **IREE drops a device silently.** Naming two target devices without
   affinities exits 0 and places everything on the first one.
-- **ONNX node names don't survive import.** The importer attaches
+- **ONNX node names don't survive import** (before Phase 0; now they do,
+  see [Phase 0](#phase-0-results-2026-11-28)). The importer attaches
   `Location.name(node.name)` to every op (`onnx_importer.py:390`), but
   `iree-import-onnx` prints with `m.get_asm()` without debug info, so the
   `.mlir` file has no names.
@@ -69,7 +73,8 @@ is enforced, and in what order to build them.
     `renamed_linked_embedded_elf_arm_64.so`. A different name shifts every
     offset after it.
   - Today's guarantee is "same path, same bytes", not "same model, same
-    bytes".
+    bytes". (Phase 0 made it "same model, same bytes"; the leak was wider
+    than this bullet says, see [Phase 0](#phase-0-results-2026-11-28).)
 - **The C++ ONNX importer is in tree.** torch-mlir ships
   `projects/onnx_c_importer` in our `iree-src`. It isn't built and needs the
   ONNX/protobuf C++ libraries.
@@ -332,7 +337,8 @@ The audit should say which sections are exact and which are only close.
 
 ## Phases and gates
 
-**Phase 0: determinism and names.**
+**Phase 0: determinism and names. Done 2026-11-28; see
+[results](#phase-0-results-2026-11-28).**
 - Module name, location stripping, explicit default triple, build record.
 - Name-preserving import, route (a).
 - Gates: the path-independence test above; `audit` prints ONNX node names
@@ -376,6 +382,138 @@ core of the work. Phase 4 is the only one that needs runtime changes, and
 it's the one with the least measured payoff (contract 3, spike §7). That's
 why it comes after the parts that pay on NPU + CPU.
 
+## Phase 0 results (2026-11-28)
+
+What changed:
+
+- **`--module-name`, default `module`** (the plan said `model`). Measured
+  first: the VM module was *already* called `module`, because the bytecode
+  writer falls back to that for an unnamed `builtin.module`. Only the CPU
+  executables took the file stem, through IREE's `guessModuleName`
+  (`renamed_linked_embedded_elf_arm_64.so`). `module.main_graph` is what the
+  accuracy gate's `eval_classifier` and the rocket-runtime bindings call, so
+  `model` would have broken every caller for nothing. The driver now sets
+  `sym_name` right after parsing, so executables are `module_linked`.
+  `--module-name` must be a plain identifier.
+- **File positions are stripped, `NameLoc`s kept.** The leak was wider than
+  "Where we are" says. Three paths reached the bytes: the input's, through
+  every parser-assigned `FileLineColLoc`; the **transform spec's**, through
+  the ops the spec builds; and the input's **directory**, which the CPU ELF's
+  DWARF records as the compile directory. They landed in the VM source map
+  and in the ELF's `.rodata` (IREE's export source table) and debug sections.
+  The fix walks every op and block argument and rewrites each location with
+  file positions replaced by `UnknownLoc`, keeping each `NameLoc`, `FusedLoc`
+  and `CallSiteLoc` around what's left. It runs at the `flow` stop, after the
+  decision record (preprocessing) and layout record (flow) are read and before
+  codegen copies locations anywhere. So `audit`, and `--report-json` on a
+  compile, still print `file:line:col` for an input with no names. The source
+  map stays on: with a named import it maps each VM op to an ONNX node, which
+  is content.
+- **`--llvmcpu-target-triple` defaults to `aarch64-linux-gnu`.** `host` asks
+  for IREE's host default instead. Both are recorded.
+- **Build record**, as module metadata (`iree.reflection` on the module, so
+  `iree-dump-module --output=metadata` prints it). Every value is a string,
+  because that is all the bytecode writer keeps:
+
+  | key (`rocket.build.`) | value |
+  |---|---|
+  | `format` | `1` |
+  | `input` | sha256 of the input file |
+  | `transform_spec` | sha256 of the spec *as this invocation rewrote it*, so `--no-offload`, `--elementwise`, `--batch-matmul` and device renames are all in it |
+  | `iree_flags` | every IREE flag the driver set, in order, minus the spec path and with `iree-lld`'s path elided |
+  | `driver_passes` | the passes the driver runs between phases (`rocket-pin-unclaimed-dispatches,rocket-assign-layout,rocket-pack-weights`) |
+  | `rocket_compiler` | crate version |
+  | `iree_compiler` | API version, `ireeCompilerGetRevision()` (empty for every build here, so `unknown`), and the sha256 of `libIREECompiler.so` itself |
+  | `rocket_plan_abi` | `ROCKET_PLAN_ABI_VERSION` the driver was built against. The library checks its own plugin against its own planner; the library hash is what pins the pair |
+  | `llvmcpu_target_triple`, `llvmcpu_target_cpu` | as given |
+  | `ranges` | `none` (room for the calibration hash) |
+
+  No timestamps, no paths. The record describes the resolved configuration,
+  not the command line, which is what Phase 1's "new form = old form's bytes"
+  gate needs.
+- **Everything is in the Rust driver.** `libIREECompiler.so` exports the MLIR
+  C API, so the driver exports the module from the invocation
+  (`ireeCompilerInvocationExportStealModule`), edits it, and imports it back.
+  No plugin change was needed. That is also what lets the CI gate run
+  against the last nightly's library.
+- **Name-preserving import, route (a).** `tools/import_onnx_named.py` runs
+  the same steps as `iree-import-onnx`, using its own argument parser and
+  model loader, and prints with `enable_debug_info=True`. `tools/import_onnx.py`
+  calls it under whichever Python has `iree.compiler` (its own,
+  `$IREE_IMPORT_PYTHON`, or the interpreter behind `iree-import-onnx` on
+  `PATH`). With its locations removed, the named `.mlir` is byte-identical
+  to `iree-import-onnx`'s for all three models. `bind_symbolic_dims` now
+  strips the argument's `loc(...)` from the type it copies.
+- **Thread count:** there is no `-j`. The gate runs the second compile under
+  `taskset -c 0`, which caps LLVM's and MLIR's thread pools at one thread.
+
+Gates, with a scratch `libIREECompiler.so` relinked from this tree's plugin
+(all 29 objects, its TableGen output and `librocket_plan_ffi.a`), so its
+plugin is exactly main's. "main" below is main's `rocket-compiler`, given
+`--llvmcpu-target-triple aarch64-linux-gnu` so both default the same way.
+
+- **Path independence.** `tools/check_determinism.sh`: the second compile
+  uses a renamed copy in another directory, a relative path, another working
+  directory, a copied spec at another path, and one CPU.
+
+  | input | main | this branch |
+  |---|---|---|
+  | mnv2 int8, stock import | 4,747,568 of 4,887,871 bytes differ | identical |
+  | mnv2 int8, named import, NPU and `--no-offload` | -- | identical |
+  | mnv2 fp16, stock and named, both arms | -- | identical |
+  | ResNet50 fp16, stock and named, both arms | -- | identical |
+  | `tiny_cnn` fixture (3 NPU + 4 CPU sites) | 27,634 bytes differ, sizes 34,555 vs 34,363 | identical |
+  | `rocket_conv_layout.mlir` (no locations) | -- | identical |
+
+  `strings` finds no path in any output. CI runs the fixture and the lit
+  input, both arms, on every pull request (`ci.yml`, `same model, same
+  bytes`; [ci.md](ci.md)). The same four runs pass against the
+  2026-11-28 nightly's library and spec.
+- **Audit names.** Every candidate row names its node: ResNet50 fp16 54/54
+  (`dense_conv2d at /layer1/layer1.0/conv1/Conv`), mnv2 fp16 53/53, mnv2 int8
+  53/53 (`/features/features.0/features.0.0/Conv_quant`). `--report-json`
+  carries the same in `location`. The existing formatter already read a
+  `NameLoc`, so the audit needed only a test.
+- **No regressions.**
+  - Lit: 63/63.
+  - `cargo test -p rocket-compiler`: 64 pass (57 before; one triple test rewritten, seven new).
+  - `cargo fmt --check` is clean, and so is `cargo clippy -p rocket-compiler`.
+  - Dispatch sites per op kind are identical on all six model/arm pairs, for
+    main, this branch on the stock import, and this branch on the named
+    import: mnv2 fp16 54 NPU + 4 CPU / 90 CPU, mnv2 int8 54 + 23 / 64,
+    ResNet50 fp16 56 + 21 / 92.
+- **What changed in the bytes against main, same input.** The Rocket
+  executables and every constant/weight segment are byte-identical. What
+  differs:
+  1. the module's attributes: the build record is new;
+  2. the debug database: file positions gone;
+  3. the VM bytecode: one `vm.fail` message that names the CPU executable
+     (`mnv2_int8_linked` -> `module_linked`), which shifts the function
+     descriptors after it;
+  4. the CPU ELF: its name, the input path in `.rodata` (192 B shorter, which
+     moves `.text`; the code is the same apart from one `adr` into `.rodata`
+     and branch targets printed at the shifted base), and the DWARF file and
+     directory names (`.debug_line` halves).
+- **Board** (orangepi, 7.3.6, 600 MHz, runtime unchanged by this work): main's
+  build of each model against this branch's renamed, named build, NPU arm,
+  same input. mnv2 int8, mnv2 fp16 and ResNet50 fp16 outputs are
+  **bit-identical**.
+
+Differently from the plan, or left open:
+
+- **Layout-edge rows don't name nodes yet.** A dispatch the transform spec
+  builds carries the location of the spec's template op, not the node's. So
+  the audit's layout section prints `rocket_conv2d_transform_spec.mlir:6236:18`
+  (stripped from the module, so it is no leak). Phase 2's "strict errors by
+  ONNX node" and its fused-location check need those dispatches to carry the
+  matched op's location. That is a spec/plugin change.
+- **The CI gate covers the driver, not the plugin.** It borrows the last
+  nightly's library and spec, so a plugin or spec change is only covered
+  after it merges and a nightly builds it.
+- **`rocket_compiler` is the crate version only**, not a commit. The library
+  and spec hashes pin the rest. A driver change between versions isn't told
+  apart.
+
 ## Decisions to make
 
 1. **Selector precedence**: last rule wins, with the audit showing the rule
@@ -386,7 +524,8 @@ why it comes after the parts that pay on NPU + CPU.
    expect).
 3. **Who imports ONNX**: `iree-import-onnx` with debug info (recommended
    now), or rocket-compiler through `onnx_c_importer` (Python-free compile,
-   bigger build).
+   bigger build). **Settled for now as (a)**: Phase 0 built it as
+   `tools/import_onnx_named.py`.
 4. **Whether `--npu` alone is allowed.** It will fail for almost every model,
    since softmax and friends have nowhere to go. Recommended: allow it, as an
    explicit way to ask "what doesn't run on the NPU?"; the error lists every

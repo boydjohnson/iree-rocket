@@ -2,6 +2,12 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
+/// The board's triple; see `--llvmcpu-target-triple`.
+pub const DEFAULT_TARGET_TRIPLE: &str = "aarch64-linux-gnu";
+
+/// The `--llvmcpu-target-triple` value that leaves IREE's host default alone.
+pub const HOST_TARGET_TRIPLE: &str = "host";
+
 #[derive(Parser)]
 #[command(
     name = "rocket-compiler",
@@ -165,12 +171,32 @@ pub struct CommonArgs {
     #[arg(long)]
     pub report_json: Option<PathBuf>,
 
-    /// LLVM target triple for the CPU half of the compile, e.g.
-    /// `aarch64-linux-gnu` to build a module that runs on the board. Only
-    /// affects the `llvm-cpu` executables; Rocket executables are serialized
-    /// by the plugin and are target-independent. Defaults to the host triple.
-    #[arg(long)]
-    pub llvmcpu_target_triple: Option<String>,
+    /// LLVM target triple for the CPU half of the compile. Only affects the
+    /// `llvm-cpu` executables; Rocket executables are serialized by the
+    /// plugin and are target-independent.
+    ///
+    /// Defaults to the board's, `aarch64-linux-gnu`, rather than the host's:
+    /// a `.vmfb` from this compiler is for an RK3588, and a default that
+    /// followed the machine running the compiler would make the same command
+    /// produce different bytes on a laptop and on the board
+    /// (agent-docs/device-placement-design.md, "Determinism contract").
+    /// `host` asks for IREE's own host-triple default instead, for a module
+    /// meant to run where it was built; the build record says `host` then,
+    /// since the triple it stands for is not known here. Either way the value
+    /// is recorded in the module.
+    #[arg(long, default_value = DEFAULT_TARGET_TRIPLE)]
+    pub llvmcpu_target_triple: String,
+
+    /// Name of the compiled module: the `module` in `module.main_graph`, and
+    /// the stem of every linked CPU executable (`module_linked_...`).
+    ///
+    /// IREE would otherwise name the executables after the input file's
+    /// stem, so the same model compiled from two file names gave two
+    /// different `.vmfb`s. The default, `module`, is what IREE calls an
+    /// unnamed module and what every caller in this repository already
+    /// resolves functions against.
+    #[arg(long, default_value = crate::identity::DEFAULT_MODULE_NAME)]
+    pub module_name: String,
 
     /// Skip `rocket-pack-weights`, leaving every constant filter in its
     /// logical HWCF order for the driver to pack at dispatch time.
