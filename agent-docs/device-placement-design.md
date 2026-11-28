@@ -1,0 +1,393 @@
+# rocket-compiler's end goal: ONNX in, devices chosen, a deterministic vmfb out (2026-11-28)
+
+Status: **design plan, nothing built.** It builds on
+[quantize-in-compiler-design.md](quantize-in-compiler-design.md) (#133).
+
+The goal: a user runs
+
+```bash
+rocket-compiler compile model.onnx --npu --cpu [--gpu] [--place sections.txt] -o model.vmfb
+```
+
+and gets one of two results:
+
+- **a vmfb whose bytes depend only on the model, the flags and the compiler
+  build**, or
+- **an error that names the ONNX nodes and says why**: a node the user
+  assigned to a device that can't run it, or a device combination the
+  runtime can't execute.
+
+Three contracts have to be written down and enforced to get there:
+
+1. **Ops ↔ devices**: which ONNX op, with which attributes and dtypes, each
+   device can run.
+2. **Devices ↔ numerics**: the precisions each device offers, and how a
+   float or QDQ section is turned into one of them.
+3. **Devices ↔ runtime**: which devices can share one module, meaning
+   exchange buffers through IREE's HAL, and at what cost.
+
+Each contract half-exists today. This note says what each one is, where it
+is enforced, and in what order to build them.
+
+## Where we are (measured or read 2026-11-28)
+
+- **Two devices in the IR.** The transform spec stamps
+  `stream.affinity = #hal.device.affinity<@rocket_device>` on every
+  dispatch it claims (57 sites in the spec).
+  `rocket-pin-unclaimed-dispatches` puts everything else on the default
+  device. `--no-offload` text-rewrites the spec so every matcher declines
+  (`spec::neutralize`). `--cpu-device-backend=vulkan` swaps the backend
+  behind the leftover device for the Mali. `--strict-offload` fails a
+  compile that leaves a conv or matmul candidate on the CPU.
+- **NPU + CPU modules run.** That combination is behind every board result
+  in this repository.
+- **NPU + GPU modules compile and crash at run time.** IREE 3.14 allocates a
+  cross-device buffer from one device's allocator and hands it to the other.
+  Rocket segfaults on a Vulkan buffer, and Vulkan refuses a Rocket buffer
+  with `FAILED_PRECONDITION` (vulkan-panvk-spike.md §6).
+- **The GPU loses where it was measured.** On convs the NPU is 36-60x faster
+  than the Mali. The softmax the NPU refuses takes ~1 ms on the CPU or the
+  GPU, which is less than the cross-device copy a boundary would cost
+  (§7). Caveat: IREE's `vulkan-spirv` conv lowering for Valhall is untuned
+  (6.7 GFLOP/s on any shape), so this is a fact about today's codegen, not
+  the hardware.
+- **IREE drops a device silently.** Naming two target devices without
+  affinities exits 0 and places everything on the first one.
+- **ONNX node names don't survive import.** The importer attaches
+  `Location.name(node.name)` to every op (`onnx_importer.py:390`), but
+  `iree-import-onnx` prints with `m.get_asm()` without debug info, so the
+  `.mlir` file has no names.
+- **Determinism, measured on the installed `.deb` (`7afc3cd`, mnv2 int8,
+  aarch64):**
+  - Two concurrent compiles from the same path are byte-identical
+    (sha256 `909a4993…`). The temporary spec file each compile writes does
+    not leak into the output.
+  - **Moving the input file changes 4.8 MB of the 4.97 MB module.** The vmfb
+    embeds the input path as written on the command line (an absolute path
+    in one run, `deeper/renamed.mlir` in the other). It also names the
+    module and every executable after the file's stem: `renamed_linked`,
+    `renamed_linked_embedded_elf_arm_64.so`. A different name shifts every
+    offset after it.
+  - Today's guarantee is "same path, same bytes", not "same model, same
+    bytes".
+- **The C++ ONNX importer is in tree.** torch-mlir ships
+  `projects/onnx_c_importer` in our `iree-src`. It isn't built and needs the
+  ONNX/protobuf C++ libraries.
+
+## The CLI
+
+```bash
+rocket-compiler compile <model.onnx | model.mlir>
+    --npu --gpu --cpu                  # the device set; at least one
+    [--fallback cpu|gpu]               # where unplaced, unclaimed work goes when both exist (default cpu)
+    [--place <file>] [--place '<device> <selector>']...
+    [--strict]                         # every node must run on its first-choice device
+    -o model.vmfb
+```
+
+- **The device set is exactly the flags given.** A vmfb never references a
+  device that wasn't asked for. If no device flag is given, the default is
+  `--npu --cpu`, which is today's behaviour.
+- **The default policy for a node no rule places:** the NPU if it's in the
+  set and Rocket claims the node, otherwise the fallback device. The
+  fallback defaults to the CPU because that's what was measured, so `--gpu`
+  only takes leftovers when it is the only fallback in the set or
+  `--fallback gpu` is given. The policy is fixed, and nothing about it
+  depends on timing or the host.
+- **Placement rules are hard constraints.** If a rule puts a node on a
+  device that can't run it, the compile fails with the node and the reason.
+  The default policy is soft (it falls back) unless `--strict` is given,
+  which generalizes today's `--strict-offload` from "convs and matmuls" to
+  "every node".
+- **Today's flags become cases of the new ones:**
+
+  | today | new form |
+  |---|---|
+  | default | `--npu --cpu` |
+  | `--no-offload` | `--cpu` |
+  | `--cpu-device-backend=vulkan` | `--npu --gpu` (refused until the runtime contract allows it) or `--gpu` |
+  | `--strict-offload` | `--strict` (wider) |
+
+  The new form must produce the old form's **identical bytes**. That is the
+  first gate, and it's checkable today.
+
+### Section selectors
+
+A placement file has one rule per line: a device, an optional numerics
+choice, and a selector.
+
+```text
+# device [numerics]  selector
+npu  int8   nodes: /features/*              # glob over ONNX node names
+cpu         op: Softmax                     # every node of an op type
+gpu  fp16   between: /blocks.3/Add_output_0 -> /head/Gemm_output_0
+                                            # every node on a path between two tensors
+```
+
+- `between:` takes one or more start tensors and one or more end tensors.
+  It selects every node on any path from a start to an end, which is how a
+  user says "this subgraph" without listing node names.
+- **Precedence: the last matching rule wins**, and the audit prints which
+  rule placed each node. That keeps "everything on the NPU except Softmax"
+  to two lines. The alternative, making overlap an error, is safer but
+  verbose; it's listed as a decision below.
+- A rule that matches nothing is an error, so a typo in a node name can't
+  silently place nothing.
+
+## Architecture: one placement record, three device profiles
+
+### 1. Import with names
+
+Placement, errors and the audit all speak ONNX node names, so names must
+reach the compiler. Two routes:
+
+- **(a) Keep `iree-import-onnx`, print with debug info.** Our import step
+  calls the importer's API and prints with `enable_debug_info=True`, or
+  writes bytecode. This is the smallest change. Batch pinning stays in the
+  Python import step.
+- **(b) rocket-compiler imports `.onnx` itself** through torch-mlir's
+  `onnx_c_importer`. This takes Python out of compiling and lets the
+  compiler own batch pinning and the ONNX side of
+  `calibrate --onnx`. It adds ONNX and protobuf C++ to the build and the
+  `.deb`.
+
+Do (a) now. Reconsider (b) once the quantize note's `calibrate` has shown
+whether we're reading protobuf in Rust anyway.
+
+Names change the determinism question. `NameLoc`s are derived from the
+model's content, so they're allowed in the bytes. File locations are not
+(see "Determinism").
+
+### 2. Sections: the first pass in the spec
+
+`rocket-assign-sections` reads the rules and runs first in the transform
+spec, at preprocessing. It goes where `rocket-defer-softmax-normalization`
+goes, and for the same reason: later passes reshape the IR it reads. At
+that point each ONNX node is still one or a few linalg ops carrying the
+node's `NameLoc`. The pass does three things:
+
+- tags each op with `rocket.section = {device, numerics, rule}`;
+- inserts `flow.tensor.transfer` to the consumer's device wherever a tensor
+  crosses between sections on different devices. This is IREE's own
+  mechanism, and it also stops dispatch formation from fusing across the
+  boundary;
+- refuses to run if an op's location fuses names from sections on two
+  devices. Folding has already merged them, which would make the placement
+  ambiguous.
+
+The section tag replaces two of today's mechanisms:
+
+- **The NPU matchers.** `transform.rocket.match.admitted` gains one check: an
+  op in a section that isn't on the NPU declines. "Rocket claims this
+  node" then means: in an NPU section, in a matcher's form, and admitted by
+  `rocket-core`.
+- **`--no-offload`.** `--cpu` puts every op in a CPU section, so every
+  matcher declines through the same check, with no text rewriting of the
+  spec. Once `--cpu` is byte-identical to today's neutralized spec, retire
+  `spec::neutralize`. Its own error, a matcher with neither `admitted` nor
+  `dim_bounds`, becomes a lit test that every matcher calls `admitted`.
+
+### 3. Devices: generalize the pin pass
+
+`rocket-pin-unclaimed-dispatches` becomes `rocket-assign-devices`. Each
+dispatch gets its section's device. Then:
+
+- **NPU section, not claimed by Rocket** → error. It names the ONNX nodes in
+  the dispatch's location and the planner's reason code, if it has one.
+- **GPU section** → the Vulkan device.
+- **CPU section** → the CPU device.
+- **Unplaced** → the default policy, and an error under `--strict`.
+
+### 4. Per-device verification after codegen
+
+- **NPU**: refusals are known before codegen (`PlanError` reason codes:
+  invalid op, unsupported lowering, capacity, unvalidated policy). Nothing
+  new is needed.
+- **GPU**: a `vulkan-spirv` codegen failure on a dispatch is reported
+  against the ONNX nodes in its location, not as a raw MLIR diagnostic.
+  The device profile also rules some things out up front (no f64).
+- **CPU**: runs everything IREE lowers, so a failure there is a compiler
+  bug, not a placement error.
+
+### 5. Audit, keyed by ONNX node
+
+One row per node: the rule that placed it (or "default"), the device, the
+numerics, the dispatch it landed in, and the reason for any fallback. Plus
+one row per boundary: the tensor, its byte size, and the two devices. This
+extends `audit`/`--report-json`, which today reports per conv/matmul
+candidate.
+
+### Device profiles
+
+Every capability decision reads a **compile-time profile**, never the host
+running the compiler. That is what makes the result reproducible.
+
+| device | IREE backend | profile is fixed by | capability source of truth |
+|---|---|---|---|
+| npu | `rocket` | RK3588, plugin ABI, spec matcher set (`--elementwise` and `--batch-matmul` become profile features) | `rocket-core` admission and planner |
+| gpu | `vulkan-spirv` | `--iree-vulkan-target=valhall3` (G610 = G710 family) | IREE codegen, plus the target's feature list |
+| cpu | `llvm-cpu` | triple and `target-cpu` (`generic` default; `cortex-a76` option) | IREE codegen: everything |
+
+The runtime checks the same facts at load time: the Rocket flatbuffer
+format version, the Vulkan features the module needs, the CPU's ISA. A
+mismatch fails with a message, not wrong numbers.
+
+## Contract 1: ONNX ops ↔ devices (snapshot)
+
+This is a snapshot for orientation, not the source of truth. The audit is,
+and it reads the NPU column from `rocket-core`.
+
+| ONNX op family | NPU | GPU (Mali, IREE vulkan-spirv) | CPU |
+|---|---|---|---|
+| Conv: dense, depthwise, grouped (block-diagonal), stride 1-4, symmetric pad | fp16; int8 requant (per-tensor and per-channel) | f32 / f16, untuned | all |
+| Gemm / MatMul | fp16 (row-major output); QDQ int8 Gemm as a 1x1 conv; batched behind `--batch-matmul` | f32 / f16 | all |
+| MaxPool / AveragePool | fp16; int8 max pool | yes | all |
+| Add / Sub / Mul | fp16 behind `--elementwise`; int8 residual add | yes | all |
+| Relu / Clip(0,6) | fused into conv epilogues (fp16 and int8) | yes | all |
+| Softmax, LayerNorm, attention | no (attention offload measured 1.16x slower) | yes | all |
+| everything else | no | whatever IREE lowers | all |
+
+"Can run" isn't "should run". P7 depthwise is admitted and slower on the
+NPU. `admission` has a `cost` limit class that nothing produces yet
+(COMPILER_ROADMAP §3). The cost policy is phase 5, and it is static.
+
+## Contract 2: devices ↔ numerics
+
+| device | float section, default | float, other | quantized (QDQ) section |
+|---|---|---|---|
+| npu | fp16 (today's demotion) | fp16→fp32 accumulator, bf16, int16, int4, tf32 validated in the HAL; not yet reachable from the compiler | int8 requant, per-tensor or per-channel (BS lanes); int8 accumulator |
+| gpu | f32 | f16 (`shaderFloat16` on Mesa 26.1.6) | **dequantized to f16 or f32**: GPU is float-only in scope |
+| cpu | f32 | f16 | int8 through IREE's QDQ integer math, or dequantized to f32 |
+
+Rules:
+
+- **A section's numerics are its rule's `numerics` field**, or else the
+  device default for the model's own dtype. The audit records the choice
+  per node.
+- **Quantization is per section.** The `rocket-quantize` pass from #133
+  inserts QDQ only in sections whose device and numerics are int8. A float
+  section next to an int8 section gets a DQ or Q at the boundary. The
+  calibration ranges for the boundary tensor come from the same
+  `ranges.json`.
+- **A conversion at a boundary runs on the consumer's device**, so the
+  producer's output is always in the producer's own precision. A fixed rule
+  is needed so the bytes don't depend on pass order.
+- **Asking for numerics a device doesn't have** (e.g. `gpu int8`) is an
+  error, not a silent dequantization. A QDQ *model* section placed on the
+  GPU without a numerics field is dequantized, and the audit says so.
+- **Today's demotion fixes stay correct by construction.** The f16 demote
+  already hands unclaimed convs f32 back. Under sections, "unclaimed" means
+  "not in an NPU section, or declined", and CPU sections never demote.
+
+## Contract 3: devices ↔ runtime
+
+The compiler carries this table in code, and refuses any device set the
+table marks unsupported, naming the gap. It never emits a vmfb known to
+crash. A row flips only when a board gate passes.
+
+| device set | in one module | what's missing |
+|---|---|---|
+| npu + cpu | **works** | nothing |
+| cpu, npu (alone) | works | nothing (npu alone fails at compile time for almost any model, which is the point of asking for it) |
+| gpu (alone) | works (spike §5-7, with our Vulkan non-coherent patch) | the patch upstream, or carried in the build |
+| gpu + cpu | **not measured** | a board gate. The CPU maps host-visible memory, so it probably works, but unverified |
+| npu + gpu (± cpu) | **crashes** | (1) the Rocket HAL type-checks bindings, so a foreign buffer is a status rather than a segfault (spike §8.5, cheap); (2) the Rocket HAL stages foreign bindings through a scratch BO in and out, a copy at every boundary (spike §6, this repository only). Alternative: Vulkan imports Rocket BOs as host allocations or dma-buf. That needs IREE compiler work, and whether an accel node can export dma-bufs is untested |
+
+Boundaries are priced in the audit, by bytes per inference. Placing a
+section on the GPU is a deliberate choice the user makes with the numbers in
+front of them.
+
+## Determinism contract
+
+**The vmfb's bytes are a function of: the input's content, the flags, and
+the compiler's identity** (rocket-compiler version, libIREECompiler build,
+spec hash, plugin ABI). Not the input path, the working directory, the host
+machine, the time or the thread count.
+
+What has to change to make that true:
+
+- **A fixed module name.** Today it comes from the input's file stem.
+  Default it to `model`, with `--module-name` to override.
+- **No file locations in the output.** Strip `FileLineColLoc` before
+  serialization, keeping content-derived `NameLoc`s, or turn off the
+  bytecode source map. Then check with `strings` that no path survives.
+- **No host-dependent defaults.** The default triple is the host's today
+  (`--llvmcpu-target-triple`). For a board compiler the default should be
+  `aarch64-linux-gnu`, and the chosen value recorded either way.
+  `target-cpu` already defaults to `generic`.
+- **A build record inside the module.** Content hash of the input, flags,
+  versions, and the `ranges.json` hash when quantized, as module metadata,
+  with no timestamps. Then any vmfb can say how to reproduce it.
+
+Gate (CI, every PR): compile a fixture twice, the second time from a copied
+input in a different directory and working directory, with a different
+`-j`/thread count. Compare sha256. The concurrent-compile result above says
+the pipeline itself is already deterministic, so this gate should mostly
+test the two leaks.
+
+Bit-identical *outputs* are a separate property, and narrower. The NPU and
+CPU results are exact against the oracle where the repo gates them. The
+Mali's f16 differs from the CPU's by accumulation order (not a defect).
+The audit should say which sections are exact and which are only close.
+
+## Phases and gates
+
+**Phase 0: determinism and names.**
+- Module name, location stripping, explicit default triple, build record.
+- Name-preserving import, route (a).
+- Gates: the path-independence test above; `audit` prints ONNX node names
+  for mnv2 and ResNet50.
+
+**Phase 1: the device-set CLI over today's mechanisms.**
+- `--npu --cpu`, `--cpu` and `--gpu` map onto today's flags; `--npu --gpu`
+  is refused by contract 3.
+- Gate: the new form's bytes equal the old form's for every row of the
+  table, on mnv2 fp16, mnv2 int8 and ResNet50 fp16.
+
+**Phase 2: sections on NPU + CPU** (the only mixed pair that runs today).
+- `rocket-assign-sections`, the section check in `admitted`,
+  `rocket-assign-devices`, and strict errors by ONNX node.
+- Gates:
+  - lit tests for each selector, precedence, the fused-location refusal,
+    and the boundary transfer;
+  - mnv2 with one block forced to the CPU: exact on the board against the
+    same split computed by hand, plus the audit's boundary byte count;
+  - `--cpu` through sections byte-identical to `spec::neutralize`, then
+    retire neutralize.
+
+**Phase 3: numerics per section.**
+- The numerics field, per-section `rocket-quantize` (#133), and fp16 GPU
+  sections.
+- Gate: an int8 backbone with an fp16 head, exact on the board against ORT
+  running the same mixed QDQ model.
+
+**Phase 4: the GPU in mixed modules** (runtime work).
+- Binding type-check and foreign-binding staging in the Rocket HAL.
+- A gpu + cpu board gate.
+- Flip contract 3's rows only as each gate passes.
+
+**Phase 5: static cost policy**, only if a measured case needs it.
+- First case: P7 depthwise, admitted and slower on the NPU.
+- A cost table in the NPU profile that the default policy reads.
+  Deterministic by construction: a table, not a timing.
+
+Phases 0 and 1 are small and each has a byte-exact gate. Phase 2 is the
+core of the work. Phase 4 is the only one that needs runtime changes, and
+it's the one with the least measured payoff (contract 3, spike §7). That's
+why it comes after the parts that pay on NPU + CPU.
+
+## Decisions to make
+
+1. **Selector precedence**: last rule wins, with the audit showing the rule
+   per node (recommended: short files), or overlap is an error (safer, more
+   verbose).
+2. **Fallback default when both GPU and CPU are in the set**: CPU
+   (recommended: measured), or GPU (what a user listing `--gpu` might
+   expect).
+3. **Who imports ONNX**: `iree-import-onnx` with debug info (recommended
+   now), or rocket-compiler through `onnx_c_importer` (Python-free compile,
+   bigger build).
+4. **Whether `--npu` alone is allowed.** It will fail for almost every model,
+   since softmax and friends have nowhere to go. Recommended: allow it, as an
+   explicit way to ask "what doesn't run on the NPU?"; the error lists every
+   node.
