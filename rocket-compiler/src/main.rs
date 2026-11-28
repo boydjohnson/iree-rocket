@@ -3,6 +3,7 @@ mod bindings;
 mod cli;
 mod compiler;
 mod decisions;
+mod identity;
 mod layout;
 mod report;
 mod spec;
@@ -305,14 +306,128 @@ fn compile_flags(common: &cli::CommonArgs, transform_spec: &Path) -> Vec<String>
             "--iree-llvmcpu-target-cpu={}",
             common.llvmcpu_target_cpu
         ));
-        // Left off entirely when unset so IREE keeps its own host-triple
+        // `host` leaves the flag off so IREE keeps its own host-triple
         // default, rather than us guessing a spelling for the host here.
-        if let Some(triple) = &common.llvmcpu_target_triple {
-            flags.push(format!("--iree-llvmcpu-target-triple={triple}"));
+        if common.llvmcpu_target_triple != cli::HOST_TARGET_TRIPLE {
+            flags.push(format!(
+                "--iree-llvmcpu-target-triple={}",
+                common.llvmcpu_target_triple
+            ));
         }
     }
     flags.extend(common.iree_flags.iter().cloned());
     flags
+}
+
+/// The flag that hands IREE the transform spec. Its value is a path -- a
+/// per-process temporary file under `--no-offload` -- so the build record
+/// replaces it with the spec's content hash.
+const SPEC_FLAG: &str = "--iree-preprocessing-transform-spec-filename=";
+
+/// Flags whose value says where a tool lives, not what to build. The record
+/// keeps the flag and drops the value, so moving `iree-lld` does not change
+/// the module's bytes.
+const TOOL_PATH_FLAGS: &[&str] = &[
+    "--iree-llvmcpu-embedded-linker-path=",
+    "--iree-llvmcpu-system-linker-path=",
+];
+
+/// The IREE flags as the build record states them: everything this
+/// invocation set, in order, except the spec path (recorded as a hash
+/// instead) and tool locations.
+fn recorded_flags(flags: &[String]) -> Vec<String> {
+    flags
+        .iter()
+        .filter(|flag| !flag.starts_with(SPEC_FLAG))
+        .map(|flag| {
+            match TOOL_PATH_FLAGS
+                .iter()
+                .find(|prefix| flag.starts_with(**prefix))
+            {
+                Some(prefix) => format!("{prefix}<path>"),
+                None => flag.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The passes this CLI runs itself between IREE's phases, which no IREE
+/// flag records.
+fn driver_passes(common: &cli::CommonArgs) -> String {
+    let mut passes = vec![PIN_PASS, ASSIGN_LAYOUT_PASS];
+    if !common.no_pack_weights {
+        passes.push(PACK_WEIGHTS_PASS);
+    }
+    passes.join(",")
+}
+
+/// The build record a compile embeds (agent-docs/device-placement-design.md,
+/// "Determinism contract"): enough to reproduce the module, and nothing that
+/// depends on where or when it was built.
+fn build_record(
+    common: &cli::CommonArgs,
+    library: &Library,
+    lib_path: &Path,
+    transform_spec: &Path,
+    flags: &[String],
+) -> Result<identity::BuildRecord, Box<dyn Error>> {
+    let mut record = identity::BuildRecord::default();
+    record.push("format", "1");
+    record.push("input", identity::sha256_file(&common.input)?);
+    record.push(
+        "rocket_compiler",
+        concat!("rocket-compiler ", env!("CARGO_PKG_VERSION")),
+    );
+    let revision = library.revision();
+    record.push(
+        "iree_compiler",
+        format!(
+            "libIREECompiler api {}.{} revision {} {}",
+            library.api_version() >> 16,
+            library.api_version() & 0xffff,
+            if revision.is_empty() {
+                "unknown"
+            } else {
+                revision.as_str()
+            },
+            identity::sha256_file(lib_path)?,
+        ),
+    );
+    // The constant this driver was built against. The library checks its own
+    // plugin against its own planner; its hash above is what pins the pair.
+    record.push(
+        "rocket_plan_abi",
+        rocket_plan_ffi::ROCKET_PLAN_ABI_VERSION.to_string(),
+    );
+    // The spec as this invocation rewrote it, so --no-offload, --elementwise,
+    // --batch-matmul and the device renames are all in this one hash.
+    record.push("transform_spec", identity::sha256_file(transform_spec)?);
+    record.push("iree_flags", recorded_flags(flags).join(" "));
+    record.push("driver_passes", driver_passes(common));
+    record.push(
+        "llvmcpu_target_triple",
+        common.llvmcpu_target_triple.clone(),
+    );
+    record.push("llvmcpu_target_cpu", common.llvmcpu_target_cpu.clone());
+    // Calibration ranges (quantize-in-compiler-design.md) will be hashed
+    // here; nothing applies one yet.
+    record.push("ranges", "none");
+    Ok(record)
+}
+
+/// Parses the input and gives the module its fixed name and build record,
+/// before any pass can read the file-derived name.
+fn parse_with_identity(
+    invocation: &Invocation,
+    source: &Source,
+    common: &cli::CommonArgs,
+    record: &identity::BuildRecord,
+) -> Result<(), Box<dyn Error>> {
+    invocation.parse_source(source)?;
+    invocation.edit_module(|api, module| {
+        identity::set_module_identity(api, module, &common.module_name, record)
+    })?;
+    Ok(())
 }
 
 /// Collects the device globals a transform spec refers to: every `@symbol`
@@ -627,18 +742,27 @@ fn check_offload_flags(common: &cli::CommonArgs) -> Result<(), Box<dyn Error>> {
 
 fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     check_offload_flags(&args.common)?;
+    identity::validate_module_name(&args.common.module_name)?;
     let lib_path = resolve_lib_path(args.common.iree_compiler_lib.as_deref())?;
     let transform_spec = resolve_transform_spec(&args.common)?;
     check_spec_device_names(&args.common, transform_spec.path())?;
     let library = unsafe { Library::load(&lib_path) }?;
 
-    library.setup_global_cl(&compile_flags(&args.common, transform_spec.path()));
+    let flags = compile_flags(&args.common, transform_spec.path());
+    let record = build_record(
+        &args.common,
+        &library,
+        &lib_path,
+        transform_spec.path(),
+        &flags,
+    )?;
+    library.setup_global_cl(&flags);
     let session = Session::create(&library);
 
     let source = Source::open_file(&session, &args.common.input)?;
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
-    invocation.parse_source(&source)?;
+    parse_with_identity(&invocation, &source, &args.common, &record)?;
     // Only when something will read it: capturing the decision record costs
     // an extra full-module IR dump, and a plain compile has no use for one.
     let record = if needs_placement_pass(&args.common) {
@@ -652,6 +776,14 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
         needs_placement_pass(&args.common),
         !args.common.no_pack_weights,
     )?;
+    // After every record that reports a location has been read (decisions at
+    // preprocessing, layout at flow), and before codegen copies locations
+    // into the source map and each CPU executable's DWARF.
+    let stripped = invocation.edit_module(identity::strip_file_locations)?;
+    eprintln!(
+        "locations: {} file position(s) removed across {} op(s) and {} block argument(s)",
+        stripped.rewritten, stripped.operations, stripped.arguments
+    );
     if needs_placement_pass(&args.common) {
         let placement = capture_placement(&library, &invocation, None)?;
         if args.common.no_offload {
@@ -675,18 +807,30 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
 
 fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     check_offload_flags(&args.common)?;
+    identity::validate_module_name(&args.common.module_name)?;
     let lib_path = resolve_lib_path(args.common.iree_compiler_lib.as_deref())?;
     let transform_spec = resolve_transform_spec(&args.common)?;
     check_spec_device_names(&args.common, transform_spec.path())?;
     let library = unsafe { Library::load(&lib_path) }?;
 
-    library.setup_global_cl(&compile_flags(&args.common, transform_spec.path()));
+    let flags = compile_flags(&args.common, transform_spec.path());
+    let record = build_record(
+        &args.common,
+        &library,
+        &lib_path,
+        transform_spec.path(),
+        &flags,
+    )?;
+    library.setup_global_cl(&flags);
     let session = Session::create(&library);
 
     let source = Source::open_file(&session, &args.common.input)?;
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
-    invocation.parse_source(&source)?;
+    // Same name and record as `compile`, so `--emit-ir` shows the executables
+    // a compile would build; the audit keeps file locations, since it prints
+    // them and writes no module.
+    parse_with_identity(&invocation, &source, &args.common, &record)?;
     // Read at the phase that wrote it, before anything downstream can drop
     // it; see DECISIONS_PHASE.
     let record = capture_decisions(&library, &invocation)?;
@@ -706,7 +850,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
 
-    fn common_args(rocket: &str, cpu: &str, triple: Option<&str>) -> cli::CommonArgs {
+    fn common_args(rocket: &str, cpu: &str, triple: &str) -> cli::CommonArgs {
         cli::CommonArgs {
             iree_compiler_lib: None,
             input: PathBuf::from("model.mlir"),
@@ -722,7 +866,8 @@ mod tests {
             cpu_device_name: cpu.to_string(),
             cpu_device_backend: "local".to_string(),
             llvmcpu_target_cpu: "generic".to_string(),
-            llvmcpu_target_triple: triple.map(str::to_string),
+            llvmcpu_target_triple: triple.to_string(),
+            module_name: identity::DEFAULT_MODULE_NAME.to_string(),
             iree_flags: Vec::new(),
         }
     }
@@ -826,7 +971,7 @@ mod tests {
     #[test]
     fn passthrough_iree_flags_come_last() {
         let spec = PathBuf::from("spec.mlir");
-        let mut args = common_args("rocket_device", "cpu_device", Some("aarch64-linux-gnu"));
+        let mut args = common_args("rocket_device", "cpu_device", "aarch64-linux-gnu");
         args.iree_flags = vec![
             "--iree-llvmcpu-link-embedded=false".to_string(),
             "--iree-llvmcpu-debug-symbols=true".to_string(),
@@ -843,7 +988,7 @@ mod tests {
     /// also insist everything reached the NPU would fail every time.
     #[test]
     fn strict_offload_and_no_offload_are_rejected_together() {
-        let mut args = common_args("rocket_device", "cpu_device", None);
+        let mut args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
         args.strict_offload = true;
         check_offload_flags(&args).expect("strict offload alone is fine");
         args.no_offload = true;
@@ -855,30 +1000,73 @@ mod tests {
     /// read what it produces; a plain compile must not pay for it.
     #[test]
     fn a_plain_compile_takes_no_report_detour() {
-        let mut args = common_args("rocket_device", "cpu_device", None);
+        let mut args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
         assert!(!needs_placement_pass(&args));
         args.report_json = Some(PathBuf::from("report.json"));
         assert!(needs_placement_pass(&args));
     }
 
+    /// The default is the board's triple, not the host's: the same command
+    /// must build the same module on any machine.
     #[test]
-    fn target_triple_flag_is_omitted_unless_requested() {
+    fn the_target_triple_defaults_to_the_board_and_host_is_opt_in() {
         let spec = PathBuf::from("spec.mlir");
-        let flags = compile_flags(&common_args("rocket_device", "cpu_device", None), &spec);
+        let flags = compile_flags(
+            &common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE),
+            &spec,
+        );
+        assert!(
+            flags.contains(&"--iree-llvmcpu-target-triple=aarch64-linux-gnu".to_string()),
+            "{flags:?}"
+        );
+
+        let flags = compile_flags(
+            &common_args("rocket_device", "cpu_device", cli::HOST_TARGET_TRIPLE),
+            &spec,
+        );
         assert!(
             !flags
                 .iter()
                 .any(|f| f.starts_with("--iree-llvmcpu-target-triple")),
             "{flags:?}"
         );
+    }
 
-        let flags = compile_flags(
-            &common_args("rocket_device", "cpu_device", Some("aarch64-linux-gnu")),
-            &spec,
-        );
+    /// A path in the record would put the path back into the module's bytes.
+    #[test]
+    fn the_recorded_flags_carry_no_paths() {
+        let spec = PathBuf::from("/tmp/rocket-compiler-no-offload-1234.mlir");
+        let mut args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
+        args.iree_flags = vec![
+            "--iree-llvmcpu-embedded-linker-path=/opt/iree/bin/iree-lld".to_string(),
+            "--iree-opt-level=O2".to_string(),
+        ];
+        let recorded = recorded_flags(&compile_flags(&args, &spec)).join(" ");
+        assert!(!recorded.contains("/tmp"), "{recorded}");
+        assert!(!recorded.contains("/opt"), "{recorded}");
+        assert!(!recorded.contains("transform-spec"), "{recorded}");
         assert!(
-            flags.contains(&"--iree-llvmcpu-target-triple=aarch64-linux-gnu".to_string()),
-            "{flags:?}"
+            recorded.contains("--iree-llvmcpu-embedded-linker-path=<path>"),
+            "{recorded}"
+        );
+        assert!(recorded.ends_with("--iree-opt-level=O2"), "{recorded}");
+        assert!(
+            recorded.contains("--iree-llvmcpu-target-triple=aarch64-linux-gnu"),
+            "{recorded}"
+        );
+    }
+
+    #[test]
+    fn driver_passes_name_the_weight_packer_only_when_it_runs() {
+        let mut args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
+        assert_eq!(
+            driver_passes(&args),
+            "rocket-pin-unclaimed-dispatches,rocket-assign-layout,rocket-pack-weights"
+        );
+        args.no_pack_weights = true;
+        assert_eq!(
+            driver_passes(&args),
+            "rocket-pin-unclaimed-dispatches,rocket-assign-layout"
         );
     }
 
@@ -926,7 +1114,7 @@ mod tests {
     #[test]
     fn checked_in_spec_matches_the_default_device_names() {
         let spec = default_transform_spec_path();
-        let args = common_args("rocket_device", "cpu_device", None);
+        let args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
         check_spec_device_names(&args, &spec).expect("defaults must match the shipped spec");
     }
 
@@ -941,14 +1129,20 @@ mod tests {
 
         // `--cpu-device-name` is the dangerous one: the spec refers to
         // @cpu_device only from attributes, which are not symbol-verified.
-        let err = check_spec_device_names(&common_args("rocket_device", "local", None), &spec)
-            .expect_err("a device the invocation will not create must be rejected");
+        let err = check_spec_device_names(
+            &common_args("rocket_device", "local", cli::DEFAULT_TARGET_TRIPLE),
+            &spec,
+        )
+        .expect_err("a device the invocation will not create must be rejected");
         let message = err.to_string();
         assert!(message.contains("@cpu_device"), "{message}");
         assert!(!message.contains("@rocket_device,"), "{message}");
 
-        let err = check_spec_device_names(&common_args("npu", "cpu_device", None), &spec)
-            .expect_err("the same, for the Rocket device");
+        let err = check_spec_device_names(
+            &common_args("npu", "cpu_device", cli::DEFAULT_TARGET_TRIPLE),
+            &spec,
+        )
+        .expect_err("the same, for the Rocket device");
         assert!(err.to_string().contains("@rocket_device"), "{err}");
     }
 }

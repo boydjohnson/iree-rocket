@@ -203,7 +203,7 @@ Each component's detailed role is in
 
 | Workflow | Status | What it gates |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | [![CI](https://github.com/boydjohnson/iree-rocket/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/boydjohnson/iree-rocket/actions/workflows/ci.yml) | Every push and pull request: `cargo check`, `build`, `test` and `fmt` over the Rust workspace. Rust only -- it does not build IREE. |
+| [`ci.yml`](.github/workflows/ci.yml) | [![CI](https://github.com/boydjohnson/iree-rocket/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/boydjohnson/iree-rocket/actions/workflows/ci.yml) | Every push and pull request: `cargo check`, `build`, `test` and `fmt` over the Rust workspace, plus the determinism gate (the same model compiled from two paths must give the same bytes), which borrows the last nightly's compiler library. It does not build IREE. |
 | [`nightly.yml`](.github/workflows/nightly.yml) | [![Nightly artifacts](https://github.com/boydjohnson/iree-rocket/actions/workflows/nightly.yml/badge.svg?branch=main)](https://github.com/boydjohnson/iree-rocket/actions/workflows/nightly.yml) | Nightly, and the reason the prebuilt binaries above exist: the compiler with the Rocket plugin, the board runtime with the Rocket driver, the embeddable runtime library, the HAL CTS binaries and the crates' board test binaries. |
 
 The hardware tests are `#[ignore]`d in CI -- nothing in GitHub Actions has an

@@ -36,6 +36,82 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+  # "Same model, same bytes" (agent-docs/device-placement-design.md,
+  # "Determinism contract"). This workflow builds no IREE, so the job borrows
+  # libIREECompiler.so, iree-lld and the transform spec from the latest
+  # successful nightly on main and swaps this commit's rocket-compiler into
+  # that tarball's bin/, where it finds the rest exactly as a user's copy
+  # would. It tests the driver, not the plugin: a change that needs a plugin
+  # newer than the last nightly cannot pass here until a nightly has it.
+  determinism:
+    name: same model, same bytes
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libclang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build rocket-compiler
+        run: cargo build -p rocket-compiler
+
+      - name: Fetch the latest nightly compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run_id=$(gh run list --repo "${{ github.repository }}" --workflow nightly.yml \
+            --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          if [ -z "${run_id}" ]; then
+            echo "::error::no successful nightly on main to take libIREECompiler.so from"
+            exit 1
+          fi
+          gh run download "${run_id}" --repo "${{ github.repository }}" \
+            --name iree-compile-x86_64 --dir "${RUNNER_TEMP}/nightly"
+          tar -xzf "${RUNNER_TEMP}/nightly/iree-compile-x86_64.tar.gz" -C "${RUNNER_TEMP}/nightly"
+          PKG="${RUNNER_TEMP}/nightly/iree-compile-x86_64"
+          cp target/debug/rocket-compiler "${PKG}/bin/rocket-compiler"
+          cat "${PKG}/VERSION.txt"
+          echo "PKG=${PKG}" >> "${GITHUB_ENV}"
+
+      # Two inputs: an ONNX import that kept its node names (NameLocs), and a
+      # lit test with no locations at all, which the parser fills with
+      # file positions. Both arms, since --no-offload compiles from a
+      # per-process temporary spec.
+      - name: Compile twice, compare bytes
+        run: |
+          set -euo pipefail
+          for input in tools/fixtures/determinism/tiny_cnn.mlir \
+                       rocket-compiler-plugin/test/rocket_conv_layout.mlir; do
+            for arm in "" --no-offload; do
+              echo "::group::${input} ${arm:-(default)}"
+              tools/check_determinism.sh \
+                --transform-spec "${PKG}/share/rocket/rocket_conv2d_transform_spec.mlir" \
+                "${PKG}/bin/rocket-compiler" "${input}" -- ${arm}
+              echo "::endgroup::"
+            done
+          done
+
+      - name: The audit names ONNX nodes
+        run: |
+          set -euo pipefail
+          "${PKG}/bin/rocket-compiler" audit --input tools/fixtures/determinism/tiny_cnn.mlir \
+            | tee audit.txt
+          for node in /stem/Conv /proj/Conv /head/Gemm; do
+            grep -q " at ${node} -> " audit.txt \
+              || { echo "::error::the audit does not name ${node}"; exit 1; }
+          done
+
   fmt:
     name: cargo fmt --check
     runs-on: ubuntu-latest
