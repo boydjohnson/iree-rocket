@@ -57,6 +57,9 @@ pub struct BufferCache {
     fd: RawFd,
     budget: usize,
     inner: Mutex<Inner>,
+    /// Bytes handed out by [`BufferCache::take`] and not yet given back:
+    /// the IOVA IREE's own buffers hold on this file.
+    live: std::sync::atomic::AtomicUsize,
 }
 
 fn budget_from_env() -> usize {
@@ -97,6 +100,7 @@ impl BufferCache {
             fd,
             budget: budget_from_env(),
             inner: Mutex::new(Inner::default()),
+            live: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -112,18 +116,57 @@ impl BufferCache {
     /// # Safety
     ///
     /// `file` must be the open Rocket DRM file this cache was made for.
-    pub unsafe fn take(&self, bytes: usize, file: impl std::os::fd::AsFd) -> device::Buffer {
+    pub unsafe fn take(
+        &self,
+        bytes: usize,
+        file: impl std::os::fd::AsFd,
+    ) -> Result<device::Buffer, device::BoError> {
         let size = page_size_of(bytes);
         if self.budget > 0 {
             let mut inner = self.lock();
             if let Some(Idle(buffer)) = inner.free.get_mut(&size).and_then(Vec::pop) {
                 inner.bytes -= size;
                 REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return buffer;
+                self.live
+                    .fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+                return Ok(buffer);
             }
         }
+        let buffer = match unsafe { device::Buffer::try_new(self.fd, size, &file) } {
+            Ok(buffer) => buffer,
+            Err(error) if self.budget > 0 => {
+                // Idle allocations hold IOVA too. Give them all back and
+                // try once more before reporting the window exhausted.
+                self.trim();
+                unsafe { device::Buffer::try_new(self.fd, size, &file) }.map_err(|_| error)?
+            }
+            Err(error) => return Err(error),
+        };
         ALLOCATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        unsafe { device::Buffer::new(self.fd, size, file) }
+        self.live
+            .fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        Ok(buffer)
+    }
+
+    /// Bytes of IREE buffers currently handed out, and bytes idle on the
+    /// free lists. Their sum is the IOVA this cache's buffers hold.
+    pub fn usage(&self) -> (usize, usize) {
+        (
+            self.live.load(std::sync::atomic::Ordering::Relaxed),
+            self.lock().bytes,
+        )
+    }
+
+    /// Frees every idle allocation, keeping the cache open.
+    pub fn trim(&self) {
+        let idle = {
+            let mut inner = self.lock();
+            inner.bytes = 0;
+            std::mem::take(&mut inner.free)
+        };
+        for Idle(buffer) in idle.into_values().flatten() {
+            unsafe { release(self.fd, &buffer) };
+        }
     }
 
     /// Returns an allocation [`BufferCache::take`] handed out: onto the
@@ -134,6 +177,8 @@ impl BufferCache {
     /// `buffer` must have come from this cache's `take`, and nothing may
     /// use its mapping or handle afterwards.
     pub unsafe fn give(&self, buffer: device::Buffer) {
+        self.live
+            .fetch_sub(buffer.size, std::sync::atomic::Ordering::Relaxed);
         {
             let mut inner = self.lock();
             if !inner.closed && inner.bytes + buffer.size <= self.budget {
@@ -152,15 +197,8 @@ impl BufferCache {
     /// Frees every idle allocation and stops keeping new ones, from the
     /// allocator's `destroy` while its file is still open.
     pub fn close(&self) {
-        let idle = {
-            let mut inner = self.lock();
-            inner.closed = true;
-            inner.bytes = 0;
-            std::mem::take(&mut inner.free)
-        };
-        for Idle(buffer) in idle.into_values().flatten() {
-            unsafe { release(self.fd, &buffer) };
-        }
+        self.lock().closed = true;
+        self.trim();
     }
 }
 

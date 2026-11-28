@@ -2424,7 +2424,10 @@ unsafe extern "C" fn dispatch(
     flags: iree_hal_dispatch_flags_t,
 ) -> iree_status_t {
     let timer = profile::start();
-    let status = unsafe {
+    // Recording allocates scratch BOs, and a full IOVA window makes that
+    // panic deep inside; `status::catch` keeps it from aborting at this
+    // `extern "C"` frame.
+    let status = status::catch(|| unsafe {
         dispatch_impl(
             command_buffer,
             executable,
@@ -2434,7 +2437,7 @@ unsafe extern "C" fn dispatch(
             bindings,
             flags,
         )
-    };
+    });
     if timer.is_some() {
         let cb = unsafe { &*cast(command_buffer) };
         let label = match cb.ops.last() {
@@ -2446,7 +2449,7 @@ unsafe extern "C" fn dispatch(
     status
 }
 
-unsafe extern "C" fn dispatch_impl(
+unsafe fn dispatch_impl(
     command_buffer: *mut iree_hal_command_buffer_t,
     executable: *mut iree_hal_executable_t,
     _function: iree_hal_executable_function_t,

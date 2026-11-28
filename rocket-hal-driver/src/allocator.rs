@@ -201,6 +201,14 @@ pub(crate) fn host_mapped_usage(
         | iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING_ACCESS_RANDOM
 }
 
+/// `ROCKET_ALLOC_LOG=1`: one stderr line per `allocate_buffer`, with the
+/// requested memory type and usage and the bytes this device's buffers
+/// hold afterwards. For finding what fills the IOVA window.
+fn log_allocations() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ROCKET_ALLOC_LOG").is_ok_and(|value| value == "1"))
+}
+
 unsafe extern "C" fn allocate_buffer(
     allocator: *mut iree_hal_allocator_t,
     params: *const iree_hal_buffer_params_t,
@@ -257,7 +265,31 @@ unsafe extern "C" fn allocate_buffer(
     // which panics on exactly this input. (`BufferCache::take` rounds up to
     // whole pages besides, and may hand back a freed buffer of that size.)
     let real_size = allocation_size.max(4);
-    let raw = unsafe { alloc.cache.take(real_size, &alloc.file) };
+    let raw = match unsafe { alloc.cache.take(real_size, &alloc.file) } {
+        Ok(raw) => raw,
+        Err(error) => {
+            // Never a panic: this is an `extern "C"` entry point, so one
+            // would abort the process. The usual cause is the file's 4 GB
+            // IOVA window being full (`CREATE_BO` -> ENOSPC), which IREE
+            // can report like any other exhausted allocator.
+            let (live, idle) = alloc.cache.usage();
+            eprintln!(
+                "rocket: allocate_buffer({allocation_size} bytes) failed: {error}; \
+                 {live} bytes of buffers live, {idle} idle on this device",
+            );
+            return status::from_code(
+                crate::bindings::iree_status_code_e_IREE_STATUS_RESOURCE_EXHAUSTED,
+            );
+        }
+    };
+    if log_allocations() {
+        let (live, idle) = alloc.cache.usage();
+        eprintln!(
+            "rocket: allocate_buffer {allocation_size} bytes type={:#x} usage={:#x} \
+             live={live} idle={idle}",
+            params.type_, params.usage,
+        );
+    }
 
     let buffer = Box::new(RocketBuffer {
         // Filled in by iree_hal_buffer_initialize below -- this is just
