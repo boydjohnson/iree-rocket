@@ -12872,6 +12872,23 @@ module attributes {transform.with_named_sequence} {
 
   transform.named_sequence @__transform_main(%module: !transform.any_op) {
     %funcs = transform.structured.match ops{["util.func"]} in %module : (!transform.any_op) -> !transform.any_op
+    // A fused `iree_linalg_ext.attention` (what torch-mlir makes of ONNX
+    // GroupQueryAttention, e.g. Qwen3) is split into ordinary linalg ops
+    // here, before dispatch formation: the QK^T contraction, the mask, the
+    // row max and exp2, the PV contraction and one normalisation of the
+    // output. llvm-cpu's fused attention kernel is ~100x slower than its
+    // arithmetic on the A76s -- 92% of Qwen3's NPU-arm CPU time at seq 128,
+    // ~375 ms per layer for ~0.14 GFLOP, and 2121 ms per BLIP-sized layer in
+    // the agent-docs/blip-attention-cpu-ops.md kernel A/B. These are IREE's
+    // own passes, the decomposition its codegen applies inside that kernel,
+    // so the arithmetic is unchanged; the online form already divides on the
+    // [.., M, D] output, so the softmax rewrite below has nothing to do.
+    %online_funcs = transform.apply_registered_pass
+        "iree-linalg-ext-convert-attention-to-online-attention" to %funcs
+      : (!transform.any_op) -> !transform.any_op
+    %decomposed_funcs = transform.apply_registered_pass
+        "iree-linalg-ext-decompose-attention" to %online_funcs
+      : (!transform.any_op) -> !transform.any_op
     // An attention softmax feeding its AV batch_matmul has its per-row
     // divide moved onto the matmul's [.., M, D] output, when there are more
     // keys than head channels: (E / l) . V == (E . V) / l. A CPU-side
@@ -12888,7 +12905,7 @@ module attributes {transform.with_named_sequence} {
     // arm too, and `rocket-unbatch-matmul` later splits the rewritten matmul
     // like any other.
     %deferred_funcs = transform.apply_registered_pass
-        "rocket-defer-softmax-normalization" to %funcs
+        "rocket-defer-softmax-normalization" to %decomposed_funcs
       : (!transform.any_op) -> !transform.any_op
     // An ONNX int8 model (ORT quantize_dynamic -> onnx.ConvInteger, expanded
     // by RocketExpandOnnxConvIntegerPass) arrives as *quantized* linalg

@@ -292,6 +292,15 @@ def wrap_rank3_rotary_embedding(model, onnx, shapes) -> int:
     from onnx import helper, numpy_helper
     import numpy as np
 
+    # The intermediates carry the rotated tensor's element type: f16 in an
+    # fp16 export, where declaring them FLOAT makes ONNX Runtime refuse the
+    # graph.
+    elem_types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in [*model.graph.input, *model.graph.value_info, *model.graph.output]
+        if v.type.HasField("tensor_type") and v.type.tensor_type.elem_type
+    }
+
     nodes = list(model.graph.node)
     rewritten = []
     count = 0
@@ -301,7 +310,8 @@ def wrap_rank3_rotary_embedding(model, onnx, shapes) -> int:
             continue
         source = shapes.get(node.input[0])
         cos = shapes.get(node.input[2]) if len(node.input) > 2 else None
-        if not source or len(source) != 3 or not cos or len(cos) != 2:
+        elem_type = elem_types.get(node.input[0]) or elem_types.get(node.output[0])
+        if not source or len(source) != 3 or not cos or len(cos) != 2 or not elem_type:
             # Already rank 4, or a shape this cannot reason about: leave it
             # alone rather than wrap something that is not the broken form.
             rewritten.append(node)
@@ -365,7 +375,7 @@ def wrap_rank3_rotary_embedding(model, onnx, shapes) -> int:
             (unpermuted, [batch, seq, heads, head_size]),
         ):
             model.graph.value_info.append(
-                helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, dims)
+                helper.make_tensor_value_info(name, elem_type, dims)
             )
     if count:
         del model.graph.node[:]

@@ -420,6 +420,36 @@ rescue BLIP:
   where the CPU path costs nothing measurable.
 - §3 above closes the only lever that would have removed the max tree.
 
+### Fused `iree_linalg_ext.attention`: decomposed at preprocessing (Qwen3)
+
+The kernel A/B in D1 found llvm-cpu's fused attention kernel 80x slower than
+the decomposed chain. BLIP never reaches it, but Qwen3 does: torch-mlir
+lowers ONNX `GroupQueryAttention` to `iree_linalg_ext.attention`, and a
+2026-11-28 profile of Qwen3-0.6B's prefill (seq 128, NPU arm, four A76s) put
+**92% of the CPU cycles in that one op**: 28 calls at ~375 ms each, for
+~3.8 GFLOP in all. The spec now runs IREE's own
+`iree-linalg-ext-convert-attention-to-online-attention` and
+`iree-linalg-ext-decompose-attention` first in `@__transform_main`. That is
+the same decomposition IREE's codegen applies inside the kernel, done
+before dispatch formation instead, so each layer becomes two
+`batch_matmul_16x128x128x128` contractions plus reductions. The online form
+already divides on the [.., M, D] output, so D1's pass has nothing left to
+do there.
+
+| Qwen3-0.6B prefill 128 | cpus 4-7 | cpus 0-7 |
+|---|---|---|
+| npu, fused attention | 12.04 s | 10.26 s |
+| npu, decomposed | **1.32 s** (9.2x) | 1.37 s |
+| `--no-offload`, fused | 19.42 s | 16.99 s |
+| `--no-offload`, decomposed | ~10.3 s (8.9–11.4) | 7.98 s |
+
+- **Correctness.** Against ONNX Runtime on the same fp16 model, max|err| is
+  0.047 decomposed against 0.059 fused, and argmax matches at 127/128
+  positions. The one miss is an exact fp16 tie.
+- **Profile after.** NPU hardware is now 23% of wall time.
+- **Other models.** None of the ten survey models has a fused attention op.
+  ViT-B and BLIP site counts are identical with the passes in the spec.
+
 ## 6. Order of work and expected result
 
 | step | work | CPU dispatches per vision layer | projected wall (789 today) |
