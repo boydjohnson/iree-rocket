@@ -584,7 +584,17 @@ Gates:
   |---|---|---|---|
   | mnv2 fp16 | identical | identical | identical (11,147,277 B) |
   | mnv2 int8 | identical | identical | identical (8,078,079 B) |
-  | ResNet50 fp16 | identical | identical | **pending**: the `vulkan-spirv` compile was still running after 25 min (mnv2 fp16 took 5.5) |
+  | ResNet50 fp16 | identical | identical | no module: both spellings fail with the same five errors (below) |
+
+  ResNet50 on Valhall fails in IREE's `vulkan-spirv` codegen, after about
+  27 minutes, identically under both spellings. Five dispatches need more
+  than the Mali's 32 KB of workgroup shared memory: the `layer3` and
+  `layer4` 3x3 convs use 147,520 and 294,976 bytes, and the `layer4`
+  downsample's reduction uses 65,600. The error names the ONNX node
+  (`loc("/layer4/layer4.0/conv2/Conv")`), thanks to Phase 0's named import.
+  So the GPU row is checked on the two mnv2 models and the fixture, and a
+  `--gpu` ResNet50 needs IREE's Valhall conv tiling fixed first. That is the
+  same untuned lowering the spike measured at 6.7 GFLOP/s.
 
   The default and `--cpu` hashes also equal Phase 0's builds of the same
   imports, so Phase 1 changes no existing module's bytes.
