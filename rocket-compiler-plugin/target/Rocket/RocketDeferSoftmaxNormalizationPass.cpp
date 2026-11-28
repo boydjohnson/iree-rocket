@@ -39,14 +39,29 @@
 //          (result 0; ONNX's ReduceMax lowers with an extra argmax result)
 //   %e   = exp(%x - expand?(%m))               two elementwise generics
 //   %p   = %e / %l, %l broadcast along the last dim
-//   %p16 = truncf(%p)
-//   %o   = linalg.batch_matmul(collapse_shape?(%p16), %v)
+//   %g   = select(isnan(%p), 0, %p)            optional, two generics
+//   %pn  = truncf(%g)                          optional
+//   %o   = linalg.batch_matmul(collapse_shape?(%pn), %v), %o's init a zero fill
 //
-// with %p, %p16 and the collapse each used once, the collapse keeping the
-// last (contraction) dimension in a group of its own, and the matmul's
-// accumulator in %l's element type. Runs before
-// `rocket-expand-gemv-to-matmul` and so before `rocket-unbatch-matmul`, which
-// then splits the rewritten matmul like any other.
+// with every link used once (%p only by the guard's compare and select), the
+// collapse keeping the last (contraction) dimension in a group of its own,
+// and the matmul's accumulator in %l's element type. The truncf is what an
+// fp16 import has (BLIP, ViT); an f32 import (BERT) has none, and then E
+// feeds the matmul as it is.
+//
+// The NaN guard is the ONNX exporter's fill for a fully masked row
+// (`where(isnan(p), 0, p)`, BERT). It moves onto the output row as
+// `l > 0 ? acc / l : 0`, and is matched only when %l is the zero-initialised
+// last-dimension sum of %e. Then a probability is NaN exactly when its whole
+// row is: E is NaN-free and in [0, 1] unless the row max is NaN (then every
+// E and l are NaN), so a NaN quotient means l is NaN, or l is 0 and every E
+// is 0 (all 0 / 0). Either way the original zeroes the row and so does the
+// rewrite. The one difference is a V holding inf or NaN under such a row,
+// where the original's 0 * inf gives NaN and the rewrite gives 0.
+//
+// Runs before `rocket-expand-gemv-to-matmul` and so before
+// `rocket-unbatch-matmul`, which then splits the rewritten matmul like any
+// other.
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -54,6 +69,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -149,9 +165,19 @@ static Value matchUnary(linalg::GenericOp op) {
   return op.getDpsInputs()[0];
 }
 
-/// True if `value` (through an optional expand_shape) is result 0 of a
-/// last-dimension max reduction over `source`.
-static bool isRowMaxOf(Value value, Value source) {
+/// True if `value` is a `linalg.fill` of a floating-point zero.
+static bool isZeroFill(Value value) {
+  auto fill = value.getDefiningOp<linalg::FillOp>();
+  return fill && fill.hasPureTensorSemantics() &&
+         matchPattern(fill.getInputs()[0], m_AnyZeroFloat());
+}
+
+/// The reduction generic behind `value` (through an optional expand_shape)
+/// when `value` is its result 0, it reduces the last dimension of `source`,
+/// and result 0's combiner is `CombinerOps(in, acc)` in either operand order.
+/// Null otherwise.
+template <typename... CombinerOps>
+static linalg::GenericOp matchRowReduction(Value value, Value source) {
   if (auto expand = value.getDefiningOp<tensor::ExpandShapeOp>()) {
     value = expand.getSrc();
   }
@@ -159,7 +185,7 @@ static bool isRowMaxOf(Value value, Value source) {
   if (!reduce || !reduce.hasPureTensorSemantics() ||
       cast<OpResult>(value).getResultNumber() != 0 ||
       reduce.getNumDpsInputs() != 1 || reduce.getDpsInputs()[0] != source) {
-    return false;
+    return {};
   }
   SmallVector<utils::IteratorType> iterators =
       reduce.getIteratorTypesArray();
@@ -168,25 +194,96 @@ static bool isRowMaxOf(Value value, Value source) {
     auto want = i + 1 == rank ? utils::IteratorType::reduction
                               : utils::IteratorType::parallel;
     if (iterators[i] != want) {
-      return false;
+      return {};
     }
   }
   SmallVector<AffineMap> maps = reduce.getIndexingMapsArray();
   if (!maps[0].isIdentity() ||
       !isRowBroadcast(maps[1], reduce.getDpsInits()[0].getType(), rank)) {
-    return false;
+    return {};
   }
-  // The value yielded for result 0 must be max(in, acc0).
   Block &body = reduce.getRegion().front();
   auto yield = cast<linalg::YieldOp>(body.getTerminator());
   Operation *combiner = yield.getOperand(0).getDefiningOp();
-  if (!isa_and_nonnull<arith::MaximumFOp, arith::MaxNumFOp>(combiner)) {
-    return false;
+  if (!isa_and_nonnull<CombinerOps...>(combiner)) {
+    return {};
   }
   Value in = body.getArgument(0);
   Value acc = body.getArgument(reduce.getNumDpsInputs());
   Value a = combiner->getOperand(0), b = combiner->getOperand(1);
-  return (a == in && b == acc) || (a == acc && b == in);
+  if (!((a == in && b == acc) || (a == acc && b == in))) {
+    return {};
+  }
+  return reduce;
+}
+
+/// True if `value` is a row max of `source` (any initial value).
+static bool isRowMaxOf(Value value, Value source) {
+  return static_cast<bool>(
+      matchRowReduction<arith::MaximumFOp, arith::MaxNumFOp>(value, source));
+}
+
+/// True if `value` is a zero-initialised row sum of `source`.
+static bool isRowSumOf(Value value, Value source) {
+  linalg::GenericOp reduce = matchRowReduction<arith::AddFOp>(value, source);
+  return reduce && isZeroFill(reduce.getDpsInits()[0]);
+}
+
+/// `select(isnan(p), 0, p)` as the ONNX importer writes it: a compare generic
+/// `cmpf une|uno (p, p)` and a select generic reading the compare, a splat
+/// zero and `p`, all elementwise over the same shape. Returns `p` when
+/// `value` is that select, the compare and the select are each used once and
+/// nothing else reads `p`; null otherwise.
+static Value matchNanGuard(Value value) {
+  auto select = value.getDefiningOp<linalg::GenericOp>();
+  if (!select || !select.hasPureTensorSemantics() ||
+      select.getNumDpsInputs() != 3 || select.getNumDpsInits() != 1 ||
+      !allParallel(select) || !select->hasOneUse()) {
+    return {};
+  }
+  auto selectOp = dyn_cast_or_null<arith::SelectOp>(singleBodyOp(select));
+  Block &selectBody = select.getRegion().front();
+  if (!selectOp || selectOp.getCondition() != selectBody.getArgument(0) ||
+      selectOp.getTrueValue() != selectBody.getArgument(1) ||
+      selectOp.getFalseValue() != selectBody.getArgument(2)) {
+    return {};
+  }
+  SmallVector<AffineMap> maps = select.getIndexingMapsArray();
+  if (!maps[0].isIdentity() || !maps[2].isIdentity() || !maps[3].isIdentity() ||
+      !matchPattern(select.getDpsInputs()[1], m_AnyZeroFloat())) {
+    return {};
+  }
+  Value guarded = select.getDpsInputs()[2];
+
+  auto compare = select.getDpsInputs()[0].getDefiningOp<linalg::GenericOp>();
+  if (!compare || !compare.hasPureTensorSemantics() ||
+      compare.getNumDpsInits() != 1 || !allParallel(compare) ||
+      !compare->hasOneUse() ||
+      !llvm::all_of(compare.getDpsInputs(),
+                    [&](Value v) { return v == guarded; }) ||
+      !llvm::all_of(compare.getIndexingMapsArray(),
+                    [](AffineMap m) { return m.isIdentity(); })) {
+    return {};
+  }
+  auto cmp = dyn_cast_or_null<arith::CmpFOp>(singleBodyOp(compare));
+  if (!cmp || (cmp.getPredicate() != arith::CmpFPredicate::UNE &&
+               cmp.getPredicate() != arith::CmpFPredicate::UNO)) {
+    return {};
+  }
+  unsigned inputs = compare.getNumDpsInputs();
+  for (Value operand : {cmp.getLhs(), cmp.getRhs()}) {
+    auto arg = dyn_cast<BlockArgument>(operand);
+    if (!arg || arg.getOwner() != &compare.getRegion().front() ||
+        arg.getArgNumber() >= inputs) {
+      return {};
+    }
+  }
+  for (Operation *user : guarded.getUsers()) {
+    if (user != compare.getOperation() && user != select.getOperation()) {
+      return {};
+    }
+  }
+  return guarded;
 }
 
 struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
@@ -224,11 +321,27 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
       narrowed = collapse.getSrc();
       groups = collapse.getReassociationIndices();
     }
+    // The matmul's accumulator must start at zero: (0 + E . V) / l is the
+    // output, (init + E . V) / l would not be.
+    if (!isZeroFill(init)) {
+      return rewriter.notifyMatchFailure(matmul, "init is not a zero fill");
+    }
+
+    // Optional narrowing, then the optional NaN guard, then the divide.
+    Value probabilities = narrowed;
+    bool narrowing = false;
     auto truncGeneric = narrowed.getDefiningOp<linalg::GenericOp>();
-    Value probabilities = matchUnary<arith::TruncFOp>(truncGeneric);
-    if (!probabilities || !truncGeneric->hasOneUse()) {
-      return rewriter.notifyMatchFailure(matmul, "lhs is not a single-use "
-                                                 "truncf generic");
+    if (Value wide = matchUnary<arith::TruncFOp>(truncGeneric)) {
+      if (!truncGeneric->hasOneUse()) {
+        return rewriter.notifyMatchFailure(matmul, "truncf has other uses");
+      }
+      probabilities = wide;
+      narrowing = true;
+    }
+    bool guarded = false;
+    if (Value unguarded = matchNanGuard(probabilities)) {
+      probabilities = unguarded;
+      guarded = true;
     }
     auto pType = cast<RankedTensorType>(probabilities.getType());
     unsigned rank = pType.getRank();
@@ -248,7 +361,9 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
 
     auto divGeneric = probabilities.getDefiningOp<linalg::GenericOp>();
     auto quotient = matchRowBinary<arith::DivFOp>(divGeneric);
-    if (!quotient || !divGeneric->hasOneUse()) {
+    // Guarded, the divide's result has the guard's two readers, which
+    // matchNanGuard already proved are its only ones.
+    if (!quotient || (!guarded && !divGeneric->hasOneUse())) {
       return rewriter.notifyMatchFailure(matmul, "no single-use row divide");
     }
     auto [numerator, divisor] = *quotient;
@@ -256,6 +371,20 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
     if (divisorType.getElementType() != initType.getElementType()) {
       return rewriter.notifyMatchFailure(matmul, "divisor and accumulator "
                                                  "element types differ");
+    }
+    // Unnarrowed, E itself becomes the matmul's lhs, so it must already
+    // have the lhs element type.
+    if (!narrowing && cast<RankedTensorType>(numerator.getType())
+                              .getElementType() != lhsType.getElementType()) {
+      return rewriter.notifyMatchFailure(matmul, "numerator and lhs element "
+                                                 "types differ");
+    }
+    // The guard moves onto the row only when l is the row's own sum; see
+    // the header for why that makes a NaN probability a whole-row property.
+    if (guarded && !isRowSumOf(divisor, numerator)) {
+      return rewriter.notifyMatchFailure(matmul, "guarded divisor is not the "
+                                                 "zero-initialised row sum of "
+                                                 "the numerator");
     }
 
     // The numerator must be exp(x - rowmax(x)): bounded by 1, so its f16
@@ -297,21 +426,24 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
     MLIRContext *context = rewriter.getContext();
     Type narrowType = lhsType.getElementType();
 
-    // f16(E), shaped like the old narrowed probabilities.
-    auto eNarrowType = RankedTensorType::get(pType.getShape(), narrowType);
-    Value eEmpty = tensor::EmptyOp::create(rewriter, loc, pType.getShape(),
-                                           narrowType);
-    AffineMap identity = rewriter.getMultiDimIdentityMap(rank);
-    SmallVector<utils::IteratorType> parallel(rank,
-                                              utils::IteratorType::parallel);
-    auto eNarrow = linalg::GenericOp::create(
-        rewriter, loc, TypeRange{eNarrowType}, ValueRange{numerator},
-        ValueRange{eEmpty}, ArrayRef<AffineMap>{identity, identity}, parallel,
-        [&](OpBuilder &b, Location l, ValueRange args) {
-          Value t = arith::TruncFOp::create(b, l, narrowType, args[0]);
-          linalg::YieldOp::create(b, l, t);
-        });
-    Value newLhs = eNarrow.getResult(0);
+    // E, narrowed as the old probabilities were (f16(E) for an fp16 import).
+    Value newLhs = numerator;
+    if (narrowing) {
+      auto eNarrowType = RankedTensorType::get(pType.getShape(), narrowType);
+      Value eEmpty = tensor::EmptyOp::create(rewriter, loc, pType.getShape(),
+                                             narrowType);
+      AffineMap identity = rewriter.getMultiDimIdentityMap(rank);
+      SmallVector<utils::IteratorType> parallel(rank,
+                                                utils::IteratorType::parallel);
+      auto eNarrow = linalg::GenericOp::create(
+          rewriter, loc, TypeRange{eNarrowType}, ValueRange{numerator},
+          ValueRange{eEmpty}, ArrayRef<AffineMap>{identity, identity},
+          parallel, [&](OpBuilder &b, Location l, ValueRange args) {
+            Value t = arith::TruncFOp::create(b, l, narrowType, args[0]);
+            linalg::YieldOp::create(b, l, t);
+          });
+      newLhs = eNarrow.getResult(0);
+    }
     if (collapse) {
       newLhs = tensor::CollapseShapeOp::create(rewriter, loc, lhsType, newLhs,
                                                groups);
@@ -342,6 +474,15 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
         SmallVector<utils::IteratorType>(3, utils::IteratorType::parallel),
         [&](OpBuilder &b, Location l, ValueRange args) {
           Value q = arith::DivFOp::create(b, l, args[0], args[1]);
+          if (guarded) {
+            // l > 0 is false for a NaN l and for an all-zero row: the two
+            // cases in which every probability of the row was NaN.
+            Value zero = arith::ConstantOp::create(
+                b, l, b.getFloatAttr(args[1].getType(), 0.0));
+            Value live = arith::CmpFOp::create(
+                b, l, arith::CmpFPredicate::OGT, args[1], zero);
+            q = arith::SelectOp::create(b, l, live, q, zero);
+          }
           linalg::YieldOp::create(b, l, q);
         });
     rewriter.replaceOp(matmul, normalized.getResult(0));
