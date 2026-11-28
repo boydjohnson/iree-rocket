@@ -52,6 +52,7 @@
 // unconditionally, and the transform extension has nothing to do with the
 // ONNX input plugin. Inside it, a build configured without IREE_INPUT_TORCH
 // does not compile.
+#include "RocketPlanQuery.h"
 #include "RocketTransformExtension.h"
 #include "iree/compiler/Dialect/HAL/Target/TargetBackend.h"
 #include "iree/compiler/Dialect/HAL/Target/TargetRegistry.h"
@@ -2101,6 +2102,9 @@ struct RocketSession final
     // transform.rocket.match.* -- the planner-admission matcher the spec
     // uses (RocketTransformExtension.cpp).
     registerRocketTransformExtension(registry);
+    // Bounds on symbolic extents through flow.tensor.tie_shape and
+    // arith.index_cast, which admission reads (RocketValueBounds.cpp).
+    registerRocketValueBoundsModels(registry);
   }
   void populateHALTargetDevices(IREE::HAL::TargetDeviceList &targets) final {
     // #hal.device.target<"rocket", ...

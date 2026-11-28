@@ -142,9 +142,10 @@ util.func public @symbolic_batch_is_a_form_refusal(
   util.return %0 : tensor<?x?x?x16xf32>
 }
 
-// A symbolic channel count cannot be checked against the admission
-// envelope, which `match.admitted` declines with the same words.
-// REMARK: remark: rocket-plan: cpu [dynamic] dense_conv2d ?x? Cin ? Cout 16 k1x1 s1: dynamic channel counts or kernel extents: the admission envelope cannot be checked
+// A symbolic channel count with no upper bound cannot be checked against
+// the admission envelope, which `match.admitted` declines with the same
+// words.
+// REMARK: remark: rocket-plan: cpu [dynamic] dense_conv2d ?x? Cin ? Cout 16 k1x1 s1: a symbolic channel count, row count or kernel extent with no upper bound: the admission envelope cannot be checked (bound the dim at import with --dim NAME=LO:HI)
 // CHECK-LABEL: util.func public @symbolic_channels_are_not_admitted
 // CHECK-SAME: decision = "cpu"
 // CHECK-SAME: status = "dynamic"
@@ -157,6 +158,151 @@ util.func public @symbolic_channels_are_not_admitted(
       ins(%input, %filter : tensor<1x?x?x?xf16>, tensor<1x1x?x16xf16>)
       outs(%init : tensor<1x?x?x16xf32>) -> tensor<1x?x?x16xf32>
   util.return %0 : tensor<1x?x?x16xf32>
+}
+
+// The same convolution with its channel count bounded, the way an import
+// with `--dim channels=1:512` arrives: `util.assume.int` on the argument's
+// dim, tied back on with `flow.tensor.tie_shape` (IREE's BindSymbolicShapes).
+// The range reaches admission through the tie (RocketValueBounds.cpp), both
+// corners are inside the fp16 1x1 envelope, and the op is deferred like any
+// symbolic-spatial one -- with the range it was admitted on in its shape.
+// REMARK: remark: rocket-plan: deferred [dynamic] dense_conv2d ?x? Cin ?[1..512] Cout 16 k1x1 s1
+// CHECK-LABEL: util.func public @bounded_symbolic_channels_are_admitted
+// CHECK-SAME: decision = "deferred"
+// CHECK-SAME: precision = "fp16"
+// CHECK-SAME: shape = "?x? Cin ?[1..512] Cout 16 k1x1 s1"
+util.func public @bounded_symbolic_channels_are_admitted(
+    %input: tensor<1x?x?x?xf16>,
+    %filter: tensor<1x1x?x16xf16>,
+    %init: tensor<1x?x?x16xf32>) -> tensor<1x?x?x16xf32> {
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c3 = arith.constant 3 : index
+  %h = tensor.dim %input, %c1 : tensor<1x?x?x?xf16>
+  %w = tensor.dim %input, %c2 : tensor<1x?x?x?xf16>
+  %c = tensor.dim %input, %c3 : tensor<1x?x?x?xf16>
+  %cb = util.assume.int %c<umin = 1, umax = 512> : index
+  %tied = flow.tensor.tie_shape %input : tensor<1x?x?x?xf16>{%h, %w, %cb}
+  %ftied = flow.tensor.tie_shape %filter : tensor<1x1x?x16xf16>{%cb}
+  %0 = linalg.conv_2d_nhwc_hwcf
+      {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>}
+      ins(%tied, %ftied : tensor<1x?x?x?xf16>, tensor<1x1x?x16xf16>)
+      outs(%init : tensor<1x?x?x16xf32>) -> tensor<1x?x?x16xf32>
+  util.return %0 : tensor<1x?x?x16xf32>
+}
+
+// A bound that crosses a ceiling is refused at its high corner: Cin up to
+// 8192 is past every fp16 1x1 input-channel ceiling, although Cin 1 is not.
+// REMARK: remark: rocket-plan: cpu [unvalidated_configuration] dense_conv2d ?x? Cin ?[1..8192] Cout 16 k1x1 s1
+// CHECK-LABEL: util.func public @bounded_channels_past_the_ceiling_are_cpu
+// CHECK-SAME: decision = "cpu"
+util.func public @bounded_channels_past_the_ceiling_are_cpu(
+    %input: tensor<1x?x?x?xf16>,
+    %filter: tensor<1x1x?x16xf16>,
+    %init: tensor<1x?x?x16xf32>) -> tensor<1x?x?x16xf32> {
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c3 = arith.constant 3 : index
+  %h = tensor.dim %input, %c1 : tensor<1x?x?x?xf16>
+  %w = tensor.dim %input, %c2 : tensor<1x?x?x?xf16>
+  %c = tensor.dim %input, %c3 : tensor<1x?x?x?xf16>
+  %cb = util.assume.int %c<umin = 1, umax = 8192> : index
+  %tied = flow.tensor.tie_shape %input : tensor<1x?x?x?xf16>{%h, %w, %cb}
+  %ftied = flow.tensor.tie_shape %filter : tensor<1x1x?x16xf16>{%cb}
+  %0 = linalg.conv_2d_nhwc_hwcf
+      {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>}
+      ins(%tied, %ftied : tensor<1x?x?x?xf16>, tensor<1x1x?x16xf16>)
+      outs(%init : tensor<1x?x?x16xf32>) -> tensor<1x?x?x16xf32>
+  util.return %0 : tensor<1x?x?x16xf32>
+}
+
+// A matmul's row count is an admission axis (M <= 4096). A transformer with
+// a symbolic sequence length reaches here with M computed from it -- in i64,
+// through index_cast, the way torch spells an extent -- and is admitted on
+// the bound rather than declined as a "dynamic channel count".
+// REMARK: remark: rocket-plan: deferred [dynamic] matmul ?[1..512]x768 x 768x3072
+// CHECK-LABEL: util.func public @bounded_sequence_matmul_is_admitted
+// CHECK-SAME: decision = "deferred"
+// CHECK-SAME: shape = "?[1..512]x768 x 768x3072"
+util.func public @bounded_sequence_matmul_is_admitted(
+    %x: tensor<?x768xf16>, %w: tensor<768x3072xf16>) -> tensor<?x3072xf32> {
+  %c0 = arith.constant 0 : index
+  %zero = arith.constant 0.000000e+00 : f32
+  %m = tensor.dim %x, %c0 : tensor<?x768xf16>
+  %mb = util.assume.int %m<umin = 1, umax = 512> : index
+  %xt = flow.tensor.tie_shape %x : tensor<?x768xf16>{%mb}
+  %m64 = arith.index_cast %mb : index to i64
+  %rows = arith.index_cast %m64 : i64 to index
+  %e = tensor.empty(%rows) : tensor<?x3072xf32>
+  %f = linalg.fill ins(%zero : f32) outs(%e : tensor<?x3072xf32>) -> tensor<?x3072xf32>
+  %0 = linalg.matmul ins(%xt, %w : tensor<?x768xf16>, tensor<768x3072xf16>)
+      outs(%f : tensor<?x3072xf32>) -> tensor<?x3072xf32>
+  util.return %0 : tensor<?x3072xf32>
+}
+
+// BERT's attention output projection: its input is an ONNX Reshape whose
+// target is computed (`Shape`/`Gather`/`Concat`), which lowers to a
+// `tensor.reshape` over `tensor.from_elements` of i64 extents. The row count
+// is element 1 of that shape, derived from the sequence length; the bound
+// reaches admission through the reshape (RocketValueBounds.cpp). Without it,
+// one projection per layer stayed on the CPU on a symbolic-length BERT.
+// REMARK: remark: rocket-plan: deferred [dynamic] matmul ?[1..512]x768 x 768x768
+// CHECK-LABEL: util.func public @bounded_rows_through_a_computed_reshape
+// CHECK-SAME: decision = "deferred"
+util.func public @bounded_rows_through_a_computed_reshape(
+    %x: tensor<1x?x768xf16>, %w: tensor<768x768xf16>) -> tensor<?x768xf32> {
+  %c1 = arith.constant 1 : index
+  %c768 = arith.constant 768 : i64
+  %zero = arith.constant 0.000000e+00 : f32
+  %s = tensor.dim %x, %c1 : tensor<1x?x768xf16>
+  %sb = util.assume.int %s<umin = 1, umax = 512> : index
+  %xt = flow.tensor.tie_shape %x : tensor<1x?x768xf16>{%sb}
+  %s64 = arith.index_cast %sb : index to i64
+  %shape = tensor.from_elements %s64, %c768 : tensor<2xi64>
+  %rows = tensor.reshape %xt(%shape) : (tensor<1x?x768xf16>, tensor<2xi64>) -> tensor<?x768xf16>
+  %m = arith.index_cast %s64 : i64 to index
+  %e = tensor.empty(%m) : tensor<?x768xf32>
+  %f = linalg.fill ins(%zero : f32) outs(%e : tensor<?x768xf32>) -> tensor<?x768xf32>
+  %0 = linalg.matmul ins(%rows, %w : tensor<?x768xf16>, tensor<768x768xf16>)
+      outs(%f : tensor<?x768xf32>) -> tensor<?x768xf32>
+  util.return %0 : tensor<?x768xf32>
+}
+
+// `--dim NAME=?` writes 2^53 - 1, BindSymbolicShapes' "no maximum". That is
+// no bound: the record says so, rather than refusing on a 2^53-row corner.
+// REMARK: remark: rocket-plan: cpu [dynamic] matmul ?x768 x 768x3072: a symbolic channel count, row count or kernel extent with no upper bound
+// CHECK-LABEL: util.func public @the_no_maximum_sentinel_is_no_bound
+// CHECK-SAME: decision = "cpu"
+util.func public @the_no_maximum_sentinel_is_no_bound(
+    %x: tensor<?x768xf16>, %w: tensor<768x3072xf16>) -> tensor<?x3072xf32> {
+  %c0 = arith.constant 0 : index
+  %zero = arith.constant 0.000000e+00 : f32
+  %m = tensor.dim %x, %c0 : tensor<?x768xf16>
+  %mb = util.assume.int %m<umin = 1, umax = 9007199254740991> : index
+  %xt = flow.tensor.tie_shape %x : tensor<?x768xf16>{%mb}
+  %e = tensor.empty(%mb) : tensor<?x3072xf32>
+  %f = linalg.fill ins(%zero : f32) outs(%e : tensor<?x3072xf32>) -> tensor<?x3072xf32>
+  %0 = linalg.matmul ins(%xt, %w : tensor<?x768xf16>, tensor<768x3072xf16>)
+      outs(%f : tensor<?x3072xf32>) -> tensor<?x3072xf32>
+  util.return %0 : tensor<?x3072xf32>
+}
+
+// Past the 4096-row ceiling at the high corner: CPU, with the planner's reason.
+// REMARK: remark: rocket-plan: cpu [{{[a-z_]+}}] matmul ?[1..8192]x768 x 768x3072
+// CHECK-LABEL: util.func public @bounded_sequence_past_the_row_ceiling_is_cpu
+// CHECK-SAME: decision = "cpu"
+util.func public @bounded_sequence_past_the_row_ceiling_is_cpu(
+    %x: tensor<?x768xf16>, %w: tensor<768x3072xf16>) -> tensor<?x3072xf32> {
+  %c0 = arith.constant 0 : index
+  %zero = arith.constant 0.000000e+00 : f32
+  %m = tensor.dim %x, %c0 : tensor<?x768xf16>
+  %mb = util.assume.int %m<umin = 1, umax = 8192> : index
+  %xt = flow.tensor.tie_shape %x : tensor<?x768xf16>{%mb}
+  %e = tensor.empty(%mb) : tensor<?x3072xf32>
+  %f = linalg.fill ins(%zero : f32) outs(%e : tensor<?x3072xf32>) -> tensor<?x3072xf32>
+  %0 = linalg.matmul ins(%xt, %w : tensor<?x768xf16>, tensor<768x3072xf16>)
+      outs(%f : tensor<?x3072xf32>) -> tensor<?x3072xf32>
+  util.return %0 : tensor<?x3072xf32>
 }
 
 // A symbolic spatial extent does not exempt a candidate from the envelope:

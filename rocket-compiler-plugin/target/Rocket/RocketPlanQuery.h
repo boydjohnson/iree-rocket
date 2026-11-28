@@ -22,6 +22,7 @@
 #include <string>
 
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/StringRef.h"
 
@@ -32,6 +33,20 @@ namespace mlir::iree_compiler::IREE::HAL {
 /// channel counts and the kernel are tracked separately by
 /// `channelsDynamic`, because the admission envelope needs only those and
 /// can answer while the spatial extents are still symbolic.
+/// Why a candidate with a symbolic admission axis is not admitted. Shared by
+/// `transform.rocket.match.admitted` and the plan record so the two say the
+/// same thing.
+inline constexpr llvm::StringLiteral kRocketUnboundedAdmissionMessage =
+    "a symbolic channel count, row count or kernel extent with no upper bound: "
+    "the admission envelope cannot be checked (bound the dim at import with "
+    "--dim NAME=LO:HI)";
+
+/// A closed range of values one extent can take. Equal ends for a static
+/// extent.
+struct RocketExtentRange {
+  int64_t lo = 0, hi = 0;
+};
+
 struct RocketCandidate {
   StringRef kind;
   /// "nhwc" / "nchw" for convolutions, "row_major" for a matmul. The linalg
@@ -52,6 +67,16 @@ struct RocketCandidate {
   Type inputElement, filterElement, outputElement;
   /// Set when the op's *form* rules it out before the planner is asked.
   std::string formProblem;
+  /// The admission axes as ranges: Cin and Cout for a convolution, K and N
+  /// for a matmul (`admitIn`, `admitOut`), and the matmul's row count M
+  /// (`admitRows`). A static extent is its own range; a symbolic one is the
+  /// range `rocketExtentRange` derives, which is how an import-time
+  /// `--dim NAME=LO:HI` reaches admission. `channelsDynamic` is set only for
+  /// an axis with no upper bound at all.
+  RocketExtentRange admitIn, admitOut, admitRows;
+  /// Whether any admission axis is symbolic but bounded, so the decision was
+  /// made against a range rather than a value.
+  bool admittedOnBounds = false;
 };
 
 /// Reads `op` if it is one of the five candidate forms (dense NHWC/NCHW
@@ -72,6 +97,24 @@ std::optional<uint32_t> rocketPrecisionFor(const RocketCandidate &candidate,
 
 /// `240x14 Cin 88 Cout 528 k1x1 s1`, for remarks and decision records.
 std::string rocketShapeSummary(const RocketCandidate &candidate);
+
+/// The range `shaped`'s extent `dim` can take: the static size, or for a
+/// symbolic one the constant bounds ValueBoundsConstraintSet derives
+/// (util.assume.int ranges from the import, carried through
+/// flow.tensor.tie_shape and torch's i64 size arithmetic -- see
+/// RocketValueBounds.cpp). Nullopt when there is no upper bound.
+std::optional<RocketExtentRange> rocketExtentRange(Value shaped, int64_t dim);
+
+/// The ValueBounds external models `rocketExtentRange` needs.
+void registerRocketValueBoundsModels(DialectRegistry &registry);
+
+/// Asks rocket-core's admission envelope about `candidate` at `precision`.
+/// The envelope is a box -- per-axis ceilings and floors -- so a candidate
+/// whose axes are ranges is admitted exactly when both corners are: every
+/// axis at its low end, and every axis at its high end. Returns a
+/// `rocket_plan_status_e` and writes any refusal into `message`.
+uint32_t rocketAdmit(const RocketCandidate &candidate, uint32_t precision,
+                     char *message, size_t capacity);
 
 } // namespace mlir::iree_compiler::IREE::HAL
 
