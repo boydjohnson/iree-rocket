@@ -30,10 +30,14 @@
 # The matching board runtime is host-aarch64 configured with
 # -DROCKET_WITH_VULKAN=ON, and its Vulkan HAL must carry
 # patches/0001-vulkan-flush-invalidate-noncoherent-mappings.patch or it
-# returns wrong data without saying so.
+# returns wrong data without saying so. That configure applies the patch
+# itself; this script applies it too, so the host iree-run-module built here
+# runs the same Vulkan HAL.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+"${ROOT}/apply-iree-patches.sh" "${ROOT}/iree-src"
 
 cmake -S "${ROOT}/iree-src" -B "${ROOT}/build-vulkan" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
