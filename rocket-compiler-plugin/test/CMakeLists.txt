@@ -46,6 +46,7 @@ iree_lit_test_suite(
     "rocket_fp16_pad1_relu6_match.mlir"
     "rocket_fp16_residual_match.mlir"
     "rocket_fuse_conv_relu6.mlir"
+    "rocket_channels_last_symbolic_pad.mlir"
     "rocket_fuse_conv_residual_linear.mlir"
     "rocket_pooling.mlir"
     "rocket_pooling_dynamic.mlir"

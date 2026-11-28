@@ -1,5 +1,13 @@
 # Symbolic tensor dimensions
 
+> **2026-11-28:** superseded as the plan by
+> [agent-docs/runtime-shapes-design.md](agent-docs/runtime-shapes-design.md).
+> That note compiled symbolic-H/W ResNet50 and MobileNetV2 and ran them
+> on the board at three resolutions. It found two compile walls this file
+> missed (an upstream MLIR pad-propagation bug and `rocket-fuse-conv-relu6`),
+> and it surveys everything built since. The sections below are kept for
+> their analysis; their status lines are as of 2026-09.
+
 What it would take to compile a model whose tensor dimensions are symbolic
 (`tensor<1x?x?x?xf16>`) through `rocket-compiler` and run it under
 `iree-run-module` with the extents supplied at invocation time. Written

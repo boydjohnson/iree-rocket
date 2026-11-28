@@ -1,0 +1,460 @@
+# Runtime shapes: survey and design (2026-11-28)
+
+Status: **survey measured, design proposed, Phase 0 done** (see
+[Phase 0 results](#phase-0-results-2026-11-28): symbolic-H/W ResNet50 and
+MobileNetV2 compile with the shipped spec and match `--no-offload` on the
+board at three resolutions; static builds are byte-identical). This updates
+[DYNAMIC_SHAPES.md](../DYNAMIC_SHAPES.md) (2026-09). That file read the
+code; this one ran symbolic models through the compiler and on the board.
+It also covers everything built since September: the layout contract, lazy
+compaction, packed weights, the QDQ int8 path and epilogue fusion. It sits
+under the ONNX-in plan in
+[device-placement-design.md](device-placement-design.md) (#135).
+
+The goal:
+
+```bash
+rocket-compiler compile model.onnx --npu --cpu \
+    --dim batch=1 --dim height=128:512 --dim width=128:512 -o model.vmfb
+iree-run-module --module=model.vmfb --input=1x3x320x256xf32=@x.bin ...
+```
+
+Here the ONNX `dim_param` names survive into the compiler. Each one is pinned
+to a value, bounded by a range, or given a set of values. Every NPU decision
+that used to need a static extent is made against the bound instead, and the
+runtime fills in the real extents per invocation.
+
+## Headline (measured 2026-11-28, `main` @ `7c9169a`, board `orangepi` @ 600 MHz)
+
+1. **Symbolic H/W already runs on the NPU, correctly, from one vmfb.** It
+   needed one upstream fix and one of our passes switched off. ResNet50 fp16
+   and MobileNetV2 fp16 were compiled once each with
+   `pixel_values: [1, 3, height, width]` and run at 224x224, 160x192 and
+   256x320:
+
+   | model | resolution | max abs logit diff, NPU vs `--no-offload` | top-1 / top-5 |
+   |---|---|---|---|
+   | ResNet50 | 224x224 | 0.0156 | same / 5 of 5 |
+   | ResNet50 | 160x192 | 0.0156 | same / 5 of 5 |
+   | ResNet50 | 256x320 | 0.0078 | same / 5 of 5 |
+   | MobileNetV2 | 224x224 | 0.0132 | same / 5 of 5 |
+   | MobileNetV2 | 160x192 | 0.0156 | same / 5 of 5 |
+   | MobileNetV2 | 256x320 | 0.0078 | same / 5 of 5 |
+
+   The NPU took 230 interrupts during one ResNet50 256x320 inference and 0
+   during the CPU arm, so the work really ran there. All 53 ResNet50 convs and
+   all 52 MobileNetV2 convs reached Rocket dispatch sites. The audit marks
+   them `deferred` ("the runtime plans this at dispatch").
+
+2. **With today's pipeline, every symbolic import fails to compile.** That
+   covers symbolic H/W and symbolic batch alike. Two walls, in order:
+   - **W1, upstream MLIR.** `PushDownUnPackThroughPadOp`
+     (`third_party/llvm-project/mlir/lib/Dialect/Linalg/Transforms/DataLayoutPropagation.cpp:1362`)
+     builds the unpack destination from `padOp.getResultType().getShape()`,
+     so a `?` dim gets a `tensor.empty` with no size operand. The spec reaches
+     it through `iree-preprocessing-convert-conv-to-channels-last`'s
+     propagation patterns, on any padded conv or pool. Plain `iree-compile`
+     never runs that pass, so it compiles the same files fine. The fix below
+     was relinked into a scratch `libIREECompiler.so` and clears it:
+
+     ```cpp
+     ReifiedRankedShapedTypeDims reified;
+     if (failed(reifyResultShapes(rewriter, padOp, reified)))
+       return failure();
+     Value outputUnPack = tensor::EmptyOp::create(
+         rewriter, loc, reified[0], padOp.getResultType().getElementType());
+     ```
+
+     It belongs upstream and, until it lands, in `iree-build/patches/`.
+     That is the directory `apply-iree-patches.sh` (#136) already applies.
+   - **W2, ours.** `rocket-fuse-conv-relu6` fails with "operand #0 does not
+     dominate this use". `FuseConvResidualRelu`'s NCHW path builds a
+     `tensor.empty` from `getDimSize` (`RocketFuseConvRelu6Pass.cpp:1038-1044`).
+     It also creates ops before its `:1048` shape check returns `failure()`.
+     The board runs above were compiled with this pass swapped for
+     `canonicalize`. No other spec pass failed on these three models.
+
+3. **Switching that pass off is not free, and the static-only passes are where
+   the speed is.** Removing `rocket-fuse-conv-relu6` alone turns static
+   ResNet50 from 6 CPU dispatch sites and 66 packed NPU edges into 71 CPU sites
+   and 0 packed edges. The bias, ReLU and residual epilogues all go back to
+   the CPU, and so does chaining. In a symbolic model the layout contract is
+   off anyway (see C below). So the symbolic build runs the *September* NPU
+   path: correct, and missing most of P2. No clean timing was taken, because
+   another job started on the board during the attempt.
+
+4. **Symbolic batch puts every conv on the CPU.** This is DS2, now measured.
+   MobileNetV2 with `[batch, 3, 224, 224]` compiles past W1/W2 to 1 Rocket
+   dispatch site (the classifier matmul) and 55 CPU sites.
+
+5. **Not bit-identical to the static build.** ResNet50 symbolic at 224 vs
+   static at 224, same compiler and spec: max abs diff 0.0156 (one f16 ulp at
+   these logit magnitudes). That's a hypothesis: CPU codegen for the
+   dynamically shaped glue picks a different reduction order. Any gate that
+   compares a symbolic build against a static one has to be tolerance-based.
+   This is the first case in the repo where the same model and input don't
+   give the same bits.
+
+To reproduce:
+
+1. On the ONNX graph input, delete `graph.value_info`, set or clear
+   `dim_param`s, and re-run `onnx.shape_inference.infer_shapes`.
+   MobileNetV2 is `~/projects/iree-compile-x86_64/mobilenetv2.onnx` with
+   H/W turned into `dim_param`s; ResNet50 is
+   `~/projects/iree-host-tools/resnet50-b1.fp16.onnx` with
+   `num_channels=3`.
+2. `iree-import-onnx --opset-version 20`.
+3. `rocket-compiler compile --iree-compiler-lib <relinked lib>`. The
+   relink swaps only the `DataLayoutPropagation.cpp.o` member of
+   `libMLIRLinalgTransforms.a` and relinks an existing scratch compiler
+   build, which takes 15 s.
+
+Run on the board with `--device=rocket --device=local-task`, in that order.
+The reverse order segfaults every Rocket module, static ones included.
+
+## What is already dynamic-ready
+
+- **Every executable kind resolves its shape per dispatch** from push
+  constants: conv (dense, depthwise, int8, requant, per-channel, grouped,
+  residual epilogue), pooling, the three element-wise kinds, and matmul
+  including row-major output (`rocket-hal-driver/src/executable.rs:337`,
+  `:565`, `:739-783`, `:833`, `:948`, `:1094`, `:1221`). The decoder accepts
+  `runtime_dimensions` on all of them except the deprecated
+  `FullyConnectedDef`.
+- **The driver never assumes a binding has a compile-time size.** It checks
+  `needed <= binding.length` at record time and writes a prefix at execute
+  time, so IREE's upper-bound allocations are fine.
+- **Every runtime cache is keyed safely.** The weight-cache key has no
+  spatial extent, and packed weights depend only on kernel, channels and
+  element size (`rocket-core/src/weights.rs:993`). Constant sync is keyed on
+  the buffer generation. Multicore fan-out, multi-task jobs and the
+  row-major choice are all decided per dispatch. There is no plan memo, so
+  nothing keyed on a shape can go stale.
+- **Indirect command buffers are off** (`rocket-compiler/src/main.rs:296`),
+  so each recording bakes in the current constants.
+- **The spec's conv matchers** use `dims_equal [-1]` on image and channel
+  dims, and every `@call_rocket_*` helper is written over `?`.
+
+## What needs work
+
+### A. Compile errors on `?` (invalid IR). All three fixed in Phase 0.
+
+| site | what breaks | fix |
+|---|---|---|
+| W1, upstream `PushDownUnPackThroughPadOp` | static `tensor.empty` | patch above; upstream it |
+| W2, `FuseConvResidualRelu` (`RocketFuseConvRelu6Pass.cpp:1038-1048`) | static inverse-transpose empty; ops created before bail | `getMixedSizes`; check before creating |
+| `RocketFuseInt8RequantEpiloguePass.cpp:567,630,670,689` | `EmptyOp(accType.getShape())` on `?` H/W (read, not run) | `getMixedSizes` |
+
+The int8 rows were not run: no symbolic int8 model was compiled for this
+note.
+
+### B. Silent or misleading declines (correct, lose the NPU or a speed-up)
+
+| area | needs static | what a bound would buy |
+|---|---|---|
+| batch (every conv matcher, `Conv2DDef`, helpers) | N == 1 | nothing: needs a wire field or a per-N loop (DS2) |
+| conv admission, Cin/Cout/kernel (`RocketPlanQuery.cpp:63-69`) | channels | admits with `hi` (E below) |
+| **matmul admission: M is treated as a channel** (`RocketPlanQuery.cpp:140-147`) | M | a symbolic sequence length offloads; today it is declined as "dynamic channel counts" |
+| f32 EW add/sub/mul `dim_bounds` (spec `:7052-7058`, seq <= 197) | all dims | `util.assume.int` already reaches `dim_bounds` via `tensor.dim` |
+| pooling / int8 pool `dim_bounds` (`:7241`, `:7294`) | H, W, C | same |
+| QDQ conv rewrite (`RocketFuseQdqConvPass.cpp:1053`, `:1198`) | whole acc shape | **the whole int8 path**: requant, per-channel, dead-channel fold |
+| QDQ Gemm as a 1x1 conv (`:1366`, `:1436`), QLinear Gemm (`RocketTransposeQuantizedConvPass.cpp:237`) | M | M as a runtime row count |
+| int8 signed residual add, QDQ max-pool (`RocketFuseInt8QdqPass.cpp:473`, `:630`) | all | `getMixedSizes` |
+| global avgpool integer dispatch (`:764-776`) | H x W folded into the requant ratio | needs a runtime divisor: a real design change |
+| depthwise pad fold, demote, promote-unclaimed (`RocketFoldConvPadPass.cpp:307`, `RocketDemoteConvInputsPass.cpp:332`, `RocketPromoteUnclaimedConvInputsPass.cpp:94`) | transpose chain | speed only; promote-unclaimed leaves an f16 CPU conv where the baseline has f32 |
+| grouped to block-diagonal, patchify, space-to-depth stem | all | the ResNeXt, ViT and int8-stem paths |
+| `rocket-unbatch-matmul` (`RocketUnbatchMatmulPass.cpp:119`) | batch, M, K, N | only batch must be static |
+| defer-softmax (`RocketDeferSoftmaxNormalizationPass.cpp:308`) | N > D test | an upper bound |
+
+### C. Layout contract, compaction, packed weights: correct but off
+
+- `rocket-assign-layout` reads dims only from `arith.constant` push constants
+  (`RocketDispatchQuery.h:92-118`). Every edge touching a `?` site is
+  therefore dense with reader count 0, which means no chaining and no lazy
+  compaction. `--strict-layout` will fail every symbolic model. Measured:
+  0 NPU edges in every symbolic build.
+- To turn it back on, the pass has to prove producer/consumer geometry
+  equality symbolically (the same SSA dim, or `ValueBoundsConstraintSet::areEqual`)
+  and prove divisibility. The pool cube needs pixel count % 4, which
+  `util.assume.int`'s `udiv` can carry. The driver answers a declared-packed
+  mismatch with `INTERNAL`, so the compiler may declare only what it proves.
+- `rocket-pack-weights` needs constant W/H/M (`RocketPackWeightsPass.cpp:101-128`).
+  Packing doesn't depend on them, so placeholder extents should do
+  (hypothesis for matmul M).
+
+### D. Runtime
+
+1. **The EW kinds abort the process above 8192.** The resolver checks only
+   for nonzero dims. `Bits::new(width-1)` asserts on its 13-bit fields
+   (`elementwise.rs:359`, `builders.rs:135`), outside `catch_unwind` in an
+   `extern "C"` path. The conv residual epilogue's EW task is exposed the same
+   way. Needs an envelope check in `resolve_elementwise_geometry`.
+2. **Packed weights with runtime Cin/Cout/kernel are accepted and only
+   length-checked** (`executable.rs:246-315`, `command_buffer.rs:2755`, `:3611`).
+   Today's compiler packs only static filters, but the runtime should refuse
+   the combination.
+3. **Out-of-envelope is still a hard `INVALID_ARGUMENT` with no CPU
+   fallback.** That is fine if the compile-time range is checked against the
+   envelope (E below); then this is a backstop only.
+4. **The caches degrade under many shapes, but stay bounded.** The weight
+   cache refuses new entries once over budget and has no LRU. The scratch
+   pool and `BufferCache` match exact size classes.
+
+### E. Admission against a bound: small and local
+
+`match.admitted` reads only operand types into
+`rocket_plan_admission_desc_t`. `admit_conv` checks only ceilings plus the
+int8 `Cout >= 16` floor, and `admit_matmul` checks only ceilings. So:
+record `[lo, hi]` per axis in `RocketPlanQuery.cpp` instead of `kDynamic`,
+from `ValueBoundsConstraintSet::computeConstantBound` on `{operand, dim}`.
+Pass `hi` in the existing fields and check `lo` against the floors. The FFI
+and ABI need no change. A dim with no bound declines with a message that
+says so.
+
+### F. Audit
+
+- The shape line prints `kDynamic` raw:
+  `-9223372036854775808x-9223372036854775808 Cin 3 Cout 64`.
+- `deferred` is decided before the batch, form and stride checks. A `?`-batch
+  conv therefore shows as deferred, not refused.
+- Deferred candidates are excluded from `accepted()`. One that does offload
+  is counted as `rocket_dispatch_sites_beyond_candidates` (52 of them on
+  ResNet50) and attributed to pooling and EW. `--strict-offload` fails on
+  every deferred candidate.
+
+## Design
+
+### 1. Names and ranges in, at import
+
+ONNX gives each symbolic dim a name and no range. `iree-import-onnx` drops
+the name, so every `?` is independent. Both inputs of a BERT then carry
+unrelated `sequence_length` dims, and the compiler can't prove that the
+`attention_mask` add matches the `input_ids` path.
+
+Carry them the way torch already does. After import, rewrite the entry
+function to open with one `torch.symbolic_int "height" {min_val, max_val}`
+per `dim_param`, plus a `torch.bind_symbolic_shape` per argument. IREE's
+`BindSymbolicShapes` already turns those into `util.assume.int` and
+`flow.tensor.tie_shape`, and `createTorchToIREEPipeline` runs it for
+`--iree-input-type=onnx` too (`plugins/input/Torch/PluginRegistration.cpp:122`,
+`InputConversion/Passes.cpp:39`). Same name gives the same symbol, so
+equality comes free. This is upstream machinery used as designed. **Unverified:**
+whether `torch-onnx-to-torch` keeps the bind ops intact up to that pass. That
+is the first probe.
+
+The rewrite lives in the import step (route (a) of #135). It moves into
+rocket-compiler with the name-preserving import.
+
+### 2. The CLI
+
+```text
+--dim NAME=V          pin (today's behaviour, via import_onnx.py --dim)
+--dim NAME=LO:HI      symbolic, bounded; every NPU decision uses HI, floors use LO
+--dim NAME=V1,V2,...  a shape set: one static specialization per value (section 5)
+```
+
+- **Every `dim_param` must be named on the command line.** An unnamed one is
+  an error, as in `import_onnx.py` today. A symbolic dim nobody bounded
+  can't be admitted, and the user should learn that at compile time, not
+  from an audit.
+- `NAME=?` is the explicit "unbounded". It is allowed, and its ops go to the
+  CPU with a message naming the dim.
+- The ranges join the build record from the determinism contract (#135).
+  The vmfb's bytes depend on them.
+
+### 3. Compile-time admission, runtime planning
+
+- **One helper, `rocket::extentBound(Value, dim) -> {lo, hi, static}`.** It
+  goes through `ValueBoundsConstraintSet`, and every pass in B uses it
+  instead of `hasStaticShape`. A pass that only needs a ceiling
+  (admission, defer-softmax, the `dim_bounds` matchers) takes `hi`. A pass
+  that rebuilds IR (the fusions, the QDQ rewrites) switches to
+  `getMixedSizes` and needs no bound at all.
+- **The envelope is checked at compile time against `hi`.** That is DS3's
+  third option. The runtime `validate_conv_shape` stays as a backstop, and
+  the audit says which bound admitted each op.
+- **The planner still runs at dispatch.** Tile counts, CBUF splits and
+  columns depend on the real H/W. The audit can additionally plan the `lo`
+  and `hi` corners and print their job counts, so "how many jobs" doesn't
+  become unanswerable.
+- **Layout and compaction work over symbols.** Two dims are equal if the
+  constraint set proves it, and alignment is proven from `util.assume.int`
+  divisibility. Where neither is proven, the edge stays dense, as today.
+
+### 4. Runtime
+
+D1 (the EW envelope) and D2 (the packed-weights refusal) are small, needed
+regardless, and come first. Nothing else changes: the runtime contract has
+been dynamic since the wire format was written.
+
+### 5. Shape sets: static specializations
+
+The goal is "a range *or* a set of shapes". For a short list of shapes the
+better build is **one static specialization per shape behind a dispatch on
+the input dims**. That means one public function that compares
+`hal.buffer_view.dim`s and calls `@main_graph$224x224` or
+`@main_graph$320x256`. Each specialization keeps every static-only
+optimization in B and C, and its bits equal the static build's (headline 5).
+An optional `--dim NAME=LO:HI` alongside sends any other shape to a generic
+symbolic body. What decides whether this is affordable is whether the weights
+are shared: both bodies have to reference the same `util.global`s / resources,
+or the vmfb doubles per shape. That is a measurement, not an assumption.
+
+## Phase 0 results (2026-11-28)
+
+What changed:
+
+- **W1** is carried as
+  `iree-build/patches/third_party/llvm-project/0001-linalg-push-unpack-through-pad-dynamic-dims.patch`.
+  `apply-iree-patches.sh` now applies `patches/third_party/<repo>/*.patch`
+  inside that nested submodule, since `git apply` run in iree-src can't reach
+  into one. `configure-compiler-host.sh` runs it, so CI, the nightly and the
+  `.deb` all carry the fix. It is still unfixed on llvm-project `main`, so
+  it should also be sent upstream.
+- **W2 had two bugs, not one.**
+  - Torch spells the expand's `output_shape` as `tensor.dim` of the conv
+    result, and `soleConsumer` counted those as consumers. So on a symbolic
+    model no ReLU, ReLU6 or residual fusion ever matched, and only
+    `FuseConvBias` fired.
+  - `FuseConvBias` builds in front of the conv but sized its empties with
+    `tensor.dim` of the conv's own result: the dominance error. Static
+    shapes never create those dims, which is why it never showed.
+
+  Fixes:
+  - shape queries on a linalg or expand result don't count as consumers;
+  - `tensor::DimOp`'s canonicalizations plus a dim-of-expand pattern
+    re-point them, so the replaced conv dies instead of running twice;
+  - every epilogue sizes from the conv's init;
+  - the residual patterns decide the skip's relayout from types before
+    building anything;
+  - the linear residual pattern needs only a static `Cout`.
+- **Requant epilogue:** its empties and the i8 transpose are sized from the
+  init.
+- **Audit:**
+  - shapes print `?`;
+  - `rocket-plan-candidates` runs the form, batch, precision and admission
+    checks on a symbolic candidate before calling it `deferred`. A symbolic
+    batch, a symbolic channel count or an out-of-envelope class is recorded
+    `cpu` with its reason, untagged, so placement is unchanged;
+  - `deferred` counts as accepted in the reconciliation and in
+    `--strict-offload`.
+
+Gates, against a scratch compiler built from this tree. The baseline is the
+same build relinked with HEAD's four plugin files and the unpatched MLIR file:
+
+- **Lit:** 63/63 pass. On the baseline, exactly the four changed test files
+  fail: the W1 pad test, the fusion cases, symbolic requant, plan decisions.
+- **Static builds are byte-identical:** ResNet50 and MobileNetV2, NPU and
+  `--no-offload` arms, same sha256.
+- **Symbolic compiles with the shipped spec.** The baseline fails W1 on all
+  three symbolic imports.
+
+  | build | Rocket sites | CPU sites | packed NPU edges | candidates |
+  |---|---|---|---|---|
+  | ResNet50 static | 55 | 6 | 66 | 53 planned + matmul |
+  | ResNet50 `[1,3,h,w]` | 53 | **6** | 0 | 52 deferred, stem `cpu` (unvalidated 7x7 s2), matmul |
+  | MobileNetV2 static | 54 | 26 | 36 | 52 planned + matmul |
+  | MobileNetV2 `[1,3,h,w]` | 53 | 40 | 0 | 52 deferred + matmul |
+  | MobileNetV2 `[n,3,224,224]` | 1 | 55 | 0 | 52 `cpu [form]`: "symbolic batch", matmul |
+
+  ResNet50's CPU sites are back to static's 6; before the fix it was 71.
+  The two missing Rocket sites are static-only rewrites:
+  - `rocket-space-to-depth-stem` puts the 7x7 stem on the NPU as a 4x4 conv;
+  - one max pool's `dim_bounds` needs static extents.
+
+  MobileNetV2's 14 extra CPU sites are the static-only depthwise pad fold and
+  demote path from table B.
+- **Board, runtime built from this tree:** one vmfb per model, NPU vs
+  `--no-offload` (seeded random input).
+
+  | model | 224x224 | 160x192 | 256x320 | NPU IRQs per inference |
+  |---|---|---|---|---|
+  | ResNet50 | 0.0156 | 0.0078 | 0.0078 | 144 / 108 / 242 |
+  | MobileNetV2 | 0.0088 | 0.0103 | 0.0078 | 86 / 75 / 113 |
+
+  Each cell is the max abs logit diff. Top-1 and top-5 are the same in every
+  cell. Symbolic at 224 against static at 224: 0.0156 (ResNet50), 0.0078
+  (MobileNetV2), same top-1.
+
+**Speed: correct, not yet fast.** One clean run at 224, idle board,
+`performance` governor, NPU IRQs on cpu6, 11 repetitions, median:
+
+| model | static | symbolic | ratio |
+|---|---|---|---|
+| ResNet50 | 28.7 ms | 80.8 ms | 2.8x |
+| MobileNetV2 | 26.1 ms | 35.3 ms | 1.35x |
+
+`ROCKET_PROFILE` on ResNet50 (5 inferences) says the hardware isn't the
+difference: NPU time is 136 ms symbolic against 125 ms static. Host time
+is 405 ms against 77 ms:
+
+| phase | symbolic | static |
+|---|---|---|
+| `pack.input` | 102 ms | 7 ms |
+| `compact` | 100 ms (265 calls) | 7 ms (20 calls) |
+| `record` | 61 ms | 24 ms |
+| `pack.weights` | 65 ms (cold, first run only) | not run (packed at compile time) |
+| `outside` (CPU dispatches, incl. the stem) | 62 ms | 30 ms |
+
+Static reports "255 dense output writes skipped, every reader chained".
+Symbolic chains nothing. Each of those rows is a Phase 2 item (section C)
+or the static-only stem rewrite. Phase 2's gate (packed edges and CPU sites
+equal to static) is therefore also the performance gate.
+
+## Phases and gates
+
+**Phase 0: compiles at all. Done 2026-11-28; see above.**
+- W1 into `iree-build/patches/`, sent upstream with a lit test.
+- W2 and the requant-epilogue `getMixedSizes` fixes.
+- The audit's `?` printing and deferred accounting (F).
+- Gates:
+  - lit tests that a `1x?x?xC` conv through channels-last, ReLU, residual
+    and requant fusion verifies;
+  - ResNet50 and MobileNetV2 symbolic-H/W fp16 compile with the *stock*
+    spec, and on the board match `--no-offload` within today's tolerance at
+    three resolutions, with the same top-1. This note's runs, without the
+    pass swapped out.
+
+**Phase 1: names and ranges.**
+- The import rewrite, `--dim LO:HI`, `extentBound`, admission against `hi`
+  (E), and the EW `dim_bounds` reached through assumes.
+- Gates:
+  - a lit test that a `?`-channel conv with an assumed range is admitted,
+    and one without a range is declined *with a message*;
+  - BERT with a symbolic `sequence_length` gets the same matmul site count
+    as the static 128 build (M is no longer a "channel").
+
+**Phase 2: bring back what's off (C).**
+- Symbolic layout equality, divisibility from assumes, and pack-weights
+  placeholders.
+- The static-only rewrites that Phase 0's site counts point at: the
+  space-to-depth stem, the depthwise pad fold and demote path, and pooling
+  `dim_bounds` reached through assumes.
+- Gate: symbolic ResNet50's packed NPU edges and CPU site count equal the
+  static build's: 66 and 6 at `7c9169a`.
+
+**Phase 3: int8.**
+- The QDQ conv rewrite and its epilogue family on `getMixedSizes`.
+- The global avgpool's runtime divisor.
+- Gate: symbolic mnv2 int8, exact against the static int8 module at 224.
+
+**Phase 4: shape sets (section 5)**, behind a measurement of module size with
+two specializations of ResNet50.
+
+**Out of scope: symbolic batch (DS2).** It is a wire-format and
+`conv::Shape` change, `N == 1` still covers every model here, and a batch is
+served today by calling the N=1 module N times.
+
+## Decisions to make
+
+1. **What an unnamed `dim_param` means**: an error (recommended, and today's
+   behaviour), or symbolic and unbounded.
+2. **What happens to an op whose bound exceeds the envelope at `hi` but fits
+   at `lo`**: decline to the CPU (recommended: deterministic, compile-time),
+   or offload and let out-of-envelope invocations fail at dispatch.
+3. **Shape sets vs ranges first.** Recommended: ranges (Phases 0-2) first,
+   because Phase 0 is mostly done and it exercises the passes the shape set
+   would skip. Then sets once the module-size measurement says they're
+   affordable.
+4. **W1**: carry it as a patch only, or upstream it. Recommended: both; the
+   patch directory exists for exactly this.

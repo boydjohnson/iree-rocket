@@ -51,8 +51,9 @@ set(IREE_HAL_DRIVER_VULKAN ${ROCKET_WITH_VULKAN} CACHE BOOL "" FORCE)
 # Stock IREE's Vulkan HAL returns wrong data on panvk without failing, so the
 # Vulkan build carries ../patches (see ../apply-iree-patches.sh). This applies
 # them to IREE_SOURCE_DIR on every configure, skips ones already applied, and
-# fails the configure if one no longer applies. Builds with Vulkan OFF (CI, the
-# debs) never touch the IREE tree.
+# fails the configure if one no longer applies. A runtime build with Vulkan OFF
+# leaves the IREE tree alone here; the compiler build applies the same patches
+# in ../configure-compiler-host.sh.
 if(ROCKET_WITH_VULKAN)
   set(_rocket_patch_dir "${CMAKE_CURRENT_SOURCE_DIR}/../patches")
   file(GLOB _rocket_iree_patches CONFIGURE_DEPENDS "${_rocket_patch_dir}/*.patch")

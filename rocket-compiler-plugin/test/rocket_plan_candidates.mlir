@@ -104,10 +104,14 @@ util.func public @output_extent_disagrees(
   util.return %0 : tensor<1x112x112x32xf32>
 }
 
-// A symbolic extent is the runtime's to plan.
-// REMARK: remark: rocket-plan: deferred [dynamic] dense_conv2d
+// A symbolic spatial extent is the runtime's to plan, once everything that
+// does not need the extents has passed: the record names the admitted rung,
+// and the shape prints `?` rather than ShapedType::kDynamic.
+// REMARK: remark: rocket-plan: deferred [dynamic] dense_conv2d ?x? Cin 3 Cout 16 k3x3 s2: dynamic extents; admitted, the runtime plans this at dispatch
 // CHECK-LABEL: util.func public @dynamic_is_deferred
 // CHECK-SAME: decision = "deferred"
+// CHECK-SAME: precision = "fp16"
+// CHECK-SAME: shape = "?x? Cin 3 Cout 16 k3x3 s2"
 util.func public @dynamic_is_deferred(
     %input: tensor<1x?x?x3xf16>,
     %filter: tensor<3x3x3x16xf16>,
@@ -115,6 +119,58 @@ util.func public @dynamic_is_deferred(
   %0 = linalg.conv_2d_nhwc_hwcf
       {dilations = dense<1> : vector<2xi64>, strides = dense<2> : vector<2xi64>}
       ins(%input, %filter : tensor<1x?x?x3xf16>, tensor<3x3x3x16xf16>)
+      outs(%init : tensor<1x?x?x16xf32>) -> tensor<1x?x?x16xf32>
+  util.return %0 : tensor<1x?x?x16xf32>
+}
+
+// A symbolic batch is a form refusal, not deferred work: no matcher claims
+// it (`dims_equal %batch, [1]`). Untagged -- the record reports what the
+// matchers already do rather than changing it.
+// REMARK: remark: rocket-plan: cpu [form] dense_conv2d ?x? Cin 3 Cout 16 k3x3 s2: symbolic batch; the Rocket ABI fixes batch at one
+// CHECK-LABEL: util.func public @symbolic_batch_is_a_form_refusal
+// CHECK-SAME: decision = "cpu"
+// CHECK-SAME: status = "form"
+// CHECK-NOT: rocket.plan_refused
+util.func public @symbolic_batch_is_a_form_refusal(
+    %input: tensor<?x?x?x3xf16>,
+    %filter: tensor<3x3x3x16xf16>,
+    %init: tensor<?x?x?x16xf32>) -> tensor<?x?x?x16xf32> {
+  %0 = linalg.conv_2d_nhwc_hwcf
+      {dilations = dense<1> : vector<2xi64>, strides = dense<2> : vector<2xi64>}
+      ins(%input, %filter : tensor<?x?x?x3xf16>, tensor<3x3x3x16xf16>)
+      outs(%init : tensor<?x?x?x16xf32>) -> tensor<?x?x?x16xf32>
+  util.return %0 : tensor<?x?x?x16xf32>
+}
+
+// A symbolic channel count cannot be checked against the admission
+// envelope, which `match.admitted` declines with the same words.
+// REMARK: remark: rocket-plan: cpu [dynamic] dense_conv2d ?x? Cin ? Cout 16 k1x1 s1: dynamic channel counts or kernel extents: the admission envelope cannot be checked
+// CHECK-LABEL: util.func public @symbolic_channels_are_not_admitted
+// CHECK-SAME: decision = "cpu"
+// CHECK-SAME: status = "dynamic"
+util.func public @symbolic_channels_are_not_admitted(
+    %input: tensor<1x?x?x?xf16>,
+    %filter: tensor<1x1x?x16xf16>,
+    %init: tensor<1x?x?x16xf32>) -> tensor<1x?x?x16xf32> {
+  %0 = linalg.conv_2d_nhwc_hwcf
+      {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>}
+      ins(%input, %filter : tensor<1x?x?x?xf16>, tensor<1x1x?x16xf16>)
+      outs(%init : tensor<1x?x?x16xf32>) -> tensor<1x?x?x16xf32>
+  util.return %0 : tensor<1x?x?x16xf32>
+}
+
+// A symbolic spatial extent does not exempt a candidate from the envelope:
+// Cin 8192 is over every fp16 ceiling, so this is `cpu`, not deferred.
+// REMARK: remark: rocket-plan: cpu [{{[a-z_]+}}] dense_conv2d ?x? Cin 8192 Cout 16 k1x1 s1
+// CHECK-LABEL: util.func public @symbolic_extent_over_the_envelope_is_cpu
+// CHECK-SAME: decision = "cpu"
+util.func public @symbolic_extent_over_the_envelope_is_cpu(
+    %input: tensor<1x?x?x8192xf16>,
+    %filter: tensor<1x1x8192x16xf16>,
+    %init: tensor<1x?x?x16xf32>) -> tensor<1x?x?x16xf32> {
+  %0 = linalg.conv_2d_nhwc_hwcf
+      {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>}
+      ins(%input, %filter : tensor<1x?x?x8192xf16>, tensor<1x1x8192x16xf16>)
       outs(%init : tensor<1x?x?x16xf32>) -> tensor<1x?x?x16xf32>
   util.return %0 : tensor<1x?x?x16xf32>
 }

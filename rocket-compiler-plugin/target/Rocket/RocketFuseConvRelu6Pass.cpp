@@ -108,6 +108,7 @@
 // than guessed at.
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -364,12 +365,132 @@ static Value passThroughInput(Operation *op) {
   return cast<linalg::GenericOp>(op).getDpsInputs()[0];
 }
 
-/// The single consumer of `value`, or null when it has any other count.
-static Operation *soleConsumer(Value value) {
-  if (!value.hasOneUse()) {
-    return nullptr;
+/// Whether `user` only asks for `value`'s extent, and this pass's own
+/// `tensor.dim` patterns (`DimOfDestStyleOp`, `DimOfExpandShapeOutput`) will
+/// re-point it at something that already dominates `value`'s producer.
+///
+/// A model with symbolic extents gets these from the import: the expand that
+/// follows each convolution spells its `output_shape` as `tensor.dim` of the
+/// convolution's result. Counted as consumers, they leave no convolution
+/// with a sole consumer, and every fusion here declines on exactly the models
+/// whose extents are not static. Re-pointed, they no longer keep the
+/// rewritten chain alive, so the original convolution dies as it does in a
+/// static model instead of being computed twice.
+static bool isReroutableShapeQuery(Operation *user, Value value) {
+  auto dim = dyn_cast<tensor::DimOp>(user);
+  if (!dim || dim.getSource() != value || !dim.getConstantIndex()) {
+    return false;
   }
-  return *value.getUsers().begin();
+  Operation *producer = value.getDefiningOp();
+  return producer && (isa<DestinationStyleOpInterface>(producer) ||
+                      isa<tensor::ExpandShapeOp>(producer));
+}
+
+/// The single consumer of `value`, or null when it has any other count.
+/// Shape queries `isReroutableShapeQuery` accepts are not consumers.
+static Operation *soleConsumer(Value value) {
+  Operation *sole = nullptr;
+  for (OpOperand &use : value.getUses()) {
+    Operation *user = use.getOwner();
+    if (isReroutableShapeQuery(user, value)) {
+      continue;
+    }
+    if (sole) {
+      return nullptr;
+    }
+    sole = user;
+  }
+  return sole;
+}
+
+/// `tensor.dim %expanded, i` -> the expand's own `output_shape` entry `i`,
+/// which is an operand of the expand and so dominates it. Together with
+/// `tensor::DimOp`'s `DimOfDestStyleOp` (dim of a linalg result -> dim of its
+/// init) this retires every shape query `isReroutableShapeQuery` skips.
+struct DimOfExpandShapeOutput : public OpRewritePattern<tensor::DimOp> {
+  using OpRewritePattern<tensor::DimOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(tensor::DimOp dim,
+                                PatternRewriter &rewriter) const override {
+    auto expand = dim.getSource().getDefiningOp<tensor::ExpandShapeOp>();
+    std::optional<int64_t> index = dim.getConstantIndex();
+    if (!expand || !index) {
+      return failure();
+    }
+    SmallVector<OpFoldResult> shape = expand.getMixedOutputShape();
+    if (*index < 0 || *index >= static_cast<int64_t>(shape.size())) {
+      return failure();
+    }
+    rewriter.replaceOp(dim, getValueOrCreateConstantIndexOp(rewriter, dim.getLoc(),
+                                                            shape[*index]));
+    return success();
+  }
+};
+
+/// The sizes of `conv`'s result, taken from its init. The init dominates the
+/// convolution, so these are valid at any insertion point the convolution's
+/// result is, and -- unlike `getMixedSizes(conv result)` -- they are also
+/// valid *before* the convolution (`FuseConvBias` builds there) and do not
+/// keep the convolution alive once its result is replaced.
+static SmallVector<OpFoldResult> convResultSizes(OpBuilder &builder, Location loc,
+                                                 Operation *conv) {
+  auto dps = cast<DestinationStyleOpInterface>(conv);
+  return tensor::getMixedSizes(builder, loc, dps.getDpsInits()[0]);
+}
+
+/// The skip operand of a residual add, brought back through the chain's
+/// relayouts to the convolution's own layout and rank: the inverse of the
+/// reshape, then the inverse of the transpose. Decides from the types first
+/// and returns null *without creating anything* when the result would not
+/// have the convolution's shape -- a pattern that fails must leave the IR as
+/// it found it. Sizes are carried as values, so a symbolic extent works.
+static Value skipInConvLayout(PatternRewriter &rewriter, Location loc, Value skip,
+                              tensor::ExpandShapeOp expand,
+                              linalg::TransposeOp transpose,
+                              RankedTensorType convType) {
+  auto skipType = cast<RankedTensorType>(skip.getType());
+  RankedTensorType collapsedType = skipType;
+  if (expand) {
+    if (skipType.getRank() != expand.getResultType().getRank()) {
+      return {};
+    }
+    collapsedType = tensor::CollapseShapeOp::inferCollapsedType(
+        skipType, expand.getReassociationIndices());
+  }
+  SmallVector<int64_t> inverse;
+  SmallVector<int64_t> layoutShape(collapsedType.getShape());
+  if (transpose) {
+    ArrayRef<int64_t> permutation = transpose.getPermutation();
+    if (static_cast<int64_t>(permutation.size()) != collapsedType.getRank()) {
+      return {};
+    }
+    inverse.resize(permutation.size());
+    for (auto [index, target] : llvm::enumerate(permutation)) {
+      inverse[target] = index;
+    }
+    for (auto [index, target] : llvm::enumerate(inverse)) {
+      layoutShape[index] = collapsedType.getDimSize(target);
+    }
+  }
+  if (ArrayRef<int64_t>(layoutShape) != convType.getShape()) {
+    return {};
+  }
+  Value result = skip;
+  if (expand) {
+    result = tensor::CollapseShapeOp::create(rewriter, loc, collapsedType, skip,
+                                             expand.getReassociationIndices());
+  }
+  if (transpose) {
+    SmallVector<OpFoldResult> inSizes = tensor::getMixedSizes(rewriter, loc, result);
+    SmallVector<OpFoldResult> outSizes(inSizes.size());
+    for (auto [index, target] : llvm::enumerate(inverse)) {
+      outSizes[index] = inSizes[target];
+    }
+    Value empty =
+        tensor::EmptyOp::create(rewriter, loc, outSizes, collapsedType.getElementType());
+    result = linalg::TransposeOp::create(rewriter, loc, result, empty, inverse)
+                 .getResult()[0];
+  }
+  return result;
 }
 
 /// The rank-1 `f32` per-channel bias a convolution's init broadcasts.
@@ -587,7 +708,7 @@ struct FuseConvRelu6 : public OpRewritePattern<ConvOp> {
     // be seeded with is applied by the epilogue below, which is the shape
     // the DPU's BS plane computes.
     SmallVector<OpFoldResult> sizes =
-        tensor::getMixedSizes(rewriter, loc, convResult);
+        convResultSizes(rewriter, loc, conv.getOperation());
     Value zero = arith::ConstantOp::create(
         rewriter, loc, rewriter.getF32FloatAttr(0.0f));
     Value accEmpty = tensor::EmptyOp::create(rewriter, loc, sizes,
@@ -765,7 +886,7 @@ static Value buildFusedEpilogue(PatternRewriter &rewriter, Location loc,
   SmallVector<utils::IteratorType> iterators(rank,
                                              utils::IteratorType::parallel);
   SmallVector<OpFoldResult> sizes =
-      tensor::getMixedSizes(rewriter, loc, convResult);
+      convResultSizes(rewriter, loc, conv.getOperation());
   Value zero = arith::ConstantOp::create(
       rewriter, loc, rewriter.getF32FloatAttr(0.0f));
   Value accEmpty = tensor::EmptyOp::create(rewriter, loc, sizes,
@@ -1022,30 +1143,8 @@ struct FuseConvResidualRelu : public OpRewritePattern<linalg::Conv2DNhwcHwcfOp> 
     // The skip in the convolution's own layout and rank.
     Location loc = conv.getLoc();
     rewriter.setInsertionPoint(replaced);
-    Value skipNhwc = skip;
-    if (expand) {
-      skipNhwc = tensor::CollapseShapeOp::create(
-          rewriter, loc, skip, expand.getReassociationIndices());
-    }
-    if (transpose) {
-      // The conv's result was transposed before the reshape; undo that on
-      // the skip with the inverse permutation.
-      ArrayRef<int64_t> permutation = transpose.getPermutation();
-      SmallVector<int64_t> inverse(permutation.size());
-      for (auto [index, target] : llvm::enumerate(permutation)) {
-        inverse[target] = index;
-      }
-      auto inType = cast<RankedTensorType>(skipNhwc.getType());
-      SmallVector<int64_t> outShape(inType.getRank());
-      for (auto [index, target] : llvm::enumerate(inverse)) {
-        outShape[index] = inType.getDimSize(target);
-      }
-      Value empty = tensor::EmptyOp::create(rewriter, loc, outShape,
-                                            inType.getElementType());
-      skipNhwc = linalg::TransposeOp::create(rewriter, loc, skipNhwc, empty, inverse)
-                     .getResult()[0];
-    }
-    if (cast<RankedTensorType>(skipNhwc.getType()).getShape() != convType.getShape()) {
+    Value skipNhwc = skipInConvLayout(rewriter, loc, skip, expand, transpose, convType);
+    if (!skipNhwc) {
       return failure();
     }
     // conv over a zero init, then the fused epilogue.
@@ -1056,7 +1155,7 @@ struct FuseConvResidualRelu : public OpRewritePattern<linalg::Conv2DNhwcHwcfOp> 
         AffineMap::get(rank, 0, {rewriter.getAffineDimExpr(channelDim)}, context);
     AffineMap scalar = AffineMap::get(rank, 0, context);
     SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
-    SmallVector<OpFoldResult> sizes = tensor::getMixedSizes(rewriter, loc, convResult);
+    SmallVector<OpFoldResult> sizes = convResultSizes(rewriter, loc, conv.getOperation());
     Value zeroF32 = arith::ConstantOp::create(rewriter, loc, rewriter.getF32FloatAttr(0.0f));
     Value accEmpty =
         tensor::EmptyOp::create(rewriter, loc, sizes, convType.getElementType());
@@ -1135,7 +1234,7 @@ struct FuseConvResidualLinear : public OpRewritePattern<linalg::Conv2DNhwcHwcfOp
     }
     auto convType = cast<RankedTensorType>(conv->getResult(0).getType());
     int64_t cout = convType.getDimSize(convType.getRank() - 1);
-    if (!convType.hasStaticShape() || cout % 16 != 0) {
+    if (cout == ShapedType::kDynamic || cout % 16 != 0) {
       return failure();
     }
     Value convResult = conv->getResult(0);
@@ -1204,27 +1303,8 @@ struct FuseConvResidualLinear : public OpRewritePattern<linalg::Conv2DNhwcHwcfOp
     }
     Location loc = conv.getLoc();
     rewriter.setInsertionPoint(add);
-    Value skipNhwc = skip;
-    if (expand) {
-      skipNhwc = tensor::CollapseShapeOp::create(rewriter, loc, skip,
-                                                 expand.getReassociationIndices());
-    }
-    if (transpose) {
-      ArrayRef<int64_t> permutation = transpose.getPermutation();
-      SmallVector<int64_t> inverse(permutation.size());
-      for (auto [index, target] : llvm::enumerate(permutation)) {
-        inverse[target] = index;
-      }
-      auto inType = cast<RankedTensorType>(skipNhwc.getType());
-      SmallVector<int64_t> outShape(inType.getRank());
-      for (auto [index, target] : llvm::enumerate(inverse)) {
-        outShape[index] = inType.getDimSize(target);
-      }
-      Value empty = tensor::EmptyOp::create(rewriter, loc, outShape, inType.getElementType());
-      skipNhwc = linalg::TransposeOp::create(rewriter, loc, skipNhwc, empty, inverse)
-                     .getResult()[0];
-    }
-    if (cast<RankedTensorType>(skipNhwc.getType()).getShape() != convType.getShape()) {
+    Value skipNhwc = skipInConvLayout(rewriter, loc, skip, expand, transpose, convType);
+    if (!skipNhwc) {
       return failure();
     }
     int64_t rank = convType.getRank();
@@ -1233,7 +1313,7 @@ struct FuseConvResidualLinear : public OpRewritePattern<linalg::Conv2DNhwcHwcfOp
     AffineMap channel =
         AffineMap::get(rank, 0, {rewriter.getAffineDimExpr(channelDim)}, context);
     SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
-    SmallVector<OpFoldResult> sizes = tensor::getMixedSizes(rewriter, loc, convResult);
+    SmallVector<OpFoldResult> sizes = convResultSizes(rewriter, loc, conv.getOperation());
     Value zeroF32 = arith::ConstantOp::create(rewriter, loc, rewriter.getF32FloatAttr(0.0f));
     Value accEmpty = tensor::EmptyOp::create(rewriter, loc, sizes, convType.getElementType());
     Value accInit =
@@ -1330,6 +1410,10 @@ struct RocketFuseConvRelu6Pass
                  FuseConvRelu6<linalg::DepthwiseConv2DNchwChwOp>>(
         context, /*benefit=*/3);
     patterns.add<FuseConvRelu, FuseConvResidualRelu, FuseConvResidualLinear, FuseConvBias>(context);
+    // Retire the shape queries `soleConsumer` skips (see
+    // `isReroutableShapeQuery`). With static extents there are none.
+    tensor::DimOp::getCanonicalizationPatterns(patterns, context);
+    patterns.add<DimOfExpandShapeOutput>(context);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       return signalPassFailure();
     }

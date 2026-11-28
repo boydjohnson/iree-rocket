@@ -276,3 +276,111 @@ func.func @zero_input_zero_point_stem(
   } -> tensor<1x64x112x112xi8>
   return %q : tensor<1x64x112x112xi8>
 }
+
+// The same epilogue with symbolic spatial extents. Every tensor the rewrite
+// creates used to be a `tensor.empty` over the accumulator type's static
+// shape -- no size operands for `?`, which fails verification. They are
+// sized from the convolution's init now, and the transposed one by the
+// permutation.
+// CHECK-LABEL: func.func @qlinearconv_epilogue_symbolic
+// CHECK:       %[[INIT:.+]] = linalg.fill ins(%{{.+}} : i32) outs(%{{.+}} : tensor<1x?x?x144xi32>)
+// CHECK:       %[[ACC:.+]] = linalg.conv_2d_nhwc_hwcf
+// CHECK-SAME:      outs(%[[INIT]] : tensor<1x?x?x144xi32>)
+// CHECK:       tensor.empty(%{{.+}}, %{{.+}}) : tensor<1x?x?x144xi8>
+// CHECK-NEXT:  linalg.generic {{.*}}ins(%[[ACC]],
+// CHECK:         math.roundeven
+// CHECK:       linalg.generic
+// CHECK:         arith.addi %{{.+}}, %c-128_i8
+// CHECK:       %[[TEMPTY:.+]] = tensor.empty(%{{.+}}, %{{.+}}) : tensor<1x144x?x?xi8>
+// CHECK:       linalg.transpose
+// CHECK-SAME:      outs(%[[TEMPTY]]
+// CHECK-SAME:      permutation = [0, 3, 1, 2]
+// CHECK-NOT:   arith.fptoui
+func.func @qlinearconv_epilogue_symbolic(
+    %input: tensor<1x?x?x24xi8>,
+    %filter: tensor<1x1x24x144xi8>,
+    %bias: tensor<144xi32>) -> tensor<1x144x?x?xi8> {
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c0_i32 = arith.constant 0 : i32
+  %c-2_i32 = arith.constant -2 : i32
+  %acc_scale = arith.constant 1.500000e-03 : f32
+  %out_scale = arith.constant 2.500000e-02 : f32
+  %out_zp = arith.constant 1.220000e+02 : f32
+  %lo = arith.constant 0.000000e+00 : f32
+  %hi = arith.constant 2.550000e+02 : f32
+  %h = tensor.dim %input, %c1 : tensor<1x?x?x24xi8>
+  %w = tensor.dim %input, %c2 : tensor<1x?x?x24xi8>
+
+  %sum_empty = tensor.empty() : tensor<144xi32>
+  %sum_init = linalg.fill ins(%c0_i32 : i32) outs(%sum_empty : tensor<144xi32>) -> tensor<144xi32>
+  %sum = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d1, d2, d3, d0)>,
+                       affine_map<(d0, d1, d2, d3) -> (d0)>],
+      iterator_types = ["parallel", "reduction", "reduction", "reduction"]}
+      ins(%filter : tensor<1x1x24x144xi8>) outs(%sum_init : tensor<144xi32>) {
+    ^bb0(%in: i8, %out: i32):
+      %e = arith.extsi %in : i8 to i32
+      %a = arith.addi %e, %out : i32
+      linalg.yield %a : i32
+  } -> tensor<144xi32>
+
+  %acc_empty = tensor.empty(%h, %w) : tensor<1x?x?x144xi32>
+  %bias_bcast = linalg.broadcast ins(%bias : tensor<144xi32>)
+      outs(%acc_empty : tensor<1x?x?x144xi32>) dimensions = [0, 1, 2]
+  %acc = linalg.conv_2d_nhwc_hwcf
+      {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>}
+      ins(%input, %filter : tensor<1x?x?x24xi8>, tensor<1x1x24x144xi8>)
+      outs(%bias_bcast : tensor<1x?x?x144xi32>) -> tensor<1x?x?x144xi32>
+
+  %corr_empty = tensor.empty(%h, %w) : tensor<1x?x?x144xi32>
+  %sum_bcast_empty = tensor.empty(%h, %w) : tensor<1x?x?x144xi32>
+  %sum_bcast = linalg.broadcast ins(%sum : tensor<144xi32>)
+      outs(%sum_bcast_empty : tensor<1x?x?x144xi32>) dimensions = [0, 1, 2]
+  %corr = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+                       affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+                       affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel"]}
+      ins(%acc, %sum_bcast : tensor<1x?x?x144xi32>, tensor<1x?x?x144xi32>)
+      outs(%corr_empty : tensor<1x?x?x144xi32>) {
+    ^bb0(%in: i32, %in_sum: i32, %out: i32):
+      %m = arith.muli %in_sum, %c-2_i32 : i32
+      %s = arith.subi %in, %m : i32
+      linalg.yield %s : i32
+  } -> tensor<1x?x?x144xi32>
+
+  %t_empty = tensor.empty(%h, %w) : tensor<1x144x?x?xi32>
+  %transposed = linalg.transpose ins(%corr : tensor<1x?x?x144xi32>)
+      outs(%t_empty : tensor<1x144x?x?xi32>) permutation = [0, 3, 1, 2]
+
+  %real_empty = tensor.empty(%h, %w) : tensor<1x144x?x?xf32>
+  %real = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+                       affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel"]}
+      ins(%transposed : tensor<1x144x?x?xi32>) outs(%real_empty : tensor<1x144x?x?xf32>) {
+    ^bb0(%in: i32, %out: f32):
+      %f = arith.sitofp %in : i32 to f32
+      %m = arith.mulf %f, %acc_scale : f32
+      linalg.yield %m : f32
+  } -> tensor<1x144x?x?xf32>
+
+  %out_empty = tensor.empty(%h, %w) : tensor<1x144x?x?xi8>
+  %quantized = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+                       affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel"]}
+      ins(%real : tensor<1x144x?x?xf32>) outs(%out_empty : tensor<1x144x?x?xi8>) {
+    ^bb0(%in: f32, %out: i8):
+      %d = arith.divf %in, %out_scale : f32
+      %r = math.roundeven %d : f32
+      %z = arith.addf %r, %out_zp : f32
+      %l = arith.maximumf %z, %lo : f32
+      %c = arith.minimumf %l, %hi : f32
+      %n = arith.fptoui %c : f32 to i8
+      linalg.yield %n : i8
+  } -> tensor<1x144x?x?xi8>
+
+  return %quantized : tensor<1x144x?x?xi8>
+}
