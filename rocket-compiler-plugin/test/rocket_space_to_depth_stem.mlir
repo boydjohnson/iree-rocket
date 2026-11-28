@@ -39,3 +39,37 @@ util.func public @declines(%i8: tensor<1x230x230x3xi8>, %wi8: tensor<7x7x3x64xi8
   %2 = linalg.conv_2d_nhwc_hwcf {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>} ins(%s1, %w : tensor<1x118x118x3xf16>, tensor<7x7x3x64xf16>) outs(%init : tensor<1x112x112x64xf32>) -> tensor<1x112x112x64xf32>
   util.return %0, %1, %2 : tensor<1x112x112x64xi32>, tensor<1x112x112x64xf32>, tensor<1x112x112x64xf32>
 }
+
+// Symbolic height and width (a model imported with `--dim height=LO:HI`).
+// The padded kernel reaches `need = 2 * out + 6` rows -- even for any `out`,
+// so no divisibility has to be proven -- and the input holds at least
+// `need - 1`: one zero row and column at the high end, a slice of exactly
+// `need`, and a fold into `out + 3` rows, every size a value. The filter is
+// folded exactly as in the static form.
+// CHECK-LABEL: util.func public @symbolic_stem
+// CHECK-DAG: %[[C1:.+]] = arith.constant 1 : index
+// CHECK-DAG: %[[C2:.+]] = arith.constant 2 : index
+// CHECK: %[[OH:.+]] = tensor.dim %[[INIT:.+]], %[[C1]] : tensor<1x?x?x64xf32>
+// CHECK: %[[OW:.+]] = tensor.dim %[[INIT]], %[[C2]] : tensor<1x?x?x64xf32>
+// CHECK: %[[PADDED:.+]] = tensor.pad %{{.+}} low[0, 0, 0, 0] high[0, 1, 1, 0]
+// CHECK: } : tensor<1x?x?x3xf16> to tensor<1x?x?x3xf16>
+// CHECK: %[[CROPPED:.+]] = tensor.extract_slice %[[PADDED]][0, 0, 0, 0] [1, %{{.+}}, %{{.+}}, 3] [1, 1, 1, 1]
+// CHECK: %[[SPLIT:.+]] = tensor.expand_shape %[[CROPPED]] {{\[\[}}0], [1, 2], [3, 4], [5]] output_shape [1, %{{.+}}, 2, %{{.+}}, 2, 3] : tensor<1x?x?x3xf16> into tensor<1x?x2x?x2x3xf16>
+// CHECK: %[[GROUPED:.+]] = linalg.transpose ins(%[[SPLIT]] : tensor<1x?x2x?x2x3xf16>) {{.+}} permutation = [0, 1, 3, 2, 4, 5]
+// CHECK: %[[FOLDED:.+]] = tensor.collapse_shape %[[GROUPED]] {{\[\[}}0], [1], [2], [3, 4, 5]] : tensor<1x?x?x2x2x3xf16> into tensor<1x?x?x12xf16>
+// CHECK: %[[KERNEL:.+]] = tensor.collapse_shape %{{.+}} : tensor<4x4x2x2x3x64xf16> into tensor<4x4x12x64xf16>
+// CHECK: linalg.conv_2d_nhwc_hwcf {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>} ins(%[[FOLDED]], %[[KERNEL]] : tensor<1x?x?x12xf16>, tensor<4x4x12x64xf16>) outs(%[[INIT]] : tensor<1x?x?x64xf32>)
+// CHECK-NOT: linalg.conv_2d_nhwc_hwcf
+util.func public @symbolic_stem(%x: tensor<1x?x?x3xf16>, %w: tensor<7x7x3x64xf16>, %init: tensor<1x?x?x64xf32>) -> tensor<1x?x?x64xf32> {
+  %0 = linalg.conv_2d_nhwc_hwcf {dilations = dense<1> : vector<2xi64>, strides = dense<2> : vector<2xi64>} ins(%x, %w : tensor<1x?x?x3xf16>, tensor<7x7x3x64xf16>) outs(%init : tensor<1x?x?x64xf32>) -> tensor<1x?x?x64xf32>
+  util.return %0 : tensor<1x?x?x64xf32>
+}
+
+// A symbolic channel count is not the stem this folds: the fold's channel
+// grouping and the regrouped filter both need it.
+// CHECK-LABEL: util.func public @symbolic_channels_decline
+// CHECK: linalg.conv_2d_nhwc_hwcf {{.+}} strides = dense<2>
+util.func public @symbolic_channels_decline(%x: tensor<1x?x?x?xf16>, %w: tensor<7x7x3x64xf16>, %init: tensor<1x?x?x64xf32>) -> tensor<1x?x?x64xf32> {
+  %0 = linalg.conv_2d_nhwc_hwcf {dilations = dense<1> : vector<2xi64>, strides = dense<2> : vector<2xi64>} ins(%x, %w : tensor<1x?x?x?xf16>, tensor<7x7x3x64xf16>) outs(%init : tensor<1x?x?x64xf32>) -> tensor<1x?x?x64xf32>
+  util.return %0 : tensor<1x?x?x64xf32>
+}

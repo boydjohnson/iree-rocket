@@ -1,6 +1,6 @@
 # Runtime shapes: survey and design (2026-11-28)
 
-Status: **Phases 0 and 1 done, Phase 2 mostly done.**
+Status: **Phases 0, 1 and 2 done.**
 - [Phase 0](#phase-0-results-2026-11-28): symbolic-H/W ResNet50 and
   MobileNetV2 compile with the shipped spec and match `--no-offload` on the
   board at three resolutions; static builds are byte-identical.
@@ -11,8 +11,13 @@ Status: **Phases 0 and 1 done, Phase 2 mostly done.**
   the depthwise pad fold and the pool matchers work on symbolic extents.
   - MobileNetV2 ranged 128:256 compiles to the static build's exact site
     and edge counts, and runs at its speed.
-  - ResNet50 symbolic goes from 80.8 to 39.4 ms (static 28.8). Its stem
-    rewrite is the one static-only piece left. This updates
+  - ResNet50 symbolic goes from 80.8 to 39.4 ms (static 28.8).
+- [Phase 2, the stem](#phase-2-the-stem-2026-11-28): the space-to-depth stem
+  rewrite works on symbolic extents. ResNet50 ranged 128:256 compiles to the
+  static build's NPU site and edge counts and runs in 30.2 ms against static's
+  28.8.
+
+This updates
 [DYNAMIC_SHAPES.md](../DYNAMIC_SHAPES.md) (2026-09). That file read the
 code; this one ran symbolic models through the compiler and on the board.
 It also covers everything built since September: the layout contract, lazy
@@ -577,13 +582,16 @@ Gates:
   | MobileNetV2 `[1,3,h,w]`, unbounded, now | 53 | 27 | 36 |
   | MobileNetV2 `height,width=128:256`, now | **54** | **26** | **36** |
 
-  ResNet50's two missing sites are both behind its stem:
-  - `rocket-space-to-depth-stem` still needs static extents. A symbolic
-    stride-2 7x7 stem needs even padded extents, which needs divisibility
-    or a dynamic pad-to-even.
-  - With the stem on the CPU, the max pool after it arrives in f16, and no
-    f16 max-pool pad-1 matcher exists. The f32 one claims it in the static
-    build.
+  ResNet50's two missing sites:
+  - **The stem.** `rocket-space-to-depth-stem` still needed static extents;
+    see [the stem](#phase-2-the-stem-2026-11-28).
+  - **The global average pool.** Its window is the final feature map
+    (H/32 x W/32), and the matcher bounds the window at 8. Unbounded, that
+    can't be proven; with 128:512 the window reaches 16, so it is correctly
+    declined.
+  - *Corrected:* this list first blamed the 3x3 max pool behind the stem.
+    The static build's one pool dispatch is `rocket_pooling_avg`; the max
+    pool runs on the CPU in both builds.
 - **Board** (runtime from this tree, NPU vs `--no-offload`):
   - **Accuracy:** ResNet50 and MobileNetV2 symbolic at 224, 160x192 and
     256x320 match within 0.008-0.016 with the same top-1 and top-5, as in
@@ -604,7 +612,56 @@ Gates:
     output writes skipped, every reader chained". Per 5 inferences:
     `pack.input` 3.5 ms (Phase 0: 102), `compact` 1.8 ms (100), `record`
     24.7 ms (61), and no `pack.weights`. What is left is `outside`: 57 ms
-    against static's 30, the CPU stem conv and max pool.
+    against static's 30, almost all of it the 7x7 stem conv on the CPU.
+
+### Phase 2, the stem (2026-11-28)
+
+`rocket-space-to-depth-stem` folds the 7x7 stride-2 stem into a 4x4
+stride-1 convolution over the image folded 2x2 into channels. It needed no
+divisibility proof after all:
+- The 8x8-padded kernel reaches `need = 2 * out + 6` input rows. That is
+  even for every `out`, so the fold always divides it.
+- A floor-mode convolution whose output is `out` rows reads at least
+  `need - 1` of them.
+- So the symbolic form pads one zero row and column at the high end, slices
+  to exactly `need`, and folds into `out + 3` rows, with every size a value.
+- Only H and W may be symbolic. The filter, batch and channels stay static.
+  The static form is unchanged.
+
+Gates:
+
+- **Lit:** a symbolic stem rewritten (pad, slice, fold into `1x?x?x12`, 4x4
+  conv), and a symbolic channel count declined. 63/63.
+- **Static builds unchanged:** ResNet50, MobileNetV2 and int8 ResNet50, NPU
+  and `--no-offload`, are identical to the baseline apart from the build
+  record's `libIREECompiler.so` hash and the ZIP CRC-32 that covers it.
+  Since #142 the record names the compiler library, so two different
+  libraries can never give equal bytes. The comparison swaps the hash and
+  allows only those CRC fields to differ.
+- **Compile:**
+
+  | ResNet50 | Rocket sites | CPU sites | packed NPU edges |
+  |---|---|---|---|
+  | static | 55 | 6 | 66 |
+  | `[1,3,h,w]` unbounded | 54 (stem now on the NPU) | 8 | 66 |
+  | `height,width=128:256` | **55** | 7 | **66** |
+
+  The one extra CPU site is a `slow_memcpy`: the pad-by-one-then-slice is
+  materialized as a copy of the padded image, about 0.3 ms per inference.
+  The static form folds its pad into the transpose instead.
+- **Board:** the oracle is the baseline compiler's `--no-offload` build of the
+  same ranged model, which keeps the original 7x7 conv. The rewrite also runs
+  in this tree's `--no-offload` build, so comparing against that would not
+  test it.
+  - NPU against the oracle at 224, 160x192, 225x223 (odd extents, the pad
+    path) and 256x256: max abs diff 0.0078-0.0156, with the same top-1 and
+    top-5.
+  - The rewritten CPU stem against the 7x7 one: <= 0.0078, which is f16
+    accumulation order.
+  - Latency at 224, median of 11: **30.2 ms** against static's 28.8.
+  - `ROCKET_PROFILE` per 5 inferences, symbolic against static: `outside`
+    30.7 against 29.1 ms, `record` 25.1 against 24.5, `pack.input` 6.9
+    against 7.1, `compact` 8.3 against 8.3. Every reader chains in both.
 
 ## Phases and gates
 
@@ -630,11 +687,8 @@ pooling/element-wise `dim_bounds`, moved to Phase 2.**
   - BERT with a symbolic `sequence_length` gets the same matmul site count
     as the static 128 build (M is no longer a "channel").
 
-**Phase 2: bring back what's off (C). Done 2026-11-28 (above), except the
+**Phase 2: bring back what's off (C). Done 2026-11-28 (above), with the
 stem.**
-- Left: `rocket-space-to-depth-stem` on symbolic extents (even padded
-  extents via a dynamic pad-to-even, or divisibility from the import's
-  bind map), and with it the stem pool.
 - `transform.rocket.match.dim_bounds` over `rocketExtentRange` for the
   pooling and element-wise matchers, with its `neutralize` twin.
 - Symbolic layout equality, divisibility from assumes, and pack-weights
