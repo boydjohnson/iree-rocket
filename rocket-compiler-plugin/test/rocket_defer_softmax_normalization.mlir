@@ -1,0 +1,295 @@
+// RUN: iree-opt %s --split-input-file \
+// RUN:   --pass-pipeline='builtin.module(util.func(rocket-defer-softmax-normalization))' \
+// RUN:   | FileCheck %s
+
+// agent-docs/blip-attention-cpu-ops.md D1. The attention softmax's per-row
+// divide moves past the AV batch_matmul onto its [B, M, D] result. The IR is
+// what the ONNX importer gives BLIP's vision attention at preprocessing time,
+// shrunk to 2 heads, 40 keys and head dim 8: the row max carries ONNX
+// ReduceMax's argmax result, the divisor keeps a unit last dimension, and a
+// collapse folds the unit batch into the heads before the matmul.
+
+#map = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#map1 = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#map3 = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2)>
+#map4 = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, 0)>
+
+// CHECK-LABEL: util.func public @blip_vision_form
+//  CHECK-SAME:   %[[X:[a-z0-9]+]]: tensor<1x2x40x40xf32>, %[[V:[a-z0-9]+]]: tensor<2x40x8xf16>
+//       CHECK:   tensor.expand_shape
+//       CHECK:     arith.subf
+//       CHECK:   %[[EXP:[0-9]+]] = linalg.generic
+//  CHECK-NEXT:   ^bb0
+//  CHECK-NEXT:     math.exp
+//       CHECK:   %[[SUM:[0-9]+]] = linalg.generic {{.*}} ins(%[[EXP]] : tensor<1x2x40x40xf32>)
+//  CHECK-NEXT:   ^bb0
+//  CHECK-NEXT:     arith.addf
+//   The probabilities' divide is gone; f16(E) feeds the matmul instead.
+//   CHECK-NOT:   arith.divf
+//       CHECK:   %[[E16:[0-9]+]] = linalg.generic {{.*}} ins(%[[EXP]] : tensor<1x2x40x40xf32>) outs(%{{.+}} : tensor<1x2x40x40xf16>)
+//       CHECK:     arith.truncf
+//       CHECK:   %[[E16C:[a-z0-9_]+]] = tensor.collapse_shape %[[E16]] {{\[}}[0, 1], [2], [3]] : tensor<1x2x40x40xf16> into tensor<2x40x40xf16>
+//       CHECK:   %[[ROWS:[a-z0-9_]+]] = tensor.collapse_shape %[[SUM]] {{\[}}[0, 1], [2, 3]] : tensor<1x2x40x1xf32> into tensor<2x40xf32>
+//       CHECK:   %[[N:[0-9]+]] = linalg.batch_matmul ins(%[[E16C]], %[[V]] : tensor<2x40x40xf16>, tensor<2x40x8xf16>)
+//       CHECK:   %[[O:[0-9]+]] = linalg.generic {{.*}} ins(%[[N]], %[[ROWS]] : tensor<2x40x8xf32>, tensor<2x40xf32>)
+//       CHECK:     arith.divf
+//       CHECK:   util.return %[[O]]
+util.func public @blip_vision_form(%x: tensor<1x2x40x40xf32>, %v: tensor<2x40x8xf16>) -> tensor<2x40x8xf32> {
+  %cst = arith.constant 0.000000e+00 : f32
+  %c0_i64 = arith.constant 0 : i64
+  %ninf = arith.constant 0xFF800000 : f32
+  %e4 = tensor.empty() : tensor<1x2x40x40xf32>
+  %i0 = tensor.empty() : tensor<1x2x40xi64>
+  %i1 = linalg.fill ins(%c0_i64 : i64) outs(%i0 : tensor<1x2x40xi64>) -> tensor<1x2x40xi64>
+  %m0 = tensor.empty() : tensor<1x2x40xf32>
+  %m1 = linalg.fill ins(%ninf : f32) outs(%m0 : tensor<1x2x40xf32>) -> tensor<1x2x40xf32>
+  %max:2 = linalg.generic {indexing_maps = [#map1, #map3, #map3], iterator_types = ["parallel", "parallel", "parallel", "reduction"]} ins(%x : tensor<1x2x40x40xf32>) outs(%m1, %i1 : tensor<1x2x40xf32>, tensor<1x2x40xi64>) {
+  ^bb0(%in: f32, %out: f32, %out_7: i64):
+    %31 = linalg.index 3 : index
+    %32 = arith.index_cast %31 : index to i64
+    %33 = arith.maximumf %in, %out : f32
+    %34 = arith.cmpf ogt, %in, %out : f32
+    %35 = arith.select %34, %32, %out_7 : i64
+    linalg.yield %33, %35 : f32, i64
+  } -> (tensor<1x2x40xf32>, tensor<1x2x40xi64>)
+  %mx = tensor.expand_shape %max#0 [[0], [1], [2, 3]] output_shape [1, 2, 40, 1] : tensor<1x2x40xf32> into tensor<1x2x40x1xf32>
+  %sub = linalg.generic {indexing_maps = [#map1, #map4, #map1], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%x, %mx : tensor<1x2x40x40xf32>, tensor<1x2x40x1xf32>) outs(%e4 : tensor<1x2x40x40xf32>) {
+  ^bb0(%in: f32, %in_7: f32, %out: f32):
+    %31 = arith.subf %in, %in_7 : f32
+    linalg.yield %31 : f32
+  } -> tensor<1x2x40x40xf32>
+  %exp = linalg.generic {indexing_maps = [#map1, #map1], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%sub : tensor<1x2x40x40xf32>) outs(%e4 : tensor<1x2x40x40xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %31 = math.exp %in : f32
+    linalg.yield %31 : f32
+  } -> tensor<1x2x40x40xf32>
+  %s0 = tensor.empty() : tensor<1x2x40x1xf32>
+  %s1 = linalg.fill ins(%cst : f32) outs(%s0 : tensor<1x2x40x1xf32>) -> tensor<1x2x40x1xf32>
+  %sum = linalg.generic {indexing_maps = [#map1, #map4], iterator_types = ["parallel", "parallel", "parallel", "reduction"]} ins(%exp : tensor<1x2x40x40xf32>) outs(%s1 : tensor<1x2x40x1xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %31 = arith.addf %in, %out : f32
+    linalg.yield %31 : f32
+  } -> tensor<1x2x40x1xf32>
+  %div = linalg.generic {indexing_maps = [#map1, #map4, #map1], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%exp, %sum : tensor<1x2x40x40xf32>, tensor<1x2x40x1xf32>) outs(%e4 : tensor<1x2x40x40xf32>) {
+  ^bb0(%in: f32, %in_7: f32, %out: f32):
+    %31 = arith.divf %in, %in_7 : f32
+    linalg.yield %31 : f32
+  } -> tensor<1x2x40x40xf32>
+  %h0 = tensor.empty() : tensor<1x2x40x40xf16>
+  %p16 = linalg.generic {indexing_maps = [#map1, #map1], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%div : tensor<1x2x40x40xf32>) outs(%h0 : tensor<1x2x40x40xf16>) {
+  ^bb0(%in: f32, %out: f16):
+    %31 = arith.truncf %in : f32 to f16
+    linalg.yield %31 : f16
+  } -> tensor<1x2x40x40xf16>
+  %pc = tensor.collapse_shape %p16 [[0, 1], [2], [3]] : tensor<1x2x40x40xf16> into tensor<2x40x40xf16>
+  %o0 = tensor.empty() : tensor<2x40x8xf32>
+  %o1 = linalg.fill ins(%cst : f32) outs(%o0 : tensor<2x40x8xf32>) -> tensor<2x40x8xf32>
+  %o = linalg.batch_matmul ins(%pc, %v : tensor<2x40x40xf16>, tensor<2x40x8xf16>) outs(%o1 : tensor<2x40x8xf32>) -> tensor<2x40x8xf32>
+  util.return %o : tensor<2x40x8xf32>
+}
+
+// -----
+
+// Rank 3, no collapse, the max and the divisor without a unit dimension:
+// the divisor is already [batch, row] and is read as it is.
+
+#id3 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#row3 = affine_map<(d0, d1, d2) -> (d0, d1)>
+
+// CHECK-LABEL: util.func public @rank3_no_collapse
+//   CHECK-NOT:   tensor.collapse_shape
+//       CHECK:   %[[N:[0-9]+]] = linalg.batch_matmul ins(%{{.+}}, %{{.+}} : tensor<2x40x40xf16>, tensor<2x40x8xf16>)
+//       CHECK:   linalg.generic {{.*}} ins(%[[N]], %{{.+}} : tensor<2x40x8xf32>, tensor<2x40xf32>)
+//       CHECK:     arith.divf
+util.func public @rank3_no_collapse(%x: tensor<2x40x40xf32>, %v: tensor<2x40x8xf16>) -> tensor<2x40x8xf32> {
+  %cst = arith.constant 0.000000e+00 : f32
+  %ninf = arith.constant 0xFF800000 : f32
+  %e = tensor.empty() : tensor<2x40x40xf32>
+  %r0 = tensor.empty() : tensor<2x40xf32>
+  %m1 = linalg.fill ins(%ninf : f32) outs(%r0 : tensor<2x40xf32>) -> tensor<2x40xf32>
+  %max = linalg.generic {indexing_maps = [#id3, #row3], iterator_types = ["parallel", "parallel", "reduction"]} ins(%x : tensor<2x40x40xf32>) outs(%m1 : tensor<2x40xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %0 = arith.maximumf %out, %in : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40xf32>
+  %sub = linalg.generic {indexing_maps = [#id3, #row3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%x, %max : tensor<2x40x40xf32>, tensor<2x40xf32>) outs(%e : tensor<2x40x40xf32>) {
+  ^bb0(%in: f32, %in_1: f32, %out: f32):
+    %0 = arith.subf %in, %in_1 : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40x40xf32>
+  %exp = linalg.generic {indexing_maps = [#id3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%sub : tensor<2x40x40xf32>) outs(%e : tensor<2x40x40xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %0 = math.exp %in : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40x40xf32>
+  %s1 = linalg.fill ins(%cst : f32) outs(%r0 : tensor<2x40xf32>) -> tensor<2x40xf32>
+  %sum = linalg.generic {indexing_maps = [#id3, #row3], iterator_types = ["parallel", "parallel", "reduction"]} ins(%exp : tensor<2x40x40xf32>) outs(%s1 : tensor<2x40xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %0 = arith.addf %in, %out : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40xf32>
+  %div = linalg.generic {indexing_maps = [#id3, #row3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%exp, %sum : tensor<2x40x40xf32>, tensor<2x40xf32>) outs(%e : tensor<2x40x40xf32>) {
+  ^bb0(%in: f32, %in_1: f32, %out: f32):
+    %0 = arith.divf %in, %in_1 : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40x40xf32>
+  %h0 = tensor.empty() : tensor<2x40x40xf16>
+  %p16 = linalg.generic {indexing_maps = [#id3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%div : tensor<2x40x40xf32>) outs(%h0 : tensor<2x40x40xf16>) {
+  ^bb0(%in: f32, %out: f16):
+    %0 = arith.truncf %in : f32 to f16
+    linalg.yield %0 : f16
+  } -> tensor<2x40x40xf16>
+  %o0 = tensor.empty() : tensor<2x40x8xf32>
+  %o1 = linalg.fill ins(%cst : f32) outs(%o0 : tensor<2x40x8xf32>) -> tensor<2x40x8xf32>
+  %o = linalg.batch_matmul ins(%p16, %v : tensor<2x40x40xf16>, tensor<2x40x8xf16>) outs(%o1 : tensor<2x40x8xf32>) -> tensor<2x40x8xf32>
+  util.return %o : tensor<2x40x8xf32>
+}
+
+// -----
+
+// Declined cases, each one change away from @rank3_no_collapse.
+
+#id3 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#row3 = affine_map<(d0, d1, d2) -> (d0, d1)>
+
+// Fewer keys than head channels (BLIP's 16-token text self-attention has 16
+// keys and 64 channels): the divide would grow, so the matmul is left alone.
+// CHECK-LABEL: util.func public @short_row_declined
+//       CHECK:   arith.divf
+//       CHECK:   linalg.batch_matmul
+//   CHECK-NOT:   arith.divf
+//       CHECK:   util.return
+util.func public @short_row_declined(%x: tensor<2x16x16xf32>, %v: tensor<2x16x64xf16>) -> tensor<2x16x64xf32> {
+  %cst = arith.constant 0.000000e+00 : f32
+  %ninf = arith.constant 0xFF800000 : f32
+  %e = tensor.empty() : tensor<2x16x16xf32>
+  %r0 = tensor.empty() : tensor<2x16xf32>
+  %m1 = linalg.fill ins(%ninf : f32) outs(%r0 : tensor<2x16xf32>) -> tensor<2x16xf32>
+  %max = linalg.generic {indexing_maps = [#id3, #row3], iterator_types = ["parallel", "parallel", "reduction"]} ins(%x : tensor<2x16x16xf32>) outs(%m1 : tensor<2x16xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %0 = arith.maximumf %in, %out : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x16xf32>
+  %sub = linalg.generic {indexing_maps = [#id3, #row3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%x, %max : tensor<2x16x16xf32>, tensor<2x16xf32>) outs(%e : tensor<2x16x16xf32>) {
+  ^bb0(%in: f32, %in_1: f32, %out: f32):
+    %0 = arith.subf %in, %in_1 : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x16x16xf32>
+  %exp = linalg.generic {indexing_maps = [#id3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%sub : tensor<2x16x16xf32>) outs(%e : tensor<2x16x16xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %0 = math.exp %in : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x16x16xf32>
+  %s1 = linalg.fill ins(%cst : f32) outs(%r0 : tensor<2x16xf32>) -> tensor<2x16xf32>
+  %sum = linalg.generic {indexing_maps = [#id3, #row3], iterator_types = ["parallel", "parallel", "reduction"]} ins(%exp : tensor<2x16x16xf32>) outs(%s1 : tensor<2x16xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %0 = arith.addf %in, %out : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x16xf32>
+  %div = linalg.generic {indexing_maps = [#id3, #row3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%exp, %sum : tensor<2x16x16xf32>, tensor<2x16xf32>) outs(%e : tensor<2x16x16xf32>) {
+  ^bb0(%in: f32, %in_1: f32, %out: f32):
+    %0 = arith.divf %in, %in_1 : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x16x16xf32>
+  %h0 = tensor.empty() : tensor<2x16x16xf16>
+  %p16 = linalg.generic {indexing_maps = [#id3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%div : tensor<2x16x16xf32>) outs(%h0 : tensor<2x16x16xf16>) {
+  ^bb0(%in: f32, %out: f16):
+    %0 = arith.truncf %in : f32 to f16
+    linalg.yield %0 : f16
+  } -> tensor<2x16x16xf16>
+  %o0 = tensor.empty() : tensor<2x16x64xf32>
+  %o1 = linalg.fill ins(%cst : f32) outs(%o0 : tensor<2x16x64xf32>) -> tensor<2x16x64xf32>
+  %o = linalg.batch_matmul ins(%p16, %v : tensor<2x16x16xf16>, tensor<2x16x64xf16>) outs(%o1 : tensor<2x16x64xf32>) -> tensor<2x16x64xf32>
+  util.return %o : tensor<2x16x64xf32>
+}
+
+// An exp with nothing subtracted is unbounded: f16(E) could overflow where
+// f16(E / l) did not, so the rewrite is declined.
+// CHECK-LABEL: util.func public @unshifted_exp_declined
+//       CHECK:   arith.divf
+//       CHECK:   linalg.batch_matmul
+//   CHECK-NOT:   arith.divf
+//       CHECK:   util.return
+util.func public @unshifted_exp_declined(%x: tensor<2x40x40xf32>, %v: tensor<2x40x8xf16>) -> tensor<2x40x8xf32> {
+  %cst = arith.constant 0.000000e+00 : f32
+  %e = tensor.empty() : tensor<2x40x40xf32>
+  %r0 = tensor.empty() : tensor<2x40xf32>
+  %exp = linalg.generic {indexing_maps = [#id3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%x : tensor<2x40x40xf32>) outs(%e : tensor<2x40x40xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %0 = math.exp %in : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40x40xf32>
+  %s1 = linalg.fill ins(%cst : f32) outs(%r0 : tensor<2x40xf32>) -> tensor<2x40xf32>
+  %sum = linalg.generic {indexing_maps = [#id3, #row3], iterator_types = ["parallel", "parallel", "reduction"]} ins(%exp : tensor<2x40x40xf32>) outs(%s1 : tensor<2x40xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %0 = arith.addf %in, %out : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40xf32>
+  %div = linalg.generic {indexing_maps = [#id3, #row3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%exp, %sum : tensor<2x40x40xf32>, tensor<2x40xf32>) outs(%e : tensor<2x40x40xf32>) {
+  ^bb0(%in: f32, %in_1: f32, %out: f32):
+    %0 = arith.divf %in, %in_1 : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40x40xf32>
+  %h0 = tensor.empty() : tensor<2x40x40xf16>
+  %p16 = linalg.generic {indexing_maps = [#id3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%div : tensor<2x40x40xf32>) outs(%h0 : tensor<2x40x40xf16>) {
+  ^bb0(%in: f32, %out: f16):
+    %0 = arith.truncf %in : f32 to f16
+    linalg.yield %0 : f16
+  } -> tensor<2x40x40xf16>
+  %o0 = tensor.empty() : tensor<2x40x8xf32>
+  %o1 = linalg.fill ins(%cst : f32) outs(%o0 : tensor<2x40x8xf32>) -> tensor<2x40x8xf32>
+  %o = linalg.batch_matmul ins(%p16, %v : tensor<2x40x40xf16>, tensor<2x40x8xf16>) outs(%o1 : tensor<2x40x8xf32>) -> tensor<2x40x8xf32>
+  util.return %o : tensor<2x40x8xf32>
+}
+
+// The probabilities are also returned (a model exposing attention weights):
+// they have to be materialised anyway, so nothing is gained and the pass
+// leaves the chain as it is.
+// CHECK-LABEL: util.func public @probabilities_escape_declined
+//       CHECK:   arith.divf
+//       CHECK:   linalg.batch_matmul
+//   CHECK-NOT:   arith.divf
+//       CHECK:   util.return
+util.func public @probabilities_escape_declined(%x: tensor<2x40x40xf32>, %v: tensor<2x40x8xf16>) -> (tensor<2x40x8xf32>, tensor<2x40x40xf16>) {
+  %cst = arith.constant 0.000000e+00 : f32
+  %ninf = arith.constant 0xFF800000 : f32
+  %e = tensor.empty() : tensor<2x40x40xf32>
+  %r0 = tensor.empty() : tensor<2x40xf32>
+  %m1 = linalg.fill ins(%ninf : f32) outs(%r0 : tensor<2x40xf32>) -> tensor<2x40xf32>
+  %max = linalg.generic {indexing_maps = [#id3, #row3], iterator_types = ["parallel", "parallel", "reduction"]} ins(%x : tensor<2x40x40xf32>) outs(%m1 : tensor<2x40xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %0 = arith.maximumf %in, %out : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40xf32>
+  %sub = linalg.generic {indexing_maps = [#id3, #row3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%x, %max : tensor<2x40x40xf32>, tensor<2x40xf32>) outs(%e : tensor<2x40x40xf32>) {
+  ^bb0(%in: f32, %in_1: f32, %out: f32):
+    %0 = arith.subf %in, %in_1 : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40x40xf32>
+  %exp = linalg.generic {indexing_maps = [#id3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%sub : tensor<2x40x40xf32>) outs(%e : tensor<2x40x40xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %0 = math.exp %in : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40x40xf32>
+  %s1 = linalg.fill ins(%cst : f32) outs(%r0 : tensor<2x40xf32>) -> tensor<2x40xf32>
+  %sum = linalg.generic {indexing_maps = [#id3, #row3], iterator_types = ["parallel", "parallel", "reduction"]} ins(%exp : tensor<2x40x40xf32>) outs(%s1 : tensor<2x40xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %0 = arith.addf %in, %out : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40xf32>
+  %div = linalg.generic {indexing_maps = [#id3, #row3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%exp, %sum : tensor<2x40x40xf32>, tensor<2x40xf32>) outs(%e : tensor<2x40x40xf32>) {
+  ^bb0(%in: f32, %in_1: f32, %out: f32):
+    %0 = arith.divf %in, %in_1 : f32
+    linalg.yield %0 : f32
+  } -> tensor<2x40x40xf32>
+  %h0 = tensor.empty() : tensor<2x40x40xf16>
+  %p16 = linalg.generic {indexing_maps = [#id3, #id3], iterator_types = ["parallel", "parallel", "parallel"]} ins(%div : tensor<2x40x40xf32>) outs(%h0 : tensor<2x40x40xf16>) {
+  ^bb0(%in: f32, %out: f16):
+    %0 = arith.truncf %in : f32 to f16
+    linalg.yield %0 : f16
+  } -> tensor<2x40x40xf16>
+  %o0 = tensor.empty() : tensor<2x40x8xf32>
+  %o1 = linalg.fill ins(%cst : f32) outs(%o0 : tensor<2x40x8xf32>) -> tensor<2x40x8xf32>
+  %o = linalg.batch_matmul ins(%p16, %v : tensor<2x40x40xf16>, tensor<2x40x8xf16>) outs(%o1 : tensor<2x40x8xf32>) -> tensor<2x40x8xf32>
+  util.return %o, %p16 : tensor<2x40x8xf32>, tensor<2x40x40xf16>
+}
