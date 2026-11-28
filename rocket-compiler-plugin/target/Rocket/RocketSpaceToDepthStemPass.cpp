@@ -35,9 +35,18 @@
 //
 // Narrow on purpose: floating point (int8 stems have their own requantized
 // path), a 7x7 kernel, stride 2, unit dilation, `Cin` <= 4 (the dense image
-// path this exists to avoid) and static shapes. Rows and columns a
-// floor-mode convolution never reads are cropped; an input one short of the
-// padded kernel's reach is zero-padded.
+// path this exists to avoid) and a static filter, batch and channel count.
+// Rows and columns a floor-mode convolution never reads are cropped; an
+// input one short of the padded kernel's reach is zero-padded.
+//
+// Symbolic height and width (agent-docs/runtime-shapes-design.md) need no
+// divisibility proof. The padded kernel reaches `need = 2 * out + 6` rows,
+// which is even whatever `out` is, so the 2x2 fold always divides it, and a
+// convolution whose output is `out` rows reads at least `need - 1` of them.
+// So the symbolic form pads one zero row and column at the high end and
+// slices to `need` -- covering the one-short, exact and longer inputs the
+// static form tells apart -- and folds into `out + 3` rows, with every size a
+// value. The static form is unchanged.
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -74,6 +83,139 @@ static Value padHighWithZero(PatternRewriter &rewriter, Location loc,
       .getResult();
 }
 
+/// [7, 7, C, F] -> zero-pad to [8, 8, C, F] -> [4, 2, 4, 2, C, F]
+///              -> [4, 4, 2, 2, C, F] -> [4, 4, 4C, F]: the stem's filter,
+/// regrouped the way the input is folded. The filter is a constant, so this
+/// folds at compile time.
+static Value foldFilter(PatternRewriter &rewriter, Location loc, Value filter,
+                        int64_t channels, int64_t features) {
+  constexpr int64_t kPadded = kKernel + 1;
+  constexpr int64_t kFolded = kPadded / kStride;
+  Type filterElement = cast<RankedTensorType>(filter.getType()).getElementType();
+  int64_t foldedChannels = kStride * kStride * channels;
+  Value paddedFilter = padHighWithZero(rewriter, loc, filter, {1, 1, 0, 0});
+  Value filterSplit = tensor::ExpandShapeOp::create(
+      rewriter, loc,
+      RankedTensorType::get(
+          {kFolded, kStride, kFolded, kStride, channels, features},
+          filterElement),
+      paddedFilter,
+      SmallVector<ReassociationIndices>{{0, 1}, {2, 3}, {4}, {5}});
+  Value filterEmpty = tensor::EmptyOp::create(
+      rewriter, loc,
+      SmallVector<int64_t>{kFolded, kFolded, kStride, kStride, channels,
+                           features},
+      filterElement);
+  Value filterGrouped =
+      linalg::TransposeOp::create(rewriter, loc, filterSplit, filterEmpty,
+                                  ArrayRef<int64_t>{0, 2, 1, 3, 4, 5})
+          .getResult()[0];
+  Value foldedFilter = tensor::CollapseShapeOp::create(
+      rewriter, loc,
+      RankedTensorType::get({kFolded, kFolded, foldedChannels, features},
+                            filterElement),
+      filterGrouped,
+      SmallVector<ReassociationIndices>{{0}, {1}, {2, 3, 4}, {5}});
+
+  return foldedFilter;
+}
+
+/// The stem with symbolic height and width; see the file comment. Every
+/// extent derives from the output's, which the init carries as a value:
+/// `need = 2 * out + 6` input rows, `out + 3` folded ones.
+static void rewriteSymbolic(PatternRewriter &rewriter,
+                            linalg::Conv2DNhwcHwcfOp conv, Value input,
+                            Value filter, Value init, int64_t channels,
+                            int64_t features) {
+  Location loc = conv.getLoc();
+  auto inputType = cast<RankedTensorType>(input.getType());
+  auto initType = cast<RankedTensorType>(init.getType());
+  Type inputElement = inputType.getElementType();
+  int64_t batch = inputType.getDimSize(0);
+  SmallVector<OpFoldResult> outSizes = tensor::getMixedSizes(rewriter, loc, init);
+  auto extent = [&](OpFoldResult out, int64_t scale, int64_t offset) -> OpFoldResult {
+    if (auto attr = dyn_cast<Attribute>(out)) {
+      return rewriter.getIndexAttr(cast<IntegerAttr>(attr).getInt() * scale + offset);
+    }
+    Value value = cast<Value>(out);
+    if (scale != 1) {
+      value = arith::MulIOp::create(
+          rewriter, loc, value, arith::ConstantIndexOp::create(rewriter, loc, scale));
+    }
+    return arith::AddIOp::create(rewriter, loc, value,
+                                 arith::ConstantIndexOp::create(rewriter, loc, offset))
+        .getResult();
+  };
+  constexpr int64_t kPadded = kKernel + 1;
+  constexpr int64_t kFoldedReach = kPadded / kStride - 1;
+  // need = 2 * (out - 1) + 8, and its half.
+  OpFoldResult needHeight = extent(outSizes[1], kStride, kPadded - kStride);
+  OpFoldResult needWidth = extent(outSizes[2], kStride, kPadded - kStride);
+  OpFoldResult foldedHeight = extent(outSizes[1], 1, kFoldedReach);
+  OpFoldResult foldedWidth = extent(outSizes[2], 1, kFoldedReach);
+
+  // One zero row and column at the high end, then exactly `need` of each:
+  // the input is at least `need - 1` long, so this covers every case the
+  // static form crops or pads.
+  Value zero = arith::ConstantOp::create(rewriter, loc,
+                                         rewriter.getZeroAttr(inputElement));
+  SmallVector<OpFoldResult> low(4, rewriter.getIndexAttr(0));
+  SmallVector<OpFoldResult> high = {rewriter.getIndexAttr(0), rewriter.getIndexAttr(1),
+                                    rewriter.getIndexAttr(1), rewriter.getIndexAttr(0)};
+  SmallVector<int64_t> paddedShape(inputType.getShape());
+  for (int64_t dim : {1, 2}) {
+    if (!ShapedType::isDynamic(paddedShape[dim])) {
+      paddedShape[dim] += 1;
+    }
+  }
+  Value padded = tensor::PadOp::create(
+      rewriter, loc, RankedTensorType::get(paddedShape, inputElement), input,
+      low, high, zero);
+  SmallVector<OpFoldResult> offsets(4, rewriter.getIndexAttr(0));
+  SmallVector<OpFoldResult> sizes = {rewriter.getIndexAttr(batch), needHeight,
+                                     needWidth, rewriter.getIndexAttr(channels)};
+  SmallVector<OpFoldResult> unit(4, rewriter.getIndexAttr(1));
+  Value cropped =
+      tensor::ExtractSliceOp::create(rewriter, loc, padded, offsets, sizes, unit);
+
+  // [N, 2 * FH, 2 * FW, C] -> [N, FH, 2, FW, 2, C] -> [N, FH, FW, 2, 2, C]
+  //                       -> [N, FH, FW, 4C]
+  auto staticOrDynamic = [](OpFoldResult size) {
+    if (auto attr = dyn_cast<Attribute>(size)) {
+      return cast<IntegerAttr>(attr).getInt();
+    }
+    return ShapedType::kDynamic;
+  };
+  int64_t fh = staticOrDynamic(foldedHeight), fw = staticOrDynamic(foldedWidth);
+  SmallVector<OpFoldResult> splitShape = {
+      rewriter.getIndexAttr(batch), foldedHeight, rewriter.getIndexAttr(kStride),
+      foldedWidth, rewriter.getIndexAttr(kStride), rewriter.getIndexAttr(channels)};
+  Value split = tensor::ExpandShapeOp::create(
+      rewriter, loc,
+      RankedTensorType::get({batch, fh, kStride, fw, kStride, channels}, inputElement),
+      cropped, SmallVector<ReassociationIndices>{{0}, {1, 2}, {3, 4}, {5}}, splitShape);
+  SmallVector<OpFoldResult> groupedShape = {
+      rewriter.getIndexAttr(batch), foldedHeight, foldedWidth,
+      rewriter.getIndexAttr(kStride), rewriter.getIndexAttr(kStride),
+      rewriter.getIndexAttr(channels)};
+  Value foldedEmpty = tensor::EmptyOp::create(rewriter, loc, groupedShape, inputElement);
+  Value grouped = linalg::TransposeOp::create(rewriter, loc, split, foldedEmpty,
+                                              ArrayRef<int64_t>{0, 1, 3, 2, 4, 5})
+                      .getResult()[0];
+  int64_t foldedChannels = kStride * kStride * channels;
+  Value folded = tensor::CollapseShapeOp::create(
+      rewriter, loc,
+      RankedTensorType::get({batch, fh, fw, foldedChannels}, inputElement), grouped,
+      SmallVector<ReassociationIndices>{{0}, {1}, {2}, {3, 4, 5}});
+
+  Value foldedFilter = foldFilter(rewriter, loc, filter, channels, features);
+  auto unitAttr =
+      DenseIntElementsAttr::get(conv.getStrides().getType(), ArrayRef<int64_t>{1, 1});
+  rewriter.replaceOpWithNewOp<linalg::Conv2DNhwcHwcfOp>(
+      conv, TypeRange{initType}, ValueRange{folded, foldedFilter}, ValueRange{init},
+      unitAttr, unitAttr);
+}
+
 struct SpaceToDepthStem : OpRewritePattern<linalg::Conv2DNhwcHwcfOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -88,11 +230,17 @@ struct SpaceToDepthStem : OpRewritePattern<linalg::Conv2DNhwcHwcfOp> {
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto filterType = dyn_cast<RankedTensorType>(filter.getType());
     auto initType = dyn_cast<RankedTensorType>(init.getType());
-    if (!inputType || !filterType || !initType ||
-        !inputType.hasStaticShape() || !filterType.hasStaticShape() ||
-        !initType.hasStaticShape()) {
-      return rewriter.notifyMatchFailure(conv, "dynamic shape");
+    if (!inputType || !filterType || !initType || !filterType.hasStaticShape()) {
+      return rewriter.notifyMatchFailure(conv, "dynamic filter");
     }
+    // Only the spatial extents may be symbolic: batch, channels and features
+    // shape the fold and the regrouped filter.
+    for (RankedTensorType type : {inputType, initType}) {
+      if (type.getRank() != 4 || type.isDynamicDim(0) || type.isDynamicDim(3)) {
+        return rewriter.notifyMatchFailure(conv, "dynamic batch or channels");
+      }
+    }
+    bool symbolic = !inputType.hasStaticShape() || !initType.hasStaticShape();
     if (!isa<FloatType>(inputType.getElementType()) ||
         !isa<FloatType>(filterType.getElementType())) {
       return rewriter.notifyMatchFailure(conv, "not floating point");
@@ -111,12 +259,19 @@ struct SpaceToDepthStem : OpRewritePattern<linalg::Conv2DNhwcHwcfOp> {
     }
 
     int64_t batch = inputType.getDimSize(0);
+    if (inputType.getDimSize(3) != channels || initType.getDimSize(0) != batch ||
+        initType.getDimSize(3) != features) {
+      return rewriter.notifyMatchFailure(conv, "inconsistent extents");
+    }
+    if (symbolic) {
+      rewriteSymbolic(rewriter, conv, input, filter, init, channels, features);
+      return success();
+    }
     int64_t outHeight = initType.getDimSize(1);
     int64_t outWidth = initType.getDimSize(2);
     // The padded 8x8 kernel reaches `2 * (out - 1) + 8` rows; the folded
     // input has half that.
     constexpr int64_t kPadded = kKernel + 1;
-    constexpr int64_t kFolded = kPadded / kStride;
     int64_t needHeight = kStride * (outHeight - 1) + kPadded;
     int64_t needWidth = kStride * (outWidth - 1) + kPadded;
     int64_t height = inputType.getDimSize(1);
@@ -132,7 +287,6 @@ struct SpaceToDepthStem : OpRewritePattern<linalg::Conv2DNhwcHwcfOp> {
 
     Location loc = conv.getLoc();
     Type inputElement = inputType.getElementType();
-    Type filterElement = filterType.getElementType();
 
     // Crop to the padded kernel's reach, or zero-pad the one row/column the
     // padded kernel reads with a zero weight.
@@ -181,31 +335,8 @@ struct SpaceToDepthStem : OpRewritePattern<linalg::Conv2DNhwcHwcfOp> {
             {batch, foldedHeight, foldedWidth, foldedChannels}, inputElement),
         grouped, SmallVector<ReassociationIndices>{{0}, {1}, {2}, {3, 4, 5}});
 
-    // [7, 7, C, F] -> zero-pad to [8, 8, C, F] -> [4, 2, 4, 2, C, F]
-    //              -> [4, 4, 2, 2, C, F] -> [4, 4, 4C, F]
-    Value paddedFilter = padHighWithZero(rewriter, loc, filter, {1, 1, 0, 0});
-    Value filterSplit = tensor::ExpandShapeOp::create(
-        rewriter, loc,
-        RankedTensorType::get(
-            {kFolded, kStride, kFolded, kStride, channels, features},
-            filterElement),
-        paddedFilter,
-        SmallVector<ReassociationIndices>{{0, 1}, {2, 3}, {4}, {5}});
-    Value filterEmpty = tensor::EmptyOp::create(
-        rewriter, loc,
-        SmallVector<int64_t>{kFolded, kFolded, kStride, kStride, channels,
-                             features},
-        filterElement);
-    Value filterGrouped =
-        linalg::TransposeOp::create(rewriter, loc, filterSplit, filterEmpty,
-                                    ArrayRef<int64_t>{0, 2, 1, 3, 4, 5})
-            .getResult()[0];
-    Value foldedFilter = tensor::CollapseShapeOp::create(
-        rewriter, loc,
-        RankedTensorType::get({kFolded, kFolded, foldedChannels, features},
-                              filterElement),
-        filterGrouped,
-        SmallVector<ReassociationIndices>{{0}, {1}, {2, 3, 4}, {5}});
+    Value foldedFilter =
+        foldFilter(rewriter, loc, filter, channels, features);
 
     // Same container type as the original's attributes (a `vector<2xi64>`
     // after the channels-last conversion): the DAG matchers compare
