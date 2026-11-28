@@ -3,7 +3,7 @@ use std::{
     os::raw::c_char,
 };
 
-use crate::bindings::IREECompilerApi;
+use crate::{bindings::IREECompilerApi, compiler::mlir::MlirApi};
 
 /// A loaded `libIREECompiler.so`. Global compiler state (`ireeCompilerGlobalInitialize`
 /// / `ireeCompilerGlobalShutdown`) is tied to this value's lifetime -- one `Library`
@@ -11,6 +11,9 @@ use crate::bindings::IREECompilerApi;
 /// reference counting is needed to keep the init/shutdown calls balanced.
 pub struct Library {
     pub(crate) api: IREECompilerApi,
+    /// The MLIR C API entry points the embedding header does not declare; see
+    /// `compiler/mlir.rs`.
+    pub(crate) mlir: MlirApi,
 }
 
 impl Library {
@@ -21,9 +24,29 @@ impl Library {
     /// embedding API matching the vendored header this crate binds against.
     /// Loading an unrelated or ABI-incompatible library is undefined behavior.
     pub unsafe fn load(path: impl AsRef<OsStr>) -> Result<Self, libloading::Error> {
+        let path = path.as_ref();
         let api = unsafe { IREECompilerApi::new(path)? };
+        let mlir = unsafe { MlirApi::load(path)? };
         unsafe { api.ireeCompilerGlobalInitialize() };
-        Ok(Library { api })
+        Ok(Library { api, mlir })
+    }
+
+    /// `ireeCompilerGetRevision()`: the IREE source revision the library was
+    /// built from, or an empty string for a build that was not given one
+    /// (every local and nightly build of this repository's, as of 3.14).
+    pub fn revision(&self) -> String {
+        let ptr = unsafe { self.api.ireeCompilerGetRevision() };
+        if ptr.is_null() {
+            return String::new();
+        }
+        unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// `ireeCompilerGetAPIVersion()`: `(major << 16) | minor`.
+    pub fn api_version(&self) -> i32 {
+        unsafe { self.api.ireeCompilerGetAPIVersion() }
     }
 
     /// Parses `flags` (each entry a single CLI argument, no program name)

@@ -1,6 +1,7 @@
 mod error;
 mod invocation;
 mod library;
+pub mod mlir;
 mod output;
 mod session;
 mod source;

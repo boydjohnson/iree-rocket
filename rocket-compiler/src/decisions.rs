@@ -197,9 +197,12 @@ fn parse_decision(function: &str, entry: &str, aliases: &BTreeMap<String, String
     decision
 }
 
-/// `loc("model.mlir":42:7)` -> `model.mlir:42:7`. A fused or callsite
-/// location keeps its first file/line/column, which is the one a reader
-/// wants; anything else reads as `unknown`.
+/// `loc("model.mlir":42:7)` -> `model.mlir:42:7`, and a name location --
+/// what `tools/import_onnx.py` gives every op, the ONNX node's name --
+/// `loc("/features/features.0/Conv")` -> `/features/features.0/Conv`, with
+/// or without a child location. A fused or callsite location keeps its first
+/// name or file/line/column, which is the one a reader wants; anything else
+/// reads as `unknown`.
 pub(crate) fn format_location(text: &str) -> String {
     let Some(open) = text.find('"') else {
         return "unknown".to_string();
@@ -452,6 +455,28 @@ mod tests {
     fn an_aliased_location_is_resolved() {
         let record = DecisionRecord::scan(IR);
         assert_eq!(record.decisions[1].location, "mnv2.mlir:166:11");
+    }
+
+    /// A name-preserving import (`tools/import_onnx.py`) gives each op its
+    /// ONNX node's name; the audit has to print that, inline or aliased, and
+    /// whether or not the name carries a child location.
+    #[test]
+    fn an_onnx_node_name_is_the_location() {
+        let ir = r#"
+#loc7 = loc("/features/features.1/conv/conv.0/conv.0.0/Conv"(#loc2))
+  util.func public @main_graph(%arg0: !hal.buffer_view) -> !hal.buffer_view attributes {rocket.plan_decisions = [{columns = 1 : i64, decision = "direct", detail = "cbuf 2/10", jobs = 1 : i64, kind = "dense_conv2d", layout = "nhwc", limit = "none", loc = loc("/features/features.0/features.0.0/Conv"), precision = "fp16", shape = "226x226 Cin 3 Cout 32 k3x3 s2", status = "ok"}, {columns = 1 : i64, decision = "direct", detail = "cbuf 2/10", jobs = 1 : i64, kind = "depthwise_conv2d", layout = "nhwc", limit = "none", loc = #loc7, precision = "fp16", shape = "114x114 Cin 32 Cout 32 k3x3 s1", status = "ok"}]} {
+    util.return %arg0 : !hal.buffer_view
+  }
+"#;
+        let record = DecisionRecord::scan(ir);
+        assert_eq!(
+            record.decisions[0].location,
+            "/features/features.0/features.0.0/Conv"
+        );
+        assert_eq!(
+            record.decisions[1].location,
+            "/features/features.1/conv/conv.0/conv.0.0/Conv"
+        );
     }
 
     #[test]

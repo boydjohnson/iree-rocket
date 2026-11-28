@@ -4,6 +4,7 @@ use crate::{
     bindings::{iree_compiler_invocation_t, iree_compiler_pipeline_t_IREE_COMPILER_PIPELINE_STD},
     compiler::{
         error::{CompilerError, check},
+        mlir::{MlirApi, MlirOperation},
         output::Output,
         session::Session,
         source::Source,
@@ -128,6 +129,37 @@ impl<'lib> Invocation<'lib> {
         } else {
             Err(CompilerError::message(
                 "pass pipeline failed (see diagnostics above)",
+            ))
+        }
+    }
+
+    /// Lends the invocation's module to `edit` as an `MlirOperation`, then
+    /// hands it back, which re-verifies it.
+    ///
+    /// The embedding API has no call that borrows the module in place, so this
+    /// is `ireeCompilerInvocationExportStealModule` followed by
+    /// `ireeCompilerInvocationImportStealModule`. Neither touches the
+    /// compile-from/compile-to phases, so it composes with the staged
+    /// compile: run to a phase, edit, resume from that phase.
+    pub fn edit_module<R>(
+        &self,
+        edit: impl FnOnce(&MlirApi, MlirOperation) -> R,
+    ) -> Result<R, CompilerError> {
+        let mlir = &self.library.mlir;
+        let module = unsafe { (mlir.ireeCompilerInvocationExportStealModule)(self.raw) };
+        if module.is_null() {
+            return Err(CompilerError::message(
+                "the invocation holds no module to edit",
+            ));
+        }
+        let result = edit(mlir, module);
+        // Ownership goes back to the invocation whether or not this succeeds.
+        let ok = unsafe { (mlir.ireeCompilerInvocationImportStealModule)(self.raw, module) };
+        if ok {
+            Ok(result)
+        } else {
+            Err(CompilerError::message(
+                "the edited module failed to verify (see diagnostics above)",
             ))
         }
     }

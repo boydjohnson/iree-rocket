@@ -34,6 +34,17 @@ mis-imports, found only because the f32 arm of the same model was exact
 against its oracle while the fp16 arm was not -- on the host CPU, with no NPU
 in the picture.
 
+**Keep the ONNX node names.** Each op in the `.mlir` carries its node's name
+as a location (`loc("/features/features.0/features.0.0/Conv")`), which is what
+`rocket-compiler audit` prints for each candidate and what placement rules will
+select by (agent-docs/device-placement-design.md, "Import with names"). Plain
+`iree-import-onnx` prints without debug info and loses them, so the import step
+is `import_onnx_named.py`: the same importer API, printed with debug info. It
+runs under whichever Python has `iree.compiler` -- this one, `$IREE_IMPORT_PYTHON`,
+or the interpreter `iree-import-onnx` on `PATH` was installed with. The `.mlir`
+is otherwise identical: stripped of its locations it is byte-for-byte what
+`iree-import-onnx` writes.
+
 **Write the input as raw `.bin` as well as `.npy`.** `iree-run-module` reads
 `--input=@file` as raw bytes, so handing it a `.npy` silently shifts the tensor
 by the header. Outputs *are* real npy files.
@@ -76,7 +87,7 @@ applies them automatically when it sees such a node:
    evidence. ONNX Runtime computes the wrapped graph bit-identically, which
    is what makes it a workaround and not a change of model.
 
-5. **`--large-model` is passed to `iree-import-onnx`**, because `onnx.checker`
+5. **`--large-model` is passed to the importer**, because `onnx.checker`
    rejects `SimplifiedLayerNormalization` in the default domain and that flag
    is what skips the checker.
 
@@ -100,14 +111,18 @@ rewrites claim. The oracle is built from the rewritten model.
         --dim num_attention_heads=16 --dim num_key_value_heads=8
 
 Needs `onnx`, `onnxruntime` and `numpy` (a `uv venv` is enough) and
-`iree-import-onnx` on PATH.
+IREE's Python compiler package (`iree-base-compiler`), either in this Python
+or behind an `iree-import-onnx` on PATH.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import zlib
@@ -404,6 +419,40 @@ def wrap_rank3_rotary_embedding(model, onnx, shapes) -> int:
     return count
 
 
+def iree_import_python() -> str:
+    """The Python interpreter that can import `iree.compiler`.
+
+    In order: `$IREE_IMPORT_PYTHON`; this interpreter, if it has the package;
+    the interpreter on the shebang line of `iree-import-onnx` on PATH (a pipx
+    install, the usual case, keeps it in a venv of its own).
+    """
+    explicit = os.environ.get("IREE_IMPORT_PYTHON")
+    if explicit:
+        return explicit
+    try:
+        if importlib.util.find_spec("iree.compiler") is not None:
+            return sys.executable
+    except ModuleNotFoundError:
+        pass
+    tool = shutil.which("iree-import-onnx")
+    if tool:
+        with open(tool, "rb") as f:
+            first = f.readline().decode("utf-8", "replace").strip()
+        if first.startswith("#!"):
+            interpreter = first[2:].split()
+            # `#!/usr/bin/env python3` names the interpreter second.
+            if interpreter and Path(interpreter[0]).name == "env" and len(interpreter) > 1:
+                found = shutil.which(interpreter[1])
+                if found:
+                    return found
+            elif interpreter:
+                return interpreter[0]
+    raise SystemExit(
+        "error: no Python with iree.compiler: install iree-base-compiler here, "
+        "put iree-import-onnx on PATH, or set IREE_IMPORT_PYTHON"
+    )
+
+
 def split_top_level(text: str, sep: str = ",") -> list[str]:
     """Splits on `sep` outside any (), [], <> or {}."""
     parts, depth, start = [], 0, 0
@@ -462,7 +511,9 @@ def bind_symbolic_dims(
     bound = 0
     for arg, value in zip(args, inputs):
         ssa, _, mlir_type = arg.partition(":")
-        mlir_type = mlir_type.strip()
+        # A named import gives each argument its input's name as a trailing
+        # `loc(...)`; it is not part of the type.
+        mlir_type = re.sub(r"\s+loc\(.*\)$", "", mlir_type.strip())
         dims_text = re.match(r"!torch\.vtensor<\[([^\]]*)\]", mlir_type)
         onnx_dims = value.type.tensor_type.shape.dim
         if not dims_text:
@@ -698,8 +749,14 @@ def main() -> None:
         )
 
     mlir = args.out_dir / f"{stem}.mlir"
-    print(f"[3/3] iree-import-onnx -> {mlir}")
-    command = ["iree-import-onnx", str(pinned), "-o", str(mlir)]
+    print(f"[3/3] import (ONNX node names kept) -> {mlir}")
+    command = [
+        iree_import_python(),
+        str(Path(__file__).resolve().with_name("import_onnx_named.py")),
+        str(pinned),
+        "-o",
+        str(mlir),
+    ]
     if args.opset_version:
         command += ["--opset-version", str(args.opset_version)]
     if contrib:

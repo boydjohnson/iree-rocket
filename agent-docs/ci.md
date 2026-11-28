@@ -9,7 +9,7 @@ Three workflows, under [`.github/workflows/`](../.github/workflows).
 
 | Workflow | Trigger | Jobs | Typical runtime |
 |---|---|---|---|
-| `ci.yml` -- CI | every push to `main`, every pull request | `check, build, test`; `cargo fmt --check` | ~1.5 min |
+| `ci.yml` -- CI | every push to `main`, every pull request | `check, build, test`; `same model, same bytes`; `cargo fmt --check` | ~1.5 min (~3 min for the determinism job, which downloads a 100 MB nightly) |
 | `nightly.yml` -- Nightly artifacts | `cron 0 7 * * *` (07:00 UTC), `workflow_dispatch` | `compiler-host`, then `runtime-aarch64`; `runtime-deb` alongside | ~20 min warm ccache, up to ~3 h cold |
 | `iree-build.yml` -- IREE build (reusable) | `workflow_call` only, so its runs are attributed to the caller and it has no badge of its own | one `build` job per `target` input | see above |
 
@@ -30,6 +30,26 @@ nightly's job.
   `/dev/accel/accel0` -- are `#[ignore]`d, so this covers the host-safe unit
   tests only; the real NPU gates are run by hand against a board
   ([developer tools](developer-tools.md#board-convolution-regression-gate)).
+- **`same model, same bytes`** (`ubuntu-24.04`) -- the determinism gate from
+  [device-placement-design.md](device-placement-design.md#determinism-contract):
+  `tools/check_determinism.sh` compiles one input twice, the second time from
+  a renamed copy in another directory, by a relative path, from another
+  working directory, with a copied transform spec and on one CPU
+  (`taskset -c 0`), and fails unless the two `.vmfb`s are byte-identical and
+  `strings` finds no path in either. Inputs: `tools/fixtures/determinism/tiny_cnn.mlir`
+  (an ONNX import that kept its node names; `make_tiny_cnn.py` beside it
+  regenerates it) and the lit test `rocket_conv_layout.mlir` (no locations,
+  so the parser fills in file positions), each on both arms. A last step runs
+  `rocket-compiler audit` on the fixture and checks it names the ONNX nodes.
+  This workflow builds no IREE, so the job downloads `iree-compile-x86_64`
+  from the latest successful nightly on `main` (`gh run download`, hence
+  `permissions: actions: read`) and copies this commit's debug
+  `rocket-compiler` into that tarball's `bin/`, where it finds the library,
+  `iree-lld` and the spec as a user's copy would. So it tests the *driver*
+  against the last nightly's plugin and spec: a PR whose driver needs a newer
+  plugin cannot pass until a nightly has one, and a PR that changes only the
+  plugin or the spec is not covered until after it merges. It fails, rather
+  than skips, when no nightly artifact is left (they expire after 14 days).
 - **`cargo fmt --check`** (`ubuntu-latest`) -- `cargo fmt --all -- --check` on
   **nightly** rustfmt, not stable: `rustfmt.toml` sets `imports_granularity`,
   which is still unstable, and stable rustfmt would silently ignore it and
