@@ -39,13 +39,13 @@ the same fp32 model run through `tools/quantize_onnx_int8.py`?
 | MobileNetV2 | ours | yes | 54 / 91 | int8 | 50.6 / 47.7 | 50.3 / 51.7 |
 | MobileNetV2 | ort_qdq | yes | 54 / 127 | **fp16** | 81.5 / 79.3 | 53.9 / 55.1 |
 | MobileNetV2 | ort_qdq_pc | yes | 54 / 127 | **fp16** | 82.3 / 79.8 | 56.4 / 55.6 |
-| MobileNetV2 | ort_qop, ort_qop_pc | **no** (both arms) | | | | |
+| MobileNetV2 | ort_qop, ort_qop_pc | **no** (both arms; fixed, see *Stock QOperator models* at the end) | | | | |
 | MobileNetV2 | fp16 build, for scale | | | fp16 | 16.2 | |
 | ResNet50 | ours | yes | 56 / 31 | int8 | 65.2 / 65.6 | 481 / 488 |
 | ResNet50 | ours_skip | yes | 56 / 23 | int8 | 69.6 / 69.4 | 493 / 480 |
 | ResNet50 | ort_qdq | yes | 56 / 120 | **fp16** | 239 / 250 | 1565 / 1561 |
 | ResNet50 | ort_qdq_pc | yes | 56 / 120 | **fp16** | 249 / 244 | 1586 / 1572 |
-| ResNet50 | ort_qop, ort_qop_pc | **no** (both arms) | | | | |
+| ResNet50 | ort_qop, ort_qop_pc | **no** (both arms; fixed, see *Stock QOperator models* at the end) | | | | |
 | ResNet50 | fp16 build, for scale | | | fp16 | 77.3 | |
 
 Every module that compiled ran, and its top-1 agreed with onnxruntime on the
@@ -1260,3 +1260,90 @@ and nothing on MobileNetV2.
 `rocket_qlinear_matmul.mlir`: the pass-level rewrite, a dynamic-`M`
 decline, and the whole spec taking a QLinearMatMul to
 `rocket_dynamic_int8_requant_executable`. 61/61 plugin lit.
+
+## Follow-up: stock QOperator models (2026-11-28)
+
+The last two of the six variants, `ort_qop` and `ort_qop_pc` (stock
+`quantize_static` with `quant_format=QOperator`, S8S8, per-tensor and
+per-channel), did not compile on either arm. They do now, and they land
+where the stock QDQ builds do.
+
+**Why they failed, and the two forms that compiled but stayed slow.**
+
+1. **com.microsoft ops.** `QLinearAdd` (16 in ResNet50, 10 in MobileNetV2),
+   `QLinearGlobalAveragePool` and `QGemm` (one each) have no torch-mlir
+   lowering. This is the failure the first table recorded.
+2. **Per-channel `QLinearConv`** imports as a float convolution over
+   dequantized operands: right, and nothing of it int8.
+3. **Signed (`int8`) activations.** ORT's default activation type is
+   `QInt8`. A per-tensor `QLinearConv` imports as an integer convolution,
+   but `rocket-fuse-int8-requant-epilogue` (the QOperator path) only knows
+   the `uint8` epilogue (clamp `0..255`, `fptoui`). With only item 1 fixed,
+   ResNet50 `ort_qop` compiled with 47 CPU elementwise dispatches. Its convs
+   took the int8 accumulator path, with the requantization on the CPU.
+4. **`MaxPool` on the codes.** QOperator passes the pool through on int8
+   codes, and `rocket-fuse-int8-max-pool` claims only `DQ -> MaxPool -> Q`,
+   so ResNet50's stem pool stayed on the CPU.
+
+**The fix is in the importer, not the compiler.** `tools/qoperator_expand.py`
+rewrites each such node as the `DequantizeLinear -> op -> QuantizeLinear` it
+computes, in the shape ORT's QDQ quantizer writes:
+- weights and the int32 bias as constant DQs, `axis=0` when per-channel;
+- the bias scale `x_scale * w_scale` as a new initializer.
+
+`tools/import_onnx.py` runs it before anything else, so any QOperator model a
+user brings gets it, and the oracle is built from the rewritten model. The
+QDQ rewrites that already exist then claim every node:
+- `rocket-fuse-qdq-conv`, including the `Gemm`;
+- the signed residual add and max pool;
+- the integer global pool.
+
+What it leaves alone:
+- A per-tensor `QLinearConv` with `uint8` activations, which is what
+  `tools/quantize_onnx_int8.py` writes, keeps its QOperator form and path.
+- Our own models and the stock QDQ ones are untouched: the rewrite finds
+  nothing in any of them.
+- `quantize_onnx_int8.py`'s own contrib expansion (#129) now calls the same
+  module, and reproduces #129's models exactly (same ops, ORT max|d| 0).
+
+`python tools/qoperator_expand.py in.onnx out.onnx` does the rewrite on its
+own and compares ORT on both.
+
+### Placement (NPU arm, compiled with the #129 spec and plugin)
+
+| model | variant | NPU | CPU |
+|---|---|---|---|
+| ResNet50 | `ort_qop`, `ort_qop_pc` | 54 conv, 16 add, 1 max pool | 3 (1 transpose, the integer pool, 1 elementwise) |
+| ResNet50 | `ort_qdq`, `ort_qdq_pc` (reference) | 54 conv, 16 add, 1 max pool | 4 |
+| MobileNetV2 | `ort_qop`, `ort_qop_pc` | 36 dense + 17 depthwise conv | 13 |
+| MobileNetV2 | `ort_qdq`, `ort_qdq_pc` (reference) | 36 dense + 17 depthwise conv | 14 |
+
+Every conv takes a `rocket_dynamic_int8_requant*` or
+`rocket_dynamic_depthwise_int8_requant*` executable. With only the
+contrib ops expanded (item 1), the per-tensor builds were 48 + 16 NPU / 74
+CPU (ResNet50) and 52 / 80 (MobileNetV2).
+
+### Accuracy
+
+The rewrite itself, in onnxruntime (original QOperator model against the
+rewritten one):
+
+| model | max\|d\| | top-1 | top-5 |
+|---|---|---|---|
+| ResNet50 `ort_qop` | 0.101 | equal | same set, 4th/5th swap |
+| ResNet50 `ort_qop_pc` | 0.076 | equal | same set, 4th/5th swap |
+| MobileNetV2 `ort_qop` | 0.043 | equal | same set, 4th/5th swap |
+| MobileNetV2 `ort_qop_pc` | 0.043 | equal | 5/5 in order |
+
+That is one rounding per edge done differently. ORT's fused `QLinear*`
+kernels requantize in fixed point; the rewritten graph, which ORT re-fuses
+into its QDQ kernels, rounds a float. With only the contrib ops expanded
+the per-tensor difference was 0.
+
+The `--no-offload` arm, compiled for the host x86 CPU, against the
+rewritten model's oracle:
+- ResNet50: 0.151 and 0.076;
+- MobileNetV2: 0.043 and 0.043.
+
+Every top-1 is equal and every top-5 set is the same.
+
