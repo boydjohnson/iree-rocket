@@ -74,6 +74,50 @@ def Rocket_MatchAdmittedOp : Op<Transform_Dialect, "rocket.match.admitted",
   let cppNamespace = "mlir::iree_compiler::IREE::HAL::rocket_transform";
 }
 
+def Rocket_MatchDimBoundsOp : Op<Transform_Dialect, "rocket.match.dim_bounds",
+    [IsolatedFromAbove,
+     MatchOpInterface,
+     SingleValueMatcher,
+     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = [{Checks whether a dim's range is within given bounds.}];
+  let description = [{
+    `transform.iree.match.dim_bounds`, asked through the bound analysis
+    admission uses (`rocketExtentRange`, RocketValueBounds.cpp). Same syntax,
+    same answer on a static extent. On a symbolic one it can see what the
+    IREE op cannot: torch's i64 extent arithmetic (`allowIntegerType`), and
+    the plugin's `flow.tensor.tie_shape`, `arith.index_cast` and
+    `tensor.reshape` models. So a pooling or element-wise matcher admits a
+    model imported with `--dim NAME=LO:HI` when the whole range is inside
+    its bounds (agent-docs/runtime-shapes-design.md, Phase 2).
+
+    Succeeds when every value the dim can take is in `[umin, umax]`: the
+    lower bound the analysis proves is at least `umin` and the upper bound
+    at most `umax`. `none` leaves that side open.
+
+    `rocket-compiler --no-offload` rewrites both bounds to an empty
+    interval, as it does the IREE op's (`rocket-compiler/src/spec.rs`).
+
+    #### Return modes
+
+    Succeeds if the bounds hold, produces a silenceable failure naming the
+    side that does not otherwise (including a dim with no provable bound),
+    and a definite failure if the operand is not a single payload value.
+  }];
+
+  let arguments = (ins TransformValueHandleTypeInterface:$operand_handle,
+                       I64Attr:$dim,
+                       OptionalAttr<I64Attr>:$lower_bound,
+                       OptionalAttr<I64Attr>:$upper_bound);
+  // `<=` isn't a valid literal, hence `umin`/`umax`; the IREE op's spelling.
+  let assemblyFormat = [{
+    $operand_handle `[` $dim `]` `,` (`umin` `=` $lower_bound^):(`none`)?
+    `,` (`umax` `=` $upper_bound^):(`none`)?  attr-dict `:` type($operand_handle)
+  }];
+  let extraClassDeclaration = SingleValueMatcher.extraDeclaration;
+
+  let cppNamespace = "mlir::iree_compiler::IREE::HAL::rocket_transform";
+}
+
 def Rocket_MatchElementwiseOp : Op<Transform_Dialect, "rocket.match.elementwise",
     [IsolatedFromAbove,
      MatchOpInterface,

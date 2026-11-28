@@ -101,12 +101,17 @@ module {
     util.return %out : tensor<1x8x8x40xf16>
   }
 
-  // A constant filter behind a dimension that is not a constant: the packer
-  // cannot know the geometry, so the runtime keeps packing.
+  // A constant filter behind a symbolic *spatial* extent (a model imported
+  // with symbolic H/W): packed all the same. The stream depends on the
+  // kernel, channels and element width only (rocket-core weights.rs,
+  // `the_packed_stream_is_independent_of_the_spatial_extent`), so the
+  // packer runs at a placeholder width. The same 23040-byte stream as the
+  // static 8x8 case above.
   util.global private @__constant_other <inlining_policy = #util.inline.never> = dense<2.500000e+00> : tensor<3x3x24x40xf16>
+  // CHECK: util.global private @__constant_other_rocket_packed <inlining_policy = #util.inline.never> = dense{{.*}} : tensor<23040xi8>
   // CHECK-LABEL: util.func public @dynamic_width
-  // CHECK: util.global.load immutable @__constant_other : tensor<3x3x24x40xf16>
-  // CHECK: flow.dispatch @rocket_dynamic_executable::@rocket_dynamic_conv2d_v1::@rocket_dynamic_conv2d[
+  // CHECK: util.global.load immutable @__constant_other_rocket_packed : tensor<23040xi8>
+  // CHECK: flow.dispatch @rocket_dynamic_executable_packed::@rocket_dynamic_conv2d_v1::@rocket_dynamic_conv2d[
   util.func public @dynamic_width(%input: tensor<1x?x8x24xf16>, %width: i32, %bias: tensor<40xf16>) -> tensor<1x?x8x40xf16> {
     %c8 = arith.constant 8 : i32
     %c24 = arith.constant 24 : i32
@@ -119,6 +124,23 @@ module {
     %h = tensor.dim %input, %c1 : tensor<1x?x8x24xf16>
     %out = flow.dispatch @rocket_dynamic_executable::@rocket_dynamic_conv2d_v1::@rocket_dynamic_conv2d[%h](%c8, %width, %c24, %c40, %c3, %c3, %zero, %input, %filter, %bias) : (i32, i32, i32, i32, i32, i32, i32, tensor<1x?x8x24xf16>{%h}, tensor<3x3x24x40xf16>, tensor<40xf16>) -> tensor<1x?x8x40xf16>{%h}
     util.return %out : tensor<1x?x8x40xf16>
+  }
+
+  // A channel count that is not a constant is not a spatial extent: it
+  // decides the stream, so no placeholder stands in for it and the runtime
+  // keeps packing.
+  util.global private @__constant_third <inlining_policy = #util.inline.never> = dense<3.500000e+00> : tensor<3x3x24x40xf16>
+  // CHECK-LABEL: util.func public @dynamic_channels
+  // CHECK: util.global.load immutable @__constant_third : tensor<3x3x24x40xf16>
+  // CHECK: flow.dispatch @rocket_dynamic_executable::@rocket_dynamic_conv2d_v1::@rocket_dynamic_conv2d(
+  util.func public @dynamic_channels(%input: tensor<1x8x8x24xf16>, %cin: i32, %bias: tensor<40xf16>) -> tensor<1x8x8x40xf16> {
+    %c8 = arith.constant 8 : i32
+    %c40 = arith.constant 40 : i32
+    %c3 = arith.constant 3 : i32
+    %zero = arith.constant 0 : i32
+    %filter = util.global.load immutable @__constant_third : tensor<3x3x24x40xf16>
+    %out = flow.dispatch @rocket_dynamic_executable::@rocket_dynamic_conv2d_v1::@rocket_dynamic_conv2d(%c8, %c8, %cin, %c40, %c3, %c3, %zero, %input, %filter, %bias) : (i32, i32, i32, i32, i32, i32, i32, tensor<1x8x8x24xf16>, tensor<3x3x24x40xf16>, tensor<40xf16>) -> tensor<1x8x8x40xf16>
+    util.return %out : tensor<1x8x8x40xf16>
   }
 
   // A block-diagonal filter -- two 32-channel groups, zero off the diagonal

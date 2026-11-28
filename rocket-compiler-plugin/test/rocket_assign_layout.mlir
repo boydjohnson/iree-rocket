@@ -147,4 +147,49 @@ module {
     %y = flow.dispatch @conv_exec::@v1::@conv(%c8, %c8, %c64, %c64, %c1, %c1, %zero, %e, %f1, %bias) : (i32, i32, i32, i32, i32, i32, i32, tensor<1x8x8x64xf16>, tensor<1x1x64x64xf16>, tensor<64xf16>) -> tensor<1x8x8x64xf16>
     util.return %x, %y : tensor<1x8x8x64xf16>, tensor<1x8x8x64xf16>
   }
+
+  // Symbolic extents: the width and height push constants are computed (a
+  // model imported with symbolic H/W), so no cube's pixel count is known.
+  // conv -> conv still chains: both sides describe one buffer and their
+  // pixel widths match, so their pixel counts do too. The record says why.
+  // CHECK-LABEL: util.func public @symbolic_chain
+  // CHECK-SAME: producer = "conv_exec::conv", reason = "geometries identical (symbolic extents: one buffer, equal pixel widths)", site = "conv_exec::conv", verdict = "packed"
+  util.func public @symbolic_chain(%input: tensor<1x?x?x64xf16>, %h: index, %w: index, %f1: tensor<1x1x64x64xf16>, %f2: tensor<1x1x64x128xf16>, %bias: tensor<64xf16>, %bias2: tensor<128xf16>) -> tensor<1x?x?x128xf16> {
+    %h32 = arith.index_cast %h : index to i32
+    %w32 = arith.index_cast %w : index to i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant 0 : i32
+    // CHECK: %[[SA_WORD:.+]] = arith.constant 65536 : i32
+    // CHECK: flow.dispatch @conv_exec::@v1::@conv(%{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %[[SA_WORD]],
+    %a = flow.dispatch @conv_exec::@v1::@conv(%w32, %h32, %c64, %c64, %c1, %c1, %zero, %input, %f1, %bias) : (i32, i32, i32, i32, i32, i32, i32, tensor<1x?x?x64xf16>{%h, %w}, tensor<1x1x64x64xf16>, tensor<64xf16>) -> tensor<1x?x?x64xf16>{%h, %w}
+    // CHECK: %[[SB_WORD:.+]] = arith.constant 1 : i32
+    // CHECK: flow.dispatch @conv_exec::@v1::@conv(%{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %[[SB_WORD]],
+    %b = flow.dispatch @conv_exec::@v1::@conv(%w32, %h32, %c64, %c128, %c1, %c1, %zero, %a, %f2, %bias2) : (i32, i32, i32, i32, i32, i32, i32, tensor<1x?x?x64xf16>{%h, %w}, tensor<1x1x64x128xf16>, tensor<128xf16>) -> tensor<1x?x?x128xf16>{%h, %w}
+    util.return %b : tensor<1x?x?x128xf16>
+  }
+
+  // A symbolic max pool feeding a conv: the PPU rounds its surface stride up
+  // to four pixels and the conv packs at the exact count, and with symbolic
+  // extents nothing proves the count a multiple of four. Dense, the reason
+  // says why, and the conv's word declares nothing packed.
+  // CHECK-LABEL: util.func public @symbolic_pool_stride_is_not_proven
+  // CHECK-SAME: producer = "pool_exec::pool", reason = "{{.+}}(symbolic extents: compared at 1x1, so a four-rounded PPU stride against an exact one cannot be proven equal)", site = "conv_exec::conv", verdict = "dense"
+  util.func public @symbolic_pool_stride_is_not_proven(%input: tensor<1x?x?x64xf16>, %h: index, %w: index, %ph: index, %pw: index, %f1: tensor<1x1x64x64xf16>, %bias: tensor<64xf16>) -> tensor<1x?x?x64xf16> {
+    %h32 = arith.index_cast %h : index to i32
+    %w32 = arith.index_cast %w : index to i32
+    %ph32 = arith.index_cast %ph : index to i32
+    %pw32 = arith.index_cast %pw : index to i32
+    %c64 = arith.constant 64 : i32
+    %c2 = arith.constant 2 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant 0 : i32
+    // CHECK: flow.dispatch @pool_exec::@v1::@pool(
+    %p = flow.dispatch @pool_exec::@v1::@pool(%w32, %h32, %c64, %c2, %c2, %zero, %input) : (i32, i32, i32, i32, i32, i32, tensor<1x?x?x64xf16>{%h, %w}) -> tensor<1x?x?x64xf16>{%ph, %pw}
+    // CHECK: %[[SD_WORD:.+]] = arith.constant 0 : i32
+    // CHECK: flow.dispatch @conv_exec::@v1::@conv(%{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %[[SD_WORD]],
+    %d = flow.dispatch @conv_exec::@v1::@conv(%pw32, %ph32, %c64, %c64, %c1, %c1, %zero, %p, %f1, %bias) : (i32, i32, i32, i32, i32, i32, i32, tensor<1x?x?x64xf16>{%ph, %pw}, tensor<1x1x64x64xf16>, tensor<64xf16>) -> tensor<1x?x?x64xf16>{%ph, %pw}
+    util.return %d : tensor<1x?x?x64xf16>
+  }
 }

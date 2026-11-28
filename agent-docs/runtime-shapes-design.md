@@ -1,12 +1,27 @@
 # Runtime shapes: survey and design (2026-11-28)
 
-Status: **Phases 0 and 1 done.**
+Status: **Phases 0, 1, 2 and 3 done.**
 - [Phase 0](#phase-0-results-2026-11-28): symbolic-H/W ResNet50 and
   MobileNetV2 compile with the shipped spec and match `--no-offload` on the
   board at three resolutions; static builds are byte-identical.
 - [Phase 1](#phase-1-results-2026-11-28): `--dim NAME=LO:HI` at import reaches
   admission. BERT with a symbolic sequence length offloads all 72 matmuls (0
-  before) and runs at static speed; static builds are byte-identical. This updates
+  before) and runs at static speed; static builds are byte-identical.
+- [Phase 2](#phase-2-results-2026-11-28): the layout contract, packed weights,
+  the depthwise pad fold and the pool matchers work on symbolic extents.
+  - MobileNetV2 ranged 128:256 compiles to the static build's exact site
+    and edge counts, and runs at its speed.
+  - ResNet50 symbolic goes from 80.8 to 39.4 ms (static 28.8).
+- [Phase 2, the stem](#phase-2-the-stem-2026-11-28): the space-to-depth stem
+  rewrite works on symbolic extents. ResNet50 ranged 128:256 compiles to the
+  static build's NPU site and edge counts and runs in 30.2 ms against static's
+  28.8.
+- [Phase 3](#phase-3-results-2026-11-28): the QDQ int8 path works on symbolic
+  extents, so stock ONNX Runtime per-channel QDQ MobileNetV2 and ResNet50
+  stay int8 end to end. At 224 the symbolic NPU builds are **bit-exact**
+  against the static int8 modules.
+
+This updates
 [DYNAMIC_SHAPES.md](../DYNAMIC_SHAPES.md) (2026-09). That file read the
 code; this one ran symbolic models through the compiler and on the board.
 It also covers everything built since September: the layout contract, lazy
@@ -498,6 +513,242 @@ Not done in Phase 1, and why:
   makes BindSymbolicShapes emit `udiv = 32`, which is what Phase 2's layout
   proofs (pool cube pixel count % 4) need. No CLI spells it yet.
 
+## Phase 2 results (2026-11-28)
+
+What landed:
+
+- **The layout contract on symbolic extents** (`rocket-assign-layout`).
+  - A dispatch whose width, height or row count is a computed push constant
+    is described at a 1x1 placeholder (`spatialDimension`,
+    RocketDispatchQuery.h). The conv planner is skipped for it.
+  - `chain_identity` needs the pixel count only to compare it, and an edge
+    joins one buffer through metadata reshapes, so equal pixel widths
+    (static) imply equal pixel counts.
+  - Comparing both sides at the placeholder therefore decides every edge
+    except the PPU's four-rounded surface stride against an exact one. Those
+    mixed edges stay dense, with a reason that says so.
+  - The driver re-checks each declared edge's real geometry per dispatch and
+    fails `INTERNAL` on a mismatch.
+- **Packed weights at a placeholder** (`rocket-pack-weights`). The stream
+  depends only on kernel, channels, element width and zero point.
+  `the_packed_stream_is_independent_of_the_spatial_extent` (rocket-core
+  weights.rs) pins that across extents from 1x1 to 224x224 and M from 1 to
+  4096. The memo key no longer carries the extent.
+- **Shape queries are not consumers** (`RocketShapeQueries.h`, the Phase 0
+  W2 lesson made shared).
+  - `rocket-fold-conv-pad`'s single-use checks skip `tensor.dim` users.
+  - Its pattern set retires them with upstream's reify-based dim resolution,
+    so a sunk depthwise pad's old chain dies.
+  - The depthwise sink, the demote-through-transpose branch and the NCHW
+    max-pool pad mark all size their tensors with values.
+- **`transform.rocket.match.dim_bounds`** (RocketTransformOps.td).
+  - Same syntax and the same answer on a static extent as IREE's, but asked
+    through `rocketExtentRange`, so it sees i64 extent arithmetic and the
+    plugin's models.
+  - All 82 pooling and element-wise bounds in the spec use it.
+  - `spec::neutralize` defeats both spellings, and the spec test asserts no
+    IREE `dim_bounds` is left.
+- **LO now reaches the compiler.**
+  - BindSymbolicShapes replaces a symbol's minimum with 1. A global average
+    pool's `window umin = 2` then cannot be proven from a `[128, 256]` input.
+  - So `import_onnx.py` writes a dim with LO > 1 as `s + (LO - 1)` over
+    `s` in `[1, HI - LO + 1]`. The pass evaluates expression bounds, so
+    `util.assume.int` comes out `<umin = LO, umax = HI>`.
+  - The cost is that two inputs sharing such a name are no longer tied to
+    one SSA extent. LO = 1 keeps the plain, shared form.
+
+Gates:
+
+- **Lit:** 63/63. New cases:
+  - assign-layout: a symbolic conv -> conv chain is packed, and a symbolic
+    pool -> conv edge is dense with the stride reason;
+  - pack-weights: a symbolic width is packed, a symbolic channel count is
+    not;
+  - an end-to-end bounded symbolic stem pool. Against the baseline it
+    changes from `pool + CPU pad` to the `pad1` dispatch with no CPU pad.
+- **Static builds byte-identical:** ResNet50, MobileNetV2, BERT@128 and the
+  int8 MobileNetV2 and ResNet50 board-set models, NPU and `--no-offload`
+  arms, compiled with the spec at the same path.
+- **Determinism:** on the Phase 2 tree before #142, the NPU vmfb embedded
+  the transform spec's path, so the same spec at two paths gave different
+  bytes. #142 (no file locations in the output) closes it. Merged with
+  #142, MobileNetV2 compiled with the spec at two different paths is
+  byte-identical, and no path string is left in the vmfb.
+- **Compile:**
+
+  | build | Rocket sites | CPU sites | packed NPU edges |
+  |---|---|---|---|
+  | ResNet50 static | 55 | 6 | 66 |
+  | ResNet50 `[1,3,h,w]`, Phase 0 | 53 | 6 | 0 |
+  | ResNet50 `[1,3,h,w]`, now | 53 | 6 | **66** |
+  | MobileNetV2 static | 54 | 26 | 36 |
+  | MobileNetV2 `[1,3,h,w]`, Phase 0 | 53 | 40 | 0 |
+  | MobileNetV2 `[1,3,h,w]`, unbounded, now | 53 | 27 | 36 |
+  | MobileNetV2 `height,width=128:256`, now | **54** | **26** | **36** |
+
+  ResNet50's two missing sites:
+  - **The stem.** `rocket-space-to-depth-stem` still needed static extents;
+    see [the stem](#phase-2-the-stem-2026-11-28).
+  - **The global average pool.** Its window is the final feature map
+    (H/32 x W/32), and the matcher bounds the window at 8. Unbounded, that
+    can't be proven; with 128:512 the window reaches 16, so it is correctly
+    declined.
+  - *Corrected:* this list first blamed the 3x3 max pool behind the stem.
+    The static build's one pool dispatch is `rocket_pooling_avg`; the max
+    pool runs on the CPU in both builds.
+- **Board** (runtime from this tree, NPU vs `--no-offload`):
+  - **Accuracy:** ResNet50 and MobileNetV2 symbolic at 224, 160x192 and
+    256x320 match within 0.008-0.016 with the same top-1 and top-5, as in
+    Phase 0. MobileNetV2 128:256 matches within 0.0098 at 224, 160x192 and
+    256x256. BERT 1:512 is unchanged (<= 0.0055).
+  - **Out of range:** MobileNetV2 128:256 at 256x320 fails `INVALID_ARGUMENT`
+    at the pool dispatch, which is the runtime backstop. The `--no-offload`
+    build of the same module ran it. A violated `util.assume.int` is a broken
+    promise to the compiler, not a checked guard.
+  - **Latency at 224** (median of 11, idle board):
+
+    | model | static | symbolic, Phase 0 | symbolic, now |
+    |---|---|---|---|
+    | ResNet50 | 28.8 ms | 80.8 ms | **39.4 ms** |
+    | MobileNetV2 (128:256) | 25.7-29.1 ms | 35.3 ms | **26.0 ms** |
+
+  - **Profile:** `ROCKET_PROFILE` on symbolic ResNet50 now reports "255 dense
+    output writes skipped, every reader chained". Per 5 inferences:
+    `pack.input` 3.5 ms (Phase 0: 102), `compact` 1.8 ms (100), `record`
+    24.7 ms (61), and no `pack.weights`. What is left is `outside`: 57 ms
+    against static's 30, almost all of it the 7x7 stem conv on the CPU.
+
+### Phase 2, the stem (2026-11-28)
+
+`rocket-space-to-depth-stem` folds the 7x7 stride-2 stem into a 4x4
+stride-1 convolution over the image folded 2x2 into channels. It needed no
+divisibility proof after all:
+- The 8x8-padded kernel reaches `need = 2 * out + 6` input rows. That is
+  even for every `out`, so the fold always divides it.
+- A floor-mode convolution whose output is `out` rows reads at least
+  `need - 1` of them.
+- So the symbolic form pads one zero row and column at the high end, slices
+  to exactly `need`, and folds into `out + 3` rows, with every size a value.
+- Only H and W may be symbolic. The filter, batch and channels stay static.
+  The static form is unchanged.
+
+Gates:
+
+- **Lit:** a symbolic stem rewritten (pad, slice, fold into `1x?x?x12`, 4x4
+  conv), and a symbolic channel count declined. 63/63.
+- **Static builds unchanged:** ResNet50, MobileNetV2 and int8 ResNet50, NPU
+  and `--no-offload`, are identical to the baseline apart from the build
+  record's `libIREECompiler.so` hash and the ZIP CRC-32 that covers it.
+  Since #142 the record names the compiler library, so two different
+  libraries can never give equal bytes. The comparison swaps the hash and
+  allows only those CRC fields to differ.
+- **Compile:**
+
+  | ResNet50 | Rocket sites | CPU sites | packed NPU edges |
+  |---|---|---|---|
+  | static | 55 | 6 | 66 |
+  | `[1,3,h,w]` unbounded | 54 (stem now on the NPU) | 8 | 66 |
+  | `height,width=128:256` | **55** | 7 | **66** |
+
+  The one extra CPU site is a `slow_memcpy`: the pad-by-one-then-slice is
+  materialized as a copy of the padded image, about 0.3 ms per inference.
+  The static form folds its pad into the transpose instead.
+- **Board:** the oracle is the baseline compiler's `--no-offload` build of the
+  same ranged model, which keeps the original 7x7 conv. The rewrite also runs
+  in this tree's `--no-offload` build, so comparing against that would not
+  test it.
+  - NPU against the oracle at 224, 160x192, 225x223 (odd extents, the pad
+    path) and 256x256: max abs diff 0.0078-0.0156, with the same top-1 and
+    top-5.
+  - The rewritten CPU stem against the 7x7 one: <= 0.0078, which is f16
+    accumulation order.
+  - Latency at 224, median of 11: **30.2 ms** against static's 28.8.
+  - `ROCKET_PROFILE` per 5 inferences, symbolic against static: `outside`
+    30.7 against 29.1 ms, `record` 25.1 against 24.5, `pack.input` 6.9
+    against 7.1, `compact` 8.3 against 8.3. Every reader chains in both.
+
+## Phase 3 results (2026-11-28)
+
+What landed:
+
+- **The QDQ conv rewrite (`rocket-fuse-qdq-conv`), dense and depthwise.**
+  - Its single-reader checks skip shape queries, and the pass retires them
+    (RocketShapeQueries.h).
+  - Every tensor it builds is sized with values: the rebuilt layout chain's
+    transposes, the encoding shift, the i32 accumulator, the requantization
+    tail and its transpose.
+  - Height and width may be symbolic; batch and channels may not.
+- **The int8 residual add and max pool (`RocketFuseInt8QdqPass`):** the same
+  treatment. The max pool's window stays required static; it is a 3x3
+  constant.
+- **The integer global average pool, with a runtime divisor.**
+  - With symbolic extents, torch divides the sum by
+    `sitofp(H * W)`, computed in i64 from the extents the window is built
+    from.
+  - The rewrite matches that product against the window's extents (through
+    an `index_cast` either way) or the image's, and carries `k` into the
+    requantization as a scalar.
+  - There it computes `k * zx` in i32 and `r = sx / (k * sy)` in f64,
+    rounded once to f32: the static form's operations in its order, so the
+    codes equal the static module's.
+  - A 1x1 output at unit stride and dilation is what proves the window
+    covers the image.
+  - Doing the f64 math inside the dispatch keeps it off IREE's host VM.
+
+Gates (models: stock ORT `quantize_static` per-channel QDQ, H/W made
+symbolic again; baseline = the same build with HEAD's two QDQ passes):
+
+- **Lit:** 63/63. New cases: a symbolic QDQ conv rewritten to the integer
+  convolution and requantization; a symbolic global average pool rewritten
+  with the runtime divisor; a divisor that is not the window's size
+  declined.
+- **Static builds unchanged:** ResNet50 and MobileNetV2 fp16, the board-set
+  int8 pair and the static QDQ pair, NPU and `--no-offload`, are identical to
+  the baseline apart from the build record's library hash and its CRC.
+- **Compile:**
+
+  | int8 build | Rocket sites | CPU sites | packed NPU edges |
+  |---|---|---|---|
+  | MobileNetV2 QDQ static 224 | 53 | 13 | 40 |
+  | MobileNetV2 QDQ `128:256`, before | 54 | 125 | 0 (every conv fell back to fp16) |
+  | MobileNetV2 QDQ `128:256`, now | **53** | **13** | **40** |
+  | ResNet50 QDQ static 224 | 71 | 3 | 85 |
+  | ResNet50 QDQ `128:256`, now | 67 | 8 | 72 |
+  | ResNet50 QDQ `128:224`, now | **71** | **3** | 82 |
+
+  - At 128:256, ResNet50's first stage reaches 64x64. That is past the
+    validated envelopes of the int8 add-ReLU matcher (H, W <= 56) and the
+    int8 stride-2 pool (<= 114), so three adds and one conv correctly stay
+    on the CPU.
+  - At 128:224 the CPU dispatch set is the static one exactly. The three
+    dense edges are around the PPU max pool, whose four-rounded stride can't
+    be proven symbolically (the Phase 2 rule).
+- **Board** (`orangepi`, 600 MHz, runtime from this tree):
+  - **The gate: at 224 the symbolic NPU module is bit-exact against the static
+    NPU module**, for MobileNetV2 (128:256) and ResNet50 (128:224).
+  - **Other sizes:** the symbolic NPU output against its own `--no-offload`
+    build has the same top-1 at 224, 160x192 and 256x256 (MobileNetV2) and at
+    224, 160x192 and 201x199 (ResNet50). The gap is 0.06-0.11 and 0.13-0.18
+    logits. That is the int8 path against the CPU-only arm's float QDQ
+    graph, not a symbolic-shape effect: at 224 the symbolic output is
+    bit-identical to static.
+  - **Latency at 224** (median of 11):
+
+    | int8 model | static | symbolic |
+    |---|---|---|
+    | MobileNetV2 | 8.61 ms | 8.66 ms |
+    | ResNet50 | 16.6 ms | 18.2 ms |
+
+    ResNet50's +1.6 ms is plausibly the three dense max-pool edges
+    (repack and compaction). Not profiled.
+
+Not done in Phase 3:
+
+- **The QDQ Gemm-as-1x1-conv rewrite** (`FuseQdqMatmul`) still needs a
+  static row count. Every classifier here has M = 1, so it never mattered.
+  A transformer's QDQ projections with a symbolic sequence length would
+  need it.
+
 ## Phases and gates
 
 **Phase 0: compiles at all. Done 2026-11-28; see above.**
@@ -522,7 +773,8 @@ pooling/element-wise `dim_bounds`, moved to Phase 2.**
   - BERT with a symbolic `sequence_length` gets the same matmul site count
     as the static 128 build (M is no longer a "channel").
 
-**Phase 2: bring back what's off (C).**
+**Phase 2: bring back what's off (C). Done 2026-11-28 (above), with the
+stem.**
 - `transform.rocket.match.dim_bounds` over `rocketExtentRange` for the
   pooling and element-wise matchers, with its `neutralize` twin.
 - Symbolic layout equality, divisibility from assumes, and pack-weights
@@ -533,7 +785,7 @@ pooling/element-wise `dim_bounds`, moved to Phase 2.**
 - Gate: symbolic ResNet50's packed NPU edges and CPU site count equal the
   static build's: 66 and 6 at `7c9169a`.
 
-**Phase 3: int8.**
+**Phase 3: int8. Done 2026-11-28 (above).**
 - The QDQ conv rewrite and its epilogue family on `getMixedSizes`.
 - The global avgpool's runtime divisor.
 - Gate: symbolic mnv2 int8, exact against the static int8 module at 224.

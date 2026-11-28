@@ -33,6 +33,20 @@
 // dispatch's reader count go into a `rocket.layout_decisions` array on the
 // function, which `rocket-compiler audit` prints -- the layout half of the
 // placement report.
+//
+// Symbolic extents (agent-docs/runtime-shapes-design.md, Phase 2). A dispatch
+// whose width, height or row count is a computed push constant is described
+// at a 1x1 placeholder: everything `chain_identity` asks except the pixel
+// count -- whole atoms, channel padding, pixel width -- depends on channels
+// and element width only, which are constants whenever the op was admitted.
+// The pixel count it does not need to know: an edge joins a consumer's input
+// to its producer's result through metadata-only reshapes, so both describe
+// one buffer, and with equal pixel widths (checked) they describe it with
+// equal pixel counts. What stays unprovable is the PPU's surface stride,
+// rounded up to four pixels, against an exact one; comparing the two at the
+// placeholder refuses exactly those mixed edges. The driver checks the real
+// geometry of every declared edge per dispatch and fails INTERNAL on a
+// mismatch, so a wrong declaration would be loud, not wrong numbers.
 
 #include <optional>
 #include <string>
@@ -60,6 +74,8 @@ struct Cube {
   rocket_plan_cube_desc_t desc{};
   bool wholeAtom = false;
   bool exact = false;
+  // Built at the placeholder extent; see the file comment.
+  bool symbolic = false;
 };
 
 std::optional<Cube> cube(uint32_t kind, size_t elementBytes, int64_t width, int64_t height,
@@ -97,6 +113,9 @@ struct Site {
   // The cube this dispatch publishes, when it publishes one, else why not.
   std::optional<Cube> output;
   std::string noOutputReason;
+  // Whether any spatial extent is a computed push constant, so every cube
+  // above is at the placeholder.
+  bool symbolic = false;
   // Decisions.
   uint32_t packedInputs = 0;
   uint32_t packedReaders = 0;
@@ -106,6 +125,9 @@ std::string siteName(DispatchTarget target) {
   return (target.executableOp.getSymName() + "::" + target.exportOp.getSymName()).str();
 }
 
+template <typename Dim, typename Spatial>
+bool describeKind(Site &site, std::optional<uint32_t> precision, Dim dim, Spatial spatial);
+
 // Fills the geometry half of `site` from its config and constant operands.
 // Returns false when the dispatch is not one this pass lays out (a kind
 // with no cube on either side, or a dimension that is not a constant).
@@ -114,11 +136,31 @@ bool describe(Site &site) {
   OperandRange arguments = site.op.getArguments();
   std::optional<uint32_t> precision = precisionCode(config);
   auto dim = [&](StringRef name) { return dimension(config, arguments, name); };
+  auto spatial = [&](StringRef name) {
+    return spatialDimension(config, arguments, name, site.symbolic);
+  };
+  bool ok = describeKind(site, precision, dim, spatial);
+  if (site.symbolic) {
+    for (std::optional<Cube> &input : site.inputs) {
+      if (input) {
+        input->symbolic = true;
+      }
+    }
+    if (site.output) {
+      site.output->symbolic = true;
+    }
+  }
+  return ok;
+}
+
+template <typename Dim, typename Spatial>
+bool describeKind(Site &site, std::optional<uint32_t> precision, Dim dim, Spatial spatial) {
+  DictionaryAttr config = site.config;
   if (site.kernel == "conv2d") {
     if (!precision) {
       return false;
     }
-    auto width = dim("input_width"), height = dim("input_height"),
+    auto width = spatial("input_width"), height = spatial("input_height"),
          cin = dim("input_channels"), cout = dim("output_channels"),
          kw = dim("weights_width"), kh = dim("weights_height"), stride = dim("stride");
     if (!width || !height || !cin || !cout || !kw || !kh || !stride) {
@@ -151,10 +193,17 @@ bool describe(Site &site) {
     desc.quantization.output_scale = 1.0f;
     rocket_plan_conv_plan_t plan{};
     plan.struct_size = sizeof(plan);
-    char message[256] = {0};
-    if (rocket_plan_conv(&desc, nullptr, &plan, message, sizeof(message)) != ROCKET_PLAN_OK) {
-      site.noOutputReason = std::string("planner refused: ") + message;
-      return true;
+    if (site.symbolic) {
+      // Nothing to plan: the extents are the runtime's, and the cubes below
+      // only need channels (see the file comment).
+      plan.output_width = 1;
+      plan.output_height = 1;
+    } else {
+      char message[256] = {0};
+      if (rocket_plan_conv(&desc, nullptr, &plan, message, sizeof(message)) != ROCKET_PLAN_OK) {
+        site.noOutputReason = std::string("planner refused: ") + message;
+        return true;
+      }
     }
     size_t inElem = inputElementBytes(*precision);
     size_t outElem = outputElementBytes(*precision);
@@ -196,7 +245,7 @@ bool describe(Site &site) {
     if (!precision) {
       return false;
     }
-    auto m = dim("m"), k = dim("k"), n = dim("n");
+    auto m = spatial("m"), k = dim("k"), n = dim("n");
     if (!m || !k || !n) {
       return false;
     }
@@ -219,22 +268,26 @@ bool describe(Site &site) {
     if (!precision) {
       return false;
     }
-    auto width = dim("input_width"), height = dim("input_height"), channels = dim("channels"),
-         kw = dim("kernel_width"), kh = dim("kernel_height"), sx = dim("stride_x"),
-         sy = dim("stride_y");
+    auto width = spatial("input_width"), height = spatial("input_height"),
+         channels = dim("channels"), kw = dim("kernel_width"), kh = dim("kernel_height"),
+         sx = dim("stride_x"), sy = dim("stride_y");
     if (!width || !height || !channels || !kw || !kh || !sx || !sy || *kw <= 0 || *kh <= 0 ||
         *sx <= 0 || *sy <= 0) {
       return false;
     }
     // The driver's `floor_output_extent`: the padded extent less the kernel,
-    // floored over the stride, plus one.
-    int64_t paddedW = *width + dim("pad_left").value_or(0) + dim("pad_right").value_or(0);
-    int64_t paddedH = *height + dim("pad_top").value_or(0) + dim("pad_bottom").value_or(0);
-    if (paddedW < *kw || paddedH < *kh) {
-      return false;
+    // floored over the stride, plus one. At the placeholder there is no
+    // extent to floor.
+    int64_t ow = 1, oh = 1;
+    if (!site.symbolic) {
+      int64_t paddedW = *width + dim("pad_left").value_or(0) + dim("pad_right").value_or(0);
+      int64_t paddedH = *height + dim("pad_top").value_or(0) + dim("pad_bottom").value_or(0);
+      if (paddedW < *kw || paddedH < *kh) {
+        return false;
+      }
+      ow = (paddedW - *kw) / *sx + 1;
+      oh = (paddedH - *kh) / *sy + 1;
     }
-    int64_t ow = (paddedW - *kw) / *sx + 1;
-    int64_t oh = (paddedH - *kh) / *sy + 1;
     size_t elem = inputElementBytes(*precision);
     site.inputs.assign(2, std::nullopt);
     site.inputs[0] = cube(ROCKET_PLAN_CUBE_POOLING, elem, *width, *height, *channels);
@@ -247,7 +300,7 @@ bool describe(Site &site) {
     return true;
   }
   if (site.kernel == "elementwise_binary") {
-    auto width = dim("width"), height = dim("height"), channels = dim("channels");
+    auto width = spatial("width"), height = spatial("height"), channels = dim("channels");
     if (!width || !height || !channels) {
       return false;
     }
@@ -373,12 +426,26 @@ struct RocketAssignLayoutPass
               edge.reason = producer->noOutputReason;
             } else {
               char message[256] = {0};
-              uint32_t status = rocket_plan_chain_identity(&producer->output->desc,
-                                                           &site->inputs[binding]->desc, message,
+              rocket_plan_cube_desc_t produced = producer->output->desc;
+              rocket_plan_cube_desc_t consumed = site->inputs[binding]->desc;
+              bool symbolic = producer->output->symbolic || site->inputs[binding]->symbolic;
+              if (symbolic) {
+                // One buffer: the pixel counts agree whenever the pixel widths
+                // do, so compare everything else at the placeholder.
+                produced.width = produced.height = 1;
+                consumed.width = consumed.height = 1;
+              }
+              uint32_t status = rocket_plan_chain_identity(&produced, &consumed, message,
                                                            sizeof(message));
               if (status == ROCKET_PLAN_OK) {
                 edge.packed = true;
-                edge.reason = "geometries identical";
+                edge.reason = symbolic ? "geometries identical (symbolic extents: one buffer, "
+                                         "equal pixel widths)"
+                                       : "geometries identical";
+              } else if (symbolic) {
+                edge.reason = std::string(message) +
+                              " (symbolic extents: compared at 1x1, so a four-rounded PPU "
+                              "stride against an exact one cannot be proven equal)";
               } else {
                 edge.reason = message;
               }
