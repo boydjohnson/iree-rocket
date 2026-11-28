@@ -560,9 +560,11 @@ Gates:
 - **Static builds byte-identical:** ResNet50, MobileNetV2, BERT@128 and the
   int8 MobileNetV2 and ResNet50 board-set models, NPU and `--no-offload`
   arms, compiled with the spec at the same path.
-- **Determinism finding:** the NPU vmfb embeds the transform spec's path. The
-  same spec at two paths gives different bytes. That is a leak to close
-  under #135's determinism contract.
+- **Determinism:** on the Phase 2 tree before #142, the NPU vmfb embedded
+  the transform spec's path, so the same spec at two paths gave different
+  bytes. #142 (no file locations in the output) closes it. Merged with
+  #142, MobileNetV2 compiled with the spec at two different paths is
+  byte-identical, and no path string is left in the vmfb.
 - **Compile:**
 
   | build | Rocket sites | CPU sites | packed NPU edges |
