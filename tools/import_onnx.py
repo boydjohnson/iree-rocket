@@ -12,6 +12,20 @@ offloads *nothing*. Some models leave more than batch symbolic --
 and the spatial extents need pinning too. `--dim NAME=VALUE` sets each one; a
 `dim_param` with no value given is an error rather than a guess.
 
+**Or give it a range.** `--dim NAME=LO:HI` keeps the dim symbolic and bounds
+it: after import, the entry function opens with one `torch.symbolic_int
+"NAME" {min_val = LO, max_val = HI}` per name and a `torch.bind_symbolic_shape`
+per argument, which IREE's input conversion turns into `util.assume.int` on the
+argument's dims (agent-docs/runtime-shapes-design.md, Phase 1). Two inputs
+naming the same `dim_param` share one symbol, so the compiler knows their
+extents are equal. The Rocket admission checks read the bound: a symbolic
+sequence length or channel count is admitted when its whole range is inside
+the envelope. Upstream keeps only the maximum (it discards torch's `min_val`),
+so LO documents intent and HI decides. `--dim NAME=?` is symbolic with no
+bound, and anything that needs one stays on the CPU. Batch is still pinned:
+the Rocket ABI has no batch. The oracle samples a ranged dim at HI unless
+`--sample NAME=VALUE` says otherwise; `NAME=?` needs one.
+
 **Build the oracle before importing, not after.** Without a reference from the
 model's own runtime, a difference measured later cannot be attributed to the
 NPU rather than to the import. ISSUES.md C14 is exactly that case: a
@@ -136,9 +150,11 @@ def resolve_dim(name: str, shape: dict[str, int]) -> int | None:
     return None
 
 
-def pin_value(value, shape: dict[str, int], unresolved: set[str]) -> None:
+def pin_value(
+    value, shape: dict[str, int], unresolved: set[str], ranged=frozenset()
+) -> None:
     for dim in value.type.tensor_type.shape.dim:
-        if not dim.HasField("dim_param"):
+        if not dim.HasField("dim_param") or dim.dim_param in ranged:
             continue
         resolved = resolve_dim(dim.dim_param, shape)
         if resolved is None:
@@ -220,7 +236,12 @@ def sample_for(value, shape: dict[str, int], overrides: dict[str, str], np, onnx
     zero, which is what an empty KV cache looks like on a prefill.
     """
     tensor = value.type.tensor_type
-    dims = [d.dim_value for d in tensor.shape.dim]
+    # A dim left symbolic by a `--dim NAME=LO:HI` range is sampled at the value
+    # `shape` carries for it (`--sample`, else HI).
+    dims = [
+        shape[d.dim_param] if d.HasField("dim_param") else d.dim_value
+        for d in tensor.shape.dim
+    ]
     is_int = tensor.elem_type in (
         onnx.TensorProto.INT64,
         onnx.TensorProto.INT32,
@@ -383,6 +404,99 @@ def wrap_rank3_rotary_embedding(model, onnx, shapes) -> int:
     return count
 
 
+def split_top_level(text: str, sep: str = ",") -> list[str]:
+    """Splits on `sep` outside any (), [], <> or {}."""
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(text):
+        if ch in "([<{":
+            depth += 1
+        elif ch in ")]>}":
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return [part.strip() for part in parts if part.strip()]
+
+
+def bind_symbolic_dims(
+    text: str, inputs, ranges: dict[str, tuple[int, int | None]]
+) -> tuple[str, int]:
+    """Opens the entry function with `torch.symbolic_int` + `bind_symbolic_shape`.
+
+    `inputs` are the graph inputs in argument order (initializers excluded),
+    `ranges` the `--dim NAME=LO:HI` names. Each argument with a ranged dim is
+    bound with an affine map over the symbols, e.g. `(1, 3, s0, s1)`. The
+    importer's argument types are checked against the ONNX dims first: a `?`
+    where ONNX says a number, or the reverse, means the two disagree on which
+    dim is which, and binding the wrong one would hand the compiler a false
+    bound.
+    """
+    match = re.search(
+        r"func\.func @[\w$.-]+\((.*?)\) -> .*?attributes \{[^\n]*torch\.onnx_meta[^\n]*\{\n",
+        text,
+    )
+    if not match:
+        raise SystemExit("error: no torch.onnx_meta entry function to bind dims on")
+    args = split_top_level(match.group(1))
+    if len(args) != len(inputs):
+        raise SystemExit(
+            f"error: the entry function has {len(args)} argument(s) but the graph "
+            f"has {len(inputs)} non-initializer input(s)"
+        )
+    names = sorted(
+        {d.dim_param for v in inputs for d in v.type.tensor_type.shape.dim
+         if d.HasField("dim_param") and d.dim_param in ranges}
+    )
+    if not names:
+        return text, 0
+    MAX_DIM = (1 << 53) - 1
+    symbol = {name: f"%rocket_dim_{i}" for i, name in enumerate(names)}
+    lines = []
+    for name in names:
+        lo, hi = ranges[name]
+        lines.append(
+            f'    {symbol[name]} = torch.symbolic_int "{name}" '
+            f"{{min_val = {lo}, max_val = {hi if hi is not None else MAX_DIM}}} : !torch.int"
+        )
+    bound = 0
+    for arg, value in zip(args, inputs):
+        ssa, _, mlir_type = arg.partition(":")
+        mlir_type = mlir_type.strip()
+        dims_text = re.match(r"!torch\.vtensor<\[([^\]]*)\]", mlir_type)
+        onnx_dims = value.type.tensor_type.shape.dim
+        if not dims_text:
+            continue
+        mlir_dims = [d.strip() for d in dims_text.group(1).split(",") if d.strip()]
+        if len(mlir_dims) != len(onnx_dims):
+            raise SystemExit(f"error: {value.name}: rank {len(mlir_dims)} in MLIR, {len(onnx_dims)} in ONNX")
+        used, exprs = [], []
+        for mlir_dim, onnx_dim in zip(mlir_dims, onnx_dims):
+            symbolic = onnx_dim.HasField("dim_param") and onnx_dim.dim_param in ranges
+            if symbolic != (mlir_dim == "?"):
+                raise SystemExit(
+                    f"error: {value.name}: MLIR dim {mlir_dim!r} against ONNX "
+                    f"{onnx_dim.dim_param or onnx_dim.dim_value!r}; the importer and the "
+                    "graph disagree on which dim is symbolic"
+                )
+            if symbolic:
+                if onnx_dim.dim_param not in used:
+                    used.append(onnx_dim.dim_param)
+                exprs.append(f"s{used.index(onnx_dim.dim_param)}")
+            else:
+                exprs.append(mlir_dim)
+        if not used:
+            continue
+        syms = ", ".join(f"s{i}" for i in range(len(used)))
+        lines.append(
+            f"    torch.bind_symbolic_shape {ssa.strip()}, "
+            f"[{', '.join(symbol[n] for n in used)}], "
+            f"affine_map<()[{syms}] -> ({', '.join(exprs)})> : {mlir_type}"
+        )
+        bound += 1
+    return text[: match.end()] + "\n".join(lines) + "\n" + text[match.end():], bound
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
@@ -391,8 +505,15 @@ def main() -> None:
         "--dim",
         action="append",
         default=[],
+        metavar="NAME=VALUE|NAME=LO:HI|NAME=?",
+        help="value, or range, for one dim_param; repeatable, and every one must be given",
+    )
+    parser.add_argument(
+        "--sample",
+        action="append",
+        default=[],
         metavar="NAME=VALUE",
-        help="value for one dim_param; repeatable, and every one must be given",
+        help="the value the oracle samples a ranged dim at (default: its HI)",
     )
     parser.add_argument(
         "--input",
@@ -400,6 +521,12 @@ def main() -> None:
         default=[],
         metavar="NAME=KIND",
         help="override an oracle input: zeros, ones, arange, ids or uniform",
+    )
+    parser.add_argument(
+        "--opset-version",
+        type=int,
+        help="passed to iree-import-onnx, which upgrades the graph first; 20 is "
+        "what an opset-11 export needs for its MaxPool to legalize",
     )
     parser.add_argument("--skip-oracle", action="store_true")
     args = parser.parse_args()
@@ -411,11 +538,34 @@ def main() -> None:
     from qoperator_expand import drop_unused_microsoft_opset, expand_qoperator_ops
 
     shape = {}
+    ranges: dict[str, tuple[int, int | None]] = {}
     for entry in args.dim:
         name, _, value = entry.partition("=")
-        if not value.lstrip("-").isdigit():
-            raise SystemExit(f"error: --dim wants NAME=VALUE, got {entry!r}")
-        shape[name] = int(value)
+        if value == "?":
+            ranges[name] = (1, None)
+        elif ":" in value:
+            lo, _, hi = value.partition(":")
+            if not (lo.isdigit() and hi.isdigit()) or not 1 <= int(lo) <= int(hi):
+                raise SystemExit(f"error: --dim wants NAME=LO:HI with 1 <= LO <= HI, got {entry!r}")
+            ranges[name] = (int(lo), int(hi))
+        elif value.lstrip("-").isdigit():
+            shape[name] = int(value)
+        else:
+            raise SystemExit(f"error: --dim wants NAME=VALUE, NAME=LO:HI or NAME=?, got {entry!r}")
+    samples_at = dict(shape)
+    for name, (lo, hi) in ranges.items():
+        samples_at[name] = hi
+    for entry in args.sample:
+        name, _, value = entry.partition("=")
+        if name not in ranges or not value.isdigit():
+            raise SystemExit(f"error: --sample wants NAME=VALUE for a ranged --dim, got {entry!r}")
+        lo, hi = ranges[name]
+        if not (lo <= int(value) and (hi is None or int(value) <= hi)):
+            raise SystemExit(f"error: --sample {entry!r} is outside its range")
+        samples_at[name] = int(value)
+    for name, (_, hi) in ranges.items():
+        if hi is None and name not in dict(e.split("=", 1) for e in args.sample):
+            raise SystemExit(f"error: --dim {name}=? needs --sample {name}=VALUE for the oracle")
     overrides = dict(entry.split("=", 1) for entry in args.input)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -434,9 +584,24 @@ def main() -> None:
     print(f"    com.microsoft contrib ops: {'yes' if contrib else 'no'}")
 
     unresolved: set[str] = set()
+    if not has_contrib_ops(model):
+        # An output's extents follow from the inputs', and an exporter names
+        # its symbolic ones itself (`LayerNormalizationlast_hidden_state_dim_1`
+        # for what is really `sequence_length`). Clear any name the user did
+        # not give and let shape inference, which runs below, derive it.
+        known = set(shape) | set(ranges)
+        for value in model.graph.output:
+            for dim in value.type.tensor_type.shape.dim:
+                if dim.HasField("dim_param") and resolve_dim(dim.dim_param, shape) is None and dim.dim_param not in known:
+                    dim.Clear()
     for value in list(model.graph.input) + list(model.graph.output):
-        pin_value(value, shape, unresolved)
+        pin_value(value, shape, unresolved, frozenset(ranges))
 
+    if contrib and ranges:
+        raise SystemExit(
+            "error: --dim NAME=LO:HI is not supported with com.microsoft contrib ops: "
+            "their value_info has to be pinned (step 1 below), and a range cannot be"
+        )
     if contrib:
         # Pin, do not clear: infer_shapes cannot recompute a fused op's result
         # type, and a dropped one becomes !torch.none at the importer.
@@ -483,7 +648,7 @@ def main() -> None:
     )
 
     samples = {
-        value.name: sample_for(value, shape, overrides, np, onnx)
+        value.name: sample_for(value, samples_at, overrides, np, onnx)
         for value in model.graph.input
     }
     manifest = []
@@ -535,11 +700,22 @@ def main() -> None:
     mlir = args.out_dir / f"{stem}.mlir"
     print(f"[3/3] iree-import-onnx -> {mlir}")
     command = ["iree-import-onnx", str(pinned), "-o", str(mlir)]
+    if args.opset_version:
+        command += ["--opset-version", str(args.opset_version)]
     if contrib:
         # onnx.checker rejects SimplifiedLayerNormalization in the default
         # domain; --large-model is what skips it.
         command.append("--large-model")
     subprocess.run(command, check=True)
+    if ranges:
+        initializers = {i.name for i in model.graph.initializer}
+        inputs = [v for v in model.graph.input if v.name not in initializers]
+        text, bound = bind_symbolic_dims(mlir.read_text(), inputs, ranges)
+        mlir.write_text(text)
+        print(
+            f"    bound {', '.join(f'{n}={lo}:{hi if hi else chr(63)}' for n, (lo, hi) in sorted(ranges.items()))} "
+            f"on {bound} argument(s)"
+        )
     print(f"    {mlir.stat().st_size / 1e6:.0f} MB")
     print(
         f"\nnext: rocket-compiler audit --input {mlir}\n"

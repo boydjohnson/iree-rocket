@@ -260,12 +260,21 @@ fn export_kind(export: &str) -> Option<String> {
     let after_ordinal = tail.strip_prefix(|c: char| c.is_ascii_digit())?;
     let after_ordinal = after_ordinal.trim_start_matches(|c: char| c.is_ascii_digit());
     let kind = after_ordinal.strip_prefix('_')?;
-    // Everything up to the first token that starts with a digit: that is the
-    // extents group, and `matmul_like` shows why the kind is not just the
-    // first token.
+    // Everything up to the extents group, and `matmul_like` shows why the kind
+    // is not just the first token. IREE spells a symbolic extent `D`
+    // (`matmul_Dx768x768_f32`, `elementwise_D_f32`), so the group is any token
+    // whose `x`-separated pieces are all numbers or `D` -- not just one that
+    // starts with a digit, which let a dynamic dispatch's extents into its
+    // kind and hid every symbolic matmul left on the CPU from the audit.
+    let is_extents = |word: &str| {
+        !word.is_empty()
+            && word.split('x').all(|piece| {
+                piece == "D" || (!piece.is_empty() && piece.bytes().all(|b| b.is_ascii_digit()))
+            })
+    };
     let words: Vec<&str> = kind
         .split('_')
-        .take_while(|word| !word.starts_with(|c: char| c.is_ascii_digit()))
+        .take_while(|word| !is_extents(word))
         .collect();
     if words.is_empty() {
         return None;
@@ -501,6 +510,19 @@ mod tests {
         );
         assert_eq!(
             export_kind("main$async_dispatch_7_elementwise_401408_f16").as_deref(),
+            Some("elementwise")
+        );
+        // Symbolic extents are `D`, and they end the kind just the same.
+        assert_eq!(
+            export_kind("main_graph$async_dispatch_15_matmul_Dx768x768_f32").as_deref(),
+            Some("matmul")
+        );
+        assert_eq!(
+            export_kind("main_graph$async_dispatch_10_batch_matmul_DxDxDx64_f32").as_deref(),
+            Some("batch_matmul")
+        );
+        assert_eq!(
+            export_kind("main_graph$async_dispatch_4_elementwise_D_f32").as_deref(),
             Some("elementwise")
         );
         // No extents at all.

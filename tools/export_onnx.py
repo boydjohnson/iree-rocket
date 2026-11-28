@@ -23,6 +23,14 @@ Exporting without `dynamic_axes` sidesteps the pinning problem instead of
 fixing it afterwards -- `tools/import_onnx.py --dim` is for models published by
 someone else.
 
+**Unless a symbolic dim is the point.** `--dynamic-axis input_ids:1=sequence_length`
+exports that axis as a `dim_param` (torch `dynamic_axes`), for the
+runtime-shapes work (agent-docs/runtime-shapes-design.md): import it with
+`tools/import_onnx.py --dim sequence_length=LO:HI` and the compiler admits
+against the range. Name the same axis on every input that shares it; the
+outputs that follow from it are named by the exporter. The artifact gets a
+`.dyn` stem so it never overwrites the static export.
+
 **`graph.value_info` is cleared and re-inferred.** The exporter writes types
 that shape inference can reproduce, and stale ones survive graph edits made
 later.
@@ -262,7 +270,12 @@ def ort_constant_fold(path: Path) -> Path:
 
 
 def export(
-    name: str, precision: str, out_dir: Path, opset: int, simplify: bool
+    name: str,
+    precision: str,
+    out_dir: Path,
+    opset: int,
+    simplify: bool,
+    dynamic_axes: dict[str, dict[int, str]] | None = None,
 ) -> Path:
     import torch
     import onnx
@@ -272,7 +285,8 @@ def export(
     model, example, input_names, output_names = REGISTRY[name](dtype)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"{name}.{precision}.onnx"
+    stem = f"{name}.dyn" if dynamic_axes else name
+    path = out_dir / f"{stem}.{precision}.onnx"
     print(f"[1/2] torch.onnx.export -> {path}")
     torch.onnx.export(
         model,
@@ -283,6 +297,7 @@ def export(
         output_names=output_names,
         do_constant_folding=True,
         dynamo=False,
+        dynamic_axes=dynamic_axes or None,
     )
 
     if simplify:
@@ -311,17 +326,32 @@ def main() -> None:
     parser.add_argument("--precision", choices=("fp16", "f32"), default="fp16")
     parser.add_argument("--opset", type=int, default=17)
     parser.add_argument(
+        "--dynamic-axis",
+        action="append",
+        default=[],
+        metavar="INPUT:DIM=NAME",
+        help="export INPUT's axis DIM as the dim_param NAME; repeatable",
+    )
+    parser.add_argument(
         "--no-simplify",
         action="store_true",
         help="skip the ONNX Runtime constant-folding pass",
     )
     args = parser.parse_args()
+    dynamic_axes: dict[str, dict[int, str]] = {}
+    for entry in args.dynamic_axis:
+        target, _, dim_name = entry.partition("=")
+        input_name, _, axis = target.partition(":")
+        if not (input_name and axis.isdigit() and dim_name):
+            raise SystemExit(f"error: --dynamic-axis wants INPUT:DIM=NAME, got {entry!r}")
+        dynamic_axes.setdefault(input_name, {})[int(axis)] = dim_name
     export(
         args.model,
         args.precision,
         args.out_dir,
         args.opset,
         not args.no_simplify,
+        dynamic_axes,
     )
 
 

@@ -1,9 +1,12 @@
 # Runtime shapes: survey and design (2026-11-28)
 
-Status: **survey measured, design proposed, Phase 0 done** (see
-[Phase 0 results](#phase-0-results-2026-11-28): symbolic-H/W ResNet50 and
-MobileNetV2 compile with the shipped spec and match `--no-offload` on the
-board at three resolutions; static builds are byte-identical). This updates
+Status: **Phases 0 and 1 done.**
+- [Phase 0](#phase-0-results-2026-11-28): symbolic-H/W ResNet50 and
+  MobileNetV2 compile with the shipped spec and match `--no-offload` on the
+  board at three resolutions; static builds are byte-identical.
+- [Phase 1](#phase-1-results-2026-11-28): `--dim NAME=LO:HI` at import reaches
+  admission. BERT with a symbolic sequence length offloads all 72 matmuls (0
+  before) and runs at static speed; static builds are byte-identical. This updates
 [DYNAMIC_SHAPES.md](../DYNAMIC_SHAPES.md) (2026-09). That file read the
 code; this one ran symbolic models through the compiler and on the board.
 It also covers everything built since September: the layout contract, lazy
@@ -401,6 +404,100 @@ Symbolic chains nothing. Each of those rows is a Phase 2 item (section C)
 or the static-only stem rewrite. Phase 2's gate (packed edges and CPU sites
 equal to static) is therefore also the performance gate.
 
+## Phase 1 results (2026-11-28)
+
+What landed:
+
+- **Import.**
+  - `tools/import_onnx.py --dim NAME=LO:HI` keeps a `dim_param` symbolic.
+    After `iree-import-onnx`, it opens the entry function with
+    `torch.symbolic_int "NAME" {min_val = LO, max_val = HI}` and one
+    `torch.bind_symbolic_shape` per argument. Inputs that share a name share
+    the symbol.
+  - `NAME=?` is symbolic with no bound. `--sample NAME=V` picks the oracle's
+    extent (default HI).
+  - Output dims that an exporter named itself are cleared and re-inferred.
+  - `--opset-version` passes through to the importer (opset 11 ResNet50's
+    MaxPool needs 20).
+  - `tools/export_onnx.py --dynamic-axis INPUT:DIM=NAME` exports a symbolic
+    axis, written to a `.dyn` stem.
+- **The first probe answered the open question in section 1:** the bind ops
+  survive `torch-onnx-to-torch`. IREE's BindSymbolicShapes turns them into
+  `util.assume.int` + `flow.tensor.tie_shape`. It keeps only the maximum;
+  upstream discards torch's `min_val` and writes `umin = 1`.
+- **Bounds reach admission** (`RocketValueBounds.cpp`).
+  `rocketExtentRange` runs `ValueBoundsConstraintSet` with
+  `allowIntegerType`, because torch computes extents in i64. Three external
+  models upstream lacks:
+  - `flow.tensor.tie_shape`: its result's dims are its dim operands;
+  - `arith.index_cast` / `index_castui`;
+  - `tensor.reshape` over `tensor.from_elements`. This is the lowering of an
+    ONNX `Reshape` with a computed target, and BERT's attention output
+    projection sits behind one in every layer.
+- **Admission takes ranges.** `RocketCandidate` carries Cin/Cout (or K/N)
+  and the matmul's M as ranges. `rocketAdmit`, shared by `match.admitted`
+  and the plan record, asks rocket-core at both corners. The envelope is a
+  box of per-axis ceilings and floors, so the corners decide it.
+  - A symbolic axis with no upper bound declines with a message naming
+    `--dim NAME=LO:HI`.
+  - 2^53 - 1, BindSymbolicShapes' "no maximum", counts as no bound.
+  - The record prints a bounded axis as `?[1..512]`.
+- **Audit:** a CPU dispatch with symbolic extents (`matmul_Dx768x768_f32`) is
+  now recognized as a contraction. The `D` in its name used to hide it.
+
+Gates (scratch compiler from this tree; the baseline is the same build
+relinked with HEAD's plugin sources):
+
+- **Lit:** 63/63, including:
+  - a bounded symbolic Cin admitted, and one past the ceiling refused;
+  - a bounded M admitted, directly and through a computed reshape;
+  - M past 4096 refused;
+  - an unbounded dim and the 2^53 sentinel declined with the message.
+- **Static builds byte-identical:** ResNet50, MobileNetV2 and BERT pinned to
+  128, NPU and `--no-offload` arms.
+- **Pinned import unchanged:** `import_onnx.py` on MobileNetV2 writes the same
+  pinned ONNX and oracle as HEAD's.
+- **BERT-base, exported with `sequence_length` symbolic:**
+
+  | import | Rocket sites | matmuls on the NPU | contraction CPU sites |
+  |---|---|---|---|
+  | `sequence_length=128` (pinned) | 72 | 72 | 24 (attention) |
+  | `sequence_length=1:512`, baseline compiler | 0 | 0 | -- |
+  | `sequence_length=1:512` | **72** | **72**, all `deferred` | 24 (attention) |
+  | `sequence_length=?` | 0 | 0, "no upper bound" | -- |
+
+- **Board,** one ranged vmfb, NPU vs `--no-offload` at three lengths:
+
+  | sequence | max abs diff | NPU IRQs | median latency |
+  |---|---|---|---|
+  | 64 | 0.0055 | 84 | 60.6 ms |
+  | 128 | 0.0024 | 108 | 102 ms |
+  | 384 | 0.0049 | 324 | 371 ms |
+
+  - Against the ORT oracle at 128: 0.0024 (the static NPU build: 0.0026).
+  - The static NPU build at 128: 100 ms. The f32 `--no-offload` arm at 128:
+    1,227 ms.
+  - BERT pays nothing for being symbolic, unlike ResNet50 (Phase 0). Its
+    matmuls never chained in the static build either (0 packed edges), so
+    there was nothing to lose.
+
+Not done in Phase 1, and why:
+
+- **The pooling and element-wise matchers still read IREE's
+  `transform.iree.match.dim_bounds`.** That runs the same analysis without
+  `allowIntegerType`, so the i64 extent arithmetic stops it and a ranged
+  model's pools stay on the CPU. ResNet50's one max pool is the measured
+  case. The fix is a `transform.rocket.match.dim_bounds` with the same
+  syntax over `rocketExtentRange`, with its `no_offload` twin in
+  `spec::neutralize` (DS5's rule). It is the first item of Phase 2.
+- **LO is not used.** Upstream drops it. The only admission floor it could
+  matter for is the int8 requant rungs' `Cout >= 16`, and channel counts are
+  static in every model here. Emitting our own `util.assume.int` would
+  carry it if that ever changes.
+- **Divisibility is free to add.** A bind map of `(1, 3, s0 * 32, s1 * 32)`
+  makes BindSymbolicShapes emit `udiv = 32`, which is what Phase 2's layout
+  proofs (pool cube pixel count % 4) need. No CLI spells it yet.
+
 ## Phases and gates
 
 **Phase 0: compiles at all. Done 2026-11-28; see above.**
@@ -415,7 +512,8 @@ equal to static) is therefore also the performance gate.
     three resolutions, with the same top-1. This note's runs, without the
     pass swapped out.
 
-**Phase 1: names and ranges.**
+**Phase 1: names and ranges. Done 2026-11-28 (above), except the
+pooling/element-wise `dim_bounds`, moved to Phase 2.**
 - The import rewrite, `--dim LO:HI`, `extentBound`, admission against `hi`
   (E), and the EW `dim_bounds` reached through assumes.
 - Gates:
@@ -425,6 +523,8 @@ equal to static) is therefore also the performance gate.
     as the static 128 build (M is no longer a "channel").
 
 **Phase 2: bring back what's off (C).**
+- `transform.rocket.match.dim_bounds` over `rocketExtentRange` for the
+  pooling and element-wise matchers, with its `neutralize` twin.
 - Symbolic layout equality, divisibility from assumes, and pack-weights
   placeholders.
 - The static-only rewrites that Phase 0's site counts point at: the

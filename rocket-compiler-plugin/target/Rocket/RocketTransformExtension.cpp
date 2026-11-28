@@ -79,15 +79,18 @@ DiagnosedSilenceableFailure rocket_transform::MatchAdmittedOp::matchOperation(
     return emitSilenceableError()
            << "not a convolution or matmul the Rocket planner reads";
   }
-  // The admission envelope is indexed by channels, kernel and stride only,
-  // so a dynamic *spatial* extent is fine here -- but a dynamic channel
-  // count or kernel is not, and nothing downstream would catch it: the
-  // planner defers a dynamic op to the runtime, which would then have to
-  // fail a dispatch the compiler had already committed to.
+  // The admission envelope is indexed by channels, kernel and stride (and a
+  // matmul's row count), so a dynamic *spatial* extent is fine here. A
+  // symbolic channel or row count is admitted against its range -- both
+  // ends, see rocketAdmit -- when the import bounded it; one with no upper
+  // bound, or a symbolic kernel, cannot be checked, and nothing downstream
+  // would catch it: the planner defers a dynamic op to the runtime, which
+  // would then have to fail a dispatch the compiler had already committed
+  // to.
   if (candidate->channelsDynamic) {
     return emitSilenceableError()
-           << "dynamic channel counts or kernel extents: the admission "
-              "envelope cannot be checked, so the op stays on the CPU";
+           << kRocketUnboundedAdmissionMessage
+           << ", so the op stays on the CPU";
   }
 
   uint32_t precision;
@@ -110,27 +113,8 @@ DiagnosedSilenceableFailure rocket_transform::MatchAdmittedOp::matchOperation(
   }
 
   std::array<char, 512> message{};
-  uint32_t status;
-  if (candidate->matmul) {
-    rocket_plan_matmul_admission_desc_t desc{};
-    desc.struct_size = sizeof(desc);
-    desc.precision = precision;
-    desc.m = static_cast<uint64_t>(candidate->width);
-    desc.k = static_cast<uint64_t>(candidate->inChannels);
-    desc.n = static_cast<uint64_t>(candidate->outChannels);
-    status = rocket_admit_matmul(&desc, message.data(), message.size());
-  } else {
-    rocket_plan_admission_desc_t desc{};
-    desc.struct_size = sizeof(desc);
-    desc.precision = precision;
-    desc.kernel_height = static_cast<uint64_t>(candidate->kernelHeight);
-    desc.kernel_width = static_cast<uint64_t>(candidate->kernelWidth);
-    desc.stride = static_cast<uint64_t>(candidate->strideH);
-    desc.in_channels = static_cast<uint64_t>(candidate->inChannels);
-    desc.out_channels = static_cast<uint64_t>(candidate->outChannels);
-    desc.depthwise = candidate->depthwise ? 1 : 0;
-    status = rocket_admit_conv(&desc, message.data(), message.size());
-  }
+  uint32_t status =
+      rocketAdmit(*candidate, precision, message.data(), message.size());
   if (status != ROCKET_PLAN_OK) {
     return emitSilenceableError()
            << "outside the Rocket admission envelope ["

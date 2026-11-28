@@ -105,6 +105,7 @@ set(_ROCKET_SRCS
   "RocketPromoteUnclaimedConvInputsPass.cpp"
   "RocketTarget.cpp"
   "RocketTransformExtension.cpp"
+  "RocketValueBounds.cpp"
   "RocketTransposeQuantizedConvPass.cpp"
   "RocketVerifyConvShapesPass.cpp"
 )
@@ -122,6 +123,7 @@ set(_ROCKET_DEPS
   MLIRSupport
   MLIRTensorDialect
   MLIRTransforms
+  MLIRValueBoundsOpInterface
   iree::compiler::Dialect::Flow::IR
   iree::compiler::Dialect::HAL::IR
   iree::compiler::Dialect::HAL::Target

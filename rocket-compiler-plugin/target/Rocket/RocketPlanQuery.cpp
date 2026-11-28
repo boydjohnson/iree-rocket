@@ -51,6 +51,11 @@ std::optional<RocketCandidate> readRocketCandidate(Operation *op) {
   if (!input || !filter || !output) {
     return std::nullopt;
   }
+  Value inputValue = linalgOp.getDpsInputs()[0];
+  Value filterValue = linalgOp.getDpsInputs()[1];
+  // Where each admission axis is read from, resolved to a range after the
+  // switch: {operand, dimension}.
+  std::pair<Value, int64_t> inAxis, outAxis, rowsAxis;
   RocketCandidate c;
   c.inputElement = input.getElementType();
   c.filterElement = filter.getElementType();
@@ -73,6 +78,8 @@ std::optional<RocketCandidate> readRocketCandidate(Operation *op) {
           .Case<linalg::Conv2DNhwcHwcfOp>([&](auto) {
             c.kind = "dense_conv2d";
             c.layout = "nhwc";
+            inAxis = {inputValue, 3};
+            outAxis = {filterValue, 3};
             c.batch = dim(input, 0, dyn);
             c.height = dim(input, 1, dyn);
             c.width = dim(input, 2, dyn);
@@ -87,6 +94,8 @@ std::optional<RocketCandidate> readRocketCandidate(Operation *op) {
           .Case<linalg::Conv2DNchwFchwOp>([&](auto) {
             c.kind = "dense_conv2d";
             c.layout = "nchw";
+            inAxis = {inputValue, 1};
+            outAxis = {filterValue, 0};
             c.batch = dim(input, 0, dyn);
             c.inChannels = both(input, 1);
             c.height = dim(input, 2, dyn);
@@ -101,6 +110,8 @@ std::optional<RocketCandidate> readRocketCandidate(Operation *op) {
           .Case<linalg::DepthwiseConv2DNhwcHwcOp>([&](auto) {
             c.kind = "depthwise_conv2d";
             c.layout = "nhwc";
+            inAxis = {inputValue, 3};
+            outAxis = inAxis;
             c.depthwise = true;
             c.batch = dim(input, 0, dyn);
             c.height = dim(input, 1, dyn);
@@ -116,6 +127,8 @@ std::optional<RocketCandidate> readRocketCandidate(Operation *op) {
           .Case<linalg::DepthwiseConv2DNchwChwOp>([&](auto) {
             c.kind = "depthwise_conv2d";
             c.layout = "nchw";
+            inAxis = {inputValue, 1};
+            outAxis = inAxis;
             c.depthwise = true;
             c.batch = dim(input, 0, dyn);
             c.inChannels = both(input, 1);
@@ -131,6 +144,9 @@ std::optional<RocketCandidate> readRocketCandidate(Operation *op) {
           .Case<linalg::MatmulOp>([&](linalg::MatmulOp matmul) {
             c.kind = "matmul";
             c.layout = "row_major";
+            rowsAxis = {inputValue, 0};
+            inAxis = {inputValue, 1};
+            outAxis = {filterValue, 1};
             c.matmul = true;
             // [M,K] x [K,N]: M is the convolution width, K/N the channels.
             c.width = dim(input, 0, dyn);
@@ -140,10 +156,8 @@ std::optional<RocketCandidate> readRocketCandidate(Operation *op) {
             c.outWidth = dim(output, 0, dyn);
             c.outHeight = 1;
             // M is a spatial extent for the planner and an admission axis
-            // for the envelope, so it counts for both.
-            if (ShapedType::isDynamic(c.width)) {
-              chan = true;
-            }
+            // for the envelope (rowsAxis, resolved below), so a symbolic M
+            // defers planning and needs a bound to be admitted.
             if (matmul.hasUserDefinedMaps()) {
               c.formProblem = "user-defined indexing maps (a transposed or "
                               "broadcast operand); the FC lowering takes "
@@ -159,6 +173,30 @@ std::optional<RocketCandidate> readRocketCandidate(Operation *op) {
     readSteps(op, "strides", c.strideH, c.strideW);
     readSteps(op, "dilations", c.dilationH, c.dilationW);
   }
+  // The admission axes as ranges. A symbolic channel count or row count is
+  // admissible when it has an upper bound; a symbolic kernel never is (the
+  // envelope is indexed by it, and weights are constants in every model
+  // this targets).
+  bool admissible = !ShapedType::isDynamic(c.kernelHeight) &&
+                    !ShapedType::isDynamic(c.kernelWidth);
+  auto resolve = [&](std::pair<Value, int64_t> axis, RocketExtentRange &range) {
+    std::optional<RocketExtentRange> found =
+        rocketExtentRange(axis.first, axis.second);
+    if (!found) {
+      return false;
+    }
+    range = *found;
+    if (cast<ShapedType>(axis.first.getType()).isDynamicDim(axis.second)) {
+      c.admittedOnBounds = true;
+    }
+    return true;
+  };
+  admissible = resolve(inAxis, c.admitIn) && admissible;
+  admissible = resolve(outAxis, c.admitOut) && admissible;
+  if (c.matmul) {
+    admissible = resolve(rowsAxis, c.admitRows) && admissible;
+  }
+  c.channelsDynamic = !admissible;
   return c;
 }
 
@@ -191,30 +229,73 @@ std::string rocketShapeSummary(const RocketCandidate &c) {
   std::string s;
   llvm::raw_string_ostream os(s);
   // A symbolic extent prints as `?`, the way MLIR spells it in a type, not as
-  // ShapedType::kDynamic's int64 minimum.
+  // ShapedType::kDynamic's int64 minimum; a symbolic admission axis that was
+  // bounded prints its range, `?[1..512]`, since that is what was admitted.
   auto extent = [&](int64_t value) -> llvm::raw_ostream & {
     if (ShapedType::isDynamic(value)) {
       return os << "?";
     }
     return os << value;
   };
+  auto axis = [&](int64_t value,
+                  const RocketExtentRange &range) -> llvm::raw_ostream & {
+    if (ShapedType::isDynamic(value) && range.hi > 0) {
+      return os << "?[" << range.lo << ".." << range.hi << "]";
+    }
+    return extent(value);
+  };
   if (c.matmul) {
-    extent(c.width) << "x";
-    extent(c.inChannels) << " x ";
-    extent(c.inChannels) << "x";
-    extent(c.outChannels);
+    axis(c.width, c.admitRows) << "x";
+    axis(c.inChannels, c.admitIn) << " x ";
+    axis(c.inChannels, c.admitIn) << "x";
+    axis(c.outChannels, c.admitOut);
     return s;
   }
   extent(c.width) << "x";
   extent(c.height) << " Cin ";
-  extent(c.inChannels) << " Cout ";
-  extent(c.outChannels) << " k";
+  axis(c.inChannels, c.admitIn) << " Cout ";
+  axis(c.outChannels, c.admitOut) << " k";
   extent(c.kernelHeight) << "x";
   extent(c.kernelWidth) << " s" << c.strideH;
   if (c.strideW != c.strideH) {
     os << "x" << c.strideW;
   }
   return s;
+}
+
+uint32_t rocketAdmit(const RocketCandidate &c, uint32_t precision,
+                     char *message, size_t capacity) {
+  // The low corner, then the high one. A static axis is the same at both,
+  // so a fully static candidate asks once.
+  auto at = [&](bool high) {
+    auto pick = [&](const RocketExtentRange &range) {
+      return static_cast<uint64_t>(high ? range.hi : range.lo);
+    };
+    if (c.matmul) {
+      rocket_plan_matmul_admission_desc_t desc{};
+      desc.struct_size = sizeof(desc);
+      desc.precision = precision;
+      desc.m = pick(c.admitRows);
+      desc.k = pick(c.admitIn);
+      desc.n = pick(c.admitOut);
+      return rocket_admit_matmul(&desc, message, capacity);
+    }
+    rocket_plan_admission_desc_t desc{};
+    desc.struct_size = sizeof(desc);
+    desc.precision = precision;
+    desc.kernel_height = static_cast<uint64_t>(c.kernelHeight);
+    desc.kernel_width = static_cast<uint64_t>(c.kernelWidth);
+    desc.stride = static_cast<uint64_t>(c.strideH);
+    desc.in_channels = pick(c.admitIn);
+    desc.out_channels = pick(c.admitOut);
+    desc.depthwise = c.depthwise ? 1 : 0;
+    return rocket_admit_conv(&desc, message, capacity);
+  };
+  uint32_t low = at(/*high=*/false);
+  if (low != ROCKET_PLAN_OK || !c.admittedOnBounds) {
+    return low;
+  }
+  return at(/*high=*/true);
 }
 
 } // namespace mlir::iree_compiler::IREE::HAL

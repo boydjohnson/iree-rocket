@@ -219,25 +219,7 @@ uint32_t planAt(const RocketCandidate &c, uint32_t precision,
 /// `precision`.
 uint32_t admitAt(const RocketCandidate &c, uint32_t precision, char *message,
                  size_t capacity) {
-  if (c.matmul) {
-    rocket_plan_matmul_admission_desc_t desc{};
-    desc.struct_size = sizeof(desc);
-    desc.precision = precision;
-    desc.m = static_cast<uint64_t>(c.width);
-    desc.k = static_cast<uint64_t>(c.inChannels);
-    desc.n = static_cast<uint64_t>(c.outChannels);
-    return rocket_admit_matmul(&desc, message, capacity);
-  }
-  rocket_plan_admission_desc_t desc{};
-  desc.struct_size = sizeof(desc);
-  desc.precision = precision;
-  desc.kernel_height = static_cast<uint64_t>(c.kernelHeight);
-  desc.kernel_width = static_cast<uint64_t>(c.kernelWidth);
-  desc.stride = static_cast<uint64_t>(c.strideH);
-  desc.in_channels = static_cast<uint64_t>(c.inChannels);
-  desc.out_channels = static_cast<uint64_t>(c.outChannels);
-  desc.depthwise = c.depthwise ? 1 : 0;
-  return rocket_admit_conv(&desc, message, capacity);
+  return rocketAdmit(c, precision, message, capacity);
 }
 
 /// A candidate with a symbolic extent. The planner cannot run without every
@@ -279,11 +261,7 @@ Decision decideDynamic(const RocketCandidate &c) {
   }
   if (c.channelsDynamic) {
     // `transform.rocket.match.admitted` declines these with this wording.
-    return refuse("dynamic",
-                  c.matmul ? "dynamic row, inner or output extent: the "
-                             "admission envelope cannot be checked"
-                           : "dynamic channel counts or kernel extents: the "
-                             "admission envelope cannot be checked",
+    return refuse("dynamic", kRocketUnboundedAdmissionMessage.str(),
                   /*tag=*/false);
   }
   std::string why;
