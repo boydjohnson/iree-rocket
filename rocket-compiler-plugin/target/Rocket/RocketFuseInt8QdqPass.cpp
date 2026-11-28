@@ -67,11 +67,13 @@
 // state the same arithmetic -- round half to even, clamp to
 // `[quant_min, quant_max]` -- so the rewrite is unchanged.
 
+#include "RocketShapeQueries.h"
 #include "iree/compiler/Dialect/LinalgExt/IR/LinalgExtOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Interfaces/ValueBoundsOpInterface.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
@@ -388,8 +390,11 @@ static std::optional<Quant> matchQuant(Operation *root) {
 
 static Value emitShift(PatternRewriter &rewriter, Location loc, Value source) {
   auto type = cast<RankedTensorType>(source.getType());
-  Value empty = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                        type.getElementType());
+  // Sized with values, so a symbolic extent works (and a static one is the
+  // same empty as before).
+  Value empty = tensor::EmptyOp::create(
+      rewriter, loc, tensor::getMixedSizes(rewriter, loc, source),
+      type.getElementType());
   Value shift = arith::ConstantOp::create(
       rewriter, loc, rewriter.getIntegerAttr(type.getElementType(),
                                              kEncodingShift));
@@ -424,9 +429,10 @@ static int64_t signedZeroPoint(int64_t zeroPoint, bool isUnsigned) {
 static Value emitTranspose(PatternRewriter &rewriter, Location loc,
                            Value source, ArrayRef<int64_t> permutation) {
   auto type = cast<RankedTensorType>(source.getType());
-  SmallVector<int64_t> shape;
+  SmallVector<OpFoldResult> sizes = tensor::getMixedSizes(rewriter, loc, source);
+  SmallVector<OpFoldResult> shape;
   for (int64_t dim : permutation) {
-    shape.push_back(type.getDimSize(dim));
+    shape.push_back(sizes[dim]);
   }
   Value empty =
       tensor::EmptyOp::create(rewriter, loc, shape, type.getElementType());
@@ -453,13 +459,13 @@ struct FuseInt8ResidualAdd : public RewritePattern {
     // the code of 0 already.
     Value sumValue = output->input;
     auto relu = sumValue.getDefiningOp<linalg::GenericOp>();
-    if (relu && relu->hasOneUse() && isRelu(relu)) {
+    if (relu && rocket_shape::hasOneDataUse(relu->getResult(0)) && isRelu(relu)) {
       sumValue = relu.getDpsInputs()[0];
     } else if (outputZeroPoint != output->quantMin()) {
       return failure();
     }
     auto add = asIdentityElementwiseAdd(sumValue.getDefiningOp());
-    if (!add || !add->hasOneUse()) {
+    if (!add || !rocket_shape::hasOneDataUse(add->getResult(0))) {
       return failure();
     }
     std::optional<Dequant> a = matchDequant(add.getDpsInputs()[0]);
@@ -469,8 +475,10 @@ struct FuseInt8ResidualAdd : public RewritePattern {
     }
     // NCHW in, as every residual from the importer is; the transposes below
     // assume it.
+    // Height and width may be symbolic (agent-docs/runtime-shapes-design.md,
+    // Phase 3); the batch and channels may not.
     auto type = cast<RankedTensorType>(quant->getResult(0).getType());
-    if (type.getRank() != 4 || !type.hasStaticShape() ||
+    if (type.getRank() != 4 || type.isDynamicDim(0) || type.isDynamicDim(1) ||
         type.getDimSize(0) != 1 || a->source.getType() != type ||
         b->source.getType() != type) {
       return failure();
@@ -520,8 +528,9 @@ struct FuseInt8ResidualAdd : public RewritePattern {
     maps.push_back(identity);
     SmallVector<utils::IteratorType> iterators(4,
                                                utils::IteratorType::parallel);
-    Value init = tensor::EmptyOp::create(rewriter, loc, nhwcType.getShape(),
-                                         nhwcType.getElementType());
+    Value init = tensor::EmptyOp::create(
+        rewriter, loc, tensor::getMixedSizes(rewriter, loc, aNhwc),
+        nhwcType.getElementType());
     Value fused =
         linalg::GenericOp::create(
             rewriter, loc, TypeRange{nhwcType}, inputs, ValueRange{init}, maps,
@@ -597,7 +606,7 @@ struct FuseInt8MaxPool : public RewritePattern {
     double outputScale = output->scale;
     int64_t outputZeroPoint = output->zeroPoint;
     auto pool = output->input.getDefiningOp<linalg::PoolingNchwMaxOp>();
-    if (!pool || !pool->hasOneUse()) {
+    if (!pool || !rocket_shape::hasOneDataUse(pool->getResult(0))) {
       return failure();
     }
     // The init has to be -inf: anything else is a different reduction.
@@ -609,8 +618,8 @@ struct FuseInt8MaxPool : public RewritePattern {
       return failure();
     }
     auto pad = pool.getDpsInputs()[0].getDefiningOp<tensor::PadOp>();
-    if (!pad || !pad->hasOneUse() || !pad.getLow().empty() ||
-        !pad.getHigh().empty()) {
+    if (!pad || !rocket_shape::hasOneDataUse(pad.getResult()) ||
+        !pad.getLow().empty() || !pad.getHigh().empty()) {
       return failure();
     }
     Value fill = pad.getConstantPaddingValue();
@@ -627,8 +636,10 @@ struct FuseInt8MaxPool : public RewritePattern {
     }
     auto sourceType = cast<RankedTensorType>(dequant->source.getType());
     auto resultType = cast<RankedTensorType>(quant->getResult(0).getType());
-    if (sourceType.getRank() != 4 || !sourceType.hasStaticShape() ||
-        sourceType.getDimSize(0) != 1 || !resultType.hasStaticShape()) {
+    // Height and width may be symbolic; batch and channels may not.
+    if (sourceType.getRank() != 4 || sourceType.isDynamicDim(0) ||
+        sourceType.isDynamicDim(1) || sourceType.getDimSize(0) != 1 ||
+        resultType.getRank() != 4 || resultType.isDynamicDim(1)) {
       return failure();
     }
     ArrayRef<int64_t> low = pad.getStaticLow();
@@ -665,16 +676,22 @@ struct FuseInt8MaxPool : public RewritePattern {
         rewriter.getIndexAttr(0), rewriter.getIndexAttr(high[2]),
         rewriter.getIndexAttr(high[3]), rewriter.getIndexAttr(0)};
     auto nhwcType = cast<RankedTensorType>(nhwc.getType());
+    auto grown = [&](int64_t dim, int64_t by) {
+      int64_t size = nhwcType.getDimSize(dim);
+      return ShapedType::isDynamic(size) ? ShapedType::kDynamic : size + by;
+    };
     auto paddedType = RankedTensorType::get(
-        {1, nhwcType.getDimSize(1) + low[2] + high[2],
-         nhwcType.getDimSize(2) + low[3] + high[3], nhwcType.getDimSize(3)},
+        {1, grown(1, low[2] + high[2]), grown(2, low[3] + high[3]),
+         nhwcType.getDimSize(3)},
         i8);
     Value padded = tensor::PadOp::create(rewriter, loc, paddedType, nhwc,
                                          padLow, padHigh, smallest)
                        .getResult();
-    SmallVector<int64_t> outShape = {1, resultType.getDimSize(2),
-                                     resultType.getDimSize(3),
-                                     resultType.getDimSize(1)};
+    // The NCHW init's sizes, permuted to NHWC.
+    SmallVector<OpFoldResult> initSizes =
+        tensor::getMixedSizes(rewriter, loc, pool.getDpsInits()[0]);
+    SmallVector<OpFoldResult> outShape = {initSizes[0], initSizes[2], initSizes[3],
+                                          initSizes[1]};
     Value outEmpty = tensor::EmptyOp::create(rewriter, loc, outShape, i8);
     Value outInit =
         linalg::FillOp::create(rewriter, loc, smallest, outEmpty).getResult(0);
@@ -717,6 +734,16 @@ struct FuseInt8MaxPool : public RewritePattern {
 ///
 /// Only a global pool (an `H x W` window over an unpadded image, so one
 /// output pixel) with a batch of 1: no window arithmetic to rebuild.
+///
+/// With symbolic height and width (agent-docs/runtime-shapes-design.md,
+/// Phase 3) the window size is not a constant: torch divides by
+/// `sitofp(H * W)` computed from the pool input's own dims, and that product
+/// is what this matches. `k * zx` and `r` are then computed per call, inside
+/// the requantization generic, with the static form's operations in the
+/// static form's order -- `sx / (k * sy)` in f64, rounded once to f32 -- so
+/// the codes are bit-identical to the static module's at the same extent.
+/// The window is not checked against the image: a 1x1 output at unit
+/// stride and dilation is only possible when it covers it.
 struct FuseInt8GlobalAvgPool : public RewritePattern {
   explicit FuseInt8GlobalAvgPool(MLIRContext *context)
       : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/1, context) {}
@@ -743,8 +770,11 @@ struct FuseInt8GlobalAvgPool : public RewritePattern {
     }
     auto pool =
         divide.getDpsInputs()[0].getDefiningOp<linalg::PoolingNchwSumOp>();
-    if (!divisor || !pool || !pool->hasOneUse()) {
+    if (!pool || !pool->hasOneUse()) {
       return failure();
+    }
+    if (!divisor) {
+      return rewriteSymbolic(quant, *output, divide, pool, rewriter);
     }
     auto initFill = pool.getDpsInits()[0].getDefiningOp<linalg::FillOp>();
     APFloat initValue(1.0f);
@@ -870,6 +900,195 @@ struct FuseInt8GlobalAvgPool : public RewritePattern {
     rewriter.replaceOp(quant, back);
     return success();
   }
+
+private:
+  /// Whether `factor` (an i64 or an index) is provably dim `dim` of
+  /// `shaped`. Torch spells an extent in i64 and casts it to index for the
+  /// tensor it sizes, so a cast in either direction is looked through.
+  static bool isExtentOf(Value factor, Value shaped, int64_t dim) {
+    // A tensor.empty's dynamic size operand is its extent.
+    if (auto empty = shaped.getDefiningOp<tensor::EmptyOp>()) {
+      auto type = cast<RankedTensorType>(empty.getType());
+      if (type.isDynamicDim(dim)) {
+        Value size = empty.getDynamicSize(static_cast<unsigned>(dim));
+        if (size == factor) {
+          return true;
+        }
+        if (auto cast = size.getDefiningOp<arith::IndexCastOp>();
+            cast && cast.getIn() == factor) {
+          return true;
+        }
+      }
+    }
+    Value extent = factor;
+    if (auto cast = extent.getDefiningOp<arith::IndexCastOp>()) {
+      extent = cast.getIn();
+    }
+    if (!extent.getType().isIndex()) {
+      return false;
+    }
+    if (auto dimOp = extent.getDefiningOp<tensor::DimOp>()) {
+      if (dimOp.getSource() == shaped && dimOp.getConstantIndex() == dim) {
+        return true;
+      }
+    }
+    FailureOr<bool> equal = ValueBoundsConstraintSet::areEqual(
+        ValueBoundsConstraintSet::Variable(extent),
+        ValueBoundsConstraintSet::Variable(shaped, dim));
+    return succeeded(equal) && *equal;
+  }
+
+  /// The symbolic form; see the struct comment.
+  LogicalResult rewriteSymbolic(Operation *quant, const Quant &output,
+                                linalg::ElementwiseOp divide,
+                                linalg::PoolingNchwSumOp pool,
+                                PatternRewriter &rewriter) const {
+    // The divisor: sitofp(a * b), a and b the pool input's H and W.
+    auto toFloat = divide.getDpsInputs()[1].getDefiningOp<arith::SIToFPOp>();
+    auto product = toFloat ? toFloat.getIn().getDefiningOp<arith::MulIOp>()
+                           : arith::MulIOp();
+    if (!product || !product.getType().isInteger(64)) {
+      return failure();
+    }
+    // An average divides the sum by the window's size, so the factors must
+    // be the window's extents -- or, equivalently here, the image's, which
+    // a 1x1 output at unit stride makes the same thing. The window is
+    // checked first: it is a `tensor.empty` of exactly these extents,
+    // where the image comes out of a dequantization the bound analysis has
+    // no model for.
+    Value poolInput = pool.getDpsInputs()[0];
+    Value window = pool.getDpsInputs()[1];
+    Value lhs = product.getLhs(), rhs = product.getRhs();
+    auto factorsAre = [&](Value shaped, int64_t first, int64_t second) {
+      return (isExtentOf(lhs, shaped, first) && isExtentOf(rhs, shaped, second)) ||
+             (isExtentOf(lhs, shaped, second) && isExtentOf(rhs, shaped, first));
+    };
+    if (!factorsAre(window, 0, 1) && !factorsAre(poolInput, 2, 3)) {
+      return failure();
+    }
+    SmallVector<int64_t> strides(pool.getStrides().getValues<int64_t>());
+    SmallVector<int64_t> dilations(pool.getDilations().getValues<int64_t>());
+    if (strides != SmallVector<int64_t>{1, 1} ||
+        dilations != SmallVector<int64_t>{1, 1}) {
+      return failure();
+    }
+    auto initFill = pool.getDpsInits()[0].getDefiningOp<linalg::FillOp>();
+    APFloat initValue(1.0f);
+    if (!initFill ||
+        !matchPattern(initFill.getInputs()[0], m_ConstantFloat(&initValue)) ||
+        !initValue.isZero()) {
+      return failure();
+    }
+    std::optional<Dequant> dequant = matchDequant(poolInput);
+    if (!dequant) {
+      return failure();
+    }
+    auto sourceType = cast<RankedTensorType>(dequant->source.getType());
+    auto resultType = dyn_cast<RankedTensorType>(quant->getResult(0).getType());
+    if (sourceType.getRank() != 4 || sourceType.isDynamicDim(0) ||
+        sourceType.isDynamicDim(1) || sourceType.getDimSize(0) != 1 ||
+        !resultType ||
+        resultType.getShape() != ArrayRef<int64_t>{1, sourceType.getDimSize(1), 1, 1}) {
+      return failure();
+    }
+    if (!(dequant->scale > 0.0) || !(output.scale > 0.0) ||
+        !std::isfinite(dequant->scale) || !std::isfinite(output.scale)) {
+      return failure();
+    }
+
+    Location loc = quant->getLoc();
+    Type i8 = rewriter.getI8Type();
+    Type i32 = rewriter.getI32Type();
+    Type f32 = rewriter.getF32Type();
+    Type f64 = rewriter.getF64Type();
+    MLIRContext *context = rewriter.getContext();
+    int64_t channels = sourceType.getDimSize(1);
+    Value source = dequant->source;
+    AffineMap image = AffineMap::getMultiDimIdentityMap(4, context);
+    if (auto transpose = source.getDefiningOp<linalg::TransposeOp>()) {
+      if (transpose.getPermutation() == ArrayRef<int64_t>{0, 3, 1, 2}) {
+        source = transpose.getInput();
+        image = AffineMap::get(
+            4, 0,
+            {getAffineDimExpr(0, context), getAffineDimExpr(2, context),
+             getAffineDimExpr(3, context), getAffineDimExpr(1, context)},
+            context);
+      }
+    }
+    Value codes = toSigned(rewriter, loc, source, dequant->isUnsigned);
+    int64_t inputZeroPoint = signedZeroPoint(dequant->zeroPoint, dequant->isUnsigned);
+    int64_t outputZeroPoint = signedZeroPoint(output.zeroPoint, output.isUnsigned);
+
+    Value zero = arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(0));
+    Value sumEmpty = tensor::EmptyOp::create(rewriter, loc, {1, channels}, i32);
+    Value sumInit = linalg::FillOp::create(rewriter, loc, zero, sumEmpty).getResult(0);
+    AffineMap channel = AffineMap::get(
+        4, 0, {getAffineDimExpr(0, context), getAffineDimExpr(1, context)}, context);
+    Value sum =
+        linalg::GenericOp::create(
+            rewriter, loc, TypeRange{sumInit.getType()}, ValueRange{codes},
+            ValueRange{sumInit}, SmallVector<AffineMap>{image, channel},
+            SmallVector<utils::IteratorType>{
+                utils::IteratorType::parallel, utils::IteratorType::parallel,
+                utils::IteratorType::reduction, utils::IteratorType::reduction},
+            [&](OpBuilder &b, Location nested, ValueRange args) {
+              Value wide = arith::ExtSIOp::create(b, nested, i32, args[0]);
+              Value total = arith::AddIOp::create(b, nested, wide, args[1]);
+              linalg::YieldOp::create(b, nested, total);
+            })
+            .getResult(0);
+
+    // The window size, as the float graph computes it, passed into the
+    // requantization as a scalar operand.
+    Value count = product.getResult();
+    Value outEmpty = tensor::EmptyOp::create(rewriter, loc, {1, channels}, i8);
+    AffineMap identity2 = AffineMap::getMultiDimIdentityMap(2, context);
+    AffineMap scalar2 = AffineMap::get(2, 0, {}, context);
+    double inputScale = dequant->scale;
+    double outputScale = output.scale;
+    Value requantized =
+        linalg::GenericOp::create(
+            rewriter, loc, TypeRange{outEmpty.getType()}, ValueRange{sum, count},
+            ValueRange{outEmpty}, SmallVector<AffineMap>{identity2, scalar2, identity2},
+            SmallVector<utils::IteratorType>(2, utils::IteratorType::parallel),
+            [&](OpBuilder &b, Location nested, ValueRange args) {
+              // k * zx, in i32 as the static form's constant is.
+              Value k32 = arith::TruncIOp::create(b, nested, i32, args[1]);
+              Value zx = arith::ConstantOp::create(
+                  b, nested, b.getI32IntegerAttr(inputZeroPoint));
+              Value offset = arith::MulIOp::create(b, nested, k32, zx);
+              Value centred = arith::SubIOp::create(b, nested, args[0], offset);
+              Value real = arith::SIToFPOp::create(b, nested, f32, centred);
+              // r = sx / (k * sy) in f64, then f32: the static form's ratio.
+              Value kd = arith::SIToFPOp::create(b, nested, f64, args[1]);
+              Value sy = arith::ConstantOp::create(b, nested, b.getF64FloatAttr(outputScale));
+              Value sx = arith::ConstantOp::create(b, nested, b.getF64FloatAttr(inputScale));
+              Value denominator = arith::MulFOp::create(b, nested, kd, sy);
+              Value ratio = arith::DivFOp::create(b, nested, sx, denominator);
+              Value scale = arith::TruncFOp::create(b, nested, f32, ratio);
+              Value scaled = arith::MulFOp::create(b, nested, real, scale);
+              Value rounded = math::RoundEvenOp::create(b, nested, scaled);
+              Value zp = arith::ConstantOp::create(
+                  b, nested, b.getF32FloatAttr(static_cast<float>(outputZeroPoint)));
+              Value shifted = arith::AddFOp::create(b, nested, rounded, zp);
+              Value low = arith::ConstantOp::create(b, nested, b.getF32FloatAttr(-128.0f));
+              Value high = arith::ConstantOp::create(b, nested, b.getF32FloatAttr(127.0f));
+              Value clamped = arith::MinimumFOp::create(
+                  b, nested, arith::MaximumFOp::create(b, nested, shifted, low), high);
+              Value narrowed = arith::FPToSIOp::create(b, nested, i8, clamped);
+              linalg::YieldOp::create(b, nested, narrowed);
+            })
+            .getResult(0);
+    Value expanded = tensor::ExpandShapeOp::create(
+        rewriter, loc, RankedTensorType::get({1, channels, 1, 1}, i8), requantized,
+        SmallVector<ReassociationIndices>{{0}, {1, 2, 3}});
+    Value back = toSigned(rewriter, loc, expanded, output.isUnsigned);
+    if (back.getType() != quant->getResult(0).getType()) {
+      return failure();
+    }
+    rewriter.replaceOp(quant, back);
+    return success();
+  }
 };
 
 struct RocketFuseInt8ResidualAddPass
@@ -895,6 +1114,8 @@ struct RocketFuseInt8ResidualAddPass
     MLIRContext *context = &getContext();
     RewritePatternSet patterns(context);
     patterns.add<FuseInt8ResidualAdd>(context);
+    // Retire the shape queries the pattern skips (RocketShapeQueries.h).
+    rocket_shape::populateShapeQueryResolutionPatterns(patterns);
     // No folding: the driver's constant folder would hoist the canonical
     // generic's scalars and fold the transposes before the matcher sees
     // them. The rewrite itself is all this pass is for.
@@ -929,6 +1150,8 @@ struct RocketFuseInt8MaxPoolPass
     MLIRContext *context = &getContext();
     RewritePatternSet patterns(context);
     patterns.add<FuseInt8MaxPool>(context);
+    // Retire the shape queries the pattern skips (RocketShapeQueries.h).
+    rocket_shape::populateShapeQueryResolutionPatterns(patterns);
     GreedyRewriteConfig config;
     config.enableFolding(false);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
@@ -962,6 +1185,8 @@ struct RocketFuseInt8GlobalAvgPoolPass
     MLIRContext *context = &getContext();
     RewritePatternSet patterns(context);
     patterns.add<FuseInt8GlobalAvgPool>(context);
+    // Retire the shape queries the pattern skips (RocketShapeQueries.h).
+    rocket_shape::populateShapeQueryResolutionPatterns(patterns);
     GreedyRewriteConfig config;
     config.enableFolding(false);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
