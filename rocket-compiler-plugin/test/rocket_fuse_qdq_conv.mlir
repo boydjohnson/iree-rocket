@@ -828,6 +828,122 @@ func.func @qdq_fc_untransposed_weight_declined(%x: tensor<1x16xi8>) -> tensor<1x
 
 // -----
 
+// An ONNX `MatMul` projection of a QDQ transformer (BERT) with a symbolic
+// sequence length, as the spec hands it over: the [K, N] weight with its
+// per-channel scales on dimension 1 (the output column), broadcast to the
+// unit batch, and the batch-matmul fold's reshapes around a rank-2 matmul,
+// whose result also has a shape query. No transpose: the weight codes are
+// the HWCF filter as they stand. The image's width is the sequence length,
+// sized from the codes, and the result collapses back to [1, ?, N].
+
+#map2 = affine_map<(d0, d1) -> (d0, d1)>
+#col2 = affine_map<(d0, d1) -> (d1)>
+#map3 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#scalar3 = affine_map<(d0, d1, d2) -> ()>
+
+// CHECK-LABEL: func.func @qdq_matmul_symbolic_rows_kn_weight
+// CHECK-SAME:    %[[X:.+]]: tensor<1x?x16xi8>
+// CHECK-DAG:   %[[SCALE:.+]] = arith.constant 4.000000e-03 : f32
+// CHECK-DAG:   %[[CS:.+]] = arith.constant dense<[2.500000e-01, 5.000000e-01, 7.500000e-01, 1.000000e+00, 2.500000e-01, {{.*}}]> : tensor<8xf32>
+// CHECK-DAG:   %[[WQ:.+]] = arith.constant dense<3> : tensor<16x8xi8>
+// CHECK:       %[[ROWS:.+]] = tensor.dim %[[X]], %c1
+// CHECK:       %[[IMAGE:.+]] = tensor.expand_shape %[[X]] {{\[}}[0, 1], [2], [3]] output_shape [1, 1, %[[ROWS]], 16] : tensor<1x?x16xi8> into tensor<1x1x?x16xi8>
+// CHECK-NOT:   linalg.transpose
+// CHECK:       %[[FILTER:.+]] = tensor.expand_shape %[[WQ]] {{\[}}[0, 1, 2], [3]] output_shape [1, 1, 16, 8] : tensor<16x8xi8> into tensor<1x1x16x8xi8>
+// CHECK:       %[[EMPTY:.+]] = tensor.empty(%[[ROWS]]) : tensor<1x1x?x8xi32>
+// CHECK:       %[[ACC:.+]] = linalg.conv_2d_nhwc_hwcf {{.*}} ins(%[[IMAGE]], %[[FILTER]] : tensor<1x1x?x16xi8>, tensor<1x1x16x8xi8>) {{.*}} -> tensor<1x1x?x8xi32>
+// CHECK:       %[[Q:.+]] = linalg.generic {{.*}}ins(%[[ACC]], %{{.+}}, %[[CS]], %[[SCALE]], %{{.+}}, %{{.+}}, %{{.+}} : tensor<1x1x?x8xi32>, tensor<8xi32>, tensor<8xf32>, f32, i32, f32, f32)
+// CHECK:       %[[OUT:.+]] = tensor.collapse_shape %[[Q]] {{\[}}[0, 1], [2], [3]] : tensor<1x1x?x8xi8> into tensor<1x?x8xi8>
+// CHECK-NOT:   linalg.matmul
+// CHECK-NOT:   iree_linalg_ext.quantize_affine
+// CHECK:       return %[[OUT]]
+func.func @qdq_matmul_symbolic_rows_kn_weight(%x: tensor<1x?x16xi8>) -> tensor<1x?x8xi8> {
+  %c1 = arith.constant 1 : index
+  %wq = arith.constant dense<3> : tensor<16x8xi8>
+  %sw = arith.constant dense<[4.000000e-03, 8.000000e-03, 1.200000e-02, 1.600000e-02, 4.000000e-03, 8.000000e-03, 1.200000e-02, 1.600000e-02]> : tensor<8xf32>
+  %sx = arith.constant 2.500000e-01 : f32
+  %sy = arith.constant 1.000000e+00 : f32
+  %zx = arith.constant -128 : i64
+  %zy = arith.constant -70 : i64
+  %zero = arith.constant 0.000000e+00 : f32
+  %m = tensor.dim %x, %c1 : tensor<1x?x16xi8>
+  %e0 = tensor.empty(%m) : tensor<1x?x16xf32>
+  %xf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%x, %sx, %zx : tensor<1x?x16xi8>, f32, i64) outs(%e0 : tensor<1x?x16xf32>) -> tensor<1x?x16xf32>
+  %e1 = tensor.empty() : tensor<16x8xf32>
+  %wf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map2, #col2, #map2], quant_min = -128, quant_max = 127>
+      ins(%wq, %sw : tensor<16x8xi8>, tensor<8xf32>) outs(%e1 : tensor<16x8xf32>) -> tensor<16x8xf32>
+  %e2 = tensor.empty() : tensor<1x16x8xf32>
+  %wb = linalg.broadcast ins(%wf : tensor<16x8xf32>) outs(%e2 : tensor<1x16x8xf32>) dimensions = [0]
+  %e3 = tensor.empty(%m) : tensor<1x?x8xf32>
+  %init = linalg.fill ins(%zero : f32) outs(%e3 : tensor<1x?x8xf32>) -> tensor<1x?x8xf32>
+  %xc = tensor.collapse_shape %xf [[0, 1], [2]] : tensor<1x?x16xf32> into tensor<?x16xf32>
+  %wc = tensor.collapse_shape %wb [[0, 1], [2]] : tensor<1x16x8xf32> into tensor<16x8xf32>
+  %ic = tensor.collapse_shape %init [[0, 1], [2]] : tensor<1x?x8xf32> into tensor<?x8xf32>
+  %y = linalg.matmul ins(%xc, %wc : tensor<?x16xf32>, tensor<16x8xf32>) outs(%ic : tensor<?x8xf32>) -> tensor<?x8xf32>
+  %c0 = arith.constant 0 : index
+  %rows = tensor.dim %y, %c0 : tensor<?x8xf32>
+  %ye = tensor.expand_shape %y [[0, 1], [2]] output_shape [1, %rows, 8] : tensor<?x8xf32> into tensor<1x?x8xf32>
+  %e5 = tensor.empty(%m) : tensor<1x?x8xi8>
+  %q = iree_linalg_ext.quantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%ye, %sy, %zy : tensor<1x?x8xf32>, f32, i64) outs(%e5 : tensor<1x?x8xi8>) -> tensor<1x?x8xi8>
+  return %q : tensor<1x?x8xi8>
+}
+
+// -----
+
+// BERT's attention-output projection on a symbolic model: the context is
+// reshaped through `tensor.reshape`, whose extents are values, so K arrives
+// as `?` and a `tensor.cast` restores the weight's static K before the
+// matmul. The codes take the same cast, then the same rewrite.
+
+#map2 = affine_map<(d0, d1) -> (d0, d1)>
+#col2 = affine_map<(d0, d1) -> (d1)>
+#map3 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#scalar3 = affine_map<(d0, d1, d2) -> ()>
+
+// CHECK-LABEL: func.func @qdq_matmul_computed_depth_cast
+// CHECK-SAME:    %[[X:.+]]: tensor<1x?x?xi8>
+// CHECK:       %[[CODES:.+]] = tensor.cast %[[X]] : tensor<1x?x?xi8> to tensor<1x?x16xi8>
+// CHECK:       %[[IMAGE:.+]] = tensor.expand_shape %[[CODES]] {{\[}}[0, 1], [2], [3]] output_shape [1, 1, %{{.+}}, 16] : tensor<1x?x16xi8> into tensor<1x1x?x16xi8>
+// CHECK:       linalg.conv_2d_nhwc_hwcf {{.*}} ins(%[[IMAGE]], %{{.+}} : tensor<1x1x?x16xi8>, tensor<1x1x16x8xi8>) {{.*}} -> tensor<1x1x?x8xi32>
+// CHECK-NOT:   iree_linalg_ext.quantize_affine
+func.func @qdq_matmul_computed_depth_cast(%x: tensor<1x?x?xi8>) -> tensor<1x?x8xi8> {
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %wq = arith.constant dense<3> : tensor<16x8xi8>
+  %sw = arith.constant dense<4.000000e-03> : tensor<8xf32>
+  %sx = arith.constant 2.500000e-01 : f32
+  %sy = arith.constant 1.000000e+00 : f32
+  %zx = arith.constant 5 : i64
+  %zy = arith.constant -70 : i64
+  %zero = arith.constant 0.000000e+00 : f32
+  %m = tensor.dim %x, %c1 : tensor<1x?x?xi8>
+  %k = tensor.dim %x, %c2 : tensor<1x?x?xi8>
+  %e0 = tensor.empty(%m, %k) : tensor<1x?x?xf32>
+  %xf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%x, %sx, %zx : tensor<1x?x?xi8>, f32, i64) outs(%e0 : tensor<1x?x?xf32>) -> tensor<1x?x?xf32>
+  %e1 = tensor.empty() : tensor<16x8xf32>
+  %wf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map2, #col2, #map2], quant_min = -128, quant_max = 127>
+      ins(%wq, %sw : tensor<16x8xi8>, tensor<8xf32>) outs(%e1 : tensor<16x8xf32>) -> tensor<16x8xf32>
+  %e2 = tensor.empty() : tensor<1x16x8xf32>
+  %wb = linalg.broadcast ins(%wf : tensor<16x8xf32>) outs(%e2 : tensor<1x16x8xf32>) dimensions = [0]
+  %e3 = tensor.empty(%m) : tensor<1x?x8xf32>
+  %init = linalg.fill ins(%zero : f32) outs(%e3 : tensor<1x?x8xf32>) -> tensor<1x?x8xf32>
+  %xk = tensor.cast %xf : tensor<1x?x?xf32> to tensor<1x?x16xf32>
+  %xc = tensor.collapse_shape %xk [[0, 1], [2]] : tensor<1x?x16xf32> into tensor<?x16xf32>
+  %wc = tensor.collapse_shape %wb [[0, 1], [2]] : tensor<1x16x8xf32> into tensor<16x8xf32>
+  %ic = tensor.collapse_shape %init [[0, 1], [2]] : tensor<1x?x8xf32> into tensor<?x8xf32>
+  %y = linalg.matmul ins(%xc, %wc : tensor<?x16xf32>, tensor<16x8xf32>) outs(%ic : tensor<?x8xf32>) -> tensor<?x8xf32>
+  %ye = tensor.expand_shape %y [[0, 1], [2]] output_shape [1, %m, 8] : tensor<?x8xf32> into tensor<1x?x8xf32>
+  %e5 = tensor.empty(%m) : tensor<1x?x8xi8>
+  %q = iree_linalg_ext.quantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%ye, %sy, %zy : tensor<1x?x8xf32>, f32, i64) outs(%e5 : tensor<1x?x8xi8>) -> tensor<1x?x8xi8>
+  return %q : tensor<1x?x8xi8>
+}
+
+// -----
+
 // The S8S8 convolution above with symbolic height and width (a model
 // imported with `--dim height=LO:HI`): every tensor is sized from
 // `tensor.dim`, which the rewrite skips as a shape query rather than counting
