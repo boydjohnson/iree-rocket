@@ -102,6 +102,17 @@ jobs:
             done
           done
 
+      # Phase 1: each device-set spelling builds its old form's bytes, `--npu`
+      # alone refuses by naming what it cannot place, and contract 3's
+      # unsupported sets are refused. The `--gpu` row needs a vulkan-spirv
+      # compiler, which no shipped build has, so it is a local gate.
+      - name: Device sets build their old forms' bytes
+        run: |
+          set -euo pipefail
+          tools/check_device_forms.sh "${PKG}/bin/rocket-compiler" \
+            tools/fixtures/determinism/tiny_cnn.mlir -- \
+            --transform-spec "${PKG}/share/rocket/rocket_conv2d_transform_spec.mlir"
+
       - name: The audit names ONNX nodes
         run: |
           set -euo pipefail

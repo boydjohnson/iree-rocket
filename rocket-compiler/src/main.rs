@@ -3,6 +3,7 @@ mod bindings;
 mod cli;
 mod compiler;
 mod decisions;
+mod devices;
 mod identity;
 mod layout;
 mod report;
@@ -404,11 +405,18 @@ fn build_record(
     record.push("transform_spec", identity::sha256_file(transform_spec)?);
     record.push("iree_flags", recorded_flags(flags).join(" "));
     record.push("driver_passes", driver_passes(common));
-    record.push(
-        "llvmcpu_target_triple",
-        common.llvmcpu_target_triple.clone(),
-    );
-    record.push("llvmcpu_target_cpu", common.llvmcpu_target_cpu.clone());
+    // Only a `local` device builds llvm-cpu executables; for any other
+    // backend the triple and CPU describe nothing in the module.
+    let (triple, cpu) = if common.cpu_device_backend == "local" {
+        (
+            common.llvmcpu_target_triple.clone(),
+            common.llvmcpu_target_cpu.clone(),
+        )
+    } else {
+        ("none".to_string(), "none".to_string())
+    };
+    record.push("llvmcpu_target_triple", triple);
+    record.push("llvmcpu_target_cpu", cpu);
     // Calibration ranges (quantize-in-compiler-design.md) will be hashed
     // here; nothing applies one yet.
     record.push("ranges", "none");
@@ -727,6 +735,25 @@ fn deliver_audit(
     Ok(())
 }
 
+/// `--npu` alone: after the pin, every dispatch it put on the CPU is one the
+/// set has no device for. Read before locations are stripped, so each one is
+/// named by its ONNX nodes.
+fn refuse_unplaced(
+    invocation: &Invocation,
+    resolved: &devices::Resolved,
+) -> Result<(), Box<dyn Error>> {
+    if !resolved.set.npu_only() {
+        return Ok(());
+    }
+    let unclaimed = invocation.edit_module(|api, module| {
+        devices::unclaimed_dispatches(api, module, &resolved.common.cpu_device_name)
+    })?;
+    if unclaimed.is_empty() {
+        return Ok(());
+    }
+    Err(devices::npu_only_failure(&unclaimed).into())
+}
+
 /// `--strict-offload` and `--no-offload` ask for opposite things; letting
 /// both through would make the baseline arm fail on purpose.
 fn check_offload_flags(common: &cli::CommonArgs) -> Result<(), Box<dyn Error>> {
@@ -741,31 +768,27 @@ fn check_offload_flags(common: &cli::CommonArgs) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
-    check_offload_flags(&args.common)?;
-    identity::validate_module_name(&args.common.module_name)?;
-    let lib_path = resolve_lib_path(args.common.iree_compiler_lib.as_deref())?;
-    let transform_spec = resolve_transform_spec(&args.common)?;
-    check_spec_device_names(&args.common, transform_spec.path())?;
+    let resolved = devices::resolve(&args.common)?;
+    let common = &resolved.common;
+    check_offload_flags(common)?;
+    identity::validate_module_name(&common.module_name)?;
+    let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
+    let transform_spec = resolve_transform_spec(common)?;
+    check_spec_device_names(common, transform_spec.path())?;
     let library = unsafe { Library::load(&lib_path) }?;
 
-    let flags = compile_flags(&args.common, transform_spec.path());
-    let record = build_record(
-        &args.common,
-        &library,
-        &lib_path,
-        transform_spec.path(),
-        &flags,
-    )?;
+    let flags = compile_flags(common, transform_spec.path());
+    let record = build_record(common, &library, &lib_path, transform_spec.path(), &flags)?;
     library.setup_global_cl(&flags);
     let session = Session::create(&library);
 
-    let source = Source::open_file(&session, &args.common.input)?;
+    let source = Source::open_file(&session, &common.input)?;
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
-    parse_with_identity(&invocation, &source, &args.common, &record)?;
+    parse_with_identity(&invocation, &source, common, &record)?;
     // Only when something will read it: capturing the decision record costs
     // an extra full-module IR dump, and a plain compile has no use for one.
-    let record = if needs_placement_pass(&args.common) {
+    let record = if needs_placement_pass(common) {
         capture_decisions(&library, &invocation)?
     } else {
         decisions::DecisionRecord::default()
@@ -773,9 +796,10 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     let layout = pin_unclaimed_dispatches(
         &library,
         &invocation,
-        needs_placement_pass(&args.common),
-        !args.common.no_pack_weights,
+        needs_placement_pass(common),
+        !common.no_pack_weights,
     )?;
+    refuse_unplaced(&invocation, &resolved)?;
     // After every record that reports a location has been read (decisions at
     // preprocessing, layout at flow), and before codegen copies locations
     // into the source map and each CPU executable's DWARF.
@@ -784,13 +808,13 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
         "locations: {} file position(s) removed across {} op(s) and {} block argument(s)",
         stripped.rewritten, stripped.operations, stripped.arguments
     );
-    if needs_placement_pass(&args.common) {
+    if needs_placement_pass(common) {
         let placement = capture_placement(&library, &invocation, None)?;
-        if args.common.no_offload {
+        if common.no_offload {
             assert_nothing_offloaded(&placement)?;
         }
         deliver_audit(
-            &args.common,
+            common,
             &audit::PlacementAudit::new(record, layout, placement),
         )?;
     }
@@ -806,43 +830,41 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
-    check_offload_flags(&args.common)?;
-    identity::validate_module_name(&args.common.module_name)?;
-    let lib_path = resolve_lib_path(args.common.iree_compiler_lib.as_deref())?;
-    let transform_spec = resolve_transform_spec(&args.common)?;
-    check_spec_device_names(&args.common, transform_spec.path())?;
+    let resolved = devices::resolve(&args.common)?;
+    let common = &resolved.common;
+    check_offload_flags(common)?;
+    identity::validate_module_name(&common.module_name)?;
+    let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
+    let transform_spec = resolve_transform_spec(common)?;
+    check_spec_device_names(common, transform_spec.path())?;
     let library = unsafe { Library::load(&lib_path) }?;
 
-    let flags = compile_flags(&args.common, transform_spec.path());
-    let record = build_record(
-        &args.common,
-        &library,
-        &lib_path,
-        transform_spec.path(),
-        &flags,
-    )?;
+    let flags = compile_flags(common, transform_spec.path());
+    let record = build_record(common, &library, &lib_path, transform_spec.path(), &flags)?;
     library.setup_global_cl(&flags);
     let session = Session::create(&library);
 
-    let source = Source::open_file(&session, &args.common.input)?;
+    let source = Source::open_file(&session, &common.input)?;
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
     // Same name and record as `compile`, so `--emit-ir` shows the executables
     // a compile would build; the audit keeps file locations, since it prints
     // them and writes no module.
-    parse_with_identity(&invocation, &source, &args.common, &record)?;
+    parse_with_identity(&invocation, &source, common, &record)?;
     // Read at the phase that wrote it, before anything downstream can drop
     // it; see DECISIONS_PHASE.
     let record = capture_decisions(&library, &invocation)?;
     // Same staging as `compile`, so the report describes the placement a
     // .vmfb from this input would actually get.
-    let layout =
-        pin_unclaimed_dispatches(&library, &invocation, true, !args.common.no_pack_weights)?;
+    let layout = pin_unclaimed_dispatches(&library, &invocation, true, !common.no_pack_weights)?;
+    // The audit keeps file locations, so this can wait until the report is
+    // out: for `--npu` the report is half of the answer.
     let placement = capture_placement(&library, &invocation, args.emit_ir.as_deref())?;
 
     let audit = audit::PlacementAudit::new(record, layout, placement);
     print!("{audit}");
-    deliver_audit(&args.common, &audit)?;
+    refuse_unplaced(&invocation, &resolved)?;
+    deliver_audit(common, &audit)?;
     Ok(())
 }
 
@@ -854,6 +876,9 @@ mod tests {
         cli::CommonArgs {
             iree_compiler_lib: None,
             input: PathBuf::from("model.mlir"),
+            npu: false,
+            cpu: false,
+            gpu: false,
             transform_spec: None,
             no_offload: false,
             elementwise: false,

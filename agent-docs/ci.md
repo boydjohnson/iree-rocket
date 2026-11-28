@@ -39,8 +39,14 @@ nightly's job.
   `strings` finds no path in either. Inputs: `tools/fixtures/determinism/tiny_cnn.mlir`
   (an ONNX import that kept its node names; `make_tiny_cnn.py` beside it
   regenerates it) and the lit test `rocket_conv_layout.mlir` (no locations,
-  so the parser fills in file positions), each on both arms. A last step runs
-  `rocket-compiler audit` on the fixture and checks it names the ONNX nodes.
+  so the parser fills in file positions), each on both arms. Then
+  `tools/check_device_forms.sh` checks Phase 1 on the fixture: `--npu --cpu`
+  builds the default's bytes and `--cpu` builds `--no-offload`'s, `--npu`
+  alone refuses by naming its leftover dispatches, and `--gpu --cpu` and
+  `--npu --gpu` are refused. Its `--gpu` row needs a `vulkan-spirv` compiler,
+  which no shipped build has, so it runs locally (`--gpu-row`). A last step
+  runs `rocket-compiler audit` on the fixture and checks it names the ONNX
+  nodes.
   This workflow builds no IREE, so the job downloads `iree-compile-x86_64`
   from the latest successful nightly on `main` (`gh run download`, hence
   `permissions: actions: read`) and copies this commit's debug
