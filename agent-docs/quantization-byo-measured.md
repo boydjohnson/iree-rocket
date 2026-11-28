@@ -1347,3 +1347,39 @@ rewritten model's oracle:
 
 Every top-1 is equal and every top-5 set is the same.
 
+
+### Board
+
+- Gated runs: governor `performance`, NPU at 600 MHz, cpus 4-7.
+- The stock QDQ references were compiled fresh with the same compiler.
+- Two interleaved passes, all arms in one session. Medians of 6 reps for
+  ResNet50 and the CPU arms, of 24 for the MobileNetV2 NPU arms.
+
+| arm | stock QOperator (new) | stock QDQ (reference) |
+|---|---|---|
+| ResNet50 per-tensor NPU | 16.1 / 16.7 | 17.0 / 16.8 |
+| ResNet50 per-channel NPU | 17.35 / 16.65 | 17.9 / 18.95 |
+| MobileNetV2 per-tensor NPU | 8.095 / 8.385 | 8.15 / 8.435 |
+| MobileNetV2 per-channel NPU | 8.795 / 8.51 | 8.46 / 8.5 |
+| ResNet50 `--no-offload` (per-tensor / per-channel) | 282.5 / 280.5, 278.5 / 280 | |
+| MobileNetV2 `--no-offload` (per-tensor / per-channel) | 28.2 / 28.2, 28.55 / 28.5 | |
+
+- **The NPU outputs are bit-identical** to the stock QDQ builds (max|d| 0 on
+  all four pairs). Same calibration, same scales, effectively the same
+  module (sizes within 32-200 bytes). So the timing differences are noise.
+  - MobileNetV2 shows its usual +2.5 ms stretches: per-channel QOperator
+    pass 1 had 11 of 24 reps in them, and the QDQ arms had 4-6 per pass.
+- **Against each model's own oracle** (the rewritten model's ORT output):
+
+  | model | NPU max\|d\| | `--no-offload` max\|d\| |
+  |---|---|---|
+  | ResNet50 per-tensor | 0.151 | 0.151 |
+  | ResNet50 per-channel | 0.126 | 0.076 |
+  | MobileNetV2 per-tensor | 0.128 | 0.043 |
+  | MobileNetV2 per-channel | 0.064 | 0.043 |
+
+  Every arm's argmax is equal and its top-5 set is 5/5.
+- **What a user now gets.** Every format ORT's `quantize_static` offers
+  (QDQ or QOperator, per-tensor or per-channel) compiles to a fully int8
+  module: about 16-17 ms on ResNet50 (16.6x faster than its own CPU build)
+  and 8.1-8.5 ms on MobileNetV2 (3.4x).
