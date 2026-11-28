@@ -1,9 +1,14 @@
 # rocket-compiler's end goal: ONNX in, devices chosen, a deterministic vmfb out (2026-11-28)
 
-Status: **Phase 0 done** ([results](#phase-0-results-2026-11-28)): the same
-model compiled from any path, working directory or thread count gives the
-same bytes, the module carries a build record, and the audit names ONNX
-nodes. A CI job gates it on every pull request. Phases 1-5 are plans. It
+Status: **Phases 0 and 1 done.**
+- [Phase 0](#phase-0-results-2026-11-28): the same model compiled from any
+  path, working directory or thread count gives the same bytes, the module
+  carries a build record, and the audit names ONNX nodes.
+- [Phase 1](#phase-1-results-2026-11-28): `--npu`, `--cpu` and `--gpu`
+  build the same bytes as the flags they replace; contract 3 refuses the
+  rest.
+
+A CI job gates both on every pull request. Phases 2-5 are plans. It
 builds on [quantize-in-compiler-design.md](quantize-in-compiler-design.md) (#133).
 
 The goal: a user runs
@@ -110,7 +115,7 @@ rocket-compiler compile <model.onnx | model.mlir>
   |---|---|
   | default | `--npu --cpu` |
   | `--no-offload` | `--cpu` |
-  | `--cpu-device-backend=vulkan` | `--npu --gpu` (refused until the runtime contract allows it) or `--gpu` |
+  | `--cpu-device-backend=vulkan` | `--npu --gpu` (refused until the runtime contract allows it) or `--gpu` (= `--no-offload --cpu-device-backend=vulkan --cpu-device-name=gpu_device --iree-flag=--iree-vulkan-target=valhall3`) |
   | `--strict-offload` | `--strict` (wider) |
 
   The new form must produce the old form's **identical bytes**. That is the
@@ -344,7 +349,8 @@ The audit should say which sections are exact and which are only close.
 - Gates: the path-independence test above; `audit` prints ONNX node names
   for mnv2 and ResNet50.
 
-**Phase 1: the device-set CLI over today's mechanisms.**
+**Phase 1: the device-set CLI over today's mechanisms. Done 2026-11-28; see
+[results](#phase-1-results-2026-11-28).**
 - `--npu --cpu`, `--cpu` and `--gpu` map onto today's flags; `--npu --gpu`
   is refused by contract 3.
 - Gate: the new form's bytes equal the old form's for every row of the
@@ -514,6 +520,83 @@ Differently from the plan, or left open:
   and spec hashes pin the rest. A driver change between versions isn't told
   apart.
 
+## Phase 1 results (2026-11-28)
+
+What changed:
+
+- **`--npu`, `--cpu`, `--gpu`** on `compile` and `audit` (`rocket-compiler/src/devices.rs`).
+  Each allowed set resolves, before anything else runs, to the arguments of
+  the flag form it replaces:
+
+  | device set | resolves to |
+  |---|---|
+  | none, or `--npu --cpu` | the default |
+  | `--cpu` | `--no-offload` |
+  | `--gpu` | `--no-offload --cpu-device-backend=vulkan --cpu-device-name=gpu_device`, with `--iree-vulkan-target=valhall3` appended last among the pass-through flags (where the spike and `tools/mixed_device_gate.py` write it), unless one is passed through already |
+  | `--npu` | the default, then a refusal (below) |
+  | `--gpu --cpu` | refused: no board gate yet |
+  | `--npu --gpu`, `--npu --gpu --cpu` | refused: crashes at run time (contract 3 names the HAL gap) |
+
+  Contract 3 is one `match` in `DeviceSet::runtime_contract`, so a row flips
+  in one place when its board gate passes.
+- **"A vmfb never references a device that wasn't asked for" held already.**
+  IREE drops a device nothing is placed on. A `--no-offload` module has no
+  `rocket` reference left (0 in its disassembly, 9 in the NPU arm's), and it
+  runs on the board with `--device=local-task` alone. So `--cpu` can both
+  equal `--no-offload` byte for byte and keep that promise.
+- **`--npu` alone is decision 4's recommendation.** It compiles like the
+  default and, right after the pin, refuses with every dispatch the pin put
+  on the CPU and the ONNX nodes in its location, read through the MLIR C API
+  before locations are stripped. `audit --npu` prints its report first. On
+  the fixture:
+
+  ```text
+  error: --npu: 4 dispatch(es) have no device in this set; the NPU does not run them and no CPU was asked for. Add --cpu to place them there.
+    @tiny_cnn$async_dispatch_0_elementwise_transpose_16x1024_f32xf16: /stem/Conv
+    @tiny_cnn$async_dispatch_1_reduction_64x1024_f32: /pool/GlobalAveragePool
+    @tiny_cnn$async_dispatch_2_elementwise_1x10_f16xf32xf32: /head/Gemm
+    @tiny_cnn$async_dispatch_3_softmax_10xf32_dispatch_tensor_store: /head/Softmax
+  ```
+
+  Even a lone f16 matmul leaves its f32 conversion on the CPU, so **no input
+  compiles under `--npu` today**. Whether a module that did would still name
+  the CPU device for host-side work (fills, transfers) is untested.
+- **Old and new spellings can't be mixed.** `--npu --cpu --no-offload` or
+  `--cpu --cpu-device-backend=vulkan` is an error that says which is which.
+  The old flags on their own still work.
+- **The build record says `none` for the llvm-cpu triple and CPU** when the
+  backend isn't `local`, since nothing in such a module uses them.
+- **Not in Phase 1:** `--fallback` only means something with GPU and CPU in
+  one set, which is refused. `--strict` widens in Phase 2. `--place` is
+  Phase 2.
+
+Gates:
+
+- **Byte equality, every allowed row, on all three models** (named
+  imports). The default and `--cpu` rows used the main-exact scratch library
+  from Phase 0. The `--gpu` row used the only `vulkan-spirv` build here, the
+  panvk spike's scratch compiler: its plugin predates `rocket-fuse-qdq-conv`,
+  so it ran with the spec from `4bb25b0`, the newest one whose passes it
+  registers. Old and new forms always share a library and spec, so the
+  comparison is of the driver only.
+
+  | model | default = `--npu --cpu` | `--no-offload` = `--cpu` | GPU arm = `--gpu` |
+  |---|---|---|---|
+  | mnv2 fp16 | identical | identical | identical (11,147,277 B) |
+  | mnv2 int8 | identical | identical | identical (8,078,079 B) |
+  | ResNet50 fp16 | identical | identical | **pending**: the `vulkan-spirv` compile was still running after 25 min (mnv2 fp16 took 5.5) |
+
+  The default and `--cpu` hashes also equal Phase 0's builds of the same
+  imports, so Phase 1 changes no existing module's bytes.
+- **Fixture, both locally and in CI:** `tools/check_device_forms.sh` on
+  `tiny_cnn.mlir`. It checks the default and `--cpu` rows, the `--npu`
+  refusal, and that `--gpu --cpu` and `--npu --gpu` are refused. `--gpu-row`
+  adds the GPU row, which passes locally against the spike's compiler. The
+  first try at that row diverged when other `--iree-flag`s were present: the
+  Valhall target was being put first, the old spelling writes it last.
+- **Tests:** `cargo test -p rocket-compiler` 71 pass (64 before). `fmt` and
+  `clippy` are clean. Lit is unaffected: no plugin or spec change.
+
 ## Decisions to make
 
 1. **Selector precedence**: last rule wins, with the audit showing the rule
@@ -526,7 +609,8 @@ Differently from the plan, or left open:
    now), or rocket-compiler through `onnx_c_importer` (Python-free compile,
    bigger build). **Settled for now as (a)**: Phase 0 built it as
    `tools/import_onnx_named.py`.
-4. **Whether `--npu` alone is allowed.** It will fail for almost every model,
+4. **Whether `--npu` alone is allowed.** *Phase 1 built the recommendation
+   below; revisit it if it gets in the way.* It will fail for almost every model,
    since softmax and friends have nowhere to go. Recommended: allow it, as an
    explicit way to ask "what doesn't run on the NPU?"; the error lists every
    node.

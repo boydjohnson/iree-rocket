@@ -30,6 +30,11 @@ macro_rules! handle {
 
         impl $name {
             #[allow(dead_code)]
+            pub fn null() -> Self {
+                $name { ptr: std::ptr::null_mut() }
+            }
+
+            #[allow(dead_code)]
             pub fn is_null(self) -> bool {
                 self.ptr.is_null()
             }
@@ -90,6 +95,9 @@ pub const WALK_PRE_ORDER: u32 = 0;
 
 pub type WalkCallback = unsafe extern "C" fn(MlirOperation, *mut c_void) -> u32;
 
+/// `MlirStringCallback`: called with successive pieces of a printed value.
+pub type StringCallback = unsafe extern "C" fn(MlirStringRef<'static>, *mut c_void);
+
 macro_rules! api {
     ($( fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?; )*) => {
         /// Function pointers resolved from `libIREECompiler.so`. The
@@ -124,6 +132,7 @@ api! {
     fn ireeCompilerInvocationImportStealModule(inv: *mut crate::bindings::iree_compiler_invocation_t, op: MlirOperation) -> bool;
 
     fn mlirOperationGetContext(op: MlirOperation) -> MlirContext;
+    fn mlirOperationGetName(op: MlirOperation) -> MlirIdentifier;
     fn mlirOperationGetLocation(op: MlirOperation) -> MlirLocation;
     fn mlirOperationSetLocation(op: MlirOperation, loc: MlirLocation);
     fn mlirOperationGetAttributeByName(op: MlirOperation, name: MlirStringRef<'_>) -> MlirAttribute;
@@ -142,6 +151,7 @@ api! {
     fn mlirIdentifierStr(ident: MlirIdentifier) -> MlirStringRef<'static>;
     fn mlirStringAttrGet(ctx: MlirContext, text: MlirStringRef<'_>) -> MlirAttribute;
     fn mlirAttributeIsADictionary(attr: MlirAttribute) -> bool;
+    fn mlirAttributePrint(attr: MlirAttribute, callback: StringCallback, user_data: *mut c_void);
     fn mlirDictionaryAttrGet(ctx: MlirContext, n: isize, elements: *const MlirNamedAttribute) -> MlirAttribute;
     fn mlirDictionaryAttrGetNumElements(attr: MlirAttribute) -> isize;
     fn mlirDictionaryAttrGetElement(attr: MlirAttribute, pos: isize) -> MlirNamedAttribute;
@@ -149,6 +159,10 @@ api! {
     fn mlirLocationUnknownGet(ctx: MlirContext) -> MlirLocation;
     fn mlirLocationIsAUnknown(loc: MlirLocation) -> bool;
     fn mlirLocationIsAName(loc: MlirLocation) -> bool;
+    fn mlirLocationIsAFileLineColRange(loc: MlirLocation) -> bool;
+    fn mlirLocationFileLineColRangeGetFilename(loc: MlirLocation) -> MlirIdentifier;
+    fn mlirLocationFileLineColRangeGetStartLine(loc: MlirLocation) -> i32;
+    fn mlirLocationFileLineColRangeGetStartColumn(loc: MlirLocation) -> i32;
     fn mlirLocationNameGet(ctx: MlirContext, name: MlirStringRef<'_>, child: MlirLocation) -> MlirLocation;
     fn mlirLocationNameGetName(loc: MlirLocation) -> MlirIdentifier;
     fn mlirLocationNameGetChildLoc(loc: MlirLocation) -> MlirLocation;

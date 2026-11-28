@@ -29,7 +29,7 @@ pub enum Command {
     Audit(AuditArgs),
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct CommonArgs {
     /// Path to libIREECompiler.so. Falls back to the IREE_COMPILER_LIB env var,
     /// then to the copy installed with this executable: the distribution
@@ -49,6 +49,35 @@ pub struct CommonArgs {
     /// checkout.
     #[arg(long)]
     pub transform_spec: Option<PathBuf>,
+
+    /// Put the NPU in the device set. The device set is exactly the
+    /// `--npu`/`--cpu`/`--gpu` flags given, and a module never references a
+    /// device outside it. With none of them the set is `--npu --cpu`, which
+    /// is the default compile. Unplaced work the NPU does not claim goes to
+    /// the CPU, which is the fallback device.
+    ///
+    /// The sets one module can hold (agent-docs/device-placement-design.md,
+    /// contract 3): `--npu --cpu`; `--cpu` (the same as `--no-offload`);
+    /// `--gpu` (everything on the Mali through Vulkan; the same as
+    /// `--no-offload --cpu-device-backend=vulkan --cpu-device-name=gpu_device
+    /// --iree-flag=--iree-vulkan-target=valhall3`, and it needs a compiler
+    /// built with `vulkan-spirv`); and `--npu` alone, which compiles only if
+    /// the NPU claims every dispatch and otherwise fails naming each ONNX node
+    /// left over. That makes it the way to ask "what does not run on the
+    /// NPU?". `--gpu --cpu` is refused until a board gate measures it, and
+    /// any set with both `--npu` and `--gpu` because such a module crashes
+    /// at run time today.
+    #[arg(long)]
+    pub npu: bool,
+
+    /// Put the CPU in the device set; see `--npu`.
+    #[arg(long)]
+    pub cpu: bool,
+
+    /// Put the GPU (the Mali-G610, through Vulkan) in the device set; see
+    /// `--npu`.
+    #[arg(long)]
+    pub gpu: bool,
 
     /// Build the like-for-like CPU-only baseline: same pipeline, same device
     /// topology, same placement pin, but every matcher in the loop is
