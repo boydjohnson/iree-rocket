@@ -20,10 +20,15 @@ trusting the flags:
     op torch-mlir lowers to `linalg.conv_2d_nchw_fchw_q`, which the Rocket
     transform spec then dequantizes and claims.
 
-  * per_channel=False. torch-mlir's QLinearConv pattern *silently* falls back
-    to dequantizing both operands and running a full f32 convolution when the
-    weight scales are per-channel -- no error, just a much slower model than
-    the one you started with.
+  * No per-channel QLinearConv in the output. Weights are quantized per
+    channel by default, which accuracy wants (see `--per-channel`), but
+    torch-mlir's QLinearConv pattern *silently* falls back to dequantizing
+    both operands and running a full f32 convolution when the weight scales
+    are per-channel -- no error, just a much slower model than the one you
+    started with. So each per-channel QLinearConv is respelled as
+    DQ -> Conv -> Q, the QDQ form Rocket's `rocket-fuse-qdq-conv` takes to
+    int8 with per-channel scales. `--no-per-channel` leaves per-tensor
+    QLinearConvs, the form this tool wrote before 2026-11-28.
 
   * A symmetric (zero-point 0) weight quantization, which QuantType.QInt8
     gives by default. Rocket's `int8_accumulator` precision refuses a non-zero
@@ -117,7 +122,13 @@ class ArrayCalibrationReader(CalibrationDataReader):
         self.index = 0
 
 
-def load_images(directory: Path, count: int, mean: float, std: float) -> np.ndarray:
+def load_images(
+    directory: Path,
+    count: int,
+    mean: float,
+    std: float,
+    torchvision_weights: str | None = None,
+) -> np.ndarray:
     from PIL import Image
 
     suffixes = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -126,6 +137,13 @@ def load_images(directory: Path, count: int, mean: float, std: float) -> np.ndar
         raise SystemExit(f"no images found under {directory}")
     paths = paths[:count]
     print(f"calibrating on {len(paths)} image(s) from {directory}")
+
+    if torchvision_weights:
+        from imagenet_preprocess import describe, preprocess, torchvision_transform
+
+        transform = torchvision_transform(torchvision_weights)
+        print(f"preprocessing as {torchvision_weights}: {describe(transform)}")
+        return np.stack([preprocess(Image.open(p), transform) for p in paths])
 
     batches = []
     for path in paths:
@@ -508,11 +526,128 @@ def expand_contrib_qlinear_ops(path: Path) -> int:
     return expanded
 
 
-def verify_quantized_model(path: Path) -> int:
+def respell_per_channel_convs(path: Path) -> int:
+    """Spell each per-channel QLinearConv as DQ(x), DQ(w), DQ(b) -> Conv -> Q.
+
+    torch-mlir lowers a QLinearConv with per-channel weight scales by
+    dequantizing it to an f32 convolution, which Rocket then runs at fp16:
+    the int8 path is lost without an error. The QDQ form computes the same
+    thing -- onnxruntime gives bit-identical outputs for the two -- and is
+    the one `rocket-fuse-qdq-conv` takes to the requantized int8 path, per-
+    channel scales included (the BS plane's shift lanes). The bias keeps
+    QLinearConv's meaning: int32 in units of x_scale * w_scale[c].
+
+    Runs last, after every pass that looks for QLinearConv by name. Returns
+    the number of convolutions respelled; per-tensor ones are left alone.
+    """
+    model = onnx.load(path)
+    graph = model.graph
+    initializers = {init.name: init for init in graph.initializer}
+
+    def const(name: str) -> np.ndarray:
+        return numpy_helper.to_array(initializers[name])
+
+    new_nodes: list[onnx.NodeProto] = []
+    respelled = 0
+    for node in graph.node:
+        if node.op_type != "QLinearConv" or const(node.input[4]).size == 1:
+            new_nodes.append(node)
+            continue
+        x, xs, xz, w, ws, wz, ys, yz = node.input[:8]
+        bias = node.input[8] if len(node.input) > 8 and node.input[8] else None
+        base = node.name or node.output[0]
+        conv_inputs = [f"{base}_x_dequantized", f"{base}_w_dequantized"]
+        new_nodes.append(
+            onnx.helper.make_node("DequantizeLinear", [x, xs, xz], [conv_inputs[0]], name=f"{base}_DequantizeLinear_x")
+        )
+        new_nodes.append(
+            onnx.helper.make_node(
+                "DequantizeLinear", [w, ws, wz], [conv_inputs[1]], name=f"{base}_DequantizeLinear_w", axis=0
+            )
+        )
+        if bias:
+            scale = (const(xs).astype(np.float32) * const(ws).astype(np.float32)).astype(np.float32)
+            graph.initializer.append(numpy_helper.from_array(scale, f"{base}_bias_scale"))
+            graph.initializer.append(
+                numpy_helper.from_array(np.zeros(scale.shape, np.int32), f"{base}_bias_zero_point")
+            )
+            conv_inputs.append(f"{base}_bias_dequantized")
+            new_nodes.append(
+                onnx.helper.make_node(
+                    "DequantizeLinear",
+                    [bias, f"{base}_bias_scale", f"{base}_bias_zero_point"],
+                    [conv_inputs[2]],
+                    name=f"{base}_DequantizeLinear_bias",
+                    axis=0,
+                )
+            )
+        attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+        new_nodes.append(
+            onnx.helper.make_node("Conv", conv_inputs, [f"{base}_float"], name=f"{base}_float", **attrs)
+        )
+        new_nodes.append(
+            onnx.helper.make_node(
+                "QuantizeLinear", [f"{base}_float", ys, yz], [node.output[0]], name=f"{base}_QuantizeLinear"
+            )
+        )
+        respelled += 1
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+    onnx.checker.check_model(model)
+    onnx.save(model, path)
+    return respelled
+
+
+def per_tensor_qlinear_matmuls(path: Path, float_model: Path) -> int:
+    """Re-quantize each per-channel QLinearMatMul's weight with one scale.
+
+    Rocket's int8 matmul (a QLinearMatMul as a 1x1 requantized convolution)
+    takes scalar weight scales and zero points, and a QDQ MatMul is not
+    claimed at all, so a per-channel classifier would fall back to fp16. Its
+    weight is re-quantized from the float original exactly as per-tensor
+    quantization would (ORT's own `quantize_data`, symmetric int8); the
+    activation scales are untouched. The classifier's per-tensor weights cost
+    nothing measurable on ImageNet (`ours_cls` vs `ours`, tools/accuracy_gate).
+    Returns the number of matmuls changed.
+    """
+    from onnxruntime.quantization.quant_utils import quantize_data
+
+    model = onnx.load(path)
+    originals = {init.name: init for init in onnx.load(float_model).graph.initializer}
+    initializers = {init.name: init for init in model.graph.initializer}
+    changed = 0
+    for node in model.graph.node:
+        if node.op_type != "QLinearMatMul":
+            continue
+        b, bs, bz = node.input[3:6]
+        if numpy_helper.to_array(initializers[bs]).size == 1:
+            continue
+        source = b.removesuffix("_quantized")
+        if source == b or source not in originals:
+            raise SystemExit(f"{node.name}: cannot find the float weight behind {b}")
+        weight = numpy_helper.to_array(originals[source])
+        zero_point, scale, quantized = quantize_data(
+            weight.flatten(), onnx.TensorProto.INT8, True
+        )
+        for name, value in (
+            (b, np.asarray(quantized, np.int8).reshape(weight.shape)),
+            (bs, np.asarray(scale, np.float32).reshape(())),
+            (bz, np.asarray(zero_point, np.int8).reshape(())),
+        ):
+            initializers[name].CopyFrom(numpy_helper.from_array(value, name))
+        changed += 1
+    onnx.checker.check_model(model)
+    onnx.save(model, path)
+    return changed
+
+
+def verify_quantized_model(path: Path, per_channel: bool = False) -> int:
     """Re-check on the output the three properties the Rocket path depends on.
 
     Returns the number of offloadable QLinearConv nodes. Raises if any node
-    would take a path that silently defeats the point of quantizing.
+    would take a path that silently defeats the point of quantizing. With
+    |per_channel|, a per-channel weight scale is what was asked for and is
+    accepted; the weight zero points must still be zero.
     """
     model = onnx.load(path)
     initializers = {init.name: init for init in model.graph.initializer}
@@ -541,7 +676,7 @@ def verify_quantized_model(path: Path) -> int:
         # QLinearConv inputs: x, x_scale, x_zp, w, w_scale, w_zp, y_scale, y_zp
         weight_scale = const(node.input[4])
         weight_zp = const(node.input[5])
-        if weight_scale is not None and weight_scale.size > 1:
+        if weight_scale is not None and weight_scale.size > 1 and not per_channel:
             problems.append(
                 f"{node.name}: per-channel weight scale ({weight_scale.size} values). "
                 "torch-mlir dequantizes this to a full f32 convolution."
@@ -562,7 +697,8 @@ def verify_quantized_model(path: Path) -> int:
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         raise SystemExit("quantized model would not offload as intended")
-    print("  weight scales per-tensor, weight zero points zero: OK")
+    scales = "per-channel" if per_channel else "per-tensor"
+    print(f"  weight scales {scales}, weight zero points zero: OK")
     return len(qlinear)
 
 
@@ -594,6 +730,14 @@ def main() -> None:
     # against ranges it will never see.
     parser.add_argument("--mean", type=float, default=0.5)
     parser.add_argument("--std", type=float, default=0.5)
+    parser.add_argument(
+        "--torchvision-weights",
+        metavar="ENUM.MEMBER",
+        help="preprocess --calibration-dir images with this torchvision "
+        "weights' own eval transform (e.g. ResNet50_Weights.DEFAULT: resize "
+        "232, crop 224, per-channel ImageNet mean/std) instead of --mean/--std "
+        "and a 256 resize. Use it for any model export_onnx.py exported.",
+    )
     parser.add_argument(
         "--exclude-node",
         action="append",
@@ -637,6 +781,22 @@ def main() -> None:
         "model change; off by default.",
     )
     parser.add_argument(
+        "--per-channel",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="quantize each convolution's weights with one scale per output "
+        "channel (the default) rather than one per tensor "
+        "(--no-per-channel); weight zero points stay zero either way. On "
+        "ImageNet, per-tensor costs 5.2 points of top-1 on MobileNetV2 (its "
+        "depthwise weight ranges vary widely per channel) and 2.0 on ResNet50; "
+        "per-channel costs 0.1-0.6, at the same NPU latency "
+        "(agent-docs/accuracy-gate-imagenet.md). The convs are written as "
+        "DQ -> Conv -> Q, which Rocket runs on its requantized int8 path with "
+        "the scales in the BS plane's per-channel lanes. A "
+        "--quantize-classifier QLinearMatMul keeps a per-tensor weight, since "
+        "Rocket's int8 matmul takes scalar scales.",
+    )
+    parser.add_argument(
         "--quantize-asymmetric-pads",
         action="store_true",
         help="quantize convolutions with asymmetric padding too. They are "
@@ -663,7 +823,11 @@ def main() -> None:
 
     if args.calibration_dir:
         batches = load_images(
-            args.calibration_dir, args.calibration_count, args.mean, args.std
+            args.calibration_dir,
+            args.calibration_count,
+            args.mean,
+            args.std,
+            args.torchvision_weights,
         )
     elif args.calibration_npy:
         batches = np.load(args.calibration_npy).astype(np.float32)
@@ -729,7 +893,7 @@ def main() -> None:
         str(args.output),
         ArrayCalibrationReader(input_name, batches),
         quant_format=QuantFormat.QOperator,
-        per_channel=False,
+        per_channel=args.per_channel,
         activation_type=QuantType.QUInt8,
         weight_type=QuantType.QInt8,
         op_types_to_quantize=op_types,
@@ -748,8 +912,17 @@ def main() -> None:
         count = quantize_residual_skips(args.output)
         print(f"read {count} residual skip operand(s) back through int8")
 
+    if args.per_channel:
+        count = per_tensor_qlinear_matmuls(args.output, prepared)
+        if count:
+            print(f"re-quantized {count} QLinearMatMul weight(s) per-tensor")
+
     print("verifying:")
-    verify_quantized_model(args.output)
+    verify_quantized_model(args.output, per_channel=args.per_channel)
+
+    if args.per_channel:
+        count = respell_per_channel_convs(args.output)
+        print(f"respelled {count} per-channel QLinearConv(s) as DQ -> Conv -> Q")
 
     for scratch in (work, prepared):
         scratch.unlink(missing_ok=True)
