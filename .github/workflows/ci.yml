@@ -123,6 +123,23 @@ jobs:
               || { echo "::error::the audit does not name ${node}"; exit 1; }
           done
 
+      # Phase 2, first step: --place rules resolve on the ONNX graph, the last
+      # matching rule wins, and a rule that matches nothing is an error.
+      - name: Placement rules resolve by node, op and tensor
+        run: |
+          set -euo pipefail
+          RC="${PKG}/bin/rocket-compiler"
+          FIXTURE=tools/fixtures/determinism/tiny_cnn.mlir
+          "${RC}" audit --input "${FIXTURE}" --place 'npu nodes: *' \
+            --place 'cpu op: Softmax' --place 'cpu between: stem_relu -> proj' | tee place.txt
+          grep -Eq '^ +/head/Softmax +Softmax +cpu - --place #2$' place.txt
+          grep -Eq '^ +/proj/Conv +Conv +cpu - --place #3$' place.txt
+          grep -Eq '^ +/stem/Conv +Conv +npu - --place #1$' place.txt
+          if "${RC}" audit --input "${FIXTURE}" --place 'cpu nodes: /typo/*' 2>err.txt; then
+            echo "::error::a rule that matches nothing was accepted"; exit 1
+          fi
+          grep -q 'matches no node' err.txt
+
   fmt:
     name: cargo fmt --check
     runs-on: ubuntu-latest

@@ -6,6 +6,7 @@ mod decisions;
 mod devices;
 mod identity;
 mod layout;
+mod placement;
 mod report;
 mod spec;
 
@@ -423,19 +424,35 @@ fn build_record(
     Ok(record)
 }
 
-/// Parses the input and gives the module its fixed name and build record,
-/// before any pass can read the file-derived name.
+/// Parses the input, gives the module its fixed name and build record before
+/// any pass can read the file-derived name, and reads the ONNX graph off it
+/// while it is still one torch op per node (`placement::read_graph`, which
+/// also takes the importer's tensor-name attribute off the module).
 fn parse_with_identity(
     invocation: &Invocation,
     source: &Source,
     common: &cli::CommonArgs,
     record: &identity::BuildRecord,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<placement::Graph, Box<dyn Error>> {
     invocation.parse_source(source)?;
-    invocation.edit_module(|api, module| {
-        identity::set_module_identity(api, module, &common.module_name, record)
+    let graph = invocation.edit_module(|api, module| {
+        identity::set_module_identity(api, module, &common.module_name, record);
+        placement::read_graph(api, module)
     })?;
-    Ok(())
+    Ok(graph)
+}
+
+/// Loads and resolves `--place` against the graph; `None` without rules.
+fn resolve_placement(
+    common: &cli::CommonArgs,
+    graph: &placement::Graph,
+    set: devices::DeviceSet,
+) -> Result<Option<placement::Resolution>, Box<dyn Error>> {
+    if common.place.is_empty() {
+        return Ok(None);
+    }
+    let rules = placement::load_rules(&common.place)?;
+    Ok(Some(placement::resolve(graph, rules, set)?))
 }
 
 /// Collects the device globals a transform spec refers to: every `@symbol`
@@ -785,7 +802,19 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     let source = Source::open_file(&session, &common.input)?;
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
-    parse_with_identity(&invocation, &source, common, &record)?;
+    let graph = parse_with_identity(&invocation, &source, common, &record)?;
+    if let Some(resolution) = resolve_placement(common, &graph, resolved.set)? {
+        let placed = resolution.placed_by.iter().filter(|r| r.is_some()).count();
+        return Err(format!(
+            "--place: {} rule(s) resolve, placing {placed} of {} node(s) (`rocket-compiler \
+             audit --place ...` prints them), but nothing applies placement rules to the IR \
+             yet (agent-docs/device-placement-design.md, Phase 2). Refusing rather than \
+             compiling as if they were not there.",
+            resolution.rules.len(),
+            graph.nodes.len()
+        )
+        .into());
+    }
     // Only when something will read it: capturing the decision record costs
     // an extra full-module IR dump, and a plain compile has no use for one.
     let record = if needs_placement_pass(common) {
@@ -850,7 +879,8 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     // Same name and record as `compile`, so `--emit-ir` shows the executables
     // a compile would build; the audit keeps file locations, since it prints
     // them and writes no module.
-    parse_with_identity(&invocation, &source, common, &record)?;
+    let graph = parse_with_identity(&invocation, &source, common, &record)?;
+    let rules = resolve_placement(common, &graph, resolved.set)?;
     // Read at the phase that wrote it, before anything downstream can drop
     // it; see DECISIONS_PHASE.
     let record = capture_decisions(&library, &invocation)?;
@@ -861,7 +891,11 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     // out: for `--npu` the report is half of the answer.
     let placement = capture_placement(&library, &invocation, args.emit_ir.as_deref())?;
 
-    let audit = audit::PlacementAudit::new(record, layout, placement);
+    let mut audit = audit::PlacementAudit::new(record, layout, placement);
+    if let Some(rules) = &rules {
+        print!("{}", rules.render(&graph));
+        audit.node_placement_json = Some(rules.to_json(&graph));
+    }
     print!("{audit}");
     refuse_unplaced(&invocation, &resolved)?;
     deliver_audit(common, &audit)?;
@@ -879,6 +913,7 @@ mod tests {
             npu: false,
             cpu: false,
             gpu: false,
+            place: Vec::new(),
             transform_spec: None,
             no_offload: false,
             elementwise: false,
