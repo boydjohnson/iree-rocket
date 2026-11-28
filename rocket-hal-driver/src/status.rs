@@ -28,3 +28,61 @@ pub fn unimplemented() -> iree_status_t {
 pub fn code(status: iree_status_t) -> u32 {
     ((status as usize) & IREE_STATUS_CODE_MASK) as u32
 }
+
+/// The status a panic caught at an FFI boundary is reported as.
+///
+/// A scratch BO the dispatch path could not create panics with
+/// [`iree_rocket_hal::rocket::device::BO_CREATE_FAILED`]: the IOVA window is
+/// full, which is an exhausted resource like a failed `allocate_buffer`.
+/// Anything else is a bug in this driver.
+pub fn from_panic(payload: &(dyn std::any::Any + Send)) -> iree_status_t {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    if message.starts_with(iree_rocket_hal::rocket::device::BO_CREATE_FAILED) {
+        from_code(crate::bindings::iree_status_code_e_IREE_STATUS_RESOURCE_EXHAUSTED)
+    } else {
+        from_code(crate::bindings::iree_status_code_e_IREE_STATUS_INTERNAL)
+    }
+}
+
+/// Runs `body`, turning a panic into a status instead of letting it reach
+/// an `extern "C"` frame, where it aborts the process. The panic message
+/// has already gone to stderr through the default hook.
+pub fn catch(body: impl FnOnce() -> iree_status_t) -> iree_status_t {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(status) => status,
+        Err(payload) => from_panic(payload.as_ref()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bo_creation_panic_is_resource_exhausted() {
+        let st = catch(|| {
+            panic!(
+                "{}: ENOSPC (4096 bytes)",
+                iree_rocket_hal::rocket::device::BO_CREATE_FAILED
+            )
+        });
+        assert_eq!(
+            code(st),
+            crate::bindings::iree_status_code_e_IREE_STATUS_RESOURCE_EXHAUSTED
+        );
+    }
+
+    #[test]
+    fn any_other_panic_is_internal() {
+        let st = catch(|| panic!("index out of bounds"));
+        assert_eq!(
+            code(st),
+            crate::bindings::iree_status_code_e_IREE_STATUS_INTERNAL
+        );
+        assert_eq!(code(catch(ok)), 0);
+    }
+}

@@ -5,7 +5,7 @@
 # code it touches) is an error: the build stops rather than silently going
 # back to an unpatched IREE.
 #
-# These are fixes we carry until they land upstream. Today that is one:
+# These are fixes we carry until they land upstream:
 #
 #   0001-vulkan-flush-invalidate-noncoherent-mappings.patch
 #     IREE's Vulkan HAL never flushes or invalidates mappings of
@@ -13,9 +13,15 @@
 #     out, so results come back wrong with no error.
 #     agent-docs/vulkan-panvk-spike.md section 3.
 #
-# host-aarch64/CMakeLists.txt runs this at configure time when
-# ROCKET_WITH_VULKAN is ON, and configure-compiler-vulkan.sh runs it before
-# configuring. By hand:
+#   0002-tooling-size-output-transfers-by-byte-length.patch
+#     iree-run-module copies each result to host memory in a buffer sized by
+#     the result's *allocation*, not its length. A module whose results are
+#     subspans of one allocation (Qwen3-0.6B's --no-offload arm: 57 results
+#     in one 92 MB buffer) asks the first device for 57 x 92 MB = 5.3 GB;
+#     the rocket allocator's per-file IOVA window is 4 GB.
+#
+# host-aarch64/CMakeLists.txt runs this at every configure, and
+# configure-compiler-vulkan.sh runs it before configuring. By hand:
 #
 #   iree-build/apply-iree-patches.sh [IREE_SOURCE_DIR]   (default: iree-src)
 #
@@ -33,17 +39,32 @@ if [[ ! -f "${SRC}/runtime/version.json" ]]; then
   exit 1
 fi
 
+# `git apply` where git is installed; otherwise `patch`, which dpkg-dev pulls
+# in, so a Debian build (whose Build-Depends has no git) can run this too.
+# Both refuse a hunk that needs fuzz, so "applies" means the same thing.
+if command -v git >/dev/null 2>&1; then
+  is_applied() { git -C "${SRC}" apply --reverse --check "$1" 2>/dev/null; }
+  applies() { git -C "${SRC}" apply --check "$1" 2>/dev/null; }
+  apply() { git -C "${SRC}" apply "$1"; }
+  explain() { git -C "${SRC}" apply --check "$1" >&2 || true; }
+else
+  is_applied() { patch -d "${SRC}" -p1 -R -F0 -f -s --dry-run <"$1" >/dev/null 2>&1; }
+  applies() { patch -d "${SRC}" -p1 -N -F0 -f -s --dry-run <"$1" >/dev/null 2>&1; }
+  apply() { patch -d "${SRC}" -p1 -N -F0 -f -s <"$1"; }
+  explain() { patch -d "${SRC}" -p1 -N -F0 -f --dry-run <"$1" >&2 || true; }
+fi
+
 shopt -s nullglob
 for patch in "${ROOT}"/patches/*.patch; do
   name="$(basename "${patch}")"
-  if git -C "${SRC}" apply --reverse --check "${patch}" 2>/dev/null; then
+  if is_applied "${patch}"; then
     echo "apply-iree-patches: ${name}: already applied"
-  elif git -C "${SRC}" apply --check "${patch}" 2>/dev/null; then
-    git -C "${SRC}" apply "${patch}"
+  elif applies "${patch}"; then
+    apply "${patch}"
     echo "apply-iree-patches: ${name}: applied"
   else
     echo "apply-iree-patches: ${name} does not apply to ${SRC}:" >&2
-    git -C "${SRC}" apply --check "${patch}" >&2 || true
+    explain "${patch}"
     echo "  Rebase the patch onto this IREE, or drop it if upstream has the fix." >&2
     exit 1
   fi

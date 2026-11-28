@@ -60,23 +60,95 @@ pub struct Buffer {
     pub host_ptr: *mut u8,
 }
 
+/// Why [`Buffer::try_new`] could not hand out a buffer.
+///
+/// The usual cause is `CREATE_BO` failing with `ENOSPC`: every Rocket DRM
+/// file has its own 4 GB IOVA window (the regcmd's address fields are 32
+/// bits), and a process that keeps more than that live on one file runs
+/// out. A driver should report that as an exhausted resource, not abort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoError {
+    /// The request does not fit `drm_rocket_create_bo.size`, a `u32`.
+    TooLarge { size: usize },
+    /// `DRM_IOCTL_ROCKET_CREATE_BO` failed.
+    Create {
+        size: usize,
+        errno: nix::errno::Errno,
+    },
+    /// The GEM object was created but could not be mapped; its handle has
+    /// been closed again.
+    Map {
+        size: usize,
+        errno: nix::errno::Errno,
+    },
+}
+
+impl std::fmt::Display for BoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BoError::TooLarge { size } => write!(
+                f,
+                "{BO_CREATE_FAILED}: {size} bytes does not fit CREATE_BO's 32-bit size"
+            ),
+            BoError::Create { size, errno } => {
+                write!(f, "{BO_CREATE_FAILED}: {errno} ({size} bytes)")
+            }
+            BoError::Map { size, errno } => write!(f, "mmap failed: {errno} ({size} bytes)"),
+        }
+    }
+}
+
+impl std::error::Error for BoError {}
+
+/// The prefix of every [`BoError::TooLarge`]/[`BoError::Create`] message,
+/// and so of [`Buffer::new`]'s panic for one -- what a caller catching that
+/// panic can recognise it by.
+pub const BO_CREATE_FAILED: &str = "Failed to create BO";
+
 impl Buffer {
+    /// [`Buffer::try_new`], panicking on failure. For probes and tests;
+    /// code behind an FFI boundary should call `try_new` and report the
+    /// error instead.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`Buffer::try_new`].
+    pub unsafe fn new(fd: i32, size: usize, file: impl std::os::fd::AsFd) -> Self {
+        unsafe { Self::try_new(fd, size, file) }.unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Creates and maps a GEM buffer of `size` bytes.
+    ///
     /// # Safety
     ///
     /// `fd` must be a valid, open file descriptor for `/dev/accel/accel0`
     /// (or a compatible rocket accel device) matching `file`. The caller
     /// must eventually release the returned buffer with [`close_bo`] and
     /// [`unmap_bo`] before the fd is closed.
-    pub unsafe fn new(fd: i32, size: usize, file: impl std::os::fd::AsFd) -> Self {
+    pub unsafe fn try_new(
+        fd: i32,
+        size: usize,
+        file: impl std::os::fd::AsFd,
+    ) -> Result<Self, BoError> {
+        let Ok(size32) = u32::try_from(size) else {
+            return Err(BoError::TooLarge { size });
+        };
+        // A zero-length mapping is not a mapping; CREATE_BO rejects it too.
+        let Some(map_len) = NonZeroUsize::new(size) else {
+            return Err(BoError::Create {
+                size,
+                errno: nix::errno::Errno::EINVAL,
+            });
+        };
         unsafe {
             let mut create_params = drm_rocket_create_bo {
-                size: size as u32,
+                size: size32,
                 handle: 0,
                 dma_address: 0,
                 offset: 0,
             };
-            rocket_create_bo(fd, &mut create_params).expect("Failed to create BO");
-            let map_len = NonZeroUsize::new(size).unwrap();
+            rocket_create_bo(fd, &mut create_params)
+                .map_err(|errno| BoError::Create { size, errno })?;
             let map_addr = match mmap(
                 None,
                 map_len,
@@ -86,10 +158,10 @@ impl Buffer {
                 create_params.offset as i64,
             ) {
                 Ok(map_addr) => map_addr,
-                Err(err) => {
+                Err(errno) => {
                     // CREATE_BO succeeded, so the GEM handle is live even
                     // though no VMA was established. Close it before
-                    // preserving Buffer::new's existing panic-on-failure API.
+                    // reporting the failure.
                     let _ = gem_close(
                         fd,
                         &drm_gem_close {
@@ -97,15 +169,15 @@ impl Buffer {
                             pad: 0,
                         },
                     );
-                    panic!("mmap failed: {err}");
+                    return Err(BoError::Map { size, errno });
                 }
             };
-            Buffer {
+            Ok(Buffer {
                 handle: create_params.handle,
                 dma_address: create_params.dma_address as u32,
                 size,
                 host_ptr: map_addr.as_ptr() as *mut u8,
-            }
+            })
         }
     }
 }
@@ -134,6 +206,22 @@ impl OwnedBuffer {
             fd,
             buffer: unsafe { Buffer::new(fd, size, file) },
         }
+    }
+
+    /// [`OwnedBuffer::new`] without the panic.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`OwnedBuffer::new`].
+    pub unsafe fn try_new(
+        fd: RawFd,
+        size: usize,
+        file: impl std::os::fd::AsFd,
+    ) -> Result<Self, BoError> {
+        Ok(Self {
+            fd,
+            buffer: unsafe { Buffer::try_new(fd, size, file) }?,
+        })
     }
 }
 
@@ -419,4 +507,31 @@ pub unsafe fn unmap_bo(buffer: &Buffer) -> nix::Result<()> {
     let mapping =
         NonNull::new(buffer.host_ptr.cast()).expect("Buffer::new returned a null mapping");
     unsafe { munmap(mapping, buffer.size) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Neither case reaches an ioctl, so any fd will do.
+
+    #[test]
+    fn a_size_past_u32_is_refused_before_create_bo() {
+        let size = u32::MAX as usize + 1;
+        let error = unsafe { Buffer::try_new(-1, size, std::io::stdin()) }.err();
+        assert_eq!(error, Some(BoError::TooLarge { size }));
+        assert!(error.unwrap().to_string().starts_with(BO_CREATE_FAILED));
+    }
+
+    #[test]
+    fn a_zero_size_is_refused_before_create_bo() {
+        let error = unsafe { Buffer::try_new(-1, 0, std::io::stdin()) }.err();
+        assert_eq!(
+            error,
+            Some(BoError::Create {
+                size: 0,
+                errno: nix::errno::Errno::EINVAL
+            })
+        );
+    }
 }
