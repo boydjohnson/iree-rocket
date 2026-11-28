@@ -268,7 +268,17 @@ the `def` kernel's five dispatches.
 - **What it matches.** The chain must start from `exp(x − rowmax(x))`, which
   bounds `E` by 1, so `f16(E)` cannot overflow. The probabilities must have
   no other user. The pass also requires keys > head channels, which is
-  where the divide gets smaller.
+  where the divide gets smaller, and a matmul accumulator that starts at
+  zero.
+- **f32 imports and the NaN guard.** The truncf in front of the matmul is
+  optional, so an f32 import (BERT) matches too and E feeds the matmul
+  unnarrowed. BERT's exporter also puts `where(isnan(p), 0, p)` between the
+  divide and the matmul. That guard moves onto the output row as
+  `l > 0 ? acc / l : 0`, and only when `l` is the zero-initialised row sum
+  of `E`: then a probability is NaN exactly when its whole row is (a NaN row
+  max, or a row whose every `E` underflowed to 0). The one difference is a
+  `V` holding inf or NaN under such a row, which gave NaN before and gives
+  0 now.
 - **On BLIP.** It rewrites the 12 vision and 12 cross-attention softmaxes
   (both have 577 keys). It leaves the 16×16 text self-attention alone.
   CPU dispatch sites go 445 → 493, two more per rewritten site.
@@ -298,11 +308,36 @@ the oracle is unchanged; it is the export/oracle pairing noted in the survey
 memory, not this pass. All 59 plugin lit tests pass, and so do the 56
 `rocket-compiler` tests.
 
+**ViT and BERT, 2026-11-28.** A clean A/B: the same relinked compiler lib
+for both builds, and the spec with or without the pass's three lines, in
+base, pass, pass, base order. Same board settings. Medians on four A76s;
+eight cores are within ±2 ms on every model.
+
+| model | CPU sites | npu arm, 4-7: before | after |
+|---|---|---|---|
+| vit_b_16 fp16 | 175 → 199 | 189, 191 ms | 183, 185 ms (−3%) |
+| vit_l_16 fp16 | 343 → 391 | 654, 647 | 633, 631 (−3%) |
+| bert_base f32 (seq 128) | 125 → 137 | 102, 99.9 | 98.3, 99.4 (−2%) |
+| bert_base_384 f32 | 125 → 137 | 404, 411 | 395, 403 (−2%) |
+
+ViT's gain is what BLIP's per-layer saving predicts, scaled by N², heads
+and layers (about −5 and −13 ms). BERT gets the f32 and NaN-guard forms
+above; before them the pass declined on it. Every arm keeps argmax and
+top-5 equal to the f32 oracle, and before/after outputs differ by at most
+0.0039 (ViT).
+
+BERT's `--no-offload` arm measured slower after: +80 to +110 ms in one
+interleaved session, then +5 to +39 ms (0.4–3%) in three more rounds,
+while the old build itself drifted 1186 → 1330 ms between sessions. A
+`perf` profile places the extra cycles in the FFN matmuls
+(128×3072×768: +5.6% samples), whose dispatch source is identical in both
+builds. The rewritten softmax went from 0.29% to 0.19% of cycles. So the
+effect is not in code the pass changed; buffer placement is the likely
+cause, and it is not confirmed.
+
 Not done: the `def2` refinements (max on the f16 scores, sum over the f16
-E) worth another ~0.8 ms per layer on eight cores; the other surveyed
-models (ViT's 197 keys and BERT's sequence also satisfy keys > head dim, so
-the pass fires there too, unmeasured); and a CPU-profile confirmation in
-the model.
+E) worth another ~0.8 ms per layer on eight cores; and a CPU-profile
+confirmation in BLIP itself.
 
 ### D2. Fix `--batch-matmul`'s three self-inflicted costs
 
