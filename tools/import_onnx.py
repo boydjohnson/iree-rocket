@@ -66,6 +66,17 @@ applies them automatically when it sees such a node:
    rejects `SimplifiedLayerNormalization` in the default domain and that flag
    is what skips the checker.
 
+## ONNX Runtime QOperator models
+
+`quantize_static(..., quant_format=QuantFormat.QOperator)` writes residual
+adds, the global average pool and the classifier as `com.microsoft`
+`QLinearAdd`, `QLinearGlobalAveragePool` and `QGemm`, which torch-mlir cannot
+lower, and a `per_channel=True` convolution as a `QLinearConv` that torch-mlir
+imports as a float convolution. Before anything else, `qoperator_expand.py`
+rewrites each of those nodes as the DequantizeLinear -> op -> QuantizeLinear
+it computes, in ONNX Runtime's QDQ shape, which is what the Rocket int8
+rewrites claim. The oracle is built from the rewritten model.
+
     tools/import_onnx.py model.onnx --out-dir vit \\
         --dim batch_size=1 --dim num_channels=3 --dim height=224 --dim width=224
 
@@ -387,6 +398,8 @@ def main() -> None:
     import onnx
     from onnx import shape_inference
 
+    from qoperator_expand import drop_unused_microsoft_opset, expand_qoperator_ops
+
     shape = {}
     for entry in args.dim:
         name, _, value = entry.partition("=")
@@ -400,6 +413,13 @@ def main() -> None:
 
     print(f"[1/3] pinning {args.model}")
     model = onnx.load(str(args.model))
+    expanded = expand_qoperator_ops(model)
+    if expanded:
+        drop_unused_microsoft_opset(model)
+        print(
+            "    QOperator nodes rewritten to QDQ: "
+            + ", ".join(f"{count} {kind}" for kind, count in expanded.items())
+        )
     contrib = has_contrib_ops(model)
     print(f"    com.microsoft contrib ops: {'yes' if contrib else 'no'}")
 

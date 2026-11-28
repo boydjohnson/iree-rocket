@@ -70,6 +70,9 @@ import numpy as np
 import onnx
 from onnx import numpy_helper, shape_inference
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from qoperator_expand import expand_qoperator_ops  # noqa: E402
+
 try:
     from onnxruntime.quantization import (
         CalibrationDataReader,
@@ -467,63 +470,21 @@ def expand_contrib_qlinear_ops(path: Path) -> int:
     """Spell com.microsoft QLinearAdd / QLinearGlobalAveragePool in standard ops.
 
     QOperator writes a quantized Add or GlobalAveragePool as those two
-    contrib ops, which torch-mlir cannot lower. Each becomes the
-    DequantizeLinear -> float op -> QuantizeLinear it computes, with the same
-    scales and zero points: the form Rocket's int8 residual-add and integer
-    global-pool rewrites claim. Returns the number of nodes expanded.
+    contrib ops, which torch-mlir cannot lower. `qoperator_expand.py`
+    rewrites each as the DequantizeLinear -> float op -> QuantizeLinear it
+    computes, with the same scales and zero points: the form Rocket's int8
+    residual-add and integer global-pool rewrites claim. `import_onnx.py`
+    applies the same rewrite to any QOperator model; doing it here as well
+    keeps this tool's output importable by plain `iree-import-onnx`.
+    Returns the number of nodes expanded.
     """
     model = onnx.load(path)
-    new_nodes: list[onnx.NodeProto] = []
-    expanded = 0
-
-    def dequantize(name: str, scale: str, zero_point: str, base: str) -> str:
-        out = f"{name}_dequantized"
-        new_nodes.append(
-            onnx.helper.make_node(
-                "DequantizeLinear", [name, scale, zero_point], [out], name=f"{base}_{len(new_nodes)}_DequantizeLinear"
-            )
-        )
-        return out
-
-    for node in model.graph.node:
-        base = node.name or node.output[0]
-        if node.domain == "com.microsoft" and node.op_type == "QLinearGlobalAveragePool":
-            attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
-            if attrs.get("channels_last", 0) != 0:
-                new_nodes.append(node)
-                continue
-            x, xs, xz, ys, yz = node.input
-            pooled = f"{node.output[0]}_float"
-            new_nodes.append(
-                onnx.helper.make_node(
-                    "GlobalAveragePool", [dequantize(x, xs, xz, base)], [pooled], name=f"{base}_float"
-                )
-            )
-        elif node.domain == "com.microsoft" and node.op_type == "QLinearAdd":
-            a, as_, az, b, bs, bz, ys, yz = node.input
-            pooled = f"{node.output[0]}_float"
-            new_nodes.append(
-                onnx.helper.make_node(
-                    "Add",
-                    [dequantize(a, as_, az, base), dequantize(b, bs, bz, base)],
-                    [pooled],
-                    name=f"{base}_float",
-                )
-            )
-        else:
-            new_nodes.append(node)
-            continue
-        new_nodes.append(
-            onnx.helper.make_node(
-                "QuantizeLinear", [pooled, ys, yz], [node.output[0]], name=f"{base}_QuantizeLinear"
-            )
-        )
-        expanded += 1
-    del model.graph.node[:]
-    model.graph.node.extend(new_nodes)
+    # Only the two contrib ops: the QLinearConvs stay for the passes and the
+    # verify step that read them, and `respell_per_channel_convs` runs last.
+    counts = expand_qoperator_ops(model, ops=frozenset({"QLinearAdd", "QLinearGlobalAveragePool"}))
     onnx.checker.check_model(model)
     onnx.save(model, path)
-    return expanded
+    return sum(counts.values())
 
 
 def respell_per_channel_convs(path: Path) -> int:
