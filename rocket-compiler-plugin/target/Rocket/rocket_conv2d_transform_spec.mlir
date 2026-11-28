@@ -12872,6 +12872,24 @@ module attributes {transform.with_named_sequence} {
 
   transform.named_sequence @__transform_main(%module: !transform.any_op) {
     %funcs = transform.structured.match ops{["util.func"]} in %module : (!transform.any_op) -> !transform.any_op
+    // An attention softmax feeding its AV batch_matmul has its per-row
+    // divide moved onto the matmul's [.., M, D] output, when there are more
+    // keys than head channels: (E / l) . V == (E . V) / l. A CPU-side
+    // rewrite, not an offload: IREE no longer raises a `linalg.softmax`, and
+    // the dispatch that computed `exp` twice and divided every probability
+    // goes away. BLIP's vision layer drops 26.3 -> 22.9 ms on four A76s
+    // (agent-docs/blip-attention-cpu-ops.md D1).
+    //
+    // First, because it matches the chain as the importer writes it: plain
+    // linalg.generic ops around the unit batch dimension. The
+    // `linalg-specialize-generic-ops` and unit-extent folds below turn the
+    // same chain into linalg.elementwise / linalg.reduce with the reshapes
+    // moved, which the pass does not read. It runs in the `--no-offload`
+    // arm too, and `rocket-unbatch-matmul` later splits the rewritten matmul
+    // like any other.
+    %deferred_funcs = transform.apply_registered_pass
+        "rocket-defer-softmax-normalization" to %funcs
+      : (!transform.any_op) -> !transform.any_op
     // An ONNX int8 model (ORT quantize_dynamic -> onnx.ConvInteger, expanded
     // by RocketExpandOnnxConvIntegerPass) arrives as *quantized* linalg
     // convs -- linalg.conv_2d_nchw_fchw_q and
@@ -12888,7 +12906,7 @@ module attributes {transform.with_named_sequence} {
     // an exact i32 identity), which is the form the int8 matchers below
     // claim. A fp32 model is unaffected: neither pass matches anything.
     %nhwc_quantized_funcs = transform.apply_registered_pass
-        "rocket-transpose-quantized-conv-to-nhwc" to %funcs
+        "rocket-transpose-quantized-conv-to-nhwc" to %deferred_funcs
       : (!transform.any_op) -> !transform.any_op
     %dequantized_funcs = transform.apply_registered_pass
         "iree-global-opt-quantized-conv-to-conv" to %nhwc_quantized_funcs
