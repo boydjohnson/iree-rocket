@@ -117,16 +117,17 @@ cmake -S iree-build/host-aarch64 -B iree-build/host-aarch64/build-vulkan \
 ninja -C iree-build/host-aarch64/build-vulkan iree-run-module iree-benchmark-module
 ```
 
-That configure applies the patch itself. With `-DROCKET_WITH_VULKAN=ON`,
-`host-aarch64/CMakeLists.txt` runs `iree-build/apply-iree-patches.sh` on every
-configure. The script applies each `iree-build/patches/*.patch` that isn't
+That configure applies the patch itself: `host-aarch64/CMakeLists.txt` runs
+`iree-build/apply-iree-patches.sh` on every configure (only with
+`-DROCKET_WITH_VULKAN=ON` until 2026-11-28; now always, since `0002` fixes the
+non-Vulkan `iree-run-module`). The script applies each `iree-build/patches/*.patch` that isn't
 already in the tree, skips the ones that are, and fails the configure if one no
 longer applies (after an IREE bump). `configure-compiler-vulkan.sh` runs it too.
 `git submodule update` still reverts the patch, but the next configure puts it
 back, so the build can't quietly go back to wrong answers. The `iree-src`
 submodule shows as modified once the patch is applied, which is expected.
-Builds with Vulkan OFF (CI, the debs) never touch the IREE tree. To apply the
-patch without configuring:
+Builds with Vulkan OFF (CI, the debs) apply the patches too; without git the
+script falls back to `patch`. To apply the patches without configuring:
 
 ```
 iree-build/apply-iree-patches.sh

@@ -303,7 +303,10 @@ fn worker_main(
             unsafe { fail_all(unit.signal.as_list(), st) };
             continue;
         }
-        let st = (unit.work)(&context);
+        // A panic would end this worker, and with it every later unit on
+        // its context: report it on the unit's semaphores instead.
+        let work = unit.work;
+        let st = status::catch(|| work(&context));
         if st.is_null() {
             unsafe { signal_all(unit.signal.as_list()) };
         } else if unit.signal.is_empty() {
