@@ -63,6 +63,9 @@ pub struct PlacementAudit {
     pub decisions: DecisionRecord,
     pub layout: LayoutRecord,
     pub placement: PlacementReport,
+    /// The `"node_placement"` member `--place` adds, already rendered
+    /// (`placement::Resolution::to_json`).
+    pub node_placement_json: Option<String>,
 }
 
 impl PlacementAudit {
@@ -75,6 +78,7 @@ impl PlacementAudit {
             decisions,
             layout,
             placement,
+            node_placement_json: None,
         }
     }
 
@@ -270,12 +274,17 @@ impl PlacementAudit {
                 json_string(&edge.location),
             ));
         }
-        out.push_str("  ]}\n}\n");
+        out.push_str("  ]}");
+        if let Some(nodes) = &self.node_placement_json {
+            out.push_str(",\n");
+            out.push_str(nodes);
+        }
+        out.push_str("\n}\n");
         out
     }
 }
 
-fn json_string(value: &str) -> String {
+pub(crate) fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for c in value.chars() {

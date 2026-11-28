@@ -1,5 +1,5 @@
 #loc2 = loc("input")
-module {
+module attributes {rocket.onnx.node_outputs = {"/head/Flatten" = ["flat"], "/head/Gemm" = ["logits"], "/head/Softmax" = ["probs"], "/pool/GlobalAveragePool" = ["pool"], "/proj/Conv" = ["proj"], "/proj/Relu" = ["proj_relu"], "/stem/Conv" = ["stem"], "/stem/Relu" = ["stem_relu"]}} {
   func.func @tiny_cnn(%arg0: !torch.vtensor<[1,16,32,32],f32> loc("input")) -> !torch.vtensor<[1,10],f32> attributes {torch.onnx_meta.ir_version = 8 : si64, torch.onnx_meta.opset_version = 17 : si64, torch.onnx_meta.producer_name = "make_tiny_cnn", torch.onnx_meta.producer_version = ""} {
     %0 = torch.operator "onnx.Constant"() {torch.onnx.value = dense_resource<_stem.w> : tensor<32x16x3x3xf32>} : () -> !torch.vtensor<[32,16,3,3],f32>  loc(#loc3)
     %1 = torch.operator "onnx.Constant"() {torch.onnx.value = dense_resource<_stem.b> : tensor<32xf32>} : () -> !torch.vtensor<[32],f32>  loc(#loc4)

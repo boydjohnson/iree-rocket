@@ -138,6 +138,14 @@ api! {
     fn mlirOperationGetAttributeByName(op: MlirOperation, name: MlirStringRef<'_>) -> MlirAttribute;
     fn mlirOperationSetAttributeByName(op: MlirOperation, name: MlirStringRef<'_>, attr: MlirAttribute);
     fn mlirOperationGetNumRegions(op: MlirOperation) -> isize;
+    fn mlirOperationGetNumOperands(op: MlirOperation) -> isize;
+    fn mlirOperationGetOperand(op: MlirOperation, pos: isize) -> MlirValue;
+    fn mlirOperationRemoveAttributeByName(op: MlirOperation, name: MlirStringRef<'_>) -> bool;
+    fn mlirValueIsAOpResult(value: MlirValue) -> bool;
+    fn mlirOpResultGetOwner(value: MlirValue) -> MlirOperation;
+    fn mlirOpResultGetResultNumber(value: MlirValue) -> isize;
+    fn mlirValueIsABlockArgument(value: MlirValue) -> bool;
+    fn mlirBlockArgumentGetArgNumber(value: MlirValue) -> isize;
     fn mlirOperationGetRegion(op: MlirOperation, pos: isize) -> MlirRegion;
     fn mlirOperationWalk(op: MlirOperation, callback: WalkCallback, user_data: *mut c_void, order: u32);
     fn mlirRegionGetFirstBlock(region: MlirRegion) -> MlirBlock;
@@ -150,6 +158,11 @@ api! {
     fn mlirIdentifierGet(ctx: MlirContext, text: MlirStringRef<'_>) -> MlirIdentifier;
     fn mlirIdentifierStr(ident: MlirIdentifier) -> MlirStringRef<'static>;
     fn mlirStringAttrGet(ctx: MlirContext, text: MlirStringRef<'_>) -> MlirAttribute;
+    fn mlirAttributeIsAString(attr: MlirAttribute) -> bool;
+    fn mlirStringAttrGetValue(attr: MlirAttribute) -> MlirStringRef<'static>;
+    fn mlirAttributeIsAArray(attr: MlirAttribute) -> bool;
+    fn mlirArrayAttrGetNumElements(attr: MlirAttribute) -> isize;
+    fn mlirArrayAttrGetElement(attr: MlirAttribute, pos: isize) -> MlirAttribute;
     fn mlirAttributeIsADictionary(attr: MlirAttribute) -> bool;
     fn mlirAttributePrint(attr: MlirAttribute, callback: StringCallback, user_data: *mut c_void);
     fn mlirDictionaryAttrGet(ctx: MlirContext, n: isize, elements: *const MlirNamedAttribute) -> MlirAttribute;
