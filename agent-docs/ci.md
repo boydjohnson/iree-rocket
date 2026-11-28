@@ -44,9 +44,10 @@ nightly's job.
   builds the default's bytes and `--cpu` builds `--no-offload`'s, `--npu`
   alone refuses by naming its leftover dispatches, and `--gpu --cpu` and
   `--npu --gpu` are refused. Its `--gpu` row needs a `vulkan-spirv` compiler,
-  which no shipped build has, so it runs locally (`--gpu-row`). A last step
-  runs `rocket-compiler audit` on the fixture and checks it names the ONNX
-  nodes.
+  which no shipped build has, so it runs locally (`--gpu-row`). Then
+  `rocket-compiler audit` on the fixture must name the ONNX nodes, and with
+  three `--place` rules (`nodes:`, `op:`, `between:`) it must place each node
+  by the last rule that matches it and reject a rule that matches nothing.
   This workflow builds no IREE, so the job downloads `iree-compile-x86_64`
   from the latest successful nightly on `main` (`gh run download`, hence
   `permissions: actions: read`) and copies this commit's debug

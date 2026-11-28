@@ -79,6 +79,28 @@ pub struct CommonArgs {
     #[arg(long)]
     pub gpu: bool,
 
+    /// A placement rule, or a file of them (one per line, `#` comments).
+    /// Repeatable; rules apply in order and the last one matching a node wins.
+    ///
+    /// A rule is `DEVICE [NUMERICS] SELECTOR`: DEVICE is `npu`, `cpu` or `gpu`
+    /// and must be in the device set; NUMERICS is `fp16`, `int8` or `f32`
+    /// (recorded, applied in Phase 3); SELECTOR is `nodes: GLOB...` over ONNX
+    /// node names (`*` crosses `/`), `op: TYPE...` over ONNX op types, or
+    /// `between: START[, ...] -> END[, ...]` over ONNX tensor names: every
+    /// node on a path from a start tensor to an end tensor. A rule that
+    /// matches no node is an error. A value with whitespace in it is a rule;
+    /// anything else is read as a file.
+    ///
+    /// Needs a module imported with `tools/import_onnx.py`, which keeps node
+    /// names (and records the tensor names `between:` needs).
+    /// agent-docs/device-placement-design.md, "Section selectors".
+    ///
+    /// Phase 2 in progress: `audit` resolves the rules and prints the rule
+    /// behind every node; `compile` checks them and then refuses, because
+    /// nothing applies them to the IR yet.
+    #[arg(long = "place", value_name = "RULE|FILE")]
+    pub place: Vec<String>,
+
     /// Build the like-for-like CPU-only baseline: same pipeline, same device
     /// topology, same placement pin, but every matcher in the loop is
     /// rewritten so none of them can claim anything and nothing reaches the

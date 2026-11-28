@@ -42,8 +42,10 @@ select by (agent-docs/device-placement-design.md, "Import with names"). Plain
 is `import_onnx_named.py`: the same importer API, printed with debug info. It
 runs under whichever Python has `iree.compiler` -- this one, `$IREE_IMPORT_PYTHON`,
 or the interpreter `iree-import-onnx` on `PATH` was installed with. The `.mlir`
-is otherwise identical: stripped of its locations it is byte-for-byte what
-`iree-import-onnx` writes.
+is otherwise identical to what `iree-import-onnx` writes, plus one module
+attribute, `rocket.onnx.node_outputs`: each node's output tensor names, which
+`--place 'cpu between: A -> B'` selects by. The compiler takes it off the
+module as it reads it.
 
 **Write the input as raw `.bin` as well as `.npy`.** `iree-run-module` reads
 `--input=@file` as raw bytes, so handing it a `.npy` silently shifts the tensor

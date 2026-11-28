@@ -16,6 +16,16 @@ So this runs the same steps as `iree.compiler.tools.import_onnx.__main__.main`
 there) and prints with `enable_debug_info=True`. The bytes it writes are a
 function of the ONNX content and the flags, never of a path.
 
+It also records, as the module attribute `rocket.onnx.node_outputs`, each
+node's output tensor names in result order (node name -> array of strings).
+That is the one fact about the graph the IR loses, and `rocket-compiler
+--place 'cpu between: A -> B'` selects by tensor names. The compiler reads it
+right after parsing and takes it off the module.
+
+A node with no name gets `<OpType>_<index>` (its position in the graph), so
+every op has a name a rule can select. Exporters name every node; the rule
+only matters for hand-built graphs.
+
 Externalized parameters are not supported: nothing in this repository asks
 for them, and they would put a parameter-file path into the module.
 
@@ -30,7 +40,7 @@ import sys
 
 def main(argv: list[str]) -> int:
     from iree.compiler.extras import onnx_importer
-    from iree.compiler.ir import Context
+    from iree.compiler.ir import ArrayAttr, Context, DictAttr, StringAttr
     from iree.compiler.tools.import_onnx.__main__ import (
         load_onnx_model,
         parse_arguments,
@@ -43,11 +53,21 @@ def main(argv: list[str]) -> int:
         raise SystemExit("error: -o FILE is required")
 
     model_proto = load_onnx_model(args)
+    for index, node in enumerate(model_proto.graph.node):
+        if not node.name:
+            node.name = f"{node.op_type}_{index}"
     context = Context()
     model_info = onnx_importer.ModelInfo(model_proto)
     module = model_info.create_module(context=context).operation
     importer = onnx_importer.NodeImporter.define_function(model_info.main_graph, module)
     importer.import_all()
+    with context:
+        module.attributes["rocket.onnx.node_outputs"] = DictAttr.get(
+            {
+                node.name: ArrayAttr.get([StringAttr.get(t) for t in node.output])
+                for node in model_info.main_graph.graph_proto.node
+            }
+        )
     if not args.no_verify:
         module.verify()
 

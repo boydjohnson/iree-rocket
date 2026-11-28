@@ -8,7 +8,12 @@ Status: **Phases 0 and 1 done.**
   build the same bytes as the flags they replace; contract 3 refuses the
   rest.
 
-A CI job gates both on every pull request. Phases 2-5 are plans. It
+- [Phase 2, step A](#phase-2-step-a-results-2026-11-28): `--place` rules
+  resolve on the ONNX graph and the audit prints the rule behind every node.
+  Nothing applies them to the IR yet, so `compile --place` refuses.
+
+A CI job gates all three on every pull request. The rest of Phase 2 and
+Phases 3-5 are plans. It
 builds on [quantize-in-compiler-design.md](quantize-in-compiler-design.md) (#133).
 
 The goal: a user runs
@@ -357,6 +362,10 @@ The audit should say which sections are exact and which are only close.
   table, on mnv2 fp16, mnv2 int8 and ResNet50 fp16.
 
 **Phase 2: sections on NPU + CPU** (the only mixed pair that runs today).
+In three steps: A, rules and their resolution
+([done](#phase-2-step-a-results-2026-11-28)); B, the sections pass, the
+`admitted` check, `rocket-assign-devices` and the board split; C, `--cpu`
+through sections byte-identical to `spec::neutralize`, then retire it.
 - `rocket-assign-sections`, the section check in `admitted`,
   `rocket-assign-devices`, and strict errors by ONNX node.
 - Gates:
@@ -607,11 +616,77 @@ Gates:
 - **Tests:** `cargo test -p rocket-compiler` 71 pass (64 before). `fmt` and
   `clippy` are clean. Lit is unaffected: no plugin or spec change.
 
+## Phase 2, step A results (2026-11-28)
+
+What changed:
+
+- **Selectors are resolved in the Rust driver, on the torch-level IR right
+  after parsing, not in the spec pass the plan sketched** (decided with the
+  user). By the spec's preprocessing an ONNX op type is gone (a Conv is
+  `linalg`) and tensor names never reached the IR. Right after parsing, an
+  import is still one `torch.operator "onnx.<Op>"` per node, named by its
+  NameLoc, with the graph's edges as SSA uses. `rocket-compiler/src/placement.rs`
+  reads that graph through the MLIR C API, and resolves and reports the
+  rules. Step B hands the per-node result to the C++ pass, which only has to
+  map ops to nodes by their NameLoc.
+- **The importer records tensor names.** `tools/import_onnx_named.py` writes
+  `rocket.onnx.node_outputs` on the module: node name -> its output tensor
+  names, in result order. That is what `between:` needs. The driver reads it
+  and removes it before any pass, so a module's bytes change only in the
+  record's input hash: mnv2 int8 imported both ways differs in exactly
+  `rocket.build.input`. A node with no name gets `<OpType>_<index>`. Plain
+  `iree-opt` and `iree-compile` accept the attribute.
+- **`--place RULE|FILE`**, repeatable, on `compile` and `audit`. A value with
+  whitespace in it is a rule; anything else is a file, one rule per line,
+  `#` comments. Rules are `DEVICE [NUMERICS] SELECTOR`:
+  - `nodes: GLOB...`, where `*` crosses `/` and `?` is one character;
+  - `op: TYPE...` (`Softmax` or `onnx.Softmax`);
+  - `between: START[, ...] -> END[, ...]`: every node that is downstream
+    of a start tensor and upstream of an end tensor (inclusive). A start
+    tensor's producer is the boundary, outside; an end tensor's producer is
+    inside.
+
+  `onnx.Constant` ops (every initializer) are data, not placeable nodes.
+  Numerics (`fp16`, `int8`, `f32`) are parsed and recorded; Phase 3 applies
+  them.
+- **Errors:** a rule that matches no node; a device outside the device set;
+  an unknown tensor; `between:` on an import with no tensor names ("re-import
+  it"); any rule on a module with no node names at all. Each names the rule
+  by its file and line, or `--place #k`.
+- **`audit --place`** prints every rule with its match count, then one row
+  per node: name, ONNX op type, device, numerics, and the rule that placed it
+  (or `default`). `--report-json` gains `node_placement`. **`compile
+  --place`** resolves the rules, then refuses: nothing applies them yet, and
+  compiling as if they weren't there would be the silent wrong answer.
+
+Gates:
+
+- `cargo test -p rocket-compiler`: 81 pass (71 before), 10 of them the
+  selector language. They cover parsing and its errors, globs, last-wins,
+  `between:` from a node output and from a graph input, nothing-matched, a
+  device outside the set, missing names or tensors, rule files, and the report.
+- On the board set: `npu nodes: *` then `cpu nodes: /features/features.3/*`
+  on mnv2 int8 places 92 nodes, 6 of them in block 3 on the CPU.
+- CI (`same model, same bytes` job): the fixture's audit with
+  `npu nodes: *`, `cpu op: Softmax` and `cpu between: stem_relu -> proj`
+  puts Softmax and `/proj/Conv` on the CPU and the rest on the NPU, and a
+  typo rule fails. The determinism and device-form checks still pass on the
+  regenerated fixture, against the nightly package.
+
+Left for step B. These are things the resolution can't see:
+- a fused location that spans two sections;
+- whether a node in an NPU section is one Rocket claims;
+- the boundary transfers and their byte counts.
+
+ORT's QDQ naming also means a block glob (`/features/features.3/*`) leaves out
+that block's own `..._DequantizeLinear` boundary nodes, which ORT names after
+the tensor they convert. A rule writer will want `between:` for those.
+
 ## Decisions to make
 
 1. **Selector precedence**: last rule wins, with the audit showing the rule
    per node (recommended: short files), or overlap is an error (safer, more
-   verbose).
+   verbose). **Built as last rule wins** in Phase 2 step A.
 2. **Fallback default when both GPU and CPU are in the set**: CPU
    (recommended: measured), or GPU (what a user listing `--gpu` might
    expect).
