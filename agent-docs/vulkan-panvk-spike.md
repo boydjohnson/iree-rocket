@@ -117,12 +117,19 @@ cmake -S iree-build/host-aarch64 -B iree-build/host-aarch64/build-vulkan \
 ninja -C iree-build/host-aarch64/build-vulkan iree-run-module iree-benchmark-module
 ```
 
-The patch must be re-applied by hand after anything touches the submodule --
-`git submodule update` drops it silently, and the build then goes back to
-returning wrong answers *without failing*:
+That configure applies the patch itself. With `-DROCKET_WITH_VULKAN=ON`,
+`host-aarch64/CMakeLists.txt` runs `iree-build/apply-iree-patches.sh` on every
+configure. The script applies each `iree-build/patches/*.patch` that isn't
+already in the tree, skips the ones that are, and fails the configure if one no
+longer applies (after an IREE bump). `configure-compiler-vulkan.sh` runs it too.
+`git submodule update` still reverts the patch, but the next configure puts it
+back, so the build can't quietly go back to wrong answers. The `iree-src`
+submodule shows as modified once the patch is applied, which is expected.
+Builds with Vulkan OFF (CI, the debs) never touch the IREE tree. To apply the
+patch without configuring:
 
 ```
-git -C iree-build/iree-src apply ../patches/0001-vulkan-flush-invalidate-noncoherent-mappings.patch
+iree-build/apply-iree-patches.sh
 ```
 
 It has **not** been sent upstream.
@@ -521,8 +528,8 @@ Rocket one.
    configuration.** `iree-build/configure-compiler-vulkan.sh` now records the
    line, into `iree-build/build-vulkan` rather than `build`, for the reasons
    in its header. ~52 minutes on 16 cores. Nothing in CI builds it.
-8. The Vulkan HAL patch is still not upstream, and
-   `git submodule update` still drops it silently (section 3).
+8. The Vulkan HAL patch is still not upstream. The Vulkan configure applies it
+   automatically (section 3).
 
 ### Reproducing the correctness gate
 
