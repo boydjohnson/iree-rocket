@@ -63,9 +63,13 @@ def _attributes(node: onnx.NodeProto) -> dict:
     return {a.name: helper.get_attribute_value(a) for a in node.attribute}
 
 
+ALL_OPS = frozenset({"QLinearAdd", "QLinearGlobalAveragePool", "QGemm", "QLinearConv", "MaxPool"})
+
+
 class _Expander:
-    def __init__(self, model: onnx.ModelProto):
+    def __init__(self, model: onnx.ModelProto, ops: frozenset[str] = ALL_OPS):
         self.model = model
+        self.ops = ops
         self.initializers = {i.name: i for i in model.graph.initializer}
         self.added: list[onnx.TensorProto] = []
         self.nodes: list[onnx.NodeProto] = []
@@ -96,7 +100,9 @@ class _Expander:
     def dequantize(self, value: str, scale: str, zero_point: str | None, base: str, axis: int | None = None) -> str:
         out = self.fresh(f"{value}_dequantized")
         inputs = [value, scale] + ([zero_point] if zero_point else [])
-        node = helper.make_node("DequantizeLinear", inputs, [out], name=self.fresh(f"{base}_DequantizeLinear"))
+        # Numbered by position, as quantize_onnx_int8.py has always named them.
+        name = self.fresh(f"{base}_{len(self.nodes)}_DequantizeLinear")
+        node = helper.make_node("DequantizeLinear", inputs, [out], name=name)
         if axis is not None:
             node.attribute.append(helper.make_attribute("axis", axis))
         self.nodes.append(node)
@@ -253,7 +259,7 @@ class _Expander:
         }
         counts: dict[str, int] = {}
         for node in self.model.graph.node:
-            handler = handlers.get((node.domain, node.op_type))
+            handler = handlers.get((node.domain, node.op_type)) if node.op_type in self.ops else None
             mark = len(self.nodes)
             self.note_codes(node)
             if handler is not None and handler(node):
@@ -271,8 +277,10 @@ class _Expander:
         return counts
 
 
-def expand_qoperator_ops(model: onnx.ModelProto) -> dict[str, int]:
+def expand_qoperator_ops(model: onnx.ModelProto, ops: frozenset[str] = ALL_OPS) -> dict[str, int]:
     """Rewrites the nodes described in the module docstring, in place.
+
+    `ops` limits the rewrite to those op types (names from `ALL_OPS`).
 
     Returns how many nodes of each kind were rewritten; empty when the model
     has none, in which case it is untouched. A node outside what is handled
@@ -280,7 +288,7 @@ def expand_qoperator_ops(model: onnx.ModelProto) -> dict[str, int]:
     `channels_last=1`, a bias whose scale is not an initializer) is left as
     it was.
     """
-    return _Expander(model).run()
+    return _Expander(model, ops).run()
 
 
 def has_microsoft_opset_users(model: onnx.ModelProto) -> bool:

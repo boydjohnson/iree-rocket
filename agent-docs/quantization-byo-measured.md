@@ -1261,6 +1261,24 @@ and nothing on MobileNetV2.
 decline, and the whole spec taking a QLinearMatMul to
 `rocket_dynamic_int8_requant_executable`. 61/61 plugin lit.
 
+## Follow-up: accuracy on real ImageNet (2026-11-28)
+
+Every number above used synthetic calibration and a synthetic input, so it
+said nothing about accuracy. [accuracy-gate-imagenet.md](accuracy-gate-imagenet.md)
+measures top-1 on 10000 ImageNet validation images with real calibration:
+
+- **Per-tensor weight scales cost 1.9-2.2 points on ResNet50 and 5.2 on
+  MobileNetV2**, for `ours` and `ort_qdq` alike. Per-channel is within about
+  half a point of fp32 on both, and since the shift lanes above it is as fast.
+- **The NPU's int8 lowering adds no measurable loss**: every NPU arm is within
+  noise of onnxruntime on its own quantized model. fp16 on the NPU is -0.04 /
+  -0.06 points.
+- `quantize_onnx_int8.py` quantizes per channel by default now
+  (`--no-per-channel` for the old output). Plain `per_channel=True` on the
+  QOperator path silently ran every conv at fp16, so the tool respells the
+  convs as DQ -> Conv -> Q for `rocket-fuse-qdq-conv`. Every `ours` number
+  above this section is per-tensor.
+
 ## Follow-up: stock QOperator models (2026-11-28)
 
 The last two of the six variants, `ort_qop` and `ort_qop_pc` (stock
@@ -1304,7 +1322,10 @@ What it leaves alone:
 - Our own models and the stock QDQ ones are untouched: the rewrite finds
   nothing in any of them.
 - `quantize_onnx_int8.py`'s own contrib expansion (#129) now calls the same
-  module, and reproduces #129's models exactly (same ops, ORT max|d| 0).
+  module, limited to `QLinearAdd` and `QLinearGlobalAveragePool`. Its
+  QLinearConvs have to survive until the verify step and #131's
+  `respell_per_channel_convs`, which runs last. Its output is byte-identical
+  to main's, per-channel and `--no-per-channel`, on both models.
 
 `python tools/qoperator_expand.py in.onnx out.onnx` does the rewrite on its
 own and compares ORT on both.
