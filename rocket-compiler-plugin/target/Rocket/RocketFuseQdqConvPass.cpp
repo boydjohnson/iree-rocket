@@ -110,6 +110,7 @@
 // depends on the activation, not just the filter), a bias whose scale is not
 // `sx * sw[c]`, and any clamp range narrower than the full 8-bit one.
 
+#include "RocketShapeQueries.h"
 #include "iree/compiler/Dialect/LinalgExt/IR/LinalgExtOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -642,6 +643,21 @@ static FailureOr<LayoutChain> walkToDequant(Value value) {
   return failure();
 }
 
+/// `source`'s sizes as a `linalg.transpose` by `permutation` produces them:
+/// result dim i is input dim permutation[i]. Values where an extent is
+/// symbolic, so every tensor this pass builds works on a model imported with
+/// symbolic height and width (agent-docs/runtime-shapes-design.md, Phase 3).
+static SmallVector<OpFoldResult> permutedSizes(OpBuilder &builder, Location loc,
+                                               Value source,
+                                               ArrayRef<int64_t> permutation) {
+  SmallVector<OpFoldResult> sizes = tensor::getMixedSizes(builder, loc, source);
+  SmallVector<OpFoldResult> result;
+  for (int64_t dim : permutation) {
+    result.push_back(sizes[dim]);
+  }
+  return result;
+}
+
 static RankedTensorType withElementType(Type type, Type elementType) {
   auto ranked = cast<RankedTensorType>(type);
   return RankedTensorType::get(ranked.getShape(), elementType);
@@ -736,9 +752,10 @@ static FailureOr<Value> rebuildChain(PatternRewriter &rewriter, Location loc,
     }
     Type resultType = withElementType(op->getResult(0).getType(), elementType);
     if (auto transpose = dyn_cast<linalg::TransposeOp>(op)) {
-      auto type = cast<RankedTensorType>(resultType);
-      Value empty = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                            elementType);
+      Value empty = tensor::EmptyOp::create(
+          rewriter, loc,
+          permutedSizes(rewriter, loc, current, transpose.getPermutation()),
+          elementType);
       current = linalg::TransposeOp::create(rewriter, loc, current, empty,
                                             transpose.getPermutation())
                     .getResult()[0];
@@ -774,8 +791,9 @@ static FailureOr<Value> rebuildChain(PatternRewriter &rewriter, Location loc,
 /// one, in either direction.
 static Value emitShift(PatternRewriter &rewriter, Location loc, Value source) {
   auto type = cast<RankedTensorType>(source.getType());
-  Value empty = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                        type.getElementType());
+  Value empty = tensor::EmptyOp::create(
+      rewriter, loc, tensor::getMixedSizes(rewriter, loc, source),
+      type.getElementType());
   SmallVector<AffineMap> maps(2,
                               rewriter.getMultiDimIdentityMap(type.getRank()));
   SmallVector<utils::IteratorType> iterators(type.getRank(),
@@ -966,8 +984,8 @@ static Value emitRequantTail(PatternRewriter &rewriter, Location loc,
   Value highValue = arith::ConstantOp::create(
       rewriter, loc, rewriter.getF32FloatAttr(kSignedHigh));
   auto int8Type = RankedTensorType::get(accShape, i8);
-  Value outEmpty = tensor::EmptyOp::create(rewriter, loc,
-                                           int8Type.getShape(), i8);
+  Value outEmpty = tensor::EmptyOp::create(
+      rewriter, loc, tensor::getMixedSizes(rewriter, loc, integerAcc), i8);
   unsigned rank = static_cast<unsigned>(accShape.size());
   AffineMap identity = rewriter.getMultiDimIdentityMap(rank);
   AffineMap channel = AffineMap::get(
@@ -1008,11 +1026,8 @@ static Value emitRequantTail(PatternRewriter &rewriter, Location loc,
     result = emitShift(rewriter, loc, result);
   }
   if (!permutation.empty()) {
-    SmallVector<int64_t> shape;
-    for (int64_t dim : permutation) {
-      shape.push_back(accShape[dim]);
-    }
-    Value empty = tensor::EmptyOp::create(rewriter, loc, shape, i8);
+    Value empty = tensor::EmptyOp::create(
+        rewriter, loc, permutedSizes(rewriter, loc, result, permutation), i8);
     result = linalg::TransposeOp::create(rewriter, loc, result, empty,
                                          permutation)
                  .getResult()[0];
@@ -1039,18 +1054,23 @@ struct FuseQdqConv : public OpRewritePattern<QuantizeAffineOp> {
     Value accumulator = output->codes;
     linalg::TransposeOp outputTranspose =
         accumulator.getDefiningOp<linalg::TransposeOp>();
+    // Shape queries are not readers (RocketShapeQueries.h): a model with
+    // symbolic extents sizes its tensors from `tensor.dim` of these.
     if (outputTranspose) {
-      if (!accumulator.hasOneUse()) {
+      if (!rocket_shape::hasOneDataUse(accumulator)) {
         return failure();
       }
       accumulator = outputTranspose.getInput();
     }
     auto conv = accumulator.getDefiningOp<linalg::Conv2DNhwcHwcfOp>();
-    if (!conv || !accumulator.hasOneUse()) {
+    if (!conv || !rocket_shape::hasOneDataUse(accumulator)) {
       return rewriter.notifyMatchFailure(quant, "not fed by a NHWC conv");
     }
     auto accType = cast<RankedTensorType>(conv.getResult(0).getType());
-    if (!accType.getElementType().isF32() || !accType.hasStaticShape()) {
+    // Spatial extents may be symbolic; the channel count sizes the folded
+    // bias and the per-channel factors, so it may not.
+    if (!accType.getElementType().isF32() || accType.getRank() != 4 ||
+        accType.isDynamicDim(0) || accType.isDynamicDim(3)) {
       return failure();
     }
 
@@ -1119,7 +1139,8 @@ struct FuseQdqConv : public OpRewritePattern<QuantizeAffineOp> {
     auto accI32 = RankedTensorType::get(accType.getShape(), i32);
     Value zero =
         arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(0));
-    Value accEmpty = tensor::EmptyOp::create(rewriter, loc, accI32.getShape(), i32);
+    Value accEmpty = tensor::EmptyOp::create(
+        rewriter, loc, tensor::getMixedSizes(rewriter, loc, conv.getDpsInits()[0]), i32);
     Value accInit = linalg::FillOp::create(rewriter, loc, ValueRange{zero},
                                            ValueRange{accEmpty})
                         .getResult(0);
@@ -1154,12 +1175,9 @@ struct FuseQdqConv : public OpRewritePattern<QuantizeAffineOp> {
 static Value emitTranspose(PatternRewriter &rewriter, Location loc,
                            Value source, ArrayRef<int64_t> permutation) {
   auto type = cast<RankedTensorType>(source.getType());
-  SmallVector<int64_t> shape;
-  for (int64_t dim : permutation) {
-    shape.push_back(type.getDimSize(dim));
-  }
-  Value empty =
-      tensor::EmptyOp::create(rewriter, loc, shape, type.getElementType());
+  Value empty = tensor::EmptyOp::create(
+      rewriter, loc, permutedSizes(rewriter, loc, source, permutation),
+      type.getElementType());
   return linalg::TransposeOp::create(rewriter, loc, source, empty, permutation)
       .getResult()[0];
 }
@@ -1191,12 +1209,13 @@ struct FuseQdqDepthwiseConv : public OpRewritePattern<QuantizeAffineOp> {
     }
     Value accumulator = output->codes;
     auto conv = accumulator.getDefiningOp<linalg::DepthwiseConv2DNchwChwOp>();
-    if (!conv || !accumulator.hasOneUse()) {
+    if (!conv || !rocket_shape::hasOneDataUse(accumulator)) {
       return rewriter.notifyMatchFailure(quant, "not fed by a NCHW depthwise");
     }
     auto accType = cast<RankedTensorType>(conv.getResult(0).getType());
-    if (!accType.getElementType().isF32() || !accType.hasStaticShape() ||
-        accType.getRank() != 4) {
+    // NCHW: batch and channels static, height and width may be symbolic.
+    if (!accType.getElementType().isF32() || accType.getRank() != 4 ||
+        accType.isDynamicDim(0) || accType.isDynamicDim(1)) {
       return failure();
     }
 
@@ -1272,9 +1291,13 @@ struct FuseQdqDepthwiseConv : public OpRewritePattern<QuantizeAffineOp> {
       SmallVector<int64_t> padLow = {0, low[2], low[3], 0};
       SmallVector<int64_t> padHigh = {0, high[2], high[3], 0};
       auto unpadded = cast<RankedTensorType>(convInput.getType());
+      auto grown = [&](int64_t dim, int64_t by) {
+        int64_t size = unpadded.getDimSize(dim);
+        return ShapedType::isDynamic(size) ? ShapedType::kDynamic : size + by;
+      };
       auto paddedType = RankedTensorType::get(
-          {unpadded.getDimSize(0), unpadded.getDimSize(1) + low[2] + high[2],
-           unpadded.getDimSize(2) + low[3] + high[3], unpadded.getDimSize(3)},
+          {unpadded.getDimSize(0), grown(1, low[2] + high[2]),
+           grown(2, low[3] + high[3]), unpadded.getDimSize(3)},
           i8);
       Value fillValue = arith::ConstantOp::create(
           rewriter, loc, rewriter.getIntegerAttr(i8, activation->zeroPoint));
@@ -1295,12 +1318,12 @@ struct FuseQdqDepthwiseConv : public OpRewritePattern<QuantizeAffineOp> {
     const int64_t toHwc[] = {1, 2, 0};
     Value filter = emitTranspose(rewriter, loc, *filterChw, toHwc);
 
-    SmallVector<int64_t> accShape = {accType.getDimSize(0),
-                                     accType.getDimSize(2),
-                                     accType.getDimSize(3), channels};
+    // The NHWC accumulator: the NCHW init's sizes, permuted to NHWC.
     Value zero =
         arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(0));
-    Value accEmpty = tensor::EmptyOp::create(rewriter, loc, accShape, i32);
+    Value accEmpty = tensor::EmptyOp::create(
+        rewriter, loc, permutedSizes(rewriter, loc, conv.getDpsInits()[0], toNhwc),
+        i32);
     Value accInit = linalg::FillOp::create(rewriter, loc, ValueRange{zero},
                                            ValueRange{accEmpty})
                         .getResult(0);
@@ -1531,6 +1554,9 @@ struct RocketFuseQdqConvPass
     MLIRContext *context = &getContext();
     RewritePatternSet patterns(context);
     patterns.add<FuseQdqConv, FuseQdqDepthwiseConv, FuseQdqMatmul>(context);
+    // Retire the shape queries the patterns skip, so the f32 chain a rewrite
+    // replaced dies (RocketShapeQueries.h). None with static extents.
+    rocket_shape::populateShapeQueryResolutionPatterns(patterns);
     // No folding, as in the other int8 fusions: the folder would hoist the
     // canonical generic's scalar operands and fold its transposes before
     // the matchers see them.

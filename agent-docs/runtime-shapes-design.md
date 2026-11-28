@@ -1,6 +1,6 @@
 # Runtime shapes: survey and design (2026-11-28)
 
-Status: **Phases 0, 1 and 2 done.**
+Status: **Phases 0, 1, 2 and 3 done.**
 - [Phase 0](#phase-0-results-2026-11-28): symbolic-H/W ResNet50 and
   MobileNetV2 compile with the shipped spec and match `--no-offload` on the
   board at three resolutions; static builds are byte-identical.
@@ -16,6 +16,10 @@ Status: **Phases 0, 1 and 2 done.**
   rewrite works on symbolic extents. ResNet50 ranged 128:256 compiles to the
   static build's NPU site and edge counts and runs in 30.2 ms against static's
   28.8.
+- [Phase 3](#phase-3-results-2026-11-28): the QDQ int8 path works on symbolic
+  extents, so stock ONNX Runtime per-channel QDQ MobileNetV2 and ResNet50
+  stay int8 end to end. At 224 the symbolic NPU builds are **bit-exact**
+  against the static int8 modules.
 
 This updates
 [DYNAMIC_SHAPES.md](../DYNAMIC_SHAPES.md) (2026-09). That file read the
@@ -663,6 +667,88 @@ Gates:
     30.7 against 29.1 ms, `record` 25.1 against 24.5, `pack.input` 6.9
     against 7.1, `compact` 8.3 against 8.3. Every reader chains in both.
 
+## Phase 3 results (2026-11-28)
+
+What landed:
+
+- **The QDQ conv rewrite (`rocket-fuse-qdq-conv`), dense and depthwise.**
+  - Its single-reader checks skip shape queries, and the pass retires them
+    (RocketShapeQueries.h).
+  - Every tensor it builds is sized with values: the rebuilt layout chain's
+    transposes, the encoding shift, the i32 accumulator, the requantization
+    tail and its transpose.
+  - Height and width may be symbolic; batch and channels may not.
+- **The int8 residual add and max pool (`RocketFuseInt8QdqPass`):** the same
+  treatment. The max pool's window stays required static; it is a 3x3
+  constant.
+- **The integer global average pool, with a runtime divisor.**
+  - With symbolic extents, torch divides the sum by
+    `sitofp(H * W)`, computed in i64 from the extents the window is built
+    from.
+  - The rewrite matches that product against the window's extents (through
+    an `index_cast` either way) or the image's, and carries `k` into the
+    requantization as a scalar.
+  - There it computes `k * zx` in i32 and `r = sx / (k * sy)` in f64,
+    rounded once to f32: the static form's operations in its order, so the
+    codes equal the static module's.
+  - A 1x1 output at unit stride and dilation is what proves the window
+    covers the image.
+  - Doing the f64 math inside the dispatch keeps it off IREE's host VM.
+
+Gates (models: stock ORT `quantize_static` per-channel QDQ, H/W made
+symbolic again; baseline = the same build with HEAD's two QDQ passes):
+
+- **Lit:** 63/63. New cases: a symbolic QDQ conv rewritten to the integer
+  convolution and requantization; a symbolic global average pool rewritten
+  with the runtime divisor; a divisor that is not the window's size
+  declined.
+- **Static builds unchanged:** ResNet50 and MobileNetV2 fp16, the board-set
+  int8 pair and the static QDQ pair, NPU and `--no-offload`, are identical to
+  the baseline apart from the build record's library hash and its CRC.
+- **Compile:**
+
+  | int8 build | Rocket sites | CPU sites | packed NPU edges |
+  |---|---|---|---|
+  | MobileNetV2 QDQ static 224 | 53 | 13 | 40 |
+  | MobileNetV2 QDQ `128:256`, before | 54 | 125 | 0 (every conv fell back to fp16) |
+  | MobileNetV2 QDQ `128:256`, now | **53** | **13** | **40** |
+  | ResNet50 QDQ static 224 | 71 | 3 | 85 |
+  | ResNet50 QDQ `128:256`, now | 67 | 8 | 72 |
+  | ResNet50 QDQ `128:224`, now | **71** | **3** | 82 |
+
+  - At 128:256, ResNet50's first stage reaches 64x64. That is past the
+    validated envelopes of the int8 add-ReLU matcher (H, W <= 56) and the
+    int8 stride-2 pool (<= 114), so three adds and one conv correctly stay
+    on the CPU.
+  - At 128:224 the CPU dispatch set is the static one exactly. The three
+    dense edges are around the PPU max pool, whose four-rounded stride can't
+    be proven symbolically (the Phase 2 rule).
+- **Board** (`orangepi`, 600 MHz, runtime from this tree):
+  - **The gate: at 224 the symbolic NPU module is bit-exact against the static
+    NPU module**, for MobileNetV2 (128:256) and ResNet50 (128:224).
+  - **Other sizes:** the symbolic NPU output against its own `--no-offload`
+    build has the same top-1 at 224, 160x192 and 256x256 (MobileNetV2) and at
+    224, 160x192 and 201x199 (ResNet50). The gap is 0.06-0.11 and 0.13-0.18
+    logits. That is the int8 path against the CPU-only arm's float QDQ
+    graph, not a symbolic-shape effect: at 224 the symbolic output is
+    bit-identical to static.
+  - **Latency at 224** (median of 11):
+
+    | int8 model | static | symbolic |
+    |---|---|---|
+    | MobileNetV2 | 8.61 ms | 8.66 ms |
+    | ResNet50 | 16.6 ms | 18.2 ms |
+
+    ResNet50's +1.6 ms is plausibly the three dense max-pool edges
+    (repack and compaction). Not profiled.
+
+Not done in Phase 3:
+
+- **The QDQ Gemm-as-1x1-conv rewrite** (`FuseQdqMatmul`) still needs a
+  static row count. Every classifier here has M = 1, so it never mattered.
+  A transformer's QDQ projections with a symbolic sequence length would
+  need it.
+
 ## Phases and gates
 
 **Phase 0: compiles at all. Done 2026-11-28; see above.**
@@ -699,7 +785,7 @@ stem.**
 - Gate: symbolic ResNet50's packed NPU edges and CPU site count equal the
   static build's: 66 and 6 at `7c9169a`.
 
-**Phase 3: int8.**
+**Phase 3: int8. Done 2026-11-28 (above).**
 - The QDQ conv rewrite and its epilogue family on `getMixedSizes`.
 - The global avgpool's runtime divisor.
 - Gate: symbolic mnv2 int8, exact against the static int8 module at 224.
