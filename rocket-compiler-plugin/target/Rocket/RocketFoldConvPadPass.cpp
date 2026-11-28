@@ -82,6 +82,7 @@
 // later declines on a channel bound. Recording and letting the matcher
 // decide keeps the decline path correct by construction.
 
+#include "RocketShapeQueries.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -183,12 +184,18 @@ static bool matchSymmetricSpatialPad(tensor::PadOp pad,
   return false;
 }
 
-/// The single user of `value`, or null when it has any other count.
+/// The single user of `value`, or null when it has any other count. Shape
+/// queries do not count (RocketShapeQueries.h).
 static Operation *soleUser(Value value) {
-  if (!value.hasOneUse()) {
+  if (!rocket_shape::hasOneDataUse(value)) {
     return nullptr;
   }
-  return *value.getUsers().begin();
+  for (Operation *user : value.getUsers()) {
+    if (!rocket_shape::isShapeQuery(user, value)) {
+      return user;
+    }
+  }
+  return nullptr;
 }
 
 /// Whether `accumulator` is read only by the canonical requantization
@@ -289,22 +296,22 @@ struct SinkDepthwisePadBelowTranspose
     }
     auto transpose = conv.getDpsInputs()[0].getDefiningOp<linalg::TransposeOp>();
     if (!transpose || transpose.getPermutation() != ArrayRef<int64_t>{0, 3, 1, 2} ||
-        !transpose->getResult(0).hasOneUse()) {
+        !rocket_shape::hasOneDataUse(transpose->getResult(0))) {
       return failure();
     }
     Value inner = transpose.getInput();
     auto collapse = inner.getDefiningOp<tensor::CollapseShapeOp>();
-    if (collapse && !inner.hasOneUse()) {
+    if (collapse && !rocket_shape::hasOneDataUse(inner)) {
       return failure();
     }
     Value padded = collapse ? collapse.getSrc() : inner;
     auto pad = padded.getDefiningOp<tensor::PadOp>();
-    if (!pad || !padded.hasOneUse()) {
+    if (!pad || !rocket_shape::hasOneDataUse(padded)) {
       return failure();
     }
     auto padType = cast<RankedTensorType>(pad.getResult().getType());
     int64_t shift = collapse ? 1 : 0;
-    if (padType.getRank() != 4 + shift || !padType.hasStaticShape()) {
+    if (padType.getRank() != 4 + shift) {
       return failure();
     }
     const int64_t spatial[2] = {1 + shift, 2 + shift};
@@ -327,8 +334,9 @@ struct SinkDepthwisePadBelowTranspose
                                                collapse.getReassociationIndices());
     }
     auto sourceType = cast<RankedTensorType>(source.getType());
-    SmallVector<int64_t> nchw = {sourceType.getDimSize(0), sourceType.getDimSize(3),
-                                 sourceType.getDimSize(1), sourceType.getDimSize(2)};
+    // NHWC -> NCHW, sized with values so a symbolic extent works.
+    SmallVector<OpFoldResult> sizes = tensor::getMixedSizes(rewriter, loc, source);
+    SmallVector<OpFoldResult> nchw = {sizes[0], sizes[3], sizes[1], sizes[2]};
     Value init = tensor::EmptyOp::create(rewriter, loc, nchw, sourceType.getElementType());
     Value transposed = linalg::TransposeOp::create(rewriter, loc, source, init,
                                                    transpose.getPermutation())
@@ -709,8 +717,7 @@ struct MarkPaddedFloatNchwMaxPool
     auto windowType =
         dyn_cast<RankedTensorType>(pool.getDpsInputs()[1].getType());
     auto initType = dyn_cast<RankedTensorType>(pool.getDpsInits()[0].getType());
-    if (!nhwcType || !isa<FloatType>(nhwcType.getElementType()) ||
-        !initType || !initType.hasStaticShape()) {
+    if (!nhwcType || !isa<FloatType>(nhwcType.getElementType()) || !initType) {
       return failure();
     }
     std::optional<FloatPoolPad> found = matchFloatPoolPad(nhwc, windowType);
@@ -725,10 +732,11 @@ struct MarkPaddedFloatNchwMaxPool
       return failure();
     }
     Location loc = pool.getLoc();
-    SmallVector<int64_t> nhwcOut = {initType.getDimSize(0),
-                                    initType.getDimSize(2),
-                                    initType.getDimSize(3),
-                                    initType.getDimSize(1)};
+    // Sized from the NCHW init, so a symbolic extent works.
+    SmallVector<OpFoldResult> initSizes =
+        tensor::getMixedSizes(rewriter, loc, pool.getDpsInits()[0]);
+    SmallVector<OpFoldResult> nhwcOut = {initSizes[0], initSizes[2], initSizes[3],
+                                         initSizes[1]};
     Value empty = tensor::EmptyOp::create(rewriter, loc, nhwcOut,
                                           initType.getElementType());
     Value init = linalg::FillOp::create(rewriter, loc,
@@ -742,7 +750,7 @@ struct MarkPaddedFloatNchwMaxPool
     nhwcPool->setAttr(kPadTopAttrName, rewriter.getI64IntegerAttr(found->height));
     nhwcPool->setAttr(kPadLeftAttrName, rewriter.getI64IntegerAttr(found->width));
     claimed->insert(found->pad);
-    Value back = tensor::EmptyOp::create(rewriter, loc, initType.getShape(),
+    Value back = tensor::EmptyOp::create(rewriter, loc, initSizes,
                                          initType.getElementType());
     rewriter.replaceOpWithNewOp<linalg::TransposeOp>(
         pool, nhwcPool.getResult(0), back, ArrayRef<int64_t>{0, 3, 1, 2});
@@ -777,6 +785,9 @@ struct RocketFoldConvPadPass
     // NHWC puts height and width at 1 and 2; the NCHW depthwise form at 2
     // and 3.
     patterns.add<SinkDepthwisePadBelowTranspose>(context);
+    // Retire the shape queries the rewrites above skip, so the chain a sunk
+    // pad replaced dies (RocketShapeQueries.h). None with static extents.
+    rocket_shape::populateShapeQueryResolutionPatterns(patterns);
     patterns.add<MarkPaddedConv<linalg::Conv2DNhwcHwcfOp, 1, 2>,
                  MarkPaddedConv<linalg::DepthwiseConv2DNhwcHwcOp, 1, 2>,
                  MarkPaddedConv<linalg::DepthwiseConv2DNchwChwOp, 2, 3>,

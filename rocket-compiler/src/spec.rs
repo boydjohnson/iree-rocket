@@ -24,10 +24,11 @@
 //!   matcher since the shape ceilings moved to `rocket-core`'s admission
 //!   table (COMPILER_ROADMAP.md section 2). Adding `no_offload` to it makes
 //!   the op decline unconditionally.
-//! - `transform.iree.match.dim_bounds`, still on the pooling and
-//!   element-wise matchers, which have no planner to ask. Rewriting every
-//!   bound to `umin = umax = 999999` -- larger than any dimension a real
-//!   model has -- makes those decline.
+//! - `transform.rocket.match.dim_bounds` (IREE's `transform.iree.match.
+//!   dim_bounds` until runtime-shapes Phase 2; both spellings are handled),
+//!   on the pooling and element-wise matchers, which have no planner to ask.
+//!   Rewriting every bound to `umin = umax = 999999` -- larger than any
+//!   dimension a real model has -- makes those decline.
 
 use std::{collections::BTreeSet, error::Error};
 
@@ -177,7 +178,17 @@ pub fn enable_elementwise(spec: &str) -> Result<ElementwiseSpec, Box<dyn Error>>
 /// so the interval is a single value no real dimension can take.
 const NO_OFFLOAD_BOUND: &str = "999999";
 
-const DIM_BOUNDS_OP: &str = "transform.iree.match.dim_bounds";
+/// The dimension-bounds matcher, in both spellings: the plugin's own, which
+/// the shipped spec uses since runtime-shapes Phase 2 (it sees bounds on
+/// symbolic extents the IREE op cannot), and IREE's, which a spec given with
+/// `--transform-spec` may still carry. Same syntax, so one rewrite defeats
+/// either.
+const DIM_BOUNDS_OP: &str = "transform.rocket.match.dim_bounds";
+const IREE_DIM_BOUNDS_OP: &str = "transform.iree.match.dim_bounds";
+
+fn is_dim_bounds(line: &str) -> bool {
+    line.contains(DIM_BOUNDS_OP) || line.contains(IREE_DIM_BOUNDS_OP)
+}
 
 /// The plugin's own admission matcher, and the unit attribute that makes it
 /// decline every operation. Both spellings are part of the contract with
@@ -269,7 +280,7 @@ pub fn neutralize(spec: &str) -> Result<NeutralizedSpec, Box<dyn Error>> {
             text.push_str(&rewrite);
             continue;
         }
-        if !line.contains(DIM_BOUNDS_OP) {
+        if !is_dim_bounds(line) {
             text.push_str(line);
             continue;
         }
@@ -427,7 +438,7 @@ fn sequence_is_defeatable(spec: &str, name: &str) -> bool {
             return spec[end..body_end]
                 .lines()
                 .filter(|line| !line.trim_start().starts_with("//"))
-                .any(|line| line.contains(DIM_BOUNDS_OP) || line.contains(ADMITTED_OP));
+                .any(|line| is_dim_bounds(line) || line.contains(ADMITTED_OP));
         }
         search = start;
     }
@@ -831,7 +842,9 @@ transform.named_sequence @match_conv(%r: !transform.any_op) -> !transform.any_op
         };
         assert_eq!(
             out.rewritten,
-            op_lines(&spec, DIM_BOUNDS_OP) + op_lines(&spec, ADMITTED_OP)
+            op_lines(&spec, DIM_BOUNDS_OP)
+                + op_lines(&spec, IREE_DIM_BOUNDS_OP)
+                + op_lines(&spec, ADMITTED_OP)
         );
         assert!(out.matchers >= 20, "{} matchers", out.matchers);
         // The convolution and matmul matchers are defeated through the
@@ -840,6 +853,9 @@ transform.named_sequence @match_conv(%r: !transform.any_op) -> !transform.any_op
         // pass while only half the loop was disarmed.
         assert!(op_lines(&spec, ADMITTED_OP) >= 60);
         assert!(op_lines(&spec, DIM_BOUNDS_OP) >= 40);
+        // The shipped spec is on the plugin's matcher throughout: an IREE
+        // `dim_bounds` left in it would not see a symbolic model's bounds.
+        assert_eq!(op_lines(&spec, IREE_DIM_BOUNDS_OP), 0);
         // The block-diagonal grouped-conv rewrite and the constant-dequant
         // fold run only when offloading: the shipped spec turns them on and
         // the no-offload spec turns them off.
@@ -851,7 +867,7 @@ transform.named_sequence @match_conv(%r: !transform.any_op) -> !transform.any_op
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
         {
-            if line.contains(DIM_BOUNDS_OP) {
+            if is_dim_bounds(line) {
                 assert!(
                     line.contains("umin = 999999, umax = 999999"),
                     "left a live bound: {line}"

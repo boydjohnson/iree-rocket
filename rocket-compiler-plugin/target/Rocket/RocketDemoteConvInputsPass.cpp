@@ -328,12 +328,14 @@ Value demoteInput(PatternRewriter &rewriter, Location loc, Value value) {
     auto innerCollapse = inner.getDefiningOp<tensor::CollapseShapeOp>();
     auto innerPad = (innerCollapse ? innerCollapse.getSrc() : inner)
                         .getDefiningOp<tensor::PadOp>();
-    auto resultType = cast<RankedTensorType>(transpose->getResult(0).getType());
-    if (innerPad && isStaticZeroPad(innerPad) && resultType.hasStaticShape() &&
+    if (innerPad && isStaticZeroPad(innerPad) &&
         cast<RankedTensorType>(innerPad.getSource().getType()).getElementType().isF32()) {
       Value demotedInner = demoteInput(rewriter, loc, inner);
       Type f16 = rewriter.getF16Type();
-      Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(), f16);
+      // Sized from the transpose's own init, which dominates it, so a
+      // symbolic extent works.
+      Value init = tensor::EmptyOp::create(
+          rewriter, loc, tensor::getMixedSizes(rewriter, loc, transpose.getDpsInits()[0]), f16);
       return linalg::TransposeOp::create(rewriter, loc, demotedInner, init,
                                          transpose.getPermutation())
           ->getResult(0);

@@ -129,6 +129,48 @@ void rocket_transform::MatchAdmittedOp::getEffects(
   transform::onlyReadsPayload(effects);
 }
 
+DiagnosedSilenceableFailure rocket_transform::MatchDimBoundsOp::matchValue(
+    Value current, transform::TransformResults &results,
+    transform::TransformState &state) {
+  auto shapedType = dyn_cast<ShapedType>(current.getType());
+  if (!shapedType) {
+    return emitSilenceableError()
+           << "type " << current.getType() << " is not a shaped type";
+  }
+  int64_t dim = getDim();
+  if (dim < 0 || dim >= shapedType.getRank()) {
+    return emitSilenceableError()
+           << "dim " << dim << " out of range for shaped type " << shapedType;
+  }
+  std::optional<int64_t> lb = getLowerBound();
+  std::optional<int64_t> ub = getUpperBound();
+  if (!lb && !ub) {
+    return DiagnosedSilenceableFailure::success();
+  }
+  std::optional<RocketExtentRange> range = rocketExtentRange(current, dim);
+  if (!range) {
+    return emitSilenceableError()
+           << "no constant bound on dim " << dim
+           << " (a symbolic extent with no range; bound it at import with "
+              "--dim NAME=LO:HI)";
+  }
+  if (lb && *lb > range->lo) {
+    return emitSilenceableError()
+           << "dim " << dim << " can be " << range->lo << ", not >= " << *lb;
+  }
+  if (ub && *ub < range->hi) {
+    return emitSilenceableError()
+           << "dim " << dim << " can be " << range->hi << ", not <= " << *ub;
+  }
+  return DiagnosedSilenceableFailure::success();
+}
+
+void rocket_transform::MatchDimBoundsOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  transform::onlyReadsHandle(getOperandHandleMutable(), effects);
+  transform::onlyReadsPayload(effects);
+}
+
 DiagnosedSilenceableFailure rocket_transform::MatchElementwiseOp::matchOperation(
     Operation *current, transform::TransformResults &results,
     transform::TransformState &state) {

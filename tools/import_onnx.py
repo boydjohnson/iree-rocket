@@ -452,13 +452,33 @@ def bind_symbolic_dims(
         return text, 0
     MAX_DIM = (1 << 53) - 1
     symbol = {name: f"%rocket_dim_{i}" for i, name in enumerate(names)}
+    # IREE's BindSymbolicShapes keeps a symbol's maximum but replaces its
+    # minimum with 1 (torch's minimums encode 0/1-specialization quirks). It
+    # does evaluate the bounds of each dim *expression* from the symbols'
+    # [1, max], though, so a minimum that matters -- a pool window's
+    # `umin = 2`, which a [128, 512] input satisfies only through its LO -- is
+    # carried by writing the dim as `s + (LO - 1)` over a symbol ranging
+    # [1, HI - LO + 1]. The cost: such a symbol backs no dim, so two inputs
+    # sharing the name are no longer tied to one SSA extent. LO = 1 keeps the
+    # plain form, and with it the equality.
+    offset = {name: (ranges[name][0] - 1 if ranges[name][1] is not None else 0) for name in names}
     lines = []
     for name in names:
         lo, hi = ranges[name]
-        lines.append(
-            f'    {symbol[name]} = torch.symbolic_int "{name}" '
-            f"{{min_val = {lo}, max_val = {hi if hi is not None else MAX_DIM}}} : !torch.int"
-        )
+        if offset[name]:
+            lines.append(
+                f"    // {name} in [{lo}, {hi}], written as {symbol[name]} + {offset[name]} so "
+                "IREE keeps the minimum"
+            )
+            lines.append(
+                f'    {symbol[name]} = torch.symbolic_int "{name}" '
+                f"{{min_val = 1, max_val = {hi - offset[name]}}} : !torch.int"
+            )
+        else:
+            lines.append(
+                f'    {symbol[name]} = torch.symbolic_int "{name}" '
+                f"{{min_val = {lo}, max_val = {hi if hi is not None else MAX_DIM}}} : !torch.int"
+            )
     bound = 0
     for arg, value in zip(args, inputs):
         ssa, _, mlir_type = arg.partition(":")
@@ -482,7 +502,10 @@ def bind_symbolic_dims(
             if symbolic:
                 if onnx_dim.dim_param not in used:
                     used.append(onnx_dim.dim_param)
-                exprs.append(f"s{used.index(onnx_dim.dim_param)}")
+                expr = f"s{used.index(onnx_dim.dim_param)}"
+                if offset[onnx_dim.dim_param]:
+                    expr += f" + {offset[onnx_dim.dim_param]}"
+                exprs.append(expr)
             else:
                 exprs.append(mlir_dim)
         if not used:
