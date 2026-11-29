@@ -1568,17 +1568,32 @@ resolution to all of them.
 - **Per-body rules.** A rule applies to every body. A selector that picks
   one body (`nodes@160x192: ...`) has not been needed, and the resolution
   is built so a body can never disagree with the others about which node
-  is which.
-- **Layout edges per body.** `rocket.layout_decisions` rows already carry
-  their function in the JSON, but the text table does not group them.
-- **Checking for shadowing at import time.** Today `rocket-compiler`
-  refuses a shadowed body, but only after every import has run. Import time
-  would be the cheaper place.
-- **A multi-input model** is no longer untested: BERT, with `input_ids` and
-  `attention_mask` both on `sequence_length`, ran in the survey below.
+  is which. Still not built (2026-11-29): no model has asked for it, and a
+  per-body rule would be the first way for two bodies to place one ONNX node
+  differently, which the audit and `--strict` would then have to report per
+  body.
 - **Import time scales with the set:** one full import per shape, plus one
   oracle each unless `--skip-oracle` is given. Compile time adds about 1.5 s
-  per shape (the gate).
+  per shape (the gate). The imports run one after another; running them in
+  parallel would trade wall time for peak memory (each holds the model and,
+  with an oracle, an ONNX Runtime session), so it is left as is.
+- **A multi-input model** is no longer untested: BERT, with `input_ids` and
+  `attention_mask` both on `sequence_length`, ran in the survey below.
+
+Done 2026-11-29:
+
+- **Layout edges per body.** With more than one function, the audit's
+  `Layout` section now prints a total and then each body's edges under a
+  `@main_graph$<tag>$async` header with its own counts, the way placement
+  candidates were already grouped. A dense edge in a `--strict-layout`
+  failure names its body (`... @ /layer1/Conv in @main_graph$160x192$async`).
+  A single-shape module prints exactly what it did before.
+- **Shadowing at import time.** `import_onnx.py` (and so
+  `model_survey.py`, which plans with the same function) refuses a shape
+  that an earlier range already holds before any import runs. Containment
+  is per `--dim` name, which is the per-input-dim test `rocket-compiler`
+  still makes (`shapeset.rs`, `covers`), since every input dim a name sits
+  on takes that name's value.
 
 ### The model survey with shape sets (2026-11-28, `main` @ `9e83b3b`)
 

@@ -147,6 +147,42 @@ impl LayoutRecord {
         self.npu_edges().filter(|edge| !edge.packed())
     }
 
+    /// The functions the record covers, in first-seen order: one for a
+    /// single-shape module, one per body for a shape set, whose bodies share
+    /// every ONNX location.
+    pub fn functions(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        let names = self
+            .edges
+            .iter()
+            .map(|edge| edge.function.as_str())
+            .chain(self.sites.iter().map(|site| site.function.as_str()));
+        for name in names {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    /// The edges and sites of one function.
+    pub fn of_function(&self, function: &str) -> LayoutRecord {
+        LayoutRecord {
+            edges: self
+                .edges
+                .iter()
+                .filter(|edge| edge.function == function)
+                .cloned()
+                .collect(),
+            sites: self
+                .sites
+                .iter()
+                .filter(|site| site.function == function)
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Dispatches declared to be read only through their cube: the ones
     /// whose dense output write the runtime skips when every declared reader
     /// chains on the same command buffer.
