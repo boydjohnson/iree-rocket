@@ -118,6 +118,16 @@ ssh board './iree-run-module --module=mnv2.npu.vmfb --function=main_graph \
     --output=@out.npy'
 ```
 
+The nightly also ships the compiler as a pip wheel (not on PyPI yet): add
+`-n rocket-compiler-wheel-x86_64` to step 1, then
+`pip install rocket-compiler-wheel-x86_64/*.whl` into a venv. That one
+install gives
+`rocket-compiler`, plus `rocket-import-onnx` in place of
+`tools/import_onnx.py`, along with `onnx`, `onnxruntime` and the
+`iree-base-compiler` release the bundled compiler library was built from.
+Without it, those Python packages go in a venv you set up yourself. See
+[`pip/`](pip).
+
 `audit` is the command worth running first on any model of your own: it prints
 one line per convolution and matmul -- shape, precision, where it went, and
 the decisive reason -- then reconciles that against the dispatches the
@@ -191,6 +201,7 @@ extent of an actual measurement and the register encodings are wider.
 | [`rocket-runtime`](rocket-runtime) | The runtime as a library for C, C++ and Rust programs: `rocket/runtime.h`, a session over the NPU+CPU device pair every module needs (IREE's own session API takes one device), packaged as `libiree_rocket_runtime.{so,a}` with pkg-config and CMake files, plus Rust bindings in [`rocket-runtime/rust`](rocket-runtime/rust). |
 | [`rocket-compiler-plugin`](rocket-compiler-plugin) | The IREE compiler target plugin ("Rocket"), in C++, plus the transform spec that matches and rewrites operations. |
 | [`rocket-compiler`](rocket-compiler) | The compiler driver: applies the transform spec and the device flags it expects, and audits where every convolution and matmul went. |
+| [`pip`](pip) | The `rocket-compiler` wheel: a nightly compiler build plus the ONNX import tools, depending on `iree-base-compiler` (pinned to the same IREE release), `onnx` and `onnxruntime`. Built by `tools/build_wheel.py`. |
 | [`rocket-schema`](rocket-schema) | The FlatBuffers executable format shared by both sides. |
 | [`tools`](tools) | ONNX import/export, the board regression gates, the model survey, the precision probe. |
 | [`kernel-patches`](kernel-patches) | The out-of-tree `accel/rocket` patches the measured configuration runs, for Armbian 7.3.6 (and 7.3.5, unchanged). GPL-2.0, unlike the rest of this repository, and two of the three come from [`gregordinary/patches`](https://github.com/gregordinary/patches). |

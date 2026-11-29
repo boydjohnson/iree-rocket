@@ -12,7 +12,8 @@ name: IREE build (reusable)
 #                    runtime-aarch64 imports), aarch64 on ubuntu-24.04-arm
 #                    (iree-compile-aarch64; the nightly no longer runs it, see
 #                    nightly.yml). Each also builds, installs and tests the
-#                    rocket-compiler .deb from that same IREE build.
+#                    rocket-compiler .deb and the rocket-compiler pip wheel
+#                    from that same IREE build.
 #   runtime-aarch64  iree-run-module / iree-benchmark-module cross-compiled for
 #                    the RK3588 board with the Rocket HAL driver statically
 #                    linked -- ../../iree-build/configure-runtime-aarch64.sh --
@@ -465,6 +466,58 @@ jobs:
         with:
           name: rocket-compiler-deb-${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
           path: dist-deb/*.deb
+          retention-days: ${{ inputs.retention-days }}
+
+      # The same compiler as a pip wheel, bundled with the ONNX import tools,
+      # depending on their Python packages (pip/, tools/build_wheel.py). It
+      # is built from the tarball above, not the build tree, so it holds
+      # exactly the files that passed the tarball's glibc check. Version:
+      # <Cargo version>.dev<commit time, UTC, to the minute>, the stamp
+      # build-debs.sh gives the .deb, so each nightly sorts after the last.
+      #
+      # The pin check: iree-src is a shallow checkout with no tags, so the
+      # tag of the release pip/pyproject.toml pins (iree-base-compiler==X) is
+      # fetched first. With --require-pin-check, build_wheel.py then fails
+      # the job unless tag vX is the IREE commit this library was built from.
+      # A submodule bump that forgets the pin fails here, not in a user's
+      # importer.
+      - name: Install uv
+        if: inputs.target == 'compiler-host'
+        uses: astral-sh/setup-uv@v10
+        with:
+          version: "0.11.15"
+
+      - name: Build the rocket-compiler wheel
+        if: inputs.target == 'compiler-host'
+        run: |
+          set -euo pipefail
+          pin="$(sed -n 's/.*"iree-base-compiler==\([^"]*\)".*/\1/p' pip/pyproject.toml)"
+          test -n "${pin}" || { echo "::error::no iree-base-compiler pin in pip/pyproject.toml"; exit 1; }
+          git -C iree-build/iree-src fetch --depth 1 origin \
+            "refs/tags/v${pin}:refs/tags/v${pin}"
+          base="$(sed -n 's/^version = "\(.*\)"$/\1/p' rocket-compiler/Cargo.toml | head -n1)"
+          stamp="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d%H%M)"
+          python3 tools/build_wheel.py --from "${COMPILER_PKG}.tar.gz" \
+            --version "${base}.dev${stamp}" --require-pin-check --out dist-wheel
+          ls -lh dist-wheel
+
+      # Installed into a fresh venv with its dependencies from PyPI, then an
+      # empty-environment compile that must use the packaged spec, and an
+      # ONNX model imported with the pinned importer and compiled with
+      # --strict-offload (pip/tests/smoke.sh).
+      - name: Smoke-test the rocket-compiler wheel
+        if: inputs.target == 'compiler-host'
+        run: pip/tests/smoke.sh dist-wheel/*.whl
+
+      # compression-level 0: a wheel is already a zip, and it keeps its own
+      # file modes, so the upload's zip round-trip loses nothing.
+      - name: Upload the rocket-compiler wheel
+        if: inputs.target == 'compiler-host'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rocket-compiler-wheel-${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
+          path: dist-wheel/*.whl
+          compression-level: 0
           retention-days: ${{ inputs.retention-days }}
 
       # --------------------------------------------------------- runtime-deb
