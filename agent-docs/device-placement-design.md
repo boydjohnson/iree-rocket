@@ -532,9 +532,12 @@ Differently from the plan, or left open:
   module, so it is no leak). *Corrected in Phase 2 step B:* the dispatch does
   carry its node. Inlining the spec's template leaves a call-site location
   whose callee is the template and whose caller is the matched op's NameLoc;
-  all 54 Rocket dispatches of mnv2 int8 name theirs. The text formatter
-  (`decisions::format_location`) reads the callee first, which is a small
-  fix in the driver, not a spec change.
+  all 54 Rocket dispatches of mnv2 int8 name theirs. *Fixed 2026-11-29:*
+  `decisions::describe_location` parses MLIR's location syntax (aliases,
+  nested aliases, call sites, fused locations, names with a child) and
+  prefers a call site's caller. On mnv2 int8 the layout section went from
+  36 spec positions to 36 node names, and all 53 layout edges in
+  `--report-json` now carry one.
 - **The CI gate covers the driver, not the plugin.** It borrows the last
   nightly's library and spec, so a plugin or spec change is only covered
   after it merges and a nightly builds it.
