@@ -483,9 +483,12 @@ form needs fewer tiles. [ISSUES D1]
 
 ### 4.8 Import and frontend
 
-4.8.1 Where do the HuggingFace float16-converter ViT and its f32 import
-first diverge under `iree-import-onnx`? Is the bug in torch-mlir, in IREE, or
-in the converter's output? [ISSUES C14]
+4.8.1 ~~Where do the HuggingFace float16-converter ViT and its f32 import
+first diverge?~~ Answered 2026-11-29: at layer 5's first LayerNorm, where the
+converter's decomposed f16 statistics overflow (`Pow` past 256, the sum past
+65504). The converter's output is not computable in f16 as written; ORT ran it
+in f32 for lack of f16 kernels, and torch-mlir also sums an f16 `ReduceMean`
+in f16. Worked around at import. [ISSUES C14]
 
 4.8.2 Should the f32 import plus per-op demotion be the documented default
 for every model, given that it was the better arm on ViT? [ISSUES C14]
