@@ -1,7 +1,7 @@
 #!/bin/sh
 # The installed rocket-compiler, with an empty environment, must find its own
 # library and spec: no --iree-compiler-lib, no IREE_COMPILER_LIB, no
-# --transform-spec. --no-offload prints the spec it derived from, which must
+# --transform-spec. --no-offload prints the spec it compiles with, which must
 # be the packaged one.
 set -eu
 WORK="${AUTOPKGTEST_TMP:-$(mktemp -d)}"

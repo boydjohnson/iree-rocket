@@ -276,6 +276,27 @@ fn resolve_transform_spec(
     })
 }
 
+/// Says out loud that this is a CPU-only build and which spec it compiles
+/// with, since a baseline that silently stopped being one is the failure
+/// this mode exists to prevent (ISSUES.md M4). The spec path is load-bearing:
+/// the nightly's and the Debian package's smoke tests check that a packaged
+/// `rocket-compiler --no-offload` found its own packaged spec by grepping for
+/// it here (`neutralize` used to print it).
+fn announce_no_npu(
+    common: &cli::CommonArgs,
+    lib_identity: &identity::LibraryIdentity,
+    transform_spec: &Path,
+) {
+    if common.no_offload && lib_identity.no_npu_marker {
+        eprintln!(
+            "--cpu: the NPU is not in the device set: compiling with {} as it is, and the \
+             module carries rocket.no_npu, so every matcher declines and the offload-only \
+             rewrites stand down",
+            transform_spec.display()
+        );
+    }
+}
+
 /// `--cpu` (through `rocket.no_npu`) and `--place` keep ops off the NPU only
 /// through matchers that read placement, and a spec given with
 /// `--transform-spec` may have one that does not.
@@ -506,12 +527,6 @@ fn parse_with_identity(
         }
         placement::read_graph(api, module)
     })?;
-    if no_npu {
-        eprintln!(
-            "--cpu: the NPU is not in the device set; the module carries rocket.no_npu, so every \
-             matcher declines and the offload-only rewrites stand down"
-        );
-    }
     Ok(graph)
 }
 
@@ -965,6 +980,7 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
     let transform_spec = resolve_transform_spec(common, lib_identity.no_npu_marker)?;
+    announce_no_npu(common, &lib_identity, transform_spec.path());
     check_spec_device_names(common, transform_spec.path())?;
     check_spec_reads_placement(
         common,
@@ -1076,6 +1092,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
     let transform_spec = resolve_transform_spec(common, lib_identity.no_npu_marker)?;
+    announce_no_npu(common, &lib_identity, transform_spec.path());
     check_spec_device_names(common, transform_spec.path())?;
     check_spec_reads_placement(
         common,
