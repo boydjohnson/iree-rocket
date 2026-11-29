@@ -1,0 +1,333 @@
+# QDQ BERT-base at 128: where the 90 ms goes, and the next levers
+
+Written 2026-11-28 against `main` at `4bbc35b` (#154, the requantized 1x1
+ceiling raised to 3072). This is a profile and a ranked lever list. Nothing
+here changes the compiler or the driver.
+
+Read it alongside:
+- [runtime-shapes-design.md](runtime-shapes-design.md), "Phase 3, the QDQ
+  matmul", for how the 72 projections reached the NPU;
+- [blip-attention-cpu-ops.md](blip-attention-cpu-ops.md) for the fp16
+  attention analysis on BLIP;
+- [ISSUES.md](../ISSUES.md) C15 (attention offload) and P8 (per-dispatch
+  cost).
+
+Evidence tags:
+- **[measured]** means taken for this note on the board.
+- **[projection]** means arithmetic on measured parts, not run.
+- **[hypothesis]** means an untested compiler or hardware behaviour.
+
+## Setup
+
+**Model.** BERT-base through ORT `quantize_static`: QDQ, S8S8, per-channel,
+MatMul and Gemm only. It is imported pinned at sequence length 128
+(`bq_static.mlir`, from the Phase 3 session).
+
+**Compiler.** The main-exact `libIREECompiler.so` of the #154 session, with
+patch 0003. The worktree's `rocket-compiler` and its shipped spec. The
+default module is byte-identical to the 89.8 ms vmfb from #154, except for
+the `rocket.build.input` hash (a different copy of the same input path).
+
+**Board.** orangepi, kernel 7.3.6 with the patched `rocket.ko` (sha256
+5d07d3cf...). NPU at 600 MHz, governor `performance`, NPU IRQs 85-87 on cpu6,
+`--device=rocket --device=local-task --task_topology_cpu_ids=4,5,6,7`.
+Board temperature stayed between 38 and 54 C.
+
+Another session shared the board. Every timed run waited for an idle board
+first (`ps -eo comm`, see "How it was measured").
+
+**Arms** [measured], `iree-benchmark-module` medians of 10-12 repetitions,
+interleaved:
+
+| arm | ms | note |
+|---|---|---|
+| NPU, as shipped | 89.5-90.6 | reproduces #154's 89.8 |
+| NPU, profiling build (non-embedded ELF + debug symbols) | 90.0-90.8 | +0.5 ms |
+| NPU, `--llvmcpu-target-cpu cortex-a76` | 87.3-88.3 | bit-identical output |
+| NPU, `ROCKET_NPU_CORES=3` | 99.2-99.8 | bit-identical output, **slower** |
+| `--no-offload` | 676 | 3 repetitions, cos 0.9878 vs the NPU arm |
+| `--no-offload`, `cortex-a76` | 650 | 3 repetitions |
+
+**The NPU build is 7.5x faster than its like-for-like `--no-offload` arm**
+(676 / 90.1). Against an a76-tuned CPU arm it is 7.2x.
+
+## Where the wall time goes
+
+Two instruments are used, and they agree.
+
+- **`ROCKET_PROFILE=1`** times the driver's phases. Its `outside` is
+  everything between two `queue_execute` calls.
+- **`perf record -F 20000 -e cycles:u`** on the profiling build is post-
+  processed by `tools/bench/perf_wall_by_dispatch.py`. That script turns
+  CPU samples into wall time per dispatch family, using 50 us timestamp
+  bins.
+
+The profiled wall is 94.0 ms per inference (31 inferences under
+`ROCKET_PROFILE`, 19 under `perf`).
+
+| where | ms / inference | share | source |
+|---|---|---|---|
+| CPU dispatches (IREE llvm-cpu) | **44.2** | 47% | perf bins |
+| NPU hardware (`wait.npu`) | **21.6** | 23% | ROCKET_PROFILE |
+| Driver host work | **21.1** | 22% | ROCKET_PROFILE (perf "host" bins: 21.3) |
+| Idle gaps: no user thread running, no NPU job | ~7 | 8% | perf idle bins (28.6) minus `wait.npu` |
+
+The three lines are three views of one run. They reconcile as follows:
+- `outside` 51.3 + `record` 2.8 + `execute` 39.9 = 94.0 ms.
+- `execute` = `wait.npu` 21.6 + driver phases 17.9 + `execute.other` 0.4.
+- `outside` = CPU dispatches 44.2 + the runtime and wake-up time between
+  them.
+
+**So 70% of the inference is host CPU (~65 ms) and 23% is the NPU.** The CPU
+dispatches alone are twice the NPU's hardware time.
+
+### Driver host phases [measured]
+
+Per inference, at 72 NPU dispatches in 48 submissions:
+
+| phase | ms | per call | what |
+|---|---|---|---|
+| `compact` | 7.62 | 0.106 | DPU atomic slots -> dense output, 1393 MB/s |
+| `pack.input` | 6.83 | 0.095 | dense NHWC -> NC1HWC2, 1554 MB/s |
+| `record` | 2.80 | 0.039 | ConvPlan + regcmd, every dispatch, every inference |
+| `pack.bias` | 2.00 | 0.028 | constant bias -> BS block, **rebuilt every call** |
+| `submit` + `sync.inputs` + `regcmd` | 1.46 | | |
+| `execute.other` | 0.44 | | |
+
+The `perf` host samples show the mechanism behind `pack.input` and
+`compact`:
+- Inside the benchmark window, host cycles are 19.2 CPU-ms per inference.
+- **7.9 CPU-ms of those are libc `memcpy`'s 16-32-byte path**: 7.3 at
+  offsets `0xa3300`-`0xa3420` in libc.so.6 (disassembled), plus 0.56 in
+  `memcpy@plt`.
+- `pack_nhwc_to_nc1hwc2_padded` and `compact_atomic_output` themselves
+  account for another 1.95 and 1.59.
+- `pack_int8_bias_to_bs_per_channel` and `write_bs_buffer_with_shifts`
+  account for 1.3.
+
+Both functions `copy_from_slice` one C2 atom per pixel per channel group, and
+an int8 atom is 16 bytes. Each atom is therefore one out-of-line `memcpy`
+call. On a `1 x 128 x 768` line that is 6144 calls per tensor.
+
+Thread spawn (`run_after_wait`), malloc/free and the VM together are under
+1 CPU-ms. In the ResNet50 int8 profile, libc's 11% was the allocator and
+thread spawn. Here it is the copy.
+
+### NPU hardware per op [measured]
+
+| op (x per inference) | per call | NPU | host | NPU rate |
+|---|---|---|---|---|
+| `1x128x768 -> 768` 1x1 (x48: Q, K, V, attention out) | 0.356 ms | 0.152 | 0.204 | 497 GMAC/s |
+| `1x128x768 -> 3072` (x12, FFN up) | 0.887 ms | 0.431 | 0.456 | 701 GMAC/s |
+| `1x128x3072 -> 768` (x12, FFN down, 3 column tiles) | 1.210 ms | 0.761 | 0.449 | 397 GMAC/s |
+
+Per inference that is 7.3 + 5.2 + 9.1 = 21.6 ms of NPU time for 10.9 GMAC.
+FFN down, the 3-column-tile conv, runs at 57% of FFN up's rate.
+- On the 768-wide projections the host spends more than the NPU.
+- FFN up's host cost is mostly `compact` (0.267 ms of a 128x3072 output).
+- FFN down's is `pack.input` (0.252 ms of a 128x3072 input).
+
+## The CPU dispatches by op kind [measured]
+
+185 CPU dispatches per inference: 15 per layer plus 5 for the embeddings and
+mask. Wall time is from the 50 us bins. CPU-ms is A76 cycles at 2.4 GHz,
+summed over the four workers.
+
+| op kind | dispatches | wall ms | CPU-ms | cycles / element |
+|---|---|---|---|---|
+| attention `Q·Kᵀ`, int8 `12x128x128x64` + requant | 12 | 9.00 | 29.9 | ~2.2 MAC/cycle |
+| attention `P·V`, int8 `12x128x64x128` + requant | 12 | 9.35 | 30.9 | ~2.1 MAC/cycle |
+| GELU: dequant + FFN-up bias + erf GELU + quant | 12 | **12.47** | 40.5 | ~20 |
+| softmax: dequant + scale + mask add + softmax + quant | 12 | 5.83 | 19.4 | ~20 |
+| LayerNorm, 2 dispatches each (see below) | 50 | 3.53 | 8.4 | |
+| Q/K/V head split: dequant + bias + requant + transpose | 36 | 3.54 | 10.7 | |
+| zero-point row/column sums for QK and PV | 48 | 0.22 | 0.9 | |
+| embeddings + mask (the embedding LayerNorm is in the LayerNorm row) | 3 | 0.23 | 0.5 | |
+| **total** | **185** | **44.2** | **141** | |
+
+The LayerNorm pair is as follows:
+- The first dispatch dequantizes the NPU output and the int8 residual, adds
+  both and the projection bias, and subtracts the mean.
+- The second computes the variance, rsqrt, gamma and beta, and quantizes.
+
+The A55 cluster ran 0.11 G cycles against 11.9 G on the A76s, so it is
+negligible.
+
+**There is no standalone Q/DQ glue.** IREE fused every quantize, dequantize,
+bias add and residual add into a neighbouring dispatch. The Q/DQ cost lives
+inside these rows. It is not a separate line to delete.
+
+**The attention matmuls are slow because of codegen, not size.**
+- They lower to a `linalg.generic` with `extsi` operands on the `generic`
+  target, whose `cpu_features` are `+reserve-x18` only. That gives no `sdot`.
+- `--llvmcpu-target-cpu cortex-a76` adds `+dotprod`, but the generic still
+  vectorizes as widen-multiply-add: 30 -> 28.4 CPU-ms.
+- `--iree-opt-data-tiling=true --iree-llvmcpu-enable-ukernels=all` produces
+  no mmt4d or encoding dispatches in this module.
+
+A standalone named `linalg.batch_matmul` of the `Q·Kᵀ` shape, timed on the
+board at 4 workers [measured]:
+
+| codegen | ms |
+|---|---|
+| `generic` | 0.996 |
+| `cortex-a76` | 0.965 |
+| `cortex-a76` + data tiling + ukernels | **0.257** |
+
+`+i8mm` does not run: the A76 has no i8mm.
+
+### Submissions and boundaries per layer [measured]
+
+The NPU runs 6 convolutions per layer in **4 submissions**, 48 per
+inference:
+- Q, K and V together;
+- the attention output projection;
+- FFN up;
+- FFN down.
+
+Every submission is bracketed by CPU work, so a layer crosses the NPU/CPU
+boundary **8 times**, 96 per inference. Between the submissions the CPU runs:
+
+- after QKV: the head splits, zero-point sums, `Q·Kᵀ`, softmax and `P·V`.
+  That is 2.3 ms of CPU-dispatch wall per layer.
+- after the output projection: LayerNorm 1, 0.15 ms.
+- after FFN up: GELU, 1.04 ms.
+- after FFN down: LayerNorm 2, 0.15 ms.
+
+The ~7 ms of idle gaps is about 70 us per crossing: semaphore hand-offs and
+wake-ups.
+
+## The questions
+
+**How much of the 89.8 ms is CPU?**
+- About 44 ms is IREE CPU dispatches.
+- Another 21 ms is driver host work, mostly packing and compaction.
+- The NPU hardware is 21.6 ms.
+
+Four op kinds are 80% of the CPU-dispatch wall: the two attention matmuls
+(18.4 ms), GELU (12.5) and softmax (5.8). LayerNorm and the head splits add
+3.5 ms each.
+
+**Could int8 attention on the NPU pay off now? No** [projection].
+- On this model the smallest projection already costs 0.36 ms per dispatch,
+  0.20 ms of it host.
+- Unbatched, the heads are 288 matmuls per inference. At even 0.15-0.2 ms
+  each that is 43-58 ms, against 18.4 ms on the CPU today.
+- The softmax between `Q·Kᵀ` and `P·V` stays on the CPU, which adds 2
+  crossings per layer (24 submissions).
+- Kᵀ and V are activations, so their coefficient packs can never hit the
+  weight cache.
+
+A per-layer batched descriptor (24 dispatches) does not exist. At best it
+ties today's CPU, and it loses to lever 1 below at about 5 ms.
+
+C15's verdict holds here for a different reason. On ViT the CPU spent only
+3 ms on attention. On QDQ BERT it spends 18 ms, but only because the int8
+`linalg.generic` misses every fast CPU kernel.
+
+`rocket-defer-softmax-normalization` does not apply here either. A quantize
+sits between the softmax and `P·V`, so the unnormalized `exp` would be
+quantized with the normalized tensor's scale. The dumped dispatch keeps
+`linalg.softmax` intact.
+
+**Is the Q/DQ glue the cheaper lever? Partly.**
+- There is no separate glue dispatch to delete.
+- The part that is pure glue is about 5 ms: the 36 head-split dispatches
+  (3.5 ms) and the dequant/add half of LayerNorm (~1.5 ms).
+- Folding the Q/K/V bias into the NPU requant (the BS bias lane) makes the
+  split a pure layout change. Then the NPU can write it, or `Q·Kᵀ` can read
+  it strided: about 3.5 ms.
+- Keeping the residual and LayerNorm path "in int8" buys little. LayerNorm
+  needs f32 statistics, and its in/out is already int8.
+
+The large Q/DQ-adjacent wins are GELU and softmax as int8 table lookups.
+Both are dequant -> f32 function -> quant on a 256-value domain (levers 2
+and 4).
+
+**Against `--no-offload`.** 676 ms against 90.1 ms is 7.5x. It is 7.2x
+against the `cortex-a76` CPU arm (650 ms). The NPU arm is within 0.012
+cosine of the CPU arm (0.9878).
+
+## Ranked levers
+
+| # | lever | est. ms | basis | cost / risk |
+|---|---|---|---|---|
+| 1 | Attention matmuls on IREE's data-tiled int8 ukernel (`+dotprod`) | **-11 to -13** | 3.9x standalone [measured] on 18.4 ms | Find why data tiling does not fire in this module [hypothesis: the multi-device module, or the generalized form the batch-matmul fold leaves]; ship `cortex-a76` or `+dotprod` |
+| 2 | GELU as an int8 lookup table (CPU) | **-9 to -10** | LUT dispatch 0.195 vs 1.04 ms per call [measured] | A pass that turns a one-i8-input elementwise chain into a table. A per-tensor table needs the FFN-up bias folded into the NPU requant (one rounding fewer, so the cosine gate applies). A per-channel table (768 KiB per layer, 9 MiB per model) needs nothing else and matches today's f32 math. |
+| 2b | ...or GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18 | 12.5 + FFN-up `compact` 3.2 + FFN-down `pack.input` 3.0 + 12 crossings [projection] | The int8 requant-path LUT is uncharacterized [hypothesis]. Needs the bias fold and int8 NPU->NPU chaining. |
+| 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | Port `try_new_row_major_output` and the dense input to int8 atoms. Needs `padded_out_channels == N`, which holds for 768 and 3072. |
+| 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | Small Rust change, bit-identical |
+| 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | A spec or pass rewrite; the numerics are table-exact |
+| 5 | Fold the Q/K/V bias into the NPU requant; the head split becomes layout only | -3 to -3.5 | 36 dispatches, 3.5 ms [measured] | One rounding fewer, so the cosine gate applies |
+| 6 | Cache the constant bias pack and the per-site record | -3 to -4 | `pack.bias` 2.0 + `record` 2.8 [measured] | Driver; COMPILER_ROADMAP §4 |
+| 7 | One dispatch per LayerNorm instead of two | ~-1 | | IREE dispatch formation |
+
+**Measured non-levers:**
+- **`ROCKET_NPU_CORES=3`** is +9 ms (99.2 vs 90.1 ms), bit-identical.
+  `stage` adds 16 ms per inference while `wait.npu` falls only 2.6 ms, and
+  jobs overlap 4% of the time. Every dispatch here is serial, so the fan-out
+  buys nothing.
+- **`cortex-a76` alone** is -2.6 ms (3%), bit-identical. It is cheap but
+  small, and it is a prerequisite of lever 1.
+- **Int8 attention on the NPU** loses, per "The questions" above.
+
+**Combined**, levers 1, 2, 3, 4, 5 and 6 project to roughly -40 ms, from
+about 90 to about 50 ms [projection]. They do not overlap much:
+- 1, 2 and 4 are different dispatches;
+- 3 and 6 are driver phases;
+- 5 deletes dispatches that none of the others touch.
+
+After them the NPU's 21.6 ms would be about 45% of the inference. Only then
+do the NPU-side levers matter (FFN down's 3-tile rate, the clock).
+
+**Suggested order:** 3a, then 2 (per-channel table), then 1. 3a is a small,
+bit-identical driver change. 2 is the single biggest CPU dispatch and needs
+no numerics decision. 1 has the most ms but needs an IREE-side
+investigation first.
+
+## How it was measured
+
+Board directory: `orangepi:~/bert-prof-2026-11-28/`. It holds:
+- `npu.vmfb` (the #154 module), `npu.prof.vmfb`, `npu.a76{,.prof}.vmfb`,
+  `cpu{,.a76}.vmfb`;
+- the #154 runtime;
+- `b.sh`, which wraps bench, prof, run and perf, each after an idle check
+  `ps -eo comm | grep -qE '^(iree-(run|benchm)|conv2d_oracle|perf)'`;
+- the `perf` data;
+- `mm/`, the standalone batch-matmul and LUT modules.
+
+Profiling build:
+
+    rocket-compiler compile --iree-compiler-lib <main-exact lib> \
+      --transform-spec rocket-compiler-plugin/target/Rocket/rocket_conv2d_transform_spec.mlir \
+      --input bq_static.mlir --output npu.prof.vmfb \
+      --llvmcpu-target-triple aarch64-linux-gnu \
+      --iree-flag=--iree-llvmcpu-embedded-linker-path=<main>/iree-build/build/tools/iree-lld \
+      --iree-flag=--iree-llvmcpu-link-embedded=false \
+      --iree-flag=--iree-llvmcpu-system-linker-path=aarch64-linux-gnu-ld \
+      --iree-flag=--iree-llvmcpu-debug-symbols=true \
+      --iree-flag=--iree-hal-dump-executable-sources-to=<dir>
+
+On the board:
+
+    IREE_PRESERVE_DYLIB_TEMP_FILES=$PWD/dylib perf record -F 20000 -e cycles:u \
+      --user-callchains -o p.data ./iree-benchmark-module --module=npu.prof.vmfb \
+      --device=rocket --device=local-task --task_topology_cpu_ids=4,5,6,7 \
+      --function=main_graph --input=1x128xi64=@ids_128.bin \
+      --input=1x128xi64=@mask_128.bin --benchmark_repetitions=3
+    perf script -i p.data -F tid,time,period,event,ip,sym,dso | gzip > p.txt.gz
+
+Then, on the host: `tools/bench/perf_wall_by_dispatch.py p.txt.gz`.
+
+`perf script` refuses the `cpu` field: the A55 event carries none. Without
+`ip` in `-F`, `sym` prints empty.
+
+The standalone modules were compiled with
+`iree-build/build/tools/iree-compile` and `LD_LIBRARY_PATH` set to the
+main-exact lib. There are two:
+- `linalg.batch_matmul` `12x128x64 x 12x64x128`, i8 x i8 -> i32;
+- a `128x3072` i8 generic that does a `tensor.extract` from a 256-entry
+  constant.
+
+Each was timed with `iree-benchmark-module --device=local-task` at
+`--task_topology_cpu_ids=4` and `4,5,6,7`, inputs splat.

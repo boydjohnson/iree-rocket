@@ -932,6 +932,12 @@ segfaulted at 384. Both were one IREE bug, fixed by patch 0003; see the next
 section. Both are confirmed fixed on main, and the symbolic slowdown at 128
 went with them (the table above). Nothing found here is still open.
 
+**Where the 89.8 ms goes** is in [qdq-bert-profile.md](qdq-bert-profile.md),
+which profiles it and ranks the next levers:
+- CPU dispatches are 44 ms;
+- driver pack/compact and other host work is 21 ms;
+- the NPU is 21.6 ms.
+
 ### Two bugs in the symbolic QDQ BERT (2026-11-28)
 
 Both were found while bringing the QDQ BERT projections onto the int8 path
