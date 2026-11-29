@@ -1,8 +1,8 @@
 # rocket-compiler's end goal: ONNX in, devices chosen, a deterministic vmfb out (2026-11-28)
 
-Status: **Phases 0, 1, 2 and 3 done; Phase 4 NPU + GPU done.** Open: fp16 on
-the CPU and fp16 GPU sections (both refused today), and the Phase 5 cost
-policy.
+Status: **Phases 0, 1, 2 and 3 done; Phase 4 done** (NPU + GPU, GPU + CPU and
+NPU + GPU + CPU all run). Open: fp16 on the CPU and fp16 GPU sections (both
+refused today), and the Phase 5 cost policy.
 - [Phase 0](#phase-0-results-2026-11-28): the same model compiled from any
   path, working directory or thread count gives the same bytes, the module
   carries a build record, and the audit names ONNX nodes.
@@ -71,22 +71,32 @@ Three contracts have to be written down and enforced to get there:
 Each contract half-exists today. This note says what each one is, where it
 is enforced, and in what order to build them.
 
-## Where we are (measured or read 2026-11-28)
+## Where we were (measured or read 2026-11-28, before Phase 0)
+
+> **This section is the starting point, not the current state.** Three bullets
+> below are superseded: `--no-offload` no longer text-rewrites the spec
+> (Phase 2 step C: the `rocket.no_npu` module attribute, `spec::neutralize`
+> retired 2026-11-29); NPU + GPU modules run (Phase 4: the Rocket HAL stages
+> foreign buffers); and ONNX node names survive import (Phase 0). The contract
+> table under "Contract 3" is the current device-set status.
 
 - **Two devices in the IR.** The transform spec stamps
   `stream.affinity = #hal.device.affinity<@rocket_device>` on every
   dispatch it claims (57 sites in the spec).
   `rocket-pin-unclaimed-dispatches` puts everything else on the default
   device. `--no-offload` text-rewrites the spec so every matcher declines
-  (`spec::neutralize`). `--cpu-device-backend=vulkan` swaps the backend
+  (`spec::neutralize`; *since replaced by `rocket.no_npu`*).
+  `--cpu-device-backend=vulkan` swaps the backend
   behind the leftover device for the Mali. `--strict-offload` fails a
   compile that leaves a conv or matmul candidate on the CPU.
 - **NPU + CPU modules run.** That combination is behind every board result
   in this repository.
-- **NPU + GPU modules compile and crash at run time.** IREE 3.14 allocates a
+- **NPU + GPU modules compiled and crashed at run time** *(fixed in Phase
+  4)*. IREE 3.14 allocates a
   cross-device buffer from one device's allocator and hands it to the other.
-  Rocket segfaults on a Vulkan buffer, and Vulkan refuses a Rocket buffer
-  with `FAILED_PRECONDITION` (vulkan-panvk-spike.md §6).
+  Rocket segfaulted on a Vulkan buffer, and Vulkan refuses a Rocket buffer
+  with `FAILED_PRECONDITION` (vulkan-panvk-spike.md §6); the Rocket HAL now
+  stages the foreign buffer, and the GPU must be the lead device.
 - **The GPU loses where it was measured.** On convs the NPU is 36-60x faster
   than the Mali. The softmax the NPU refuses takes ~1 ms on the CPU or the
   GPU, which is less than the cross-device copy a boundary would cost
@@ -121,9 +131,13 @@ is enforced, and in what order to build them.
 ## The CLI
 
 ```bash
+# The goal form. As built, `compile` takes MLIR from `tools/import_onnx.py`
+# (`--input model.mlir --output model.vmfb`, not `<model.onnx>` and `-o`), and
+# `--fallback` is not built (the fallback device is the CPU, or the GPU when
+# it is the only fallback in the set).
 rocket-compiler compile <model.onnx | model.mlir>
     --npu --gpu --cpu                  # the device set; at least one
-    [--fallback cpu|gpu]               # where unplaced, unclaimed work goes when both exist (default cpu)
+    [--fallback cpu|gpu]               # NOT BUILT: where unplaced, unclaimed work goes when both exist (default cpu)
     [--place <file>] [--place '<device> <selector>']...
     [--strict]                         # every node must run on its first-choice device
     -o model.vmfb

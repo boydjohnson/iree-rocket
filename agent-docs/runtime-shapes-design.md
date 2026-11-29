@@ -36,11 +36,14 @@ compaction, packed weights, the QDQ int8 path and epilogue fusion. It sits
 under the ONNX-in plan in
 [device-placement-design.md](device-placement-design.md) (#135).
 
-The goal:
+The goal, as two steps today (`--dim` belongs to `tools/import_onnx.py`;
+`rocket-compiler compile` takes `--input` MLIR and `--output`, and does not
+read ONNX):
 
 ```bash
-rocket-compiler compile model.onnx --npu --cpu \
-    --dim batch=1 --dim height=128:512 --dim width=128:512 -o model.vmfb
+tools/import_onnx.py model.onnx --out-dir out --dim batch=1 \
+    --dim height=128:512 --dim width=128:512    # writes out/model.mlir
+rocket-compiler compile --input out/model.mlir --npu --cpu --output model.vmfb
 iree-run-module --module=model.vmfb --input=1x3x320x256xf32=@x.bin ...
 ```
 

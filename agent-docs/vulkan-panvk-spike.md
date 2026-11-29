@@ -12,17 +12,21 @@ patch. One compiler now carries both `vulkan-spirv` and `rocket`, and its
 Vulkan output is bit-identical to the stock wheel's.
 
 **And the answer to "is the GPU worth it" is no, by an order of magnitude.**
-A module split across the NPU and the Mali now *compiles* with both
-backends in it, and does not *run*: IREE 3.14 expects the two HAL drivers to
-share buffers and neither can (section 6). But the question that mattered
-does not need the mixed module -- the whole model on the Mali, the whole
-model on the NPU, and the whole model on the CPU all run and all agree, and
+A module split across the NPU and the Mali *compiled* with both backends in
+it on 2026-11-27 but did not *run*: IREE 3.14 expects the two HAL drivers to
+share buffers and neither can (section 6). **That has since been fixed
+(2026-11-29, #165 and #169):** the Rocket HAL stages foreign bindings with a
+copy at every boundary, and the mixed module runs when the GPU is the lead
+device (device-placement-design.md, Phase 4; `tools/mixed_device_gate.py`).
+Section 6's "does not run" text is the record of the state before that. But
+the question that mattered did not need the mixed module -- the whole model on
+the Mali, the whole model on the NPU, and the whole model on the CPU all run and all agree, and
 on this fixture the NPU is **10.8-12.2x faster than the Mali**, while the
 Mali's own softmax -- the op the NPU refuses, which is the only reason to
 want it -- is **slower than the eight-core CPU's** (section 7).
 
 Status marker: sections 1-5 written 2026-11-26/27 against
-`claude/mali-vulkan`; sections 6-8 added 2026-11-27 and are the mixed-module
+`claude/mali-vulkan` (no longer exists); sections 6-8 added 2026-11-27 and are the mixed-module
 and performance half. Related: [open-questions.md](open-questions.md) for
 what the stack does not know, [../LIMITS.md](../LIMITS.md) for what is
 measured to work, and `tools/mixed_device_gate.py`, which reproduces every

@@ -1612,8 +1612,10 @@ further runs of both arms and is recorded rather than explained.
 What is left is coverage, not chaining: VGG19's torchvision export pools in
 f16 and the pooling matchers were f32-only, so its five pools stay on the
 CPU (and break the chain between blocks) -- since #49 the f16 NCHW average
-pool is matched (`@match_pooling_nchw_sum_avg_f16`), but max pooling, which
-is what VGG's pools are, is still matched only at f32 and int8; ViT/Qwen3's matmul edges chain
+pool is matched (`@match_pooling_nchw_sum_avg_f16`), and since #173
+(2026-11) f16 max pooling is matched too, but only the stride-2, pad-1 form
+(ResNet's stem pool); VGG's 2x2 stride-2 pools are probably still on the CPU,
+unchecked; ViT/Qwen3's matmul edges chain
 where the M/K/N caps admit both sides; and a matmul or pool whose consumer
 is the CPU (every classifier) keeps its dense write, as it must.
 
@@ -3760,9 +3762,9 @@ Phase 1; 1.17x before it) and no matcher cut point rescues it.
    What replaced it as the largest host term is the NC1HWC2 round trip:
    C15's marginal attribution puts `compact` first on a 338-site arm, ahead
    of `record`.
-3. **P2's remaining matcher coverage** — f16 max pooling (and f16 NHWC
-   average and min; the f16 NCHW average landed in #49) and the classifier
-   matmuls past the caps. P2 itself is closed; steps 2, 4 and 5 landed
+3. **P2's remaining matcher coverage** — f16 max pooling beyond the
+   stride-2, pad-1 form that #173 matched (and f16 NHWC average and min; the
+   f16 NCHW average landed in #49) and the classifier matmuls past the caps. P2 itself is closed; steps 2, 4 and 5 landed
    2026-09-08 and take ResNet50 169 -> 114 ms bit-identically.
 4. **~~P7~~ — re-measured 2026-09-09 and closed as "not the deciding term".**
    The clock was worth the 8-10 points it was predicted to be worth, and flips

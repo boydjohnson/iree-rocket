@@ -1,8 +1,19 @@
-# QDQ BERT-base at 128: where the 90 ms goes, and the next levers
+# QDQ BERT-base at 128: where the 90 ms went, and the levers measured since
+
+> **Final state (2026-11-29, main `3ecf7b4`): 55.4 ms, and a fair CPU
+> baseline of 1.27x.** Levers 3a, 2, 3 and 1 are done (89.8 -> ~55.5 ms;
+> each lever's section says what it was gated against), and "Projection placement, measured" at the end keeps all 72 projections on
+> the NPU. Open: levers 2b, 4, 5, 6, 7. Everything above "Lever 3a, measured"
+> is the 2026-11-28 profile at 89.8 ms and is **historical**: its 89.8 ms and
+> **7.5x** figures are against a CPU arm without IREE's int8 ukernel. The fair
+> NPU-against-CPU figure is 55.4 ms against 70.1 ms (`--no-offload
+> --int8-data-tiling all`), 1.27x; see "Projection placement, measured".
 
 Written 2026-11-28 against `main` at `4bbc35b` (#154, the requantized 1x1
-ceiling raised to 3072). This is a profile and a ranked lever list. Nothing
-here changes the compiler or the driver.
+ceiling raised to 3072). The first half is a profile and a ranked lever list
+and changes nothing; the sections from "Lever 3a" on record the levers that
+were then built, which do change the compiler and the driver (patches 0003 and
+0005, the per-channel GELU table, row-major int8 output).
 
 Read it alongside:
 - [runtime-shapes-design.md](runtime-shapes-design.md), "Phase 3, the QDQ
@@ -48,8 +59,11 @@ interleaved:
 | `--no-offload` | 676 | 3 repetitions, cos 0.9878 vs the NPU arm |
 | `--no-offload`, `cortex-a76` | 650 | 3 repetitions |
 
-**The NPU build is 7.5x faster than its like-for-like `--no-offload` arm**
-(676 / 90.1). Against an a76-tuned CPU arm it is 7.2x.
+**The NPU build is 7.5x faster than its `--no-offload` arm** (676 / 90.1).
+Against an a76-tuned CPU arm it is 7.2x. *Superseded: that CPU arm had no
+int8 ukernel, so it was not like-for-like. With `--int8-data-tiling all` the
+CPU arm is 70.1 ms and the fair ratio is 1.27x (see "Projection placement,
+measured").*
 
 ## Where the wall time goes
 
@@ -244,8 +258,9 @@ The large Q/DQ-adjacent wins are GELU and softmax as int8 table lookups.
 Both are dequant -> f32 function -> quant on a 256-value domain (levers 2
 and 4).
 
-**Against `--no-offload`.** 676 ms against 90.1 ms is 7.5x. It is 7.2x
-against the `cortex-a76` CPU arm (650 ms). The NPU arm is within 0.012
+**Against `--no-offload`.** 676 ms against 90.1 ms is 7.5x (*superseded:
+1.27x against the ukernel-tiled CPU arm; see the note under "Arms"*). It is
+7.2x against the `cortex-a76` CPU arm (650 ms). The NPU arm is within 0.012
 cosine of the CPU arm (0.9878).
 
 ## Ranked levers
