@@ -13,6 +13,14 @@
 //! | `--gpu` | `--no-offload --cpu-device-backend=vulkan --cpu-device-name=gpu_device --iree-flag=--iree-vulkan-target=valhall3` |
 //! | `--npu` | (none) the default pipeline, then a refusal naming every dispatch left for a CPU |
 //! | `--npu --gpu` | `--cpu-device-backend=vulkan --cpu-device-name=gpu_device --iree-flag=--iree-vulkan-target=valhall3` |
+//! | `--gpu --cpu` | `--no-offload --iree-flag=--iree-vulkan-target=valhall3`, plus a third target device, `gpu_device=vulkan` (Phase 4) |
+//! | `--npu --gpu --cpu` | the default, plus `gpu_device=vulkan` and `--iree-flag=--iree-vulkan-target=valhall3` (Phase 4) |
+//!
+//! `--gpu --cpu` is the one set with no older spelling: the GPU is a section
+//! device beside the CPU fallback, so the module has two devices off the NPU.
+//! Only the nodes a `--place 'gpu ...'` rule names run on the GPU;
+//! `rocket-assign-sections` puts transfers on their boundaries and links the
+//! two devices, and the pin puts their dispatches on `@gpu_device`.
 //!
 //! The other sets are refused by contract 3, the runtime table below, which
 //! names what each one is missing. A row flips only when a board gate passes.
@@ -83,28 +91,20 @@ impl DeviceSet {
     /// missing. Kept as one match so a row is changed in one place, when its
     /// board gate passes.
     pub fn runtime_contract(self) -> Result<(), String> {
-        let missing = match (self.npu, self.gpu, self.cpu) {
-            (true, false, true) | (false, false, true) | (true, false, false) => return Ok(()),
-            (false, true, false) => return Ok(()),
+        match (self.npu, self.gpu, self.cpu) {
+            (true, false, true) | (false, false, true) | (true, false, false) => Ok(()),
+            (false, true, false) => Ok(()),
             // Phase 4: the Rocket HAL stages the Vulkan buffers IREE hands it
             // (tools/mixed_device_gate.py, both cases, on the board).
-            (true, true, false) => return Ok(()),
-            (false, true, true) => {
-                "a GPU and the CPU in one module has no board gate yet. The CPU maps \
-                 host-visible memory, so it probably works, but nothing has measured it \
-                 (contract 3, 'gpu + cpu')"
-            }
-            (true, true, true) => {
-                "three devices in one module have no board gate yet. Everything off the \
-                 NPU goes to one device; choosing between the GPU and the CPU needs the \
-                 'gpu + cpu' row first (contract 3)"
-            }
+            (true, true, false) => Ok(()),
+            // Phase 4: GPU sections beside the CPU, once patch 0001 flushes
+            // local-task's mappings and patch 0004 has local-task take Vulkan
+            // buffers (tools/gpu_cpu_section_gate.py, on the board).
+            (false, true, true) => Ok(()),
+            // Phase 4: all three (the same gate's NPU arms).
+            (true, true, true) => Ok(()),
             (false, false, false) => unreachable!("an empty set is the default set"),
-        };
-        Err(format!(
-            "device set `{}` is not supported: {missing}",
-            self.spelling()
-        ))
+        }
     }
 }
 
@@ -153,6 +153,12 @@ pub fn resolve(args: &CommonArgs) -> Result<Resolved, String> {
         })
     {
         common.no_offload = true;
+    } else if set.gpu && set.cpu {
+        // `--gpu --cpu`: the CPU stays the fallback, and the GPU is a third
+        // target device that only sections reach.
+        common.no_offload = !set.npu;
+        common.gpu_section_device = Some(GPU_DEVICE_NAME.to_string());
+        push_vulkan_target(&mut common, args);
     } else if set.gpu && !set.cpu {
         // `--gpu`, and `--npu --gpu`: what the NPU does not take goes to the
         // GPU, as it would go to the CPU in the default set.
@@ -161,23 +167,27 @@ pub fn resolve(args: &CommonArgs) -> Result<Resolved, String> {
         if args.cpu_device_name == crate::spec::SPEC_CPU_DEVICE {
             common.cpu_device_name = GPU_DEVICE_NAME.to_string();
         }
-        // Last among the pass-through flags, which is where the old form
-        // writes it (the spike's commands, tools/mixed_device_gate.py), so the
-        // recorded flags come out in the same order. A target the user passes
-        // through themselves is theirs to choose.
-        if !args
-            .iree_flags
-            .iter()
-            .any(|flag| flag.starts_with("--iree-vulkan-target="))
-        {
-            common
-                .iree_flags
-                .push(format!("--iree-vulkan-target={GPU_VULKAN_TARGET}"));
-        }
+        push_vulkan_target(&mut common, args);
     }
     // `--npu --cpu` and `--npu` compile exactly like the default; `--npu`
     // adds a refusal after placement (`unclaimed_dispatches`).
     Ok(Resolved { common, set })
+}
+
+/// The GPU profile's Vulkan target, last among the pass-through flags, which
+/// is where the old form writes it (the spike's commands,
+/// tools/mixed_device_gate.py), so the recorded flags come out in the same
+/// order. A target the user passes through themselves is theirs to choose.
+fn push_vulkan_target(common: &mut CommonArgs, args: &CommonArgs) {
+    if !args
+        .iree_flags
+        .iter()
+        .any(|flag| flag.starts_with("--iree-vulkan-target="))
+    {
+        common
+            .iree_flags
+            .push(format!("--iree-vulkan-target={GPU_VULKAN_TARGET}"));
+    }
 }
 
 /// The `--npu` refusal: every dispatch left for a CPU and the nodes in it.
@@ -214,18 +224,13 @@ mod tests {
             set(false, true, false),
             set(true, false, false),
             set(true, true, false),
+            set(false, true, true),
+            set(true, true, true),
         ] {
             allowed
                 .runtime_contract()
                 .unwrap_or_else(|e| panic!("{allowed:?}: {e}"));
         }
-        let err = set(false, true, true).runtime_contract().unwrap_err();
-        assert!(
-            err.contains("`--gpu --cpu`") && err.contains("board gate"),
-            "{err}"
-        );
-        let err = set(true, true, true).runtime_contract().unwrap_err();
-        assert!(err.contains("three devices"), "{err}");
     }
 
     fn parse(extra: &[&str]) -> CommonArgs {
@@ -279,6 +284,24 @@ mod tests {
                 "--iree-flag=--iree-vulkan-target=valhall3",
             ],
         );
+    }
+
+    /// `--gpu --cpu` has no older spelling: the CPU arm's flags, the GPU as a
+    /// section device, and the Vulkan target.
+    #[test]
+    fn gpu_and_cpu_keep_the_cpu_as_fallback() {
+        let common = resolve(&parse(&["--gpu", "--cpu"])).unwrap().common;
+        assert!(common.no_offload);
+        assert_eq!(common.cpu_device_backend, "local");
+        assert_eq!(common.cpu_device_name, crate::spec::SPEC_CPU_DEVICE);
+        assert_eq!(common.gpu_section_device.as_deref(), Some(GPU_DEVICE_NAME));
+        assert_eq!(common.iree_flags, vec!["--iree-vulkan-target=valhall3"]);
+        for alone in [&["--gpu"][..], &["--npu", "--gpu"], &["--cpu"], &[]] {
+            assert_eq!(
+                resolve(&parse(alone)).unwrap().common.gpu_section_device,
+                None
+            );
+        }
     }
 
     #[test]

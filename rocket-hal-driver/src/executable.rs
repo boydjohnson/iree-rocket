@@ -185,6 +185,7 @@ pub fn trailing_layout(
     } else {
         DispatchLayout {
             packed_inputs: 0,
+            checked_inputs: 0,
             packed_readers: u16::try_from(word).unwrap_or(u16::MAX),
         }
     }

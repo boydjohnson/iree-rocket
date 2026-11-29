@@ -28,10 +28,14 @@ Status: **Phases 0, 1 and 2 done; Phase 3 done for QDQ models; Phase 4 NPU + GPU
   a float section (`int8` on a float model) waits for `rocket-quantize`.
 - [Phase 4, NPU + GPU](#phase-4-npu--gpu-results-2026-11-29): the Rocket HAL
   stages the Vulkan buffers IREE hands it, so `--npu --gpu` modules run on
-  the board and match the NPU + CPU build. GPU + CPU sections are next.
+  the board and match the NPU + CPU build.
+- [Phase 4, GPU + CPU](#phase-4-gpu--cpu-results-2026-11-29): `--gpu --cpu
+  --place 'gpu ...'` puts a section on the Mali and the rest on the CPU.
+  On the board both mixed arms match ONNX Runtime and the CPU-only build,
+  after runtime fixes in patches 0001 and 0004. NPU + GPU + CPU runs too:
+  the NPU, the GPU and the CPU each take one node of one module.
 
-A CI job gates Phases 0-2 on every pull request. Phase 4's GPU + CPU half
-and Phase 5 are plans. It
+A CI job gates Phases 0-2 on every pull request. Phase 5 is a plan. It
 builds on [quantize-in-compiler-design.md](quantize-in-compiler-design.md) (#133).
 
 The goal: a user runs
@@ -323,9 +327,9 @@ crash. A row flips only when a board gate passes.
 | npu + cpu | **works** | nothing |
 | cpu, npu (alone) | works | nothing (npu alone fails at compile time for almost any model, which is the point of asking for it) |
 | gpu (alone) | works (spike §5-7, with our Vulkan non-coherent patch) | the patch upstream, or carried in the build |
-| gpu + cpu | **not measured** | a board gate. The CPU maps host-visible memory, so it probably works, but unverified |
+| gpu + cpu | **works** (Phase 4: GPU sections, `tools/gpu_cpu_section_gate.py`) | nothing for a section placed by rule; only rule-placed nodes reach the GPU (decision 2). Run with the GPU as the lead device (`--device=vulkan://... --device=local-task`); the module's inputs and outputs are on the GPU. Needs patches 0001 (as amended) and 0004 in the runtime |
 | npu + gpu | **works** (Phase 4: the Rocket HAL stages foreign bindings, `tools/mixed_device_gate.py`) | a copy at every boundary, both ways. Run with the GPU as the lead device (`--device=vulkan://... --device=rocket`): Vulkan still refuses a Rocket buffer. Importing Rocket BOs into Vulkan would remove the copy, and needs IREE compiler work |
-| npu + gpu + cpu | **not measured** | the gpu + cpu row first: everything off the NPU goes to one device today |
+| npu + gpu + cpu | **works** (Phase 4, `tools/gpu_cpu_section_gate.py`'s `npu_gpu_cpu` arm) | nothing for sections placed by rule. Run as `--device=vulkan://... --device=rocket --device=local-task`. Needs patch 0004, which has local-task bind a Vulkan buffer late |
 
 Boundaries are priced in the audit, by bytes per inference. Placing a
 section on the GPU is a deliberate choice the user makes with the numbers in
@@ -408,7 +412,10 @@ fp16 GPU sections remain.*
 **Phase 4: the GPU in mixed modules** (runtime work).
 - Binding type-check and foreign-binding staging in the Rocket HAL. **Done
   2026-11-29; see [results](#phase-4-npu--gpu-results-2026-11-29).**
-- A gpu + cpu board gate.
+- A gpu + cpu board gate. **Done 2026-11-29; see
+  [results](#phase-4-gpu--cpu-results-2026-11-29).**
+- An npu + gpu + cpu board gate. **Done 2026-11-29; see
+  [results](#npu--gpu--cpu).**
 - Flip contract 3's rows only as each gate passes.
 
 **Phase 5: static cost policy**, only if a measured case needs it.
@@ -825,10 +832,9 @@ Left open:
   devices shows its consumer's device with a `?`. The QDQ residual-add
   rewrite drops the `Add`'s location, so mnv2's residual adds always show as
   folded.
-- **The CI job cannot test moving a node** until a nightly carries
-  `npu_section`. Its rules are ones that hold with either plugin, and lit is
-  what covers moving a node. Once a nightly has the predicate, add a
-  `compile --place` row.
+- ~~The CI job cannot test moving a node~~ *Closed by #156:* the CI job
+  has a row that moves a node (`cpu nodes: /proj/*`), now that the nightly
+  carries `npu_section`.
 - `--strict` (every node on its first-choice device) is
   [below](#strict-results-2026-11-28), and so is step C
   ([results](#phase-2-step-c-results-2026-11-28)).
@@ -1139,12 +1145,136 @@ Also checked:
   That half is IREE's and is unchanged; run with the GPU first.
 
 Left open:
-- GPU + CPU sections and their board gate (the rest of Phase 4), then
-  NPU + GPU + CPU.
+- GPU + CPU sections and their board gate: done, see
+  [below](#phase-4-gpu--cpu-results-2026-11-29). NPU + GPU + CPU is open.
 - Importing Rocket BOs into Vulkan instead of copying (spike §6, option 2).
 - `queue_read`/`queue_write` against a transient wrapper go through
   `iree_hal_file_*`, which does not resolve it. Nothing in a mixed module
   issues one today.
+
+## Phase 4, GPU + CPU results (2026-11-29)
+
+`--gpu --cpu` keeps the CPU as the fallback and makes the GPU a third target
+device (`gpu_device=vulkan`), which only nodes a `--place 'gpu ...'` rule
+names reach. Nothing in IREE does that by itself. A hand-built module (the
+softmax pinned to `@gpu_device` at `flow`) showed three gaps, then the board
+showed three more.
+
+In the compiler:
+- **The GPU device has to survive.** IREE creates a device global per
+  `--iree-hal-target-device` and deletes, during global optimization, every
+  one nothing references. Until the pin runs at `flow`, nothing references
+  `@gpu_device`. The pin then names a global that is gone, and
+  `MaterializeInterfaces` segfaults.
+- **Stream has to know the devices share memory.** Without a topology link,
+  an allocation both devices touch is placed `#hal.device.optimal<[@cpu_device,
+  @gpu_device]>`, and `hal.allocator.resolve_memory_properties` on that fails
+  to legalize.
+- **Dispatch formation must not fuse across a section boundary.**
+
+`rocket-assign-sections` (new, `RocketAssignSectionsPass.cpp`) does all
+three right after preprocessing. The driver runs it by name, like the pin. It:
+- puts a `flow.tensor.transfer` to the GPU on every tensor a GPU-section op
+  reads from outside the section, and one to the CPU on every result read
+  outside it;
+- adds GPU <-> CPU links (`unified_memory`, `transparent_access`) to
+  `stream.topology`, and GPU <-> NPU links when the spec has already linked
+  an NPU.
+
+With the topology saying the memory is shared, Stream elides the copies, so
+the transfers cost nothing at run time. The pin takes a `gpu-device` option
+and puts a dispatch on the GPU when every placed node its location names
+is on the GPU. A lit test, `rocket_assign_sections.mlir`, runs both
+passes. It has to declare two different devices: two identical `local`
+devices are merged into one global by `iree-util-fold-globals`, and with
+them the GPU section.
+
+On the board:
+- **Patch 0001 missed local-task.** local-task maps every dispatch binding
+  with `IREE_HAL_MEMORY_ACCESS_ANY`, which carries neither READ nor WRITE.
+  The patch invalidated only on READ and flushed only on WRITE. A CPU
+  convolution reading a Vulkan buffer was off by 4.4, and the GPU never saw
+  what the CPU wrote. The patch now treats ANY as both.
+- **Direct bindings need a persistent mapping.** local-task maps a direct
+  (non-binding-table) binding once, at record time, persistently. A Vulkan
+  buffer refuses that (`MAPPING_PERSISTENT`), and a persistent map would
+  skip the per-execution invalidate and flush anyway. The Rocket HAL needs
+  direct bindings (`--iree-hal-indirect-command-buffers=false`, a global
+  flag), so binding tables were no way out for NPU + GPU + CPU. Patch 0004
+  binds such a buffer late instead, the way local-task already binds its
+  own transients: mapped (scoped) only while the queue executes. A buffer
+  that could be mapped persistently takes the old path, so nothing that ran
+  before changes.
+- **Vulkan's transient wrapper, again.** The trap the Rocket HAL hit in
+  NPU + GPU: Vulkan marks a `queue_alloca` wrapper dealloca-queued as soon
+  as it accepts the dealloca, before the CPU's use runs, and local-task's
+  map of the wrapper then fails. Patch 0004
+  (`0004-local-task-foreign-buffers.patch`) maps the staged
+  backing of a wrapper whose dealloca is queued. local-task never marks its
+  own transients that way, so they take the old path.
+- **The outputs have to be the GPU's.** `iree-run-module` copies results to
+  the host with its lead device, and Vulkan refuses to copy from a
+  local-task allocation. That is what a CPU section's output was. The
+  section pass also puts every `hal.tensor.import` and `hal.tensor.export`
+  on the GPU, so the module's I/O is Vulkan memory that the CPU maps.
+
+The audit had one fix too. A node's device is now the device of the dispatch
+rooted at it; a dispatch that only fused the node into its body counts only
+when no dispatch is rooted there. IREE moves a layout transpose (in the
+producer's location) across a section boundary, so the GPU dispatch after a
+section named its CPU producer too. For an NPU plus one other device this
+is the old rule, since a Rocket dispatch has no body.
+
+The gate, on the board (`tools/gpu_cpu_section_gate.py`), runs Conv 3x3 ->
+Softmax -> Conv 1x1 in f32, 64 channels, 56x56. Each mixed arm's placement
+is checked off the audit:
+
+| arm | placement | vs ONNX Runtime | vs `cpu` |
+|---|---|---|---|
+| `cpu` (`--cpu`) | all CPU | 2.2e-7 | |
+| `gpu` (`--gpu`) | all GPU | 2.2e-7 | |
+| `gpu_softmax` (`--gpu --cpu --place 'gpu op: Softmax'`) | softmax on the GPU, both convs on the CPU | 2.2e-7 | 6.0e-8 |
+| `gpu_tail` (`--gpu --cpu --place 'gpu nodes: /conv2/*'`) | the last conv (the graph output) on the GPU | 2.2e-7 | 0 (bit-identical) |
+
+All mismatch counts are 0 at atol 1e-4, rtol 1e-3. The audit prices the
+boundaries: `gpu_softmax` has two tensors crossing (the convolution's
+output in, the softmax's out), 802816 bytes each; `gpu_tail` has one, the
+softmax's output into the GPU, 802816 bytes. The gate prints these. No timing worth quoting:
+the gate's wall times include an ssh round trip and were taken unpinned.
+The spike already priced a device boundary against the ~1 ms these
+sections cost (spike §7).
+
+Also checked:
+- **NPU + GPU on the new runtime:** `tools/mixed_device_gate.py
+  --skip-timing` passes both cases, with the same max|err| as before
+  (mixed vs `npu` 1.3e-7 and 7.5e-8).
+- **No other set changes:** `tools/check_device_forms.sh --gpu-row` matches
+  every row. `--gpu --cpu` and `--npu --gpu --cpu` have no older spelling, so
+  neither is a row of its own, and the refused list is gone.
+
+### NPU + GPU + CPU
+
+`--npu --gpu --cpu` is the default compile plus GPU sections: the spec's
+matchers claim what they claim, a `gpu` rule's nodes go to the GPU, and the
+rest goes to the CPU. Nothing in the compiler was new beyond the GPU + CPU
+work: `rocket-assign-sections` adds GPU <-> NPU links when the spec has
+linked the NPU, and the command buffers stay direct for the Rocket HAL. The
+runtime needed patch 0004's late binding (above). Run it with the GPU first:
+`--device=vulkan://... --device=rocket --device=local-task`.
+
+The gate's two NPU arms, on the same model:
+
+| arm | placement | vs ONNX Runtime | vs `npu_cpu` |
+|---|---|---|---|
+| `npu_cpu` (`--npu --cpu --place 'cpu nodes: /conv2/*'`) | conv1 NPU, softmax CPU, conv2 CPU | 1.0e-4 | |
+| `npu_gpu_cpu` (`--npu --gpu --cpu --place 'gpu op: Softmax' --place 'cpu nodes: /conv2/*'`) | conv1 NPU, softmax GPU, conv2 CPU | 1.0e-4 | 6.0e-8 |
+
+The NPU arms are held to ONNX Runtime at the NPU's fp16 bound (atol 2e-3,
+rtol 2e-2, as `tools/mixed_device_gate.py`), and to each other at the f32
+one (atol 1e-4, rtol 1e-3): they share the NPU convolution and differ only
+by the GPU's softmax. Both have 0 mismatches. The audit prices each
+boundary: `npu_gpu_cpu` has two tensors crossing, the convolution's output
+into the GPU and the softmax's out of it, 802816 bytes each.
 
 ## Decisions to make
 
@@ -1153,7 +1283,13 @@ Left open:
    verbose). **Built as last rule wins** in Phase 2 step A.
 2. **Fallback default when both GPU and CPU are in the set**: CPU
    (recommended: measured), or GPU (what a user listing `--gpu` might
-   expect).
+   expect). **Built as CPU** in Phase 4: with `--gpu --cpu` (and `--npu
+   --gpu --cpu`) only the nodes a `gpu` rule names reach the GPU, and
+   `--fallback gpu` is not built. The measurements agree: the spike's
+   `vulkan-spirv` conv runs at a shape-insensitive 6.7 GFLOP/s and the NPU
+   is 36-60x faster (spike §7), and on the Phase 4 gate the all-GPU arm is
+   the slowest of the six. Nothing measured yet would pick the GPU for
+   leftovers.
 3. **Who imports ONNX**: `iree-import-onnx` with debug info (recommended
    now), or rocket-compiler through `onnx_c_importer` (Python-free compile,
    bigger build). **Settled for now as (a)**: Phase 0 built it as

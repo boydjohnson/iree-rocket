@@ -1220,6 +1220,7 @@ mod tests {
         let body = |name: &str, ran_on: Vec<Effective>| Outcome {
             ran_on,
             fallback: "cpu".to_string(),
+            gpu_section: None,
             boundaries: vec![],
             body: Some(name.to_string()),
             dispatches: vec![],

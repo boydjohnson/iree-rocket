@@ -381,8 +381,12 @@ pub(crate) fn collect_location(
 pub enum RanOn {
     /// A Rocket dispatch names it.
     Npu,
-    /// Only dispatches on the other device name it.
+    /// Only dispatches on the fallback device (the CPU, or the GPU when it is
+    /// the only device off the NPU) name it.
     Fallback,
+    /// Dispatches on the GPU name it, where the GPU is a section device beside
+    /// a CPU fallback (`--gpu --cpu`).
+    Gpu,
     /// No dispatch names it: it was folded into a neighbour's (a ReLU into
     /// its convolution's epilogue, a Q/DQ pair, a reshape), or is no
     /// computation at all.
@@ -394,6 +398,7 @@ impl RanOn {
         match self {
             RanOn::Npu => "npu".to_string(),
             RanOn::Fallback => fallback.to_string(),
+            RanOn::Gpu => "gpu".to_string(),
             RanOn::Folded => "(folded)".to_string(),
         }
     }
@@ -430,6 +435,9 @@ pub struct Outcome {
     pub ran_on: Vec<Effective>,
     /// Name of the fallback device (`cpu`, or `gpu` for `--gpu`).
     pub fallback: String,
+    /// The GPU's device global when it is a section device here (`--gpu
+    /// --cpu`): a node can run on it, [`RanOn::Gpu`], or on the CPU fallback.
+    pub gpu_section: Option<String>,
     pub boundaries: Vec<Boundary>,
     /// The shape-set body this is for (`main_graph$160x192`); `None` for a
     /// module with one graph.
@@ -466,16 +474,46 @@ fn in_body(function: &str, body: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest == "$async")
 }
 
+/// The device globals a module's dispatches can name, and how a report
+/// calls the fallback.
+#[derive(Clone, Debug)]
+pub struct Devices {
+    pub rocket: String,
+    /// `cpu`, or `gpu` when the GPU is the only device off the NPU.
+    pub fallback: String,
+    /// The GPU's device global when it is a section device (`--gpu --cpu`).
+    pub gpu_section: Option<String>,
+}
+
+impl Devices {
+    pub fn of(common: &crate::cli::CommonArgs, set: crate::devices::DeviceSet) -> Self {
+        Devices {
+            rocket: common.rocket_device_name.clone(),
+            fallback: if set.gpu && !set.cpu { "gpu" } else { "cpu" }.to_string(),
+            gpu_section: common.gpu_section_device.clone(),
+        }
+    }
+
+    fn ran_on(&self, dispatch: &Dispatch) -> RanOn {
+        if dispatch.device == self.rocket {
+            RanOn::Npu
+        } else if self.gpu_section.as_deref() == Some(dispatch.device.as_str()) {
+            RanOn::Gpu
+        } else {
+            RanOn::Fallback
+        }
+    }
+}
+
 /// One [`Outcome`] per graph: the module's, or each shape-set body's from
 /// that body's dispatches (and the ones outside every body).
 pub fn outcomes(
     graphs: &crate::placement::Graphs,
     dispatches: &[Dispatch],
-    rocket_device: &str,
-    fallback: &str,
+    devices: &Devices,
 ) -> Vec<Outcome> {
     if graphs.bodies.is_empty() {
-        return vec![outcome(&graphs.graph, dispatches, rocket_device, fallback)];
+        return vec![outcome(&graphs.graph, dispatches, devices)];
     }
     let shared = |d: &Dispatch| !graphs.bodies.iter().any(|(b, _)| in_body(&d.function, b));
     graphs
@@ -487,7 +525,7 @@ pub fn outcomes(
                 .filter(|d| in_body(&d.function, body) || shared(d))
                 .cloned()
                 .collect();
-            let mut outcome = outcome(graph, &own, rocket_device, fallback);
+            let mut outcome = outcome(graph, &own, devices);
             outcome.body = Some(body.clone());
             outcome
         })
@@ -502,34 +540,46 @@ pub struct Boundary {
     pub bytes: Option<u64>,
 }
 
-pub fn outcome(
-    graph: &Graph,
-    dispatches: &[Dispatch],
-    rocket_device: &str,
-    fallback: &str,
-) -> Outcome {
-    let mut npu = std::collections::HashSet::new();
-    let mut other = std::collections::HashSet::new();
-    for dispatch in dispatches {
-        let set = if dispatch.device == rocket_device {
-            &mut npu
-        } else {
-            &mut other
+pub fn outcome(graph: &Graph, dispatches: &[Dispatch], devices: &Devices) -> Outcome {
+    // A dispatch names a node at its root (its location) or fused into its
+    // body. The root says where the node runs; a body name only counts for a
+    // node no dispatch is rooted at. With the GPU as a section device, a
+    // layout transpose IREE moved across a section boundary otherwise puts
+    // its producer on the GPU too. (A Rocket dispatch has no body, so for
+    // NPU + one device this is the old "the NPU, else the other device".)
+    fn note<'a>(map: &mut std::collections::HashMap<&'a str, RanOn>, name: &'a str, d: RanOn) {
+        let rank = |d: RanOn| match d {
+            RanOn::Npu => 0,
+            RanOn::Gpu => 1,
+            _ => 2,
         };
-        set.extend(dispatch.nodes.iter().cloned());
-        set.extend(dispatch.body_nodes.iter().cloned());
+        map.entry(name)
+            .and_modify(|seen| {
+                if rank(d) < rank(*seen) {
+                    *seen = d;
+                }
+            })
+            .or_insert(d);
+    }
+    let mut root = std::collections::HashMap::new();
+    let mut body = std::collections::HashMap::new();
+    for dispatch in dispatches {
+        let d = devices.ran_on(dispatch);
+        for name in &dispatch.nodes {
+            note(&mut root, name, d);
+        }
+        for name in &dispatch.body_nodes {
+            note(&mut body, name, d);
+        }
     }
     let own: Vec<RanOn> = graph
         .nodes
         .iter()
         .map(|node| {
-            if npu.contains(&node.name) {
-                RanOn::Npu
-            } else if other.contains(&node.name) {
-                RanOn::Fallback
-            } else {
-                RanOn::Folded
-            }
+            root.get(node.name.as_str())
+                .or_else(|| body.get(node.name.as_str()))
+                .copied()
+                .unwrap_or(RanOn::Folded)
         })
         .collect();
     // Program order is topological: a forward pass settles every folded node
@@ -617,7 +667,8 @@ pub fn outcome(
     }
     Outcome {
         ran_on,
-        fallback: fallback.to_string(),
+        fallback: devices.fallback.clone(),
+        gpu_section: devices.gpu_section.clone(),
         boundaries,
         body: None,
         dispatches: dispatches.to_vec(),
@@ -628,8 +679,13 @@ impl Outcome {
     pub fn render_boundaries(&self) -> String {
         let total: u64 = self.boundaries.iter().filter_map(|b| b.bytes).sum();
         let unknown = self.boundaries.iter().filter(|b| b.bytes.is_none()).count();
+        let between = if self.gpu_section.is_some() {
+            "between devices".to_string()
+        } else {
+            format!("between the NPU and the {}", self.fallback)
+        };
         let mut out = format!(
-            "Device boundaries{} ({} tensor(s) cross between the NPU and the {}, {} byte(s) per \
+            "Device boundaries{} ({} tensor(s) cross {between}, {} byte(s) per \
              inference{}; a folded node counts on its producers' device, or its consumer's \
              when they disagree):\n",
             self.body
@@ -637,7 +693,6 @@ impl Outcome {
                 .map(|b| format!(" in @{b}"))
                 .unwrap_or_default(),
             self.boundaries.len(),
-            self.fallback,
             total,
             if unknown > 0 {
                 format!(", {unknown} of unknown size")
@@ -770,6 +825,34 @@ fn check_outcome(
             fallback.entry_point
         ));
     }
+    // With the GPU as a section device, a node a rule put on the GPU or the
+    // CPU must run there and not on the other one. (A rule's node the NPU
+    // claimed is reported above.)
+    if outcome.gpu_section.is_some() {
+        for (node, rule) in graph.nodes.iter().zip(&resolution.placed_by) {
+            let Some(r) = rule else { continue };
+            let device = resolution.rules[*r].device;
+            if device == Device::Npu {
+                continue;
+            }
+            let wanted = wanted_on(device, outcome);
+            let elsewhere = dispatches.iter().find(|d| {
+                d.device != rocket_device
+                    && d.nodes.contains(&node.name)
+                    && outcome_device(outcome, d, rocket_device) != wanted
+            });
+            if let Some(d) = elsewhere {
+                problems.push(format!(
+                    "{} was placed on the {} by `{}`, but it runs on the {} in {}",
+                    node.name,
+                    device.name(),
+                    rule_text(*r),
+                    outcome_device(outcome, d, rocket_device).label(&outcome.fallback),
+                    d.entry_point
+                ));
+            }
+        }
+    }
     // A node with no dispatch of its own runs inside a neighbour's: an
     // epilogue ReLU inside its convolution's, which the convolution's matcher
     // claimed. The matcher checked the convolution's placement, not its
@@ -777,10 +860,7 @@ fn check_outcome(
     for (i, (node, rule)) in graph.nodes.iter().zip(&resolution.placed_by).enumerate() {
         let Some(r) = rule else { continue };
         let ran = outcome.ran_on[i];
-        let wanted = match resolution.rules[*r].device {
-            Device::Npu => RanOn::Npu,
-            _ => RanOn::Fallback,
-        };
+        let wanted = wanted_on(resolution.rules[*r].device, outcome);
         if ran.folded
             && !ran.guessed
             && ran.device != RanOn::Folded
@@ -799,6 +879,26 @@ fn check_outcome(
         }
     }
     problems
+}
+
+/// Where a rule's device puts a node, in an outcome's terms.
+fn wanted_on(device: Device, outcome: &Outcome) -> RanOn {
+    match device {
+        Device::Npu => RanOn::Npu,
+        Device::Gpu if outcome.gpu_section.is_some() => RanOn::Gpu,
+        _ => RanOn::Fallback,
+    }
+}
+
+/// A dispatch's device in an outcome's terms.
+fn outcome_device(outcome: &Outcome, dispatch: &Dispatch, rocket_device: &str) -> RanOn {
+    if dispatch.device == rocket_device {
+        RanOn::Npu
+    } else if outcome.gpu_section.as_deref() == Some(dispatch.device.as_str()) {
+        RanOn::Gpu
+    } else {
+        RanOn::Fallback
+    }
 }
 
 /// `--strict`: every node no rule places must run on the NPU, when the NPU
@@ -895,6 +995,14 @@ mod tests {
         placement::{Node, Source, parse_rule, resolve},
     };
 
+    fn npu_cpu() -> Devices {
+        Devices {
+            rocket: "rocket_device".to_string(),
+            fallback: "cpu".to_string(),
+            gpu_section: None,
+        }
+    }
+
     /// input -> /a/Conv -> /a/Relu -> /b/Conv -> /head/Softmax
     fn graph() -> Graph {
         let node = |name: &str, op: &str, operands: Vec<Source>| Node {
@@ -949,7 +1057,7 @@ mod tests {
     #[test]
     fn folded_nodes_take_their_producers_device_and_boundaries_are_counted() {
         let g = graph();
-        let o = outcome(&g, &split(), "rocket_device", "cpu");
+        let o = outcome(&g, &split(), &npu_cpu());
         let labels: Vec<String> = o.ran_on.iter().map(|r| r.label("cpu")).collect();
         assert_eq!(labels, vec!["npu", "npu (folded)", "cpu", "cpu"]);
         assert_eq!(
@@ -968,11 +1076,108 @@ mod tests {
         );
     }
 
+    /// `--gpu --cpu`: the GPU as a section device beside the CPU fallback.
+    fn gpu_cpu() -> Devices {
+        Devices {
+            rocket: "rocket_device".to_string(),
+            fallback: "cpu".to_string(),
+            gpu_section: Some("gpu_device".to_string()),
+        }
+    }
+
+    fn gpu_cpu_resolution(rules: &[&str]) -> Resolution {
+        let rules = rules
+            .iter()
+            .map(|r| parse_rule(r, "t:1").unwrap())
+            .collect();
+        let set = DeviceSet {
+            npu: false,
+            gpu: true,
+            cpu: true,
+        };
+        resolve(&graph(), rules, set).unwrap()
+    }
+
+    #[test]
+    fn a_gpu_section_is_its_own_device_with_boundaries_both_ways() {
+        let g = graph();
+        let r = gpu_cpu_resolution(&["gpu nodes: /b/Conv"]);
+        let dispatches = vec![
+            dispatch("cpu_device", "@d0_conv", &["/a/Conv"]),
+            dispatch("gpu_device", "@d1_conv", &["/b/Conv"]),
+            dispatch("cpu_device", "@d2_softmax", &["/head/Softmax"]),
+        ];
+        let o = outcome(&g, &dispatches, &gpu_cpu());
+        let labels: Vec<String> = o.ran_on.iter().map(|r| r.label("cpu")).collect();
+        assert_eq!(labels, vec!["cpu", "cpu (folded)", "gpu", "cpu"]);
+        let crossings: Vec<(RanOn, RanOn)> = o.boundaries.iter().map(|b| (b.from, b.to)).collect();
+        assert_eq!(
+            crossings,
+            vec![(RanOn::Fallback, RanOn::Gpu), (RanOn::Gpu, RanOn::Fallback)]
+        );
+        assert!(
+            o.render_boundaries().contains("cross between devices"),
+            "{}",
+            o.render_boundaries()
+        );
+        check(
+            &g,
+            &r,
+            std::slice::from_ref(&o),
+            "rocket_device",
+            &DecisionRecord::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_gpu_node_left_on_the_cpu_is_reported() {
+        let g = graph();
+        let r = gpu_cpu_resolution(&["gpu op: Softmax"]);
+        let dispatches = vec![
+            dispatch("cpu_device", "@d0_conv", &["/a/Conv"]),
+            dispatch("cpu_device", "@d1_conv", &["/b/Conv"]),
+            dispatch("cpu_device", "@d2_softmax", &["/head/Softmax"]),
+        ];
+        let o = outcome(&g, &dispatches, &gpu_cpu());
+        let err = check(
+            &g,
+            &r,
+            std::slice::from_ref(&o),
+            "rocket_device",
+            &DecisionRecord::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("/head/Softmax was placed on the gpu by `gpu op: Softmax (t:1)`, but it runs on the cpu in @d2_softmax"),
+            "{err}"
+        );
+    }
+
+    /// A dispatch rooted at a node says where it runs; one that only fused
+    /// it into its body does not override that. IREE moves a layout
+    /// transpose across a section boundary, so the GPU dispatch of the node
+    /// after a section names its producer too.
+    #[test]
+    fn a_node_runs_where_its_own_dispatch_is_rooted() {
+        let g = graph();
+        let mut on_gpu = dispatch("gpu_device", "@d2_softmax", &["/head/Softmax"]);
+        on_gpu.body_nodes = vec!["/head/Softmax".to_string(), "/b/Conv".to_string()];
+        let dispatches = vec![
+            dispatch("cpu_device", "@d0_conv", &["/a/Conv"]),
+            dispatch("cpu_device", "@d1_conv", &["/b/Conv"]),
+            on_gpu,
+        ];
+        let o = outcome(&g, &dispatches, &gpu_cpu());
+        let labels: Vec<String> = o.ran_on.iter().map(|r| r.label("cpu")).collect();
+        assert_eq!(labels, vec!["cpu", "cpu (folded)", "cpu", "gpu"]);
+    }
+
     #[test]
     fn a_placement_that_held_passes() {
         let g = graph();
         let r = resolution(&["cpu nodes: /b/*", "npu nodes: /a/Conv"]);
-        let o = outcome(&g, &split(), "rocket_device", "cpu");
+        let o = outcome(&g, &split(), &npu_cpu());
         check(
             &g,
             &r,
@@ -987,7 +1192,7 @@ mod tests {
     fn a_cpu_node_the_npu_claimed_is_reported() {
         let g = graph();
         let r = resolution(&["cpu nodes: /a/Conv"]);
-        let o = outcome(&g, &split(), "rocket_device", "cpu");
+        let o = outcome(&g, &split(), &npu_cpu());
         let err = check(
             &g,
             &r,
@@ -1004,7 +1209,7 @@ mod tests {
     fn an_npu_node_left_on_the_cpu_is_reported() {
         let g = graph();
         let r = resolution(&["npu op: Softmax"]);
-        let o = outcome(&g, &split(), "rocket_device", "cpu");
+        let o = outcome(&g, &split(), &npu_cpu());
         let err = check(
             &g,
             &r,
@@ -1025,7 +1230,7 @@ mod tests {
         let g = graph();
         let r = resolution(&["npu nodes: /a/Conv", "cpu nodes: /b/Conv"]);
         let fused = vec![dispatch("cpu_device", "@d0_fused", &["/a/Conv", "/b/Conv"])];
-        let o = outcome(&g, &fused, "rocket_device", "cpu");
+        let o = outcome(&g, &fused, &npu_cpu());
         let err = check(
             &g,
             &r,
@@ -1043,7 +1248,7 @@ mod tests {
     #[test]
     fn strict_names_every_unplaced_node_that_fell_back() {
         let g = graph();
-        let o = outcome(&g, &split(), "rocket_device", "cpu");
+        let o = outcome(&g, &split(), &npu_cpu());
         let text = strict_failure(
             &g,
             None,
@@ -1091,7 +1296,7 @@ mod tests {
     fn a_rule_on_a_folded_epilogue_alone_is_reported() {
         let g = graph();
         let r = resolution(&["cpu nodes: /a/Relu"]);
-        let o = outcome(&g, &split(), "rocket_device", "cpu");
+        let o = outcome(&g, &split(), &npu_cpu());
         let err = check(
             &g,
             &r,
@@ -1172,7 +1377,7 @@ mod tests {
     #[test]
     fn a_shape_set_gets_one_outcome_per_body_from_its_own_dispatches() {
         let (graphs, dispatches) = shape_set();
-        let outcomes = outcomes(&graphs, &dispatches, "rocket_device", "cpu");
+        let outcomes = outcomes(&graphs, &dispatches, &npu_cpu());
         assert_eq!(outcomes.len(), 2);
         assert_eq!(outcomes[0].body.as_deref(), Some("main_graph$224x224"));
         assert_eq!(outcomes[1].body.as_deref(), Some("main_graph$160x192"));
@@ -1209,7 +1414,7 @@ mod tests {
     }
 
     fn outcomes_of(graphs: &crate::placement::Graphs, dispatches: &[Dispatch]) -> Vec<Outcome> {
-        outcomes(graphs, dispatches, "rocket_device", "cpu")
+        outcomes(graphs, dispatches, &npu_cpu())
     }
 
     #[test]
