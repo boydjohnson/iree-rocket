@@ -437,6 +437,28 @@ def wrap_rank3_rotary_embedding(model, onnx, shapes) -> int:
     return count
 
 
+def infer_symbolic_shapes(model):
+    """Re-types `model`'s intermediates with ONNX Runtime's symbolic shape inference.
+
+    ONNX's own inference gives up on a dim computed at run time: a Reshape
+    whose target is `Concat(Shape(x)[0], Shape(x)[1], 12, 64)` comes out
+    `[unk, unk, unk, unk]`, the batch and head dims included. torch-mlir then
+    lowers a matmul over such operands into invalid IR -- an `expand_shape`
+    from `?x16x?` to `1x12x16x?` (BLIP's text cross-attention, whose keys are
+    the image tokens). ONNX Runtime's inference carries the arithmetic as an
+    expression, `floor(height/16)*floor(width/16) + 1`, and keeps every dim it
+    can prove static. Only for a symbolic import: with every dim pinned, ONNX's
+    inference already types everything (agent-docs/runtime-shapes-design.md).
+    """
+    from onnxruntime.tools.symbolic_shape_infer import SymbolicShapeInference
+
+    inferred = SymbolicShapeInference.infer_shapes(model, auto_merge=True, guess_output_rank=False)
+    if inferred is None:
+        raise SystemExit("error: ONNX Runtime's symbolic shape inference failed on this model")
+    print("    symbolic extents: intermediates re-typed by ONNX Runtime's symbolic shape inference")
+    return inferred
+
+
 def iree_import_python() -> str:
     """The Python interpreter that can import `iree.compiler`.
 
@@ -990,6 +1012,8 @@ def main() -> None:
     else:
         del model.graph.value_info[:]
         model = shape_inference.infer_shapes(model, strict_mode=True)
+        if ranges:
+            model = infer_symbolic_shapes(model)
         onnx.checker.check_model(model)
 
     if unresolved:

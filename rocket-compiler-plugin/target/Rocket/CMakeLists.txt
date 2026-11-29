@@ -119,6 +119,7 @@ set(_ROCKET_DEPS
   MLIRIR
   MLIRTransformDialect
   MLIRTransformDialectInterfaces
+  MLIRAffineDialect
   MLIRArithDialect
   MLIRLinalgDialect
   MLIRLinalgUtils
