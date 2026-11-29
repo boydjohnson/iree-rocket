@@ -2876,6 +2876,44 @@ unsafe fn dispatch_impl(
             if chained_input.is_none() {
                 unsafe { note_dense_read(cb, &refs[0]) };
             }
+            // A pointwise requantized int8 convolution -- QDQ BERT's
+            // projections, each a `1 x M` line -- is the matmul
+            // `[H*W, Cin] x [Cin, Cout]` over its own NHWC tensors, so it
+            // takes the matmul arm's row-major lowering
+            // (`fc::Plan::try_new_row_major_output`): planned at width 1 and
+            // height `H*W`, the DPU writes the dense NHWC output itself and
+            // the write-out is a copy of whole rows rather than an atom
+            // gather. Only where no Rocket dispatch reads the result's cube in
+            // place (the declared layout word); a residual epilogue or a
+            // grouped convolution keeps its cube. `ROCKET_MATMUL_OUTPUT=cube`
+            // forces the NC1HWC2 lowering, for A/B.
+            //
+            // Height 1 only, the matmul line. A CNN's pointwise convolution
+            // over an image is the same matmul and is exact on this path too
+            // (MobileNetV2 int8, 9 sites, byte-identical), but its width-1
+            // lowering costs NPU time -- 28x28x144->32 51 -> 63 us -- that
+            // roughly cancels the compaction it saves, and the board could
+            // not resolve the sum (agent-docs/qdq-bert-profile.md, "Lever 3,
+            // measured").
+            let row_major_plan = (grouped.is_none()
+                && !executable.epilogue_add
+                && programmed_shape.height == 1
+                && layout.packed_readers == 0
+                && matches!(programmed_shape.precision, Precision::Int8(_))
+                && !matmul_cube_output_forced())
+            .then(|| fc::Shape::from_pointwise_conv(programmed_shape, kernels))
+            .flatten()
+            .and_then(fc::Plan::try_new_row_major_output);
+            // ...and, where `Cin` is whole atoms, it reads the dense input in
+            // place (`fc::Plan::place_row_major_input`): the packing is then
+            // one contiguous copy into scratch. A chained input stays the
+            // producer's cube, which the width-1 lowering reads unchanged.
+            // `ROCKET_MATMUL_INPUT=packed` forces the NC1HWC2 input.
+            let row_major_input = chained_input.is_none()
+                && !matmul_packed_input_forced()
+                && row_major_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.shape().supports_row_major_input());
             unsafe {
                 note_dense_read(cb, &refs[1]);
                 note_dense_read(cb, &refs[2]);
@@ -2889,13 +2927,25 @@ unsafe fn dispatch_impl(
             let (input_addr, input_handle, input_packing) = if let Some(cube) = chained_input {
                 (cube.dma_address, cube.handle, None)
             } else if shape.layout() == FeatureLayout::Surfaces {
-                let scratch_bytes =
-                    match nc1hwc2_storage_size(pixel_count, packed_input_bytes_per_pixel) {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return status::from_code(
-                                crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT,
-                            );
+                let (scratch_bytes, packed_input_bytes_per_pixel, packing_layout) =
+                    if row_major_input {
+                        (
+                            pixel_count * input_bytes_per_pixel,
+                            input_bytes_per_pixel,
+                            InputPackingLayout::Dense,
+                        )
+                    } else {
+                        match nc1hwc2_storage_size(pixel_count, packed_input_bytes_per_pixel) {
+                            Ok(value) => (
+                                value,
+                                packed_input_bytes_per_pixel,
+                                InputPackingLayout::Nc1hwc2,
+                            ),
+                            Err(_) => {
+                                return status::from_code(
+                                    crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT,
+                                );
+                            }
                         }
                     };
                 let scratch = unsafe {
@@ -2920,7 +2970,7 @@ unsafe fn dispatch_impl(
                         bytes_per_pixel: input_bytes_per_pixel,
                         packed_bytes_per_pixel: packed_input_bytes_per_pixel,
                         padding_byte: 0,
-                        layout: InputPackingLayout::Nc1hwc2,
+                        layout: packing_layout,
                     }),
                 );
                 scratch_buffers.push(scratch);
@@ -3191,7 +3241,13 @@ unsafe fn dispatch_impl(
             // writes there instead of the real output buffer, and
             // `queue_execute` compacts the real values into the real
             // buffer after the hardware write completes.
-            let scratch_bytes = programmed_shape.output_scratch_bytes(kernels).max(1);
+            // A row-major output is exactly the dense `[H*W, Cout]`; the
+            // writer touches nothing past it (`int8_row_major_matmul_hw.rs`).
+            let scratch_bytes = match &row_major_plan {
+                Some(plan) => plan.shape().m as usize * plan.shape().n as usize,
+                None => programmed_shape.output_scratch_bytes(kernels),
+            }
+            .max(1);
             let scratch = unsafe {
                 RocketOwnedBuffer::new(cb.fd, scratch_bytes, BorrowedFd::borrow_raw(cb.fd))
             };
@@ -3277,12 +3333,27 @@ unsafe fn dispatch_impl(
                     block_bytes: input_bytes_per_pixel,
                 },
             });
+            // The width-1 lowering reads the same input bytes -- `H*W` pixels
+            // in raster order -- as one column, so a replica's input bands are
+            // bands of rows of a `1 x H*W` image.
+            let input_geometry = match &row_major_plan {
+                Some(plan) => input_geometry.map(|geometry| BandGeometry {
+                    width: 1,
+                    height: plan.shape().m as usize,
+                    ..geometry
+                }),
+                None => input_geometry,
+            };
             let input_surface_bytes = input_geometry_surface_bytes;
             let output_surface_bytes =
                 (shape.output_width(kernels) * shape.output_height(kernels)) as usize * 16;
             let planned = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let plan =
-                    ConvPlan::new(slice_programmed_shape.unwrap_or(programmed_shape), kernels);
+                let plan = match &row_major_plan {
+                    Some(plan) => plan.conv_plan().clone(),
+                    None => {
+                        ConvPlan::new(slice_programmed_shape.unwrap_or(programmed_shape), kernels)
+                    }
+                };
                 let tiles = plan.tiles().len();
                 // A residual epilogue's EW task must run after every tile
                 // and reads the whole cube, so its dispatch stays on one
@@ -3373,7 +3444,22 @@ unsafe fn dispatch_impl(
                         .into_iter()
                         .enumerate()
                         .map(|(tile, mut program)| {
-                            relocate(&mut program, buffers_for(tile));
+                            let buffers = buffers_for(tile);
+                            relocate(&mut program, buffers);
+                            if let Some(row_major) = &row_major_plan {
+                                row_major.place_row_major_output(
+                                    &mut program,
+                                    tile,
+                                    buffers.output,
+                                );
+                                if row_major_input {
+                                    row_major.place_row_major_input(
+                                        &mut program,
+                                        tile,
+                                        buffers.input,
+                                    );
+                                }
+                            }
                             program
                         })
                         .collect();
@@ -3443,7 +3529,7 @@ unsafe fn dispatch_impl(
                 bytes_per_pixel: output_bytes_per_pixel,
                 source_block_bytes: programmed_shape.output_atom_bytes() as usize,
                 source_tiles,
-                row_major: false,
+                row_major: row_major_plan.is_some(),
                 replica_scratch,
                 tile_context: tile_context.clone(),
                 tile_rects,
@@ -3460,6 +3546,7 @@ unsafe fn dispatch_impl(
             // offer; the two must agree on whether there is a cube at all.
             debug_assert_eq!(shape.output_cube_geometry(kernels).is_some(), plain_atoms);
             let mut output_cube = (plain_atoms
+                && row_major_plan.is_none()
                 && tile_rects_empty
                 && source_tiles_none
                 && output_geometry.is_whole_atom())
@@ -3577,7 +3664,7 @@ unsafe fn dispatch_impl(
             let retained_bindings = unsafe { retain_direct_bindings(refs) };
             let profile_label = profile::label(|| {
                 format!(
-                    "conv {} {}x{}x{}->{} k{}x{} s{}{}",
+                    "conv {} {}x{}x{}->{} k{}x{} s{}{}{}",
                     profile::precision_name(shape.precision),
                     shape.height,
                     shape.width,
@@ -3587,6 +3674,11 @@ unsafe fn dispatch_impl(
                     kernels[1],
                     shape.stride,
                     if shape.depthwise { " dw" } else { "" },
+                    match (row_major_plan.is_some(), row_major_input) {
+                        (true, true) => " rm in+out",
+                        (true, false) => " rm out",
+                        _ => "",
+                    },
                 )
             });
             cb.ops.push(RecordedOp::Dispatch {
@@ -3717,9 +3809,13 @@ unsafe fn dispatch_impl(
             // shapes the width-1 lowering is faster on the NPU too. A result
             // with declared packed readers keeps the NC1HWC2 cube they chain
             // from.
-            let row_major_plan = (layout.packed_readers == 0 && !matmul_cube_output_forced())
-                .then(|| fc::Plan::try_new_row_major_output(*shape))
-                .flatten();
+            // fp16 only on this arm: the int8 row-major writer was measured
+            // on the requantized convolution arm's BS stage, not this one's.
+            let row_major_plan = (layout.packed_readers == 0
+                && shape.precision == Precision::Fp16
+                && !matmul_cube_output_forced())
+            .then(|| fc::Plan::try_new_row_major_output(*shape))
+            .flatten();
             let chained_input = if matches!(input_layout, InputPackingLayout::Nc1hwc2) {
                 match chainable_cube(
                     cb,

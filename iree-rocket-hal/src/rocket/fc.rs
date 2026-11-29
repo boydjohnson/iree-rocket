@@ -83,6 +83,12 @@ impl Plan {
     /// extent, and `DPU_SURFACE_ADD` must be 2 (the fp16 writer's rule,
     /// twice the surface stride) -- 0, 1, 4 and the planner's whole-image
     /// value all misplace channel groups.
+    ///
+    /// Requantized int8 takes the same four registers: its surface-add rule
+    /// is the fp16 one (twice the surface stride, byte-identical across the
+    /// capture pairs), and an atom is 16 channels, so the notch is
+    /// `N / 16 - 1`. Measured bit-identical to the NC1HWC2 lowering on QDQ
+    /// BERT's projections (`int8_row_major_matmul_hw.rs`).
     pub fn try_new_row_major_output(shape: Shape) -> Option<Plan> {
         let core = rocket_core::fc::Plan::try_new_row_major_output(shape)?;
         Some(Plan {
@@ -159,6 +165,9 @@ impl Plan {
     /// from K 32 to 3072 and costs 1-8% NPU time. Grouped fetch with
     /// `line = 4 * Kc`, `surf = 1 - 4 * Kc` (the packed rule transcribed) and
     /// two other encodings hang the NPU.
+    ///
+    /// Requantized int8 reads the same way at `K / 16` atoms per line
+    /// (`int8_row_major_matmul_hw.rs`).
     ///
     /// Panics on a plan that is not [`Plan::row_major_output`] or a shape
     /// without [`Shape::supports_row_major_input`].
@@ -313,6 +322,50 @@ mod tests {
         assert_eq!(value_of::<CnaDmaCon2>(&program), 0);
         assert_ne!(value_of::<CnaConvCon1>(&program) & GROUP_LINE_OFF, 0);
         assert!(Plan::try_new_row_major_output(Shape::new(16, 768, 12, Precision::Fp16)).is_none());
+    }
+
+    #[test]
+    fn int8_row_major_uses_sixteen_channel_atoms() {
+        let precision = Precision::Int8(Quantization {
+            input_zero_point: 0,
+            output_zero_point: 5,
+            weight_zero_point: 0,
+            input_scale: 1.0,
+            weights_scale: 1.0,
+            multiplier: Multiplier::from_ratio(1.0 / 8192.0),
+            per_channel_shift: true,
+        });
+        // FFN down: K 3072 in, N 768 out.
+        let plan = Plan::try_new_row_major_output(Shape::new(128, 3072, 768, precision)).unwrap();
+        let buffers = Buffers {
+            input: 0x10_0000,
+            weights: 0x20_0000,
+            bias: 0x30_0000,
+            output: 0x40_0000,
+        };
+        let programs = plan.programs_with_buffers(buffers);
+        let mut rows_seen = 0;
+        for (tile, original) in programs.iter().enumerate() {
+            let mut program: Vec<RegCmd> = original.iter().map(|c| RegCmd(c.0)).collect();
+            plan.place_row_major_output(&mut program, tile, buffers.output);
+            plan.place_row_major_input(&mut program, tile, buffers.input);
+            let rows = plan.conv_plan().tiles()[tile].rows;
+            assert_eq!(rows.out_first, rows_seen);
+            rows_seen += rows.out_rows;
+            assert_eq!(
+                value_of::<DpuDstBaseAddr>(&program),
+                0x40_0000 + rows.out_first * 768
+            );
+            assert_eq!(value_of::<DpuDataCubeNotchAddr>(&program), (47 << 16) | 47);
+            assert_eq!(value_of::<DpuSurfaceAdd>(&program), 2 << 4);
+            assert_eq!(
+                value_of::<CnaFeatureDataAddr>(&program),
+                0x10_0000 + rows.in_first * 3072
+            );
+            assert_eq!(value_of::<CnaDmaCon1>(&program), 192);
+            assert_eq!(value_of::<CnaDmaCon2>(&program), 0);
+        }
+        assert_eq!(rows_seen, 128);
     }
 
     fn value_of<R: RegisterMeta>(program: &[RegCmd]) -> u32 {

@@ -255,7 +255,7 @@ cosine of the CPU arm (0.9878).
 | 1 | Attention matmuls on IREE's data-tiled int8 ukernel (`+dotprod`) | **-11 to -13** | 3.9x standalone [measured] on 18.4 ms | Find why data tiling does not fire in this module [hypothesis: the multi-device module, or the generalized form the batch-matmul fold leaves]; ship `cortex-a76` or `+dotprod` |
 | 2 | GELU as an int8 lookup table (CPU) | -9 to -10 | LUT dispatch 0.195 vs 1.04 ms per call [measured] | **Done, per-channel table: -8.9 ms measured** (see "Lever 2, measured" below) |
 | 2b | ...or GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18 | 12.5 + FFN-up `compact` 3.2 + FFN-down `pack.input` 3.0 + 12 crossings [projection] | The int8 requant-path LUT is uncharacterized [hypothesis]. Needs the bias fold and int8 NPU->NPU chaining. |
-| 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | Port `try_new_row_major_output` and the dense input to int8 atoms. Needs `padded_out_channels == N`, which holds for 768 and 3072. |
+| 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | **Done: -9.0 ms measured, bit-identical** (see "Lever 3, measured" below) |
 | 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | **Done: -3.3 to -4.2 ms measured, bit-identical** (see "Lever 3a, measured" below) |
 | 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | A spec or pass rewrite; the numerics are table-exact |
 | 5 | Fold the Q/K/V bias into the NPU requant; the head split becomes layout only | -3 to -3.5 | 36 dispatches, 3.5 ms [measured] | One rounding fewer, so the cosine gate applies |
@@ -468,4 +468,143 @@ normalized by the unchanged `128x768x768` matmul in the same `perf` run:
 Wall time on the shared board could not resolve it. Before: 683-699 ms;
 after: 674-699 ms. The other session's runs contaminated two further pairs
 (752 and 983 ms).
+
+## Lever 3, measured (2026-11-29)
+
+**The change.** The driver's conv arm now gives a pointwise requantized int8
+convolution the fp16 matmul's row-major lowering (#70, #71). A pointwise
+convolution is a 1x1, stride-1, unpadded, dense one reading NC1HWC2 surfaces.
+It is the matmul `[H*W, Cin] x [Cin, Cout]` over its own NHWC tensors, and
+QDQ BERT's 72 projections are such convolutions on a `1 x 128` line.
+
+- `rocket_core::fc::Shape::from_pointwise_conv` maps the convolution to its
+  FC shape. Precision, quantization and activation carry over unchanged.
+- `fc::Shape::supports_row_major_output` now admits `Precision::Int8`, the
+  requantized writer, beside fp16 (`row_major_writer_measured`). It does not
+  admit the int8 accumulator, whose 128-byte blocks are a different writer.
+- `fc::Plan::try_new_row_major_output` plans width 1, height `H*W`.
+  `place_row_major_output` and `place_row_major_input` set the same registers
+  as for fp16, at 16-channel atoms. The notch is `N / 16 - 1`,
+  `DPU_SURFACE_ADD` is 2 and the CNA line stride is `K / 16`.
+- The conv arm takes it only where the declared layout word says no Rocket
+  dispatch reads the result's cube (`packed_readers == 0`). It also needs
+  height 1 (the matmul line, see the CNN result below), no residual epilogue
+  and no grouped convolution. A chained input stays the
+  producer's cube; the width-1 lowering reads those bytes unchanged.
+- The matmul arm stays fp16-only: its int8 path was never measured.
+- The matmul arm's A/B switches now apply here too:
+  `ROCKET_MATMUL_OUTPUT=cube` and `ROCKET_MATMUL_INPUT=packed`. Profile labels
+  get ` rm out` or ` rm in+out`.
+
+**Hardware gate.** `iree-rocket-hal/tests/int8_row_major_matmul_hw.rs` runs
+each case three ways, every tile of a plan as one task of one job:
+- the shipping width-`M` cube, packed and compacted;
+- `rm out`;
+- `rm in+out`.
+
+The data is a hash, not a counting pattern: 254-256 distinct output codes,
+under 3% saturated, within one code of a float reference. The cases are BERT's
+`128 x 768 -> 768`, `-> 3072` and `128 x 3072 -> 768`, `77 x 768 -> 768` and
+`77 x 3072 -> 768` (partial M), `197 x 768 -> 3072`, `384 x 3072 -> 768` and
+`1 x 768 -> 768`, each per-tensor and with per-channel BS multiplier and shift
+lanes. All 32 row-major runs are **byte-identical to the cube**, and none
+writes a byte past `[M, N]`.
+
+The gate can fail: `DPU_SURFACE_ADD` 1 or 4 misplaces channel group 1 in
+97-99% of the elements, and 4 also writes past the extent.
+
+FFN down's three column tiles (the C10 slab bound at width 128) become two
+row tiles at width 1. On the NPU alone that is 0.78 -> 0.64 ms in the probe.
+
+**Board timings** (orangepi, 600 MHz, cpu 4-7, the board shared with the
+lever 1 session; every run waited for an idle board). Base is main's runtime
+(6c71355; #181 is compiler-only). New is this branch's runtime. Both ran the
+same modules, built by `rocket-compiler` against a main-exact
+`libIREECompiler.so` (ef75796 plugin + patch 0003). `iree-benchmark-module`
+medians, interleaved:
+
+| model | base | new | output |
+|---|---|---|---|
+| QDQ BERT-base 128, static | 77.4, 77.7, 77.6 ms | **68.4, 68.6, 68.7 ms** | byte-identical |
+| QDQ BERT-base, symbolic 1:512, at 128 | 85.5, 85.5 ms | **76.2, 76.8 ms** | byte-identical |
+| ...at 384 | 388, 386 ms | **357, 359 ms** | byte-identical |
+| ResNet50 QDQ per-channel (`acc-gate` `ort_qdq_pc`) | 17.5, 16.8 ms | 17.4, 17.3 ms | byte-identical |
+| ResNet50 QDQ per-tensor (`ort_qdq`) | 17.2, 16.5 ms | 17.5, 17.0 ms | byte-identical |
+| MobileNetV2 int8 QDQ per-channel (`ort_qdq_pc`), first build | 9.67, 8.63, 9.00, 9.14, 9.02 ms | 9.87, 9.80, 9.07, 8.48, 10.6 ms | byte-identical |
+| MobileNetV2 int8, our quantizer (`ours`), first build | 9.66, 9.45, 9.89, 9.54, 10.7 ms | 9.57, 9.53, 9.67, 9.89, 9.42 ms | byte-identical |
+
+ResNet50 QDQ chains every reader, so no site takes the new path: the same
+runtime path either way, and its spread is the known bimodality. **The CNN images are why the shipped path is height 1 only.** The first build
+took any pointwise conv, so each MobileNetV2 int8 module had 9 row-major sites:
+the pointwise convs whose result a CPU op reads (`7x7x320 -> 1280`,
+`28x28x144 -> 32`, ...). All of them were byte-identical, but the trade does not
+pay at these sizes. `ROCKET_PROFILE` per site on `ort_qdq_pc`:
+- the width-1 lowering adds NPU time, 47 us per inference in all
+  (`28x28x144 -> 32`: 51 -> 63 us per call; `28x28x192 -> 32`: 55 -> 62);
+- it removes 125 us of compaction per inference.
+
+The net is about -0.08 ms on a 9 ms model. The board could not resolve it:
+the medians above span 8.5-10.7 ms on both runtimes, with another session's
+runs and a 58 C board in the window. Rather than ship an unresolved CNN change
+under a BERT lever, the conv arm requires height 1. The CNNs then run main's
+exact path: none of their convolutions is a height-1 pointwise conv with
+whole-atom `Cout` (the classifier's 1000 is not). Extending to images, perhaps
+only past some `Cin`/`H*W`, is a follow-up with these numbers as its start.
+
+The shipped (height-1) runtime was re-checked against all seven outputs, which
+keep the base hashes. Both MobileNetV2 modules show 0 row-major sites, BERT
+keeps its 3 (` rm in+out`), and a fresh static-128 pair measured 78.0 -> 68.7 ms.
+
+**Also checked:**
+- the Rocket HAL CTS on the board, at the #112 baseline: core 28,
+  buffer 20 (2 skipped), command_buffer 37, conv_schema_harness 10, queue 41
+  (5 skipped), 0 failures;
+- `cargo test --workspace` and `cargo fmt --check`;
+- lit: 83 of 84 against the main-exact library. The one failure,
+  `rocket_channels_last_symbolic_pad.mlir`, is in IREE's
+  `convert-conv-to-channels-last`, whose objects came from the relink's
+  2026-11-25 build directory. This branch changes no compiler source.
+
+**A trap met on the way.** A `libIREECompiler.so` relinked by another session
+carried an older, partial `FoldUniformOperands` fix rather than patch 0003.
+Its symbolic BERT segfaulted in a CPU worker at 384 on both runtimes. Diff a
+borrowed library's patched sources against `iree-build/patches/` before trusting
+a symbolic build.
+
+`ROCKET_PROFILE`, per inference, static 128 (71 and 108 inferences):
+
+| phase | base | rm out only (`ROCKET_MATMUL_INPUT=packed`) | rm in+out (shipped) |
+|---|---|---|---|
+| `pack.input` | 4.84 ms | 4.90 | **1.56** |
+| `compact` | 5.24 ms | 1.14 | **1.14** |
+| `wait.npu` | 21.47 ms | 19.75 | 21.74 |
+| profiled wall | 79.3 ms | 72.8 | **71.5** |
+
+At 384 tokens, symbolic, `pack.input` falls 18.1 -> 7.7 ms, `compact`
+19.4 -> 6.0 and `wait.npu` 72.3 -> 68.1.
+
+NPU time per call, static 128:
+
+| op | cube | rm out | rm in+out |
+|---|---|---|---|
+| `768 -> 768` (x48) | 0.151 ms | 0.162 | 0.181 |
+| `768 -> 3072` (x12) | 0.429 ms | 0.436 | 0.456 |
+| `3072 -> 768` (x12) | 0.758 ms | **0.561** | 0.633 |
+
+The two halves pull differently:
+- **Output.** The row-major write takes `compact` from 5.2 to 1.1 ms. The
+  remaining 1.1 ms is a whole-row copy at ~9 GB/s. FFN down's two row tiles
+  save 2.4 ms of NPU time; the `768`-wide shapes give back 0.6.
+- **Input.** The in-place read takes `pack.input` from 4.9 to 1.6 ms. The CNA's
+  row-major read (grouped line fetch off) costs 2.0 ms of NPU time, which
+  matches fp16's measured 1-8%. Per shape the input side still nets -9 to
+  -59 us per call, so it ships on all three.
+
+What is left of the host pack and compaction, ~2.7 ms per inference, is two
+plain copies:
+- the dense input into scratch;
+- the scratch rows into IREE's buffer.
+
+Both could go if the NPU read and wrote the bindings directly. That needs the
+whole-BO `FINI_BO` / `PREP_BO` cost measured first (see #71).
 
