@@ -71,10 +71,8 @@ pub const NO_NPU_MARKER: &[u8] = b"rocket.no_npu";
 /// driver needs to know before choosing a spec.
 pub struct LibraryIdentity {
     pub sha256: String,
-    /// The plugin reads `rocket.no_npu`, so `--cpu` needs no rewritten spec.
-    /// A library built before that does not, and gets the old
-    /// `spec::neutralize` rewrite instead. The nightly library a CI job
-    /// borrows can lag this repository by a day.
+    /// The plugin reads `rocket.no_npu`. A library built before 2026-11-28
+    /// (PR #151) does not, and `--cpu` refuses it rather than offload.
     pub no_npu_marker: bool,
 }
 

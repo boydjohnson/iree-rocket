@@ -36,9 +36,9 @@
 // group, a constant filter, a 1x1 or 3x3 kernel at stride 1 or 2 with unit
 // dilation, and the
 // dense channel counts inside the fp16 admission envelope (`Cin` 1152 at
-// 3x3). And it runs only in an offloading build -- the `offload` option is
-// false in `rocket-compiler --no-offload`'s spec, so the CPU baseline keeps
-// the true grouped convolution.
+// 3x3). And it runs only in an offloading build: under `rocket.no_npu`
+// (`rocket-compiler --cpu`, RocketSections.h), or with `offload = false`, it
+// stands down, so the CPU baseline keeps the true grouped convolution.
 
 #include "RocketSections.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -272,8 +272,9 @@ struct RocketBlockDiagonalGroupedConvPass
 
   Option<bool> offload{
       *this, "offload",
-      llvm::cl::desc("Rewrite at all. False in a --no-offload build, whose "
-                     "CPU baseline must keep the true grouped convolution."),
+      llvm::cl::desc("Rewrite at all. False (as is a module under "
+                     "rocket.no_npu, rocket-compiler --cpu) keeps the true "
+                     "grouped convolution for the CPU baseline."),
       llvm::cl::init(true)};
 
   void getDependentDialects(DialectRegistry &registry) const final {

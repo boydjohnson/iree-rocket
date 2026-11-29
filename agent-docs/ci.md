@@ -48,10 +48,12 @@ nightly's job.
   `rocket-compiler audit` on the fixture must name the ONNX nodes, and with
   three `--place` rules (`nodes:`, `op:`, `between:`) it must place each node
   by the last rule that matches it, report where each one ran, and reject a
-  rule that matches nothing. Those rules hold with any plugin. A rule that
-  moves a node needs `transform.rocket.match.npu_section`, which the borrowed
-  nightly plugin may predate, so moving one is gated by lit and on the board
-  instead.
+  rule that matches nothing. A further row moves a node
+  (`cpu nodes: /proj/*`) and checks that the conv runs on the CPU and the
+  build is reproducible. It needs the nightly's plugin to have
+  `transform.rocket.match.npu_section` (PR #149), and every nightly since
+  2026-11-29 does. `--cpu` likewise needs `rocket.no_npu` (PR #151), and the
+  driver refuses an older library.
   This workflow builds no IREE, so the job downloads `iree-compile-x86_64`
   from the latest successful nightly on `main` (`gh run download`, hence
   `permissions: actions: read`) and copies this commit's debug

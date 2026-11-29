@@ -16,8 +16,8 @@ Status: **Phases 0 and 1 done.**
   to the same split built by hand from three submodels.
 - [Phase 2, step C](#phase-2-step-c-results-2026-11-28): `--cpu` (and
   `--no-offload`, `--gpu`) builds with the shipped spec and a `rocket.no_npu`
-  module attribute instead of a rewritten spec; `spec::neutralize` remains
-  only as the fallback for a library that predates it.
+  module attribute instead of a rewritten spec. `spec::neutralize` was
+  retired on 2026-11-29, once a nightly carried the plugin side.
 
 - [`--strict`](#strict-results-2026-11-28): every node on its first-choice
   device, or the compile fails, listing the ones that fell back.
@@ -850,7 +850,16 @@ What changed:
   `npu_section`. It checks the shipped spec and its `--elementwise` and
   `--batch-matmul` variants. `assert_nothing_offloaded` (refuse a `--cpu`
   module with a Rocket executable) stays as the run-time guard.
-- **Not yet retired: `spec::neutralize` stays as a fallback** for a
+- **Retired 2026-11-29** (the follow-up PR, after a nightly carried #151):
+  - `spec::neutralize` and its tests are gone, and so is the fallback;
+  - so is the `no_offload` attribute on `admitted`, which only the rewrite set.
+
+  A library without `rocket.no_npu` is now refused for `--cpu`, with a
+  message, rather than given a rewritten spec. `--cpu` output is unchanged
+  apart from the build record's library hash, checked on mnv2 fp16/int8 and
+  ResNet50 fp16. The CI job gained a row that moves a node
+  (`cpu nodes: /proj/*`), which needs the nightly's `npu_section`.
+- *(Superseded by the line above.)* **Not yet retired: `spec::neutralize` stays as a fallback** for a
   `libIREECompiler.so` that predates `rocket.no_npu`. The CI determinism job
   borrows the last nightly's library, which is a day behind any PR, so
   deleting it now would turn that job's `--no-offload` rows red until the

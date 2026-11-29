@@ -63,12 +63,6 @@ std::optional<uint32_t> precisionFromAttr(StringRef spelling) {
 DiagnosedSilenceableFailure rocket_transform::MatchAdmittedOp::matchOperation(
     Operation *current, transform::TransformResults &results,
     transform::TransformState &state) {
-  if (getNoOffload()) {
-    // `rocket-compiler --no-offload`, which rewrites this attribute in.
-    // Every matcher declines and the like-for-like CPU baseline keeps the
-    // whole pipeline around the loop.
-    return emitSilenceableError() << "offload is disabled for this build";
-  }
   if (std::optional<std::string> placed = rocketSectionRefusal(current)) {
     return emitSilenceableError() << *placed;
   }

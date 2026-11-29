@@ -50,8 +50,9 @@
 // dequantization fused, and the folded f32 constant is four times the
 // bytes. Measured in the `--no-offload` arm, folding made per-channel QDQ
 // ResNet50 1512 -> 2034 ms and MobileNetV2 50.2 -> 57.9 ms. So the spec
-// runs this pass with `offload = true`, and `rocket-compiler --no-offload`
-// flips it to false, as it does for `rocket-block-diagonal-grouped-conv`.
+// runs this pass with `offload = true`, and it stands down under
+// `rocket.no_npu` (`rocket-compiler --cpu`, RocketSections.h), as
+// `rocket-block-diagonal-grouped-conv` does.
 // A weight whose operation the planner later leaves on the CPU in an
 // offloading build is still folded; this pass runs before placement.
 //
@@ -381,7 +382,7 @@ struct RocketFoldConstantDequantPass
 
   Option<bool> offload{
       *this, "offload",
-      llvm::cl::desc("Fold at all. False in a --no-offload build: there every "
+      llvm::cl::desc("Fold at all. False, or under rocket.no_npu (--cpu): there every "
                      "weight stays on the CPU, whose convolutions and "
                      "matmuls read the i8 codes with the dequantization "
                      "fused, faster than they read the f32 constant."),
