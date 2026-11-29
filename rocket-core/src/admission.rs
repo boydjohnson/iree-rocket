@@ -295,9 +295,26 @@ pub fn conv_ceilings(
         // `int8_requant_cin2048_matches_oracle` is exact at Cin 1792 and 2048
         // under `Counting` and `SelectorsAffine`; the model is the gate, as
         // above.
+        //
+        // Both raised 2048 -> 3072 on 2026-11-28, on QDQ BERT-base:
+        // `FuseQdqMatmul` hands its FFN projections over as `M x 1` images,
+        // `768 -> 3072` and `3072 -> 768`, and all 24 of them fell to the
+        // accumulator path and a CPU requantization while the 48 768x768
+        // projections took this one. Three hardware differentials gate it,
+        // bit-exact one shape per process and again back to back:
+        // `int8_requant_cin3072_matches_oracle` and
+        // `int8_requant_cout3072_matches_oracle` at 7x7 2560/3072 and 14x14
+        // 3072 stride 2 under `Counting` and `SelectorsAffine`, and
+        // `int8_requant_bert_ffn_matches_oracle` at the exact BERT shapes
+        // at `M` 128 and 384 (3 and 9 column tiles at `Cin` 3072) under
+        // those two and the `OneHotNeutral80` read map, the only pattern
+        // that sees a pixel shift on a height-one line.
+        // `find_structural_limits` refuses nothing below `Cin` 16384. The
+        // model is measured against ONNX Runtime (agent-docs/
+        // runtime-shapes-design.md, Phase 3, the QDQ matmul).
         (PrecisionClass::Int8Requant, false, 1) => Some(ChannelCeilings {
-            in_channels: 2048,
-            out_channels: 2048,
+            in_channels: 3072,
+            out_channels: 3072,
             min_out_channels: 16,
         }),
         // **int8 requantized, dense 3x3.** Raised 512 -> 768, gated by
@@ -635,15 +652,18 @@ mod tests {
     }
 
     /// ResNet50-224 int8's layer4 needs requantized 1x1 `Cout` 2048 at both
-    /// strides, and `Cin` 2048 for its 7x7 bottleneck inputs.
+    /// strides, and `Cin` 2048 for its 7x7 bottleneck inputs; QDQ BERT's
+    /// FFN projections need 768 -> 3072 and 3072 -> 768.
     #[test]
-    fn requant_1x1_admits_layer4_widths() {
+    fn requant_1x1_admits_layer4_and_bert_ffn_widths() {
         for stride in [1, 2] {
             assert!(admit_conv(&conv(int8(true), false, 1, stride, 1024, 2048)).is_ok());
             assert!(admit_conv(&conv(int8(true), false, 1, stride, 512, 2048)).is_ok());
-            assert!(admit_conv(&conv(int8(true), false, 1, stride, 1024, 2064)).is_err());
             assert!(admit_conv(&conv(int8(true), false, 1, stride, 2048, 512)).is_ok());
-            assert!(admit_conv(&conv(int8(true), false, 1, stride, 2064, 512)).is_err());
+            assert!(admit_conv(&conv(int8(true), false, 1, stride, 768, 3072)).is_ok());
+            assert!(admit_conv(&conv(int8(true), false, 1, stride, 3072, 768)).is_ok());
+            assert!(admit_conv(&conv(int8(true), false, 1, stride, 1024, 3088)).is_err());
+            assert!(admit_conv(&conv(int8(true), false, 1, stride, 3088, 512)).is_err());
         }
     }
 

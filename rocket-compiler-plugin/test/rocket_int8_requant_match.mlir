@@ -239,9 +239,10 @@ func.func @requant_3x3_s2_matched(
   return %out : tensor<1x4x4x64xi8>
 }
 
-// Cin 2064 is one atom past the requantized 1x1 ceiling of 2048 -- raised
+// Cin 3088 is one atom past the requantized 1x1 ceiling of 3072 -- raised
 // from 1344 (MobileNetV2-static-int8's widest, 2026-09-06) to ResNet50-224
-// int8's layer4 bottleneck input on 2026-11-24 -- so the requantized loop
+// int8's layer4 bottleneck input (2048) on 2026-11-24, then to QDQ
+// BERT-base's FFN projections (3072) on 2026-11-28 -- so the requantized loop
 // must decline it. This case pins one thing only: that exceeding the bound leaves the
 // *requantized* path alone. Where the convolution lands afterwards is the
 // accumulator matchers' business, and `rocket_int8_match_boundaries.mlir` is
@@ -262,12 +263,12 @@ func.func @requant_3x3_s2_matched(
 // surviving `linalg.conv_2d_nhwc_hwcf` for exactly that reason -- the
 // assertion here is about which of the two int8 loops claims it, not about
 // whether anything does.
-// CHECK-LABEL: util.func public @requant_1x1_cin2064_declined
+// CHECK-LABEL: util.func public @requant_1x1_cin3088_declined
 // CHECK-NOT: @rocket_dynamic_int8_requant_executable
 // CHECK: flow.dispatch @rocket_dynamic_int8_executable
-func.func @requant_1x1_cin2064_declined(
-    %input: tensor<1x4x4x2064xi8>,
-    %filter: tensor<1x1x2064x64xi8>,
+func.func @requant_1x1_cin3088_declined(
+    %input: tensor<1x4x4x3088xi8>,
+    %filter: tensor<1x1x3088x64xi8>,
     %bias: tensor<64xi32>) -> tensor<1x4x4x64xi8> {
   %zero = arith.constant 0 : i32
   %scale = arith.constant 1.500000e-03 : f32
@@ -279,7 +280,7 @@ func.func @requant_1x1_cin2064_declined(
   %acc_init = linalg.fill ins(%zero : i32) outs(%acc_empty : tensor<1x4x4x64xi32>) -> tensor<1x4x4x64xi32>
   %acc = linalg.conv_2d_nhwc_hwcf
       {dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>}
-      ins(%input, %filter : tensor<1x4x4x2064xi8>, tensor<1x1x2064x64xi8>)
+      ins(%input, %filter : tensor<1x4x4x3088xi8>, tensor<1x1x3088x64xi8>)
       outs(%acc_init : tensor<1x4x4x64xi32>) -> tensor<1x4x4x64xi32>
   %out_empty = tensor.empty() : tensor<1x4x4x64xi8>
   %out = linalg.generic {

@@ -798,9 +798,9 @@ Gates:
 - **Compile.** 72/72 projections become int8 1x1 convolutions, static and
   `1:512`.
   - The 48 768x768 projections are claimed by the requantized matcher.
-  - The 24 FFN projections (768 -> 3072 and 3072 -> 768) are past the 1x1
-    requantized ceiling of 2048 (`admission.rs`). They take the accumulator
-    path, with a CPU requantization.
+  - The 24 FFN projections (768 -> 3072 and 3072 -> 768) were past the 1x1
+    requantized ceiling of 2048 (`admission.rs`). They took the accumulator
+    path, with a CPU requantization, until the ceiling went to 3072 (below).
   - The candidate report prints `int8_accumulator` for every QDQ conv, the
     planner's pre-match view. ResNet50 QDQ shows the same. The claimed
     executable is the truth.
@@ -868,6 +868,63 @@ Gates:
       ran at 128, and ORT-QDQ's own error against f32 grows at 384.
     - Static and symbolic still differ at 128 by the same max|d| as before,
       0.32 on both arms, for the requantization reason above.
+
+**The FFN projections on the requantized path: the 1x1 ceiling 2048 -> 3072
+(2026-11-28).** `admission.rs`'s requantized int8 dense 1x1 entry was the
+only thing keeping the 24 FFN projections off this path.
+`find_structural_limits` refuses nothing below `Cin` 16384 (a CBUF grant),
+so the ceiling was policy, and it was measured and raised on both axes.
+
+- **Hardware differentials** (`iree-rocket-hal/tests/conv2d_oracle_hw.rs`),
+  25 cases, **bit-exact** (max|diff| 0, not merely within the int8
+  tolerance of 1) one shape per process under `ROCKET_PROBE_ONLY`, and
+  again as three back-to-back sweeps. The `ok` line now names any nonzero
+  max|diff| that still passed, so "within tolerance" can no longer read as
+  "exact".
+  - `int8_requant_cin3072_matches_oracle`: 7x7 `Cin` 2560 and 3072 ->
+    512, and 14x14 `Cin` 3072 -> 512 at stride 2 (4 tiles; the admission
+    entry covers both strides). `Counting` and `SelectorsAffine`.
+  - `int8_requant_cout3072_matches_oracle`: 7x7 `Cin` 512 -> 2560 and
+    3072, and 14x14 `Cin` 1024 -> 3072 at stride 2.
+  - `int8_requant_bert_ffn_matches_oracle`: the exact BERT shapes, an
+    `M x 1` line at `M` 128 and 384, 768 -> 3072 and 3072 -> 768. `Cin`
+    3072 plans into 3 column tiles at 128 and 9 at 384, so the wide-line
+    slab rule (C10) is exercised. Three patterns, because on a height-one
+    line `SelectorsAffine` cannot see a pixel shift: `OneHotNeutral80`, the
+    read map, runs too, with its own control at 768 -> 768 first.
+- **Compiled e2e:** `requant_int8_1x1_bert_ffn_up` and `_down` in
+  `tools/e2e_conv_regression.py` (`[1, 1, 128, K]` images, random codes):
+  max|error| 1, 0 mismatches, the same as the `requant_int8_1x1_cin2048`
+  control. The 1s are rounding ties: the CPU reference rounds half to even,
+  the NPU away from zero.
+- **Lit:** 65/65 on the rebased tree. The boundary case moved from `Cin`
+  2064 to 3088.
+- **Compile:** all 72 projections are claimed by the requantized matcher,
+  static and `1:512` (72 `flow.dispatch @rocket_dynamic_int8_requant_executable`
+  in the post-spec IR, 0 accumulator dispatches; 48 and 24 before).
+- **Unchanged models:** ResNet50 and MobileNetV2, fp16 and static QDQ, NPU
+  and `--no-offload`, are identical to `main`'s build apart from the build
+  record's library hash and its CRC. Their widest requantized 1x1 is 2048.
+- **Board** (`orangepi`, 600 MHz, median of 12, 6 at 384; two interleaved
+  A/B rounds, the board idle before each run). The baseline is `main` at
+  903ff40 with patch 0003, the modules above:
+
+  | QDQ BERT, NPU | main | ceiling 3072 |
+  |---|---|---|
+  | static, 128 | 107 ms | **89.7-89.8 ms** |
+  | symbolic, at 128 | 107 ms | **88.5-89.0 ms** |
+  | symbolic, at 384 | 453-458 ms | **397 ms** |
+
+  Against the 688 ms static `--no-offload` arm, static NPU is now 7.7x
+  (was 6.4x).
+- **Accuracy** (cosine against ORT-QDQ on the same tokens, max|d| in
+  brackets): static 128 0.9879 (0.64), symbolic 128 0.9879 (0.59),
+  symbolic 384 0.9789 (0.68), against `main`'s 0.9895 (0.50), 0.9896 (0.42)
+  and 0.9771 (1.32). Against f32 nothing moved: 0.9792 and 0.9789 at 128
+  against 0.9795 and 0.9792, and 0.9702 at 384 against 0.9655. The FFN
+  outputs are now requantized by the DPU, which rounds ties away from zero,
+  instead of by the CPU's f32 `roundeven`, so codes differ at ties and the
+  difference propagates as described above.
 
 Found here, both pre-existing (they reproduced with the old library): the
 symbolic QDQ BERT was wrong on the CPU at lengths >= 128, and its NPU module

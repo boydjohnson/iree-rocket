@@ -1810,7 +1810,12 @@ def run_raw_gate(host: str, remote_dir: str, linker: str) -> None:
 
 def write_compiled_fixture(work_dir: Path) -> None:
     (work_dir / "conv.mlir").write_text(
-        CONV_MLIR + packed_weight_fixtures() + grouped_conv_fixture() + shift_lane_fixtures() + fc_fixture()
+        CONV_MLIR
+        + packed_weight_fixtures()
+        + grouped_conv_fixture()
+        + shift_lane_fixtures()
+        + fc_fixture()
+        + bert_ffn_fixtures()
     )
     rng = np.random.default_rng(20260830)
     weights = rng.uniform(-0.5, 0.5, size=(3, 3, 512, 512)).astype(np.float16)
@@ -2045,6 +2050,14 @@ def write_compiled_fixture(work_dir: Path) -> None:
     np.save(work_dir / "requant_int8_1x1_cin2048_input.npy", cin2048_rng.integers(-128, 128, size=(1, 7, 7, 2048), dtype=np.int8))
     np.save(work_dir / "requant_int8_1x1_cin2048_kernel.npy", cin2048_rng.integers(-8, 8, size=(1, 1, 2048, 512), dtype=np.int8))
     np.save(work_dir / "requant_int8_1x1_cin2048_bias.npy", cin2048_rng.integers(-1000, 1000, size=(512,), dtype=np.int32))
+
+    # QDQ BERT's FFN projections as `FuseQdqMatmul` hands them over, an
+    # `[1, 1, M, K]` image at M 128; its own rng for the same reason.
+    bert_ffn_rng = np.random.default_rng(20261128)
+    for name, cin, cout in BERT_FFN_CASES:
+        np.save(work_dir / f"{name}_input.npy", bert_ffn_rng.integers(-128, 128, size=(1, 1, BERT_FFN_M, cin), dtype=np.int8))
+        np.save(work_dir / f"{name}_kernel.npy", bert_ffn_rng.integers(-8, 8, size=(1, 1, cin, cout), dtype=np.int8))
+        np.save(work_dir / f"{name}_bias.npy", bert_ffn_rng.integers(-1000, 1000, size=(cout,), dtype=np.int32))
 
     np.save(work_dir / "requant_int8_1x1_cin816_input.npy", i8(1, 7, 7, 816))
     np.save(work_dir / "requant_int8_1x1_cin816_kernel.npy", i8_small(1, 1, 816, 224))
@@ -2297,6 +2310,7 @@ def compile_modules(
         ("requant_int8_1x1_cin512", "rocket_dynamic_int8_requant_executable_per_channel"),
         ("requant_int8_1x1_cin816", "rocket_dynamic_int8_requant_executable"),
         ("requant_int8_1x1_cin2048", "rocket_dynamic_int8_requant_executable"),
+        *((name, "rocket_dynamic_int8_requant_executable") for name, _, _ in BERT_FFN_CASES),
         ("int8_residual_add_relu", "rocket_elementwise_add_int8_relu_executable"),
         ("int8_max_pool_stem", "rocket_pooling_max_int8_pad1_executable_s2"),
         ("requant_int8_stem_zero_zp", "rocket_dynamic_int8_requant_s2_executable"),
@@ -2586,6 +2600,71 @@ func.func @requant_int8_fc_2048x1000(%input: tensor<1x1x1x2048xi8>, %filter: ten
   return %out : tensor<1x1x1x1000xi8>
 }}
 """
+
+
+# QDQ BERT-base's FFN projections, 768 -> 3072 and 3072 -> 768, on the
+# `[1, 1, M, K]` image `FuseQdqMatmul` builds: the shapes that took the
+# requantized 1x1 ceiling 2048 -> 3072 (HAL gate
+# `int8_requant_bert_ffn_matches_oracle`).
+BERT_FFN_M = 128
+BERT_FFN_CASES = (
+    ("requant_int8_1x1_bert_ffn_up", 768, 3072),
+    ("requant_int8_1x1_bert_ffn_down", 3072, 768),
+)
+
+
+def bert_ffn_fixtures() -> str:
+    """The BERT FFN projections in the canonical requantized form."""
+    functions = []
+    for name, cin, cout in BERT_FFN_CASES:
+        image = f"1x1x{BERT_FFN_M}x{cin}xi8"
+        acc = f"1x1x{BERT_FFN_M}x{cout}xi32"
+        out = f"1x1x{BERT_FFN_M}x{cout}xi8"
+        functions.append(f"""
+func.func @{name}(%input: tensor<{image}>, %filter: tensor<1x1x{cin}x{cout}xi8>, %bias: tensor<{cout}xi32>) -> tensor<{out}> {{
+  %zero = arith.constant 0 : i32
+  %scale = arith.constant 3.000000e-04 : f32
+  %zp = arith.constant -6 : i32
+  %int8_min = arith.constant -1.280000e+02 : f32
+  %int8_max = arith.constant 1.270000e+02 : f32
+  %acc_empty = tensor.empty() : tensor<{acc}>
+  %acc_init = linalg.fill ins(%zero : i32) outs(%acc_empty : tensor<{acc}>) -> tensor<{acc}>
+  %acc = linalg.conv_2d_nhwc_hwcf
+      {{dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>}}
+      ins(%input, %filter : tensor<{image}>, tensor<1x1x{cin}x{cout}xi8>)
+      outs(%acc_init : tensor<{acc}>) -> tensor<{acc}>
+  %out_empty = tensor.empty() : tensor<{out}>
+  %unit_scale = arith.constant dense<1.000000e+00> : tensor<{cout}xf32>
+  %out = linalg.generic {{
+      indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+                       affine_map<(d0, d1, d2, d3) -> (d3)>,
+                       affine_map<(d0, d1, d2, d3) -> (d3)>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel"]}}
+      ins(%acc, %bias, %unit_scale, %scale, %zp, %int8_min, %int8_max
+          : tensor<{acc}>, tensor<{cout}xi32>, tensor<{cout}xf32>, f32, i32, f32, f32)
+      outs(%out_empty : tensor<{out}>) {{
+    ^bb0(%raw: i32, %channel_bias: i32, %channel_mul: f32, %s: f32, %z: i32, %low: f32, %high: f32, %unused: i8):
+      %biased = arith.addi %raw, %channel_bias : i32
+      %real = arith.sitofp %biased : i32 to f32
+      %channel_scaled = arith.mulf %real, %channel_mul : f32
+      %scaled = arith.mulf %channel_scaled, %s : f32
+      %rounded = math.roundeven %scaled : f32
+      %zf = arith.sitofp %z : i32 to f32
+      %offset = arith.addf %rounded, %zf : f32
+      %low_clamped = arith.maximumf %offset, %low : f32
+      %clamped = arith.minimumf %low_clamped, %high : f32
+      %narrowed = arith.fptosi %clamped : f32 to i8
+      linalg.yield %narrowed : i8
+  }} -> tensor<{out}>
+  return %out : tensor<{out}>
+}}
+""")
+    return "".join(functions)
 
 
 def shift_lane_fixtures() -> str:
@@ -3128,6 +3207,16 @@ def run_compiled_gate(
             ("requant_int8_1x1_cin2048_out_rocket.npy",),
             1.0,
             0.0,
+        ),
+        *(
+            Case(
+                name,
+                (f"{name}_input.npy", f"{name}_kernel.npy", f"{name}_bias.npy"),
+                (f"{name}_out_rocket.npy",),
+                1.0,
+                0.0,
+            )
+            for name, _, _ in BERT_FFN_CASES
         ),
         Case(
             "int8_residual_add_relu",
