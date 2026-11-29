@@ -23,10 +23,11 @@ Families are the dispatch symbol with its ordinal removed
 (`main_graph$async_dispatch_17_elementwise_128x3072_f32xi8xi8` ->
 `elementwise_128x3072_f32xi8xi8`); `--label FAMILY=NAME` renames one.
 
-The inference count comes from bursts of the lowest-numbered dispatch
-(one burst per inference, gaps > 20 ms), so it includes the benchmark's
-warm-up call. Only the cortex-a76 event is counted; on the RK3588 the A55
-cluster carries ~1% of user cycles once workers are pinned to cpus 4-7.
+The inference count is the most common number of bursts (gaps > 20 ms)
+per dispatch ordinal, so it includes the benchmark's warm-up call and is not
+fooled by a dispatch that runs once. Only the cortex-a76 event is counted:
+on the RK3588 the A55 cluster carries ~1% of user cycles once workers are
+pinned to cpus 4-7.
 """
 import argparse
 import collections
@@ -68,9 +69,16 @@ def main():
         raise SystemExit("no dispatch samples: was the module built with "
                          "--iree-llvmcpu-link-embedded=false and debug symbols?")
     t0, t1 = min(s[0] for s in disp), max(s[0] for s in disp)
-    first = min(s[3] for s in disp)
-    marks = sorted(s[0] for s in disp if s[3] == first)
-    n = 1 + sum(1 for a, b in zip(marks, marks[1:]) if b - a > 0.02)
+    # Bursts per dispatch ordinal; the most common count is the number of
+    # inferences (a dispatch hoisted into an initializer runs once).
+    times = collections.defaultdict(list)
+    for s in disp:
+        times[s[3]].append(s[0])
+    bursts = collections.Counter()
+    for marks in times.values():
+        marks.sort()
+        bursts[1 + sum(1 for a, b in zip(marks, marks[1:]) if b - a > 0.02)] += 1
+    n = bursts.most_common(1)[0][0]
     window = t1 - t0
     print(f"window {window * 1e3:.1f} ms, inferences {n}, "
           f"{window * 1e3 / n:.2f} ms per inference")
