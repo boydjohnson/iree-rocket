@@ -1502,13 +1502,135 @@ resolution to all of them.
 - **Checking for shadowing at import time.** Today `rocket-compiler`
   refuses a shadowed body, but only after every import has run. Import time
   would be the cheaper place.
-- **A multi-input model.** The importer computes the selecting dims for every
-  graph input carrying a set-valued name, e.g. BERT's `input_ids` and
-  `attention_mask` both on `sequence_length`, and the dispatcher tests each.
-  Only single-input ResNet50 ran on the board.
+- **A multi-input model** is no longer untested: BERT, with `input_ids` and
+  `attention_mask` both on `sequence_length`, ran in the survey below.
 - **Import time scales with the set:** one full import per shape, plus one
   oracle each unless `--skip-oracle` is given. Compile time adds about 1.5 s
   per shape (the gate).
+
+### The model survey with shape sets (2026-11-28, `main` @ `9e83b3b`)
+
+`tools/model_survey.py` takes a shape set (`--dynamic-axis` for the export,
+a set-valued `--dim` for the import). Each arm is then one module holding
+every shape, and correctness and timing are per shape, each against its own
+f32 oracle. Six models ran this way:
+
+- five CNNs at 224x224 + 160x192;
+- BERT-base (f32 import) at sequence length 128 + 384.
+
+ViT-B/L and BLIP are left out: their position embeddings fix the input
+size.
+
+The setup:
+
+- The static survey ran on the same lib and runtime the same evening.
+- Board: `orangepi`, 600 MHz, performance governor, NPU IRQs on cpu6.
+- The survey waited for an idle board (no other `iree-*-module`) before
+  every run.
+- 0 NPU timeouts.
+- Artifacts are in `survey/2026-11-28-shape-set/`.
+
+**Correctness.** Every arm at every shape has the oracle's argmax.
+
+- Each body is **bit-exact** against its own single-shape import compiled
+  on its own, at both shapes for all six models.
+- For resnet50, mobilenet_v2, resnext50 and BERT (at 128 and at 384), the
+  shape set is also bit-exact against the *static-export* build of the
+  static survey.
+
+**Latency, the shape set against each body compiled alone.** ms, `cpus=4,5,6,7`,
+two interleaved passes, median of 10 each:
+
+| model | shape | body alone | shape set | set minus body, bytes |
+|---|---|---|---|---|
+| resnet50 | 224x224 | 42.7, 42.1 | 42.2, 42.5 | +32.9 KB |
+| resnet50 | 160x192 | 29.8, 29.0 | 32.2, 28.9 | +33.1 KB |
+| mobilenet_v2 | 224x224 | 9.2, 10.1 | 9.7, 9.8 | +13.9 KB |
+| mobilenet_v2 | 160x192 | 7.3, 7.5 | 7.7, 7.3 | +13.9 KB |
+| resnext50_32x4d | 224x224 | 46.4, 46.3 | 47.4, 47.6 | +32.9 KB |
+| resnext50_32x4d | 160x192 | 32.4, 32.3 | 33.2, 34.1 | +33.1 KB |
+| convnext_tiny | 224x224 | 229, 233 | 234.5, 232 | +136 KB |
+| convnext_tiny | 160x192 | 145.5, 150 | 151.5, 150.5 | +133 KB |
+| wide_resnet50_2 | 224x224 | 92.1, 93.8 | 92.5, 92.2 | +32.9 KB |
+| wide_resnet50_2 | 160x192 | 61.8, 58.2 | 57.5, 58.4 | +33.1 KB |
+| bert_base | 128 | 99.9, 99.0 | 98.8, 98.4 | +1.24 MB |
+| bert_base | 384 | 393.5, 398.5 | 387.5, 398 | +0.84 MB |
+
+What the table says:
+
+- **Latency:** the shape set runs at each body's speed within the board's
+  noise.
+  - resnext50 is the one model where the set was slower in both passes,
+    by 2-4%. Unexplained, and inside what this board has shown as noise
+    before.
+- **Size:** a second shape costs 14-33 KB for the ResNet family and
+  MobileNetV2.
+  - convnext_tiny costs 133 KB: it has 153 CPU dispatches per body, so the
+    CPU code doubles.
+  - BERT costs 0.84-1.24 MB. Its sizes differ per shape alone (265.0 MB
+    at 128 against 265.4 MB at 384), so some constants are per-shape and
+    are not shared. A position-embedding slice of 384x768 f32 is 1.18 MB.
+    Not traced further.
+
+**The survey's own table** (NPU arm against the `--no-offload` arm, both
+shape-set modules, ms at `cpus=4,5,6,7`):
+
+| model | shape | NPU | CPU | NPU vs CPU | static export, same build, NPU / ratio |
+|---|---|---|---|---|---|
+| resnet50 | 224x224 | 45.4 (42.2-42.5 re-measured) | 837 | 18.4x | 42.4 / 19.7x |
+| resnet50 | 160x192 | 29.0 | 530 | 18.3x | - |
+| mobilenet_v2 | 224x224 | 9.7 | 41.7 | 4.3x | 9.7 / 4.37x |
+| mobilenet_v2 | 160x192 | 7.0 | 24.9 | 3.6x | - |
+| resnext50_32x4d | 224x224 | 45.8 | 461 | 10.1x | 49.8 / 9.16x |
+| resnext50_32x4d | 160x192 | 31.9 | 291 | 9.1x | - |
+| convnext_tiny | 224x224 | 219 | 243 | 1.11x | 88.5 / 2.79x |
+| convnext_tiny | 160x192 | 140 | 139 | 0.99x | - |
+| wide_resnet50_2 | 224x224 | 92.5 | 3367 | 36.4x | 84.7 / 23.4x |
+| wide_resnet50_2 | 160x192 | 58.9 (8-core column; see below) | 2040 | 34.6x | - |
+| bert_base | 128 | 98.4 | 1317 | 13.4x | 98.9 / 12.7x |
+| bert_base | 384 | 395 | 4924 | 12.5x | 401 / 12.4x |
+
+Notes on that table:
+
+- wide_resnet50_2 at 160x192 on `4,5,6,7` read 93.2 ms with samples from
+  71 to 167 ms. It ran right after that model's CPU arm, whose 8-core
+  samples swung from 3345 to 5298 ms, which looks thermal. The 8-core
+  column taken next (58.9 ms) and the paired re-measure above (58 ms)
+  agree.
+
+**The two models whose set differs from the static survey differ because of
+the export, not the shape set.** Their bodies are bit-exact against
+themselves compiled alone; it is the `--dynamic-axis` export that is a
+different graph.
+
+- **convnext_tiny, a real gap.**
+  - The static export's Linear layers are `Reshape` + `Gemm`. With
+    symbolic H/W, ONNX Runtime's constant folding cannot form those, so the
+    dynamic export keeps 36 rank-4 `MatMul` + `Add`.
+  - After the pin those are static, but nothing offloads a rank-4 MatMul.
+    They run as CPU `matmul_like`: 24 NPU sites per body against 60, and
+    219 ms against 88.5.
+  - Two fixes would close it: re-run ORT's BASIC folding on the pinned
+    model (the import's shapes are static by then), or raise a rank-4
+    MatMul with static leading dims to a 2D matmul in the spec.
+- **wide_resnet50_2, its static export is the odd one out.**
+  - The dynamic export carries 107 `InsertedPrecisionFreeCast` nodes (f16
+    initializers cast to f32), which ONNX Runtime's folding step in
+    `export_onnx.py` inserts.
+  - Every fp16 export in the survey carries the same 107, static ones
+    included (mobilenet_v2's dates from 2026-09-10).
+  - The static wide_resnet50_2 export (2026-09-09) predates that step and
+    has none.
+  - On wide_resnet50_2 the casts cost 9% on the NPU (92.5 against 84.7 ms)
+    and 1.7x on the CPU arm (3367 against 1980 ms), which inflates the
+    dynamic export's ratio to 36x. On the other models both sides carry
+    them, so it cancels.
+  - Whether the casts cost the NPU arm of every fp16 model is a question of
+    its own. Re-exporting wide_resnet50_2 statically today would show it
+    (not done).
+- **BERT's dynamic export** keeps its runtime `Shape`/`Gather`/`Concat`
+  arithmetic: 12 more CPU dispatches per body. Its output is still bit-exact
+  against the static export at both lengths, at the same latency.
 
 ## Phases and gates
 
