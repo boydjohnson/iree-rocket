@@ -77,10 +77,6 @@ it make the device "sick" for the next job, sometimes in the next process?
 
 ### 1.2 State that leaks between jobs
 
-1.2.2 What is VGG int8's repeated-loop abort? C16 turned out to be a pooling
-program (an unread trailing input row), and VGG's main arm offloads no
-pooling at all, so it is probably a different mechanism. [ISSUES C11]
-
 1.2.3 Which registers does each emitter (conv, depthwise, pooling,
 element-wise, LUT) leave unwritten, relative to the union of all registers any
 emitter writes? C8 is "a register one emitter sets and another

@@ -1780,6 +1780,131 @@ What was settled and how, newest first, in place of the narratives — those are
 in this file's git history (`git log -p ISSUES.md`). Everything cited below is
 something that still exists: a commit, a file, or a memory.
 
+**C11 (S2) — CLOSED 2026-11-29. VGG int8 does not abort under a repeated
+benchmark loop any more: 1,984 benchmark iterations, 0 hung jobs, 89 ms per
+iteration steady state. It was C17.** The 2026-09-05 report was "VGG int8
+aborts at the hung-job floor under `iree-benchmark-module` once
+`--benchmark_min_time` reaches 2 s, on `main` as well as with the pooling
+matchers, while every single `iree-run-module` is clean". Its own later note
+guessed C17 (the dense `Cin <= 4` feature DMA over-reading its input; VGG's
+first convolution is a `Cin` 3 input) and asked for a re-run, because VGG was
+not on the re-flashed board. This is that re-run.
+
+- **Conditions.** `orangepi` (RK3588), Armbian `7.3.6-edge-rockchip64`,
+  `rocket.ko` with PPU + 600 MHz clock + `088` (`rocket_npu_clk_hz` 600000000,
+  `rocket_autosuspend_ms` 1000), governors `performance`, NPU IRQs 85-87 on
+  cpu6. Nightly run 46295465148 (`rocket-compiler`, `iree-benchmark-module`,
+  repo SHA `ef75796`, iree-src `5332c68`). `main` was `a36c394` that day; the
+  commits between them are #182-#189, whose code changes are the row-major
+  int8 requantized *height-1 pointwise* conv path (`command_buffer.rs`, QDQ
+  BERT) and a CPU-target flag, neither of which a VGG conv-and-pool graph
+  reaches. Model: torchvision VGG19 f32 (`tools/export_onnx.py vgg19`),
+  `quantize_prepare.py --synthetic-calibration 32`, `import_onnx.py`,
+  `rocket-compiler calibrate` and `compile --quantize-ranges` (accuracy is
+  meaningless with synthetic ranges; this is an offload and loop test).
+  Placement: 19 candidates, 18 accepted (the 16 convolutions and two of
+  the three FC layers) in 23 Rocket dispatch sites, the 5 extra being max
+  pools; 81 hardware jobs; 1 CPU contraction (the 4096x1000 FC).
+- **Method.** `taskset -c 4-7 ./iree-benchmark-module
+  --device=rocket --device=local-task --task_topology_cpu_ids=4,5,6,7
+  --function=main_graph --input=1x3x224x224xf32=@vgg19.prepared.input.bin
+  --benchmark_min_time=<T>`, one process per run, all three NPU cores
+  `suspended` before each, `journalctl -k | grep -c "job timed out"` before and
+  after (the abort prints medians, so the count is the check), board max
+  temperature logged (39.8 C before the first run, 55.5 C after the last).
+- **Result, full offload (pooling on the NPU):**
+
+  | `--benchmark_min_time` | runs | iterations per run | ms / iteration | aborts |
+  |---|---|---|---|---|
+  | 0.001s | 1 | 1 | 113 (cold first call) | 0 |
+  | 0.5s | 1 | 6 | 92.2 | 0 |
+  | 2s | 6 | 31-32 | 87.7-89.5 | 0 |
+  | 5s | 6 | 77-79 | 88.3-89.5 | 0 |
+  | 30s | 2 | 475 | 88.2, 88.4 | 0 |
+
+- **Result, pooling kept on the CPU** (`--place 'cpu op: MaxPool'`, 18
+  Rocket sites, the original "main arm" column; the same board state):
+  0.001s 97.4 ms (1 iteration), 0.5s 82.4 (7), 2s x3 80.3-80.4 (34), 5s x3
+  80.0-80.6 (86-87); 0 aborts. So neither the pooling matchers nor the int8
+  convolutions alone hang in a loop.
+- **Kernel log.** No `job timed out` in any run (count 8 before and after: all from before
+  this session), and nothing but the 50 `NPU clk -> 600000000
+  Hz` runtime-resume lines between 15:17 and the end.
+- **Correctness spot check.** One `iree-run-module` on each arm of the
+  full-offload module: NPU vs the module's `--no-offload` twin, argmax 632 on
+  both, max|diff| 0.070 on logits spanning -3.49..4.44.
+- **Steady state.** The like-for-like `--no-offload` arm is 835 ms per
+  iteration (3 iterations, 2 s run, short on purpose: [`board-thermal-cpu-arms`
+  memory]), so the NPU arm is 9.4x faster. The old table's 982 and 792 ms were
+  one iteration per process on the 200 MHz `planck` era module; they are not
+  comparable and nothing here should be read against them.
+
+The "what this blocks" caveat -- every VGG number includes a cold weight cache
+-- is retired for VGG int8: it can be timed in a loop. The only VGG timing
+figures that remain in `ISSUES.md` and `LIMITS.md` are max|error| values, not
+times, so there was nothing else to restate. `ROCKET_DISPATCH_TIMES` and the
+conv-only arm were not needed: nothing hung. The mechanism, per C17, is that
+the driver read the last stem tile past the end of IREE's exactly sized input
+buffer, and whether the next page was mapped depended on where the allocator
+had put it, which is why it was per-process and stochastic. The fix (staging
+a short-mapped dense input) is in `rocket-core`
+(`ConvPlan::dense_input_read_bytes`) with kernel patch `088` as the other half.
+
+Not re-run: the 2026-09-05 session's exact `vgg.int8.mlir` (untracked, gone),
+so "fixed by C17" rests on the symptom disappearing under the conditions that
+produced it plus C17's measured mechanism, not on a before/after of one
+binary. A pre-C17 runtime was not rebuilt to confirm the abort there.
+
+The original entry, unchanged:
+
+> Found 2026-09-05 while benchmarking VGG for the Phase 0 pooling work. **Not
+> introduced by that work**: the arm built from `main`'s own transform spec,
+> with no pooling offloaded at all, hangs identically.
+>
+> `iree-benchmark-module` on `bench-vgg/vgg.int8.mlir`, `taskset -c 4-7`,
+> governors `performance`:
+>
+> | `--benchmark_min_time` | main arm | branch arm |
+> |---|---|---|
+> | 0.001s | 982 ms, clean | 792 ms, clean |
+> | 0.5s | 997 ms, clean | 799 ms, clean |
+> | 2s | **abort**, hung-job floor | **abort**, hung-job floor |
+> | 5s | **abort**, hung-job floor | **abort**, hung-job floor |
+>
+> Single `iree-run-module` invocations are clean and produce correct logits, so
+> the discriminator is repeated invocation in one process -- the same shape as
+> C8, but **not the same cause**: C8's `ROCKET_PM_DWELL=suspend
+> ROCKET_PM_DWELL_AT=transition` workaround does not clear this (still 1 hang,
+> both arms), and C8 itself is resolved. (Neither knob is in the tree any more:
+> the `ROCKET_PM_DWELL` family was removed with C8's fix, 62056c1, and
+> `ROCKET_PM_DWELL_AT` survives only in docs.)
+>
+> VGG's int8 convolutions reach the NPU through the same `int8_accumulator`
+> path MobileNetV2 uses, and MobileNetV2's int8 arm no longer hangs, so
+> whatever this is either scales with something VGG has more of, or is a
+> different mechanism wearing the same symptom.
+>
+> **What this blocks.** VGG can only be timed one iteration per process, which
+> means every VGG number in this file and in LIMITS.md includes a cold weight
+> cache. The comparisons are still valid -- every arm pays it equally -- but the
+> absolute numbers are pessimistic for the NPU arms and should not be quoted
+> against a steady-state figure from another model.
+>
+> Next step: `ROCKET_DISPATCH_TIMES` to name which dispatch hits the floor and
+> at which iteration, then whether it is the int8 path alone (build a VGG arm
+> with only the conv matchers, no pooling) or the mix. **C16 does exactly that
+> for ResNet50 int8 and names the pooling dispatches** -- which this arm has
+> none of. C16 is resolved (2026-11-23) as a *pooling* program that leaves PPU
+> state behind (see Resolved), and this arm offloads no pooling, so C11 is a
+> different mechanism unless VGG's pools reach the NPU in some build.
+>
+> **Probably C17 (2026-11-23), not re-run.** VGG's first convolution is a
+> `Cin` 3 dense input (`features.0`, lowered to 226x226), read straight out of
+> IREE's buffer, and C17 is exactly "clean once, hangs under a repeated
+> benchmark loop, depending on what the allocator put after that buffer". The
+> fix there should clear this; the VGG model was not on the re-flashed board
+> to confirm it.
+
 **MobileNetV2's residual adds run on the NPU — 2026-11-24. fp16 12.0 ->
 10.0 ms, 3.1x faster than `--no-offload`.** The ten linear-bottleneck adds
 (`conv + skip`, nothing after) were CPU dispatches between NPU ones. The
@@ -2569,8 +2694,8 @@ in its kernel log; nobody had checked.
   #103, #108):
   dozens of deliberate hangs afterwards, every one recovered with a bare
   `NPU job timed out` and nothing else.
-- C11 (VGG int8 aborting under a benchmark loop) is probably this bug; see
-  there.
+- C11 (VGG int8 aborting under a benchmark loop) was this bug: it no
+  longer reproduces (closed 2026-11-29, above).
 
 **ResNet's 7x7 stride-2 stem on the NPU at int8 (S2) — 2026-11-23.
 ResNet50-224 int8 150 -> 126 ms, bit-identical.** After the downsample, `perf`
@@ -3195,7 +3320,8 @@ Phase 1; 1.17x before it) and no matcher cut point rescues it.
    is nothing left to revisit here.
 5. **P4 → P1** — the rest of the dispatch-path stack, in increasing
    order of work.
-6. **C11** — VGG int8 aborts under a repeated benchmark loop. C16, its
+6. **C11** *(closed 2026-11-29: it did not reproduce, it was C17; see
+   Resolved)* — VGG int8 aborts under a repeated benchmark loop. C16, its
    ResNet50 twin, is resolved as a pooling bug (see Resolved); VGG's main arm
    offloads no pooling, so that is not the cause. The entry's own later note
    says it is probably C17 (a `Cin` 3 input read past its buffer, fixed
