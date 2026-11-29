@@ -252,7 +252,7 @@ cosine of the CPU arm (0.9878).
 
 | # | lever | est. ms | basis | cost / risk |
 |---|---|---|---|---|
-| 1 | Attention matmuls on IREE's data-tiled int8 ukernel (`+dotprod`) | **-11 to -13** | 3.9x standalone [measured] on 18.4 ms | Find why data tiling does not fire in this module [hypothesis: the multi-device module, or the generalized form the batch-matmul fold leaves]; ship `cortex-a76` or `+dotprod` |
+| 1 | Attention matmuls on IREE's data-tiled int8 ukernel (`+dotprod`) | **-11 to -13** | 3.9x standalone [measured] on 18.4 ms | **Done: -14.4 ms measured, bit-identical** (see "Lever 1, measured" below). Data tiling was off, and `generic` has no int8 tile |
 | 2 | GELU as an int8 lookup table (CPU) | -9 to -10 | LUT dispatch 0.195 vs 1.04 ms per call [measured] | **Done, per-channel table: -8.9 ms measured** (see "Lever 2, measured" below) |
 | 2b | ...or GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18 | 12.5 + FFN-up `compact` 3.2 + FFN-down `pack.input` 3.0 + 12 crossings [projection] | The int8 requant-path LUT is uncharacterized [hypothesis]. Needs the bias fold and int8 NPU->NPU chaining. |
 | 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | **Done: -9.0 ms measured, bit-identical** (see "Lever 3, measured" below) |
@@ -268,7 +268,9 @@ cosine of the CPU arm (0.9878).
   jobs overlap 4% of the time. Every dispatch here is serial, so the fan-out
   buys nothing.
 - **`cortex-a76` alone** is -2.6 ms (3%), bit-identical. It is cheap but
-  small, and it is a prerequisite of lever 1.
+  small, and it is a prerequisite of lever 1. *Re-measured with lever 1*
+  *(2026-11-29): 77.4, 77.1, 77.8 ms against 77.8 x3, so in the noise. Lever 1*
+  *needs only `+dotprod`, not `cortex-a76`.*
 - **Int8 attention on the NPU** loses, per "The questions" above.
 
 **Combined**, levers 1, 2, 3, 4, 5 and 6 project to roughly -40 ms, from
@@ -283,7 +285,8 @@ do the NPU-side levers matter (FFN down's 3-tile rate, the clock).
 **Suggested order:** 3a, then 2 (per-channel table), then 1. 3a is a small,
 bit-identical driver change, and it is done (next section). 2 is the single
 biggest CPU dispatch and needs no numerics decision. 1 has the most ms but
-needs an IREE-side investigation first.
+needs an IREE-side investigation first. *All three are done (2026-11-29), and 3 as
+well: QDQ BERT 128 is about 55.5 ms, from 89.8.*
 
 ## Lever 3a, measured (2026-11-28)
 
@@ -608,3 +611,225 @@ plain copies:
 Both could go if the NPU read and wrote the bindings directly. That needs the
 whole-BO `FINI_BO` / `PREP_BO` cost measured first (see #71).
 
+## Lever 1, measured (2026-11-29)
+
+**Why data tiling did not fire.** Two conditions, and both have to hold.
+Neither is the multi-device module, and neither is the batch-matmul fold's
+generalized form:
+
+1. **IREE's data tiling is off by default** in this tree
+   (`Pipelines/Options.h`: `dataTiling = false`).
+2. **The `generic` CPU has no int8 tile.** Its features are
+   `+reserve-x18` alone. `enumerateMatmulTileArm64`
+   (`CPUEncodingExternalModels.cpp`) returns an `8x8x4` tile for
+   i8 x i8 -> i32 only with `+dotprod` (or `8x8x8` with `+i8mm`). Without
+   either it returns none, and the encodings resolve to the identity layout.
+
+Evidence: one `linalg.batch_matmul` of the `Q·Kᵀ` shape, compiled with plain
+`iree-compile`, single device, and with the codegen IR dumped:
+
+| `--iree-llvmcpu-target-cpu` | `--iree-opt-data-tiling` | `mmt4d` in codegen | `sdot` in the object |
+|---|---|---|---|
+| `generic` | off | 0 | 0 |
+| `generic` | on | 0 | 0 |
+| `cortex-a76` | off | 0 | 0 |
+| `cortex-a76` | on | 2 | 16 |
+| `generic` + `+dotprod` | on | 2 | 16 |
+
+The whole module behaves the same way. With `cortex-a76` and data tiling on:
+- the multi-device module's CPU target carries `#iree_cpu.cpu_encoding_resolver`;
+- the attention dispatches load `#iree_encoding.layout` operands with
+  `innerTileSizes = [8, 4]`;
+- the object calls `iree_uk_mmt4d` and contains `sdot`.
+
+With `generic` and data tiling on, the same dispatches get
+`innerTileSizes = []`. The 48 pack dispatches IREE adds then buy nothing:
+88.8 to 95.3 ms against 77.8. The earlier "no mmt4d" observation was most
+likely this case. The executable sources are dumped before codegen, and `mmt4d` only
+appears after encoding materialization, in codegen.
+
+**Why it could not simply be switched on.** `--iree-opt-data-tiling=true`
+data-tiles every matmul in the module. Two models then fail to compile:
+
+| module | what fails |
+|---|---|
+| QDQ BERT, symbolic length (1:512) | its `P·V` is an f32 `batch_matmul` here. With dynamic dims, the encoded transpose that feeds it hits `affine.delinearize_index` with a non-positive static basis, then "operand #0 does not dominate this use" (24 dispatches) |
+| ResNet50 int8, `--no-offload` | four `1024x196x256` 1x1 convolutions lowered to matmuls. The fused residual is stored both encoded and plain, which puts a 100928-byte tile on the stack (limit 32768) |
+
+The other data-tiling paths don't help:
+- `--iree-global-opt-data-tiling` data-tiles nothing in this module;
+- `--iree-opt-experimental-early-data-tiling` fails on the symbolic module
+  too (49 errors).
+
+**The change.**
+- **IREE patch 0005**
+  (`iree-build/patches/0005-dispatch-creation-data-tiling-integer-batch-filters.patch`).
+  It adds two filters to `AnnotateDataTilingHints`:
+  - `--iree-dispatch-creation-experimental-data-tiling-integer-only`: every
+    operand and result has an integer element type;
+  - `--iree-dispatch-creation-experimental-data-tiling-batch-only`: the
+    contraction has a batch dimension.
+
+  Both default off, so a library with the patch compiles everything
+  byte-identically until they are passed. Its lit test covers both.
+- **rocket-compiler** (`src/cpu_target.rs`) gets two options, both written
+  into the build record (`llvmcpu_target_cpu_features`, `int8_data_tiling`):
+  - `--llvmcpu-target-cpu-features`, default `auto`: `+dotprod` on an
+    aarch64 triple, nothing elsewhere. The RK3588's A76 and A55 cores both
+    have it.
+  - `--int8-data-tiling`, default `auto`: `attention` on aarch64 (both
+    filters), `off` elsewhere. `all` is integer-only, for measurements.
+
+  A library without patch 0005 turns `auto` into `off` with a warning, and
+  refuses an explicit `attention` or `all`.
+- **`--llvmcpu-target-cpu` stays `generic`.** See "The target-CPU
+  question" below.
+
+**Where it fires.**
+- **QDQ BERT, static 128.** All 24 attention matmuls are data-tiled, and
+  IREE adds 48 pack dispatches (`_encoding_*`), 4 per layer: Q, Kᵀ, P, V.
+  Each operand also feeds a zero-point row or column sum, so its
+  `set_encoding` cannot fuse into its producer. IREE's
+  `--iree-dispatch-creation-experimental-multi-use-encoding-fusion` fuses
+  two of the four but measured no faster (65.2 / 64.9 against 64.8 / 65.1 ms).
+- **QDQ BERT, symbolic 1:512.** 12 int8 `Q·Kᵀ` are data-tiled, with 24 pack
+  dispatches. Its `P·V` is an f32 `batch_matmul` (`DxDx64xD`) on this import
+  rather than int8, so the integer filter leaves it alone.
+- **Nowhere else measured.** Under the new defaults the CPU code (every
+  embedded ELF, byte for byte) is identical to `main` in both arms of:
+  - MobileNetV2, ResNet50, ViT-B/16, BLIP and BERT-base f32 (the survey
+    imports);
+  - MobileNetV2 int8 and ResNet50 int8 (`survey/boardset`).
+
+  Their dispatch-site counts are unchanged (NPU/CPU sites: 54/4, 56/21,
+  50/199, 170/493, 72/137; int8 54/65, 56/63). `+dotprod` alone changes no
+  instruction there: IREE's int8 convolution codegen does not use `sdot`
+  without data tiling.
+
+**Exactness.** The int8 accumulation is exact integer arithmetic in both
+kernels. Output is byte-identical to `main` in every arm and shape checked:
+
+| module | arm | shapes | vs `main` |
+|---|---|---|---|
+| QDQ BERT static | NPU, `--no-offload` | 128 | identical |
+| QDQ BERT symbolic 1:512 | NPU, `--no-offload` | 128, 384 | identical |
+| QDQ BERT static, `--int8-data-tiling all` | `--no-offload` | 128 | identical |
+
+Accuracy against ORT is therefore unchanged: cos 0.988 between the NPU and
+`--no-offload` arms at 128, 0.972 at 384 (symbolic).
+
+**Timings** (orangepi, 600 MHz, cpus 4-7). The runtime is one frozen
+build of 2026-11-29 for every arm (`iree-benchmark-module` sha256
+b471df78...). Medians of 10, interleaved, and every run checked for overlap
+with another process and rerun if it overlapped:
+
+| module | `main` | lever 1 | |
+|---|---|---|---|
+| QDQ BERT static 128, NPU | 77.0, 78.1, 78.2 ms | **63.7, 63.7, 64.3 ms** | **-14.4 ms (-18%)** |
+| QDQ BERT symbolic 1:512 at 128, NPU | 86.4, 86.1 ms | **78.6, 79.7 ms** | -7.1 ms (only `Q·Kᵀ` is int8) |
+| QDQ BERT symbolic 1:512 at 384, NPU | 389, 388 ms | **308, 306 ms** | -81 ms (-21%) |
+| QDQ BERT static 128, `--no-offload` (3 reps) | 707, 690 ms | 661, 701 ms | noise |
+| QDQ BERT symbolic at 128 / 384, `--no-offload` | 679, 676 / 2490 ms | 710, 683 / 2466 ms | noise |
+
+**With lever 3** (#182, driver-side). Same two modules, on lever 3's base
+and shipped (`new2`) runtimes, interleaved. All four outputs share one md5:
+
+| runtime | `main` compiler | lever 1 compiler |
+|---|---|---|
+| before lever 3 | 77.2, 78.2 ms | 64.2, 64.3 ms |
+| lever 3 | 68.7, 69.2 ms | **55.6, 55.4 ms** |
+
+The two levers add: -13.9 and -9.2 ms apart, -22.2 ms together. Main with
+both merged runs QDQ BERT-base 128 in about 55.5 ms.
+
+In the `--no-offload` arm the attention matmuls should cost the same ~60
+CPU-ms as in the NPU arm, out of about 2700 CPU-ms (690 ms on four workers)
+[projection]. The gain there is below the run-to-run spread.
+
+In-model wall time per inference, from `perf` and the wall-time tool. The
+tool now counts the `_encoding_*` pack executables as dispatches; before,
+they fell into "host":
+
+| family | `main` wall ms (CPU-ms) | lever 1 wall ms (CPU-ms) |
+|---|---|---|
+| `Q·Kᵀ` `matmul_like_12x128x128x64_i8xi8xi32` | 9.03 (29.8) | **2.02** (6.5) |
+| `P·V` `matmul_like_12x128x64x128_i8xi8xi32` | 9.50 (30.9) | **1.90** (5.5) |
+| pack dispatches, `encode_*` (3 families) | none | 1.57 (4.8) |
+| **attention total** | **18.5** | **5.5** |
+| whole inference (profiling build) | 81.2 | 67.2 |
+
+`Q·Kᵀ` went from 2.1 to 9.6 MAC/cycle summed over the four workers. The
+remaining CPU wall is softmax 5.9 ms, the GELU table 4.1, LayerNorm 3.5 and
+the head splits 3.5; those are levers 4, 5 and 7.
+
+**The `--no-offload` arm with every int8 matmul data-tiled.**
+`--int8-data-tiling all` also puts the 72 projections of a `--no-offload`
+QDQ BERT on the ukernel:
+
+| arm | ms | output |
+|---|---|---|
+| `--no-offload`, `main` | 670, 699 | |
+| `--no-offload`, `--int8-data-tiling all` | **70.1, 70.2, 71.2** | byte-identical |
+| NPU, lever 1 | 63.7-64.3 | |
+
+So the like-for-like CPU baseline this note quoted (7.5x) measured IREE's
+slow int8 generic as much as the NPU. Against a CPU arm on the ukernel, the
+NPU build of QDQ BERT is only about 1.1x faster. `all` is not the default,
+because ResNet50 int8's `--no-offload` arm does not compile with it (the
+stack-limit failure above). But it is the right CPU arm for an
+NPU-against-CPU claim on an int8 transformer, and it raises a placement
+question: which of the 72 projections are now cheaper on the CPU's ukernel
+than on the NPU with its pack and compaction.
+
+**The target-CPU question.** Lever 1 needs `+dotprod`, not `cortex-a76`, so
+the default stays `--llvmcpu-target-cpu generic` and gains `+dotprod` as a
+feature. That keeps every model but the int8 attention ones byte-identical.
+
+`cortex-a76` was measured as the alternative. It changes every model's CPU
+code, and through `+fullfp16` the fp16 rounding too: BLIP's max|err|
+against f32 moves from 0.0296 to 0.0290. Survey arms
+(`tools/model_survey.py`, 5 repetitions, cpus 4-7, one run each,
+interleaved per model). `new` has CPU code byte-identical to `main`, so the
+`main`/`new` gap is the board's noise:
+
+| model | NPU arm, `main` / `new` / `cortex-a76` (ms) | `--no-offload`, `main` / `new` / `cortex-a76` (ms) |
+|---|---|---|
+| MobileNetV2 fp16 | 9.0 / 10.1 / 9.8 | 42.2 / 42.2 / 41.0 |
+| ResNet50 fp16 | 43.3 / 42.3 / 45.6 | 834 / 834 / 797 |
+| ViT-B/16 fp16 | 187 / 188 / 178 | 1666 / 1675 / 1628 |
+| BLIP fp16 | 742 / 743 / 737 | 4556 / 4763 / 4769 |
+| BERT-base f32 | 100 / 102 / 97.8 | 1236 / 1338 / 1538 |
+| MobileNetV2 int8 (`b.sh`, 20 reps, 2 runs) | 24.0, 24.4 / = / 24.5, 24.4 | 47.4 / = / 48.2 |
+| ResNet50 int8 (`b.sh`, 20 reps, 2 runs) | 42.7, 42.9 / = / 43.0, 43.0 | 397 / = / 399 |
+| QDQ BERT 128 (`b.sh`, 3 runs) | 77.8 x3 / 63.7-64.3 / 64.7-65.1 | |
+
+`=` is byte-identical CPU code to `main`, not re-timed. QDQ BERT's
+`cortex-a76` figures are `cortex-a76` with data tiling on, which in its NPU
+module data-tiles the same 24 matmuls.
+
+Every arm of every model keeps its argmax against the f32 oracle, and the
+max|err| figures are unchanged except BLIP's under `cortex-a76`. Where the
+code is identical the two runs differ by up to 8% (BERT f32's CPU arm) and
+11% (MobileNetV2's NPU arm). Against that spread `cortex-a76` is:
+- 2.5-4.4% faster on three CPU arms;
+- 5% faster on ViT's NPU arm;
+- 5% slower on ResNet50's NPU arm;
+- 15% slower on BERT f32's CPU arm.
+
+It does not clear the bar for changing every model's bytes. It stays an
+option (`--llvmcpu-target-cpu cortex-a76`, recorded as before), and a
+repeated, interleaved A/B is what would settle it.
+
+**Reproducing.** Board directory `orangepi:~/lever1-2026-11-29/`:
+- `b.sh` waits for an idle board and reruns a bench that another process
+  overlapped;
+- `gates.sh` is the whole gate run above;
+- `v2.*.vmfb` are the QDQ BERT arms, `i8.*.vmfb` the int8 board set;
+- `ps.v2.npu.{base,new}.prof.txt.gz` are the `perf` scripts.
+
+The survey work roots are `survey/2026-11-29-lever1-{base,new,a76}` in the
+main checkout (not committed). The library for both arms was a relink of a
+scratch build with this tree's plugin, plus patches 0003, 0005 and LLVM 0001
+(`separate-compiler-build` recipe), and the `main` arm used
+`--llvmcpu-target-cpu-features "" --int8-data-tiling off`. With those two
+flags the CPU code is byte-identical to a build without patch 0005.

@@ -270,7 +270,7 @@ running the compiler. That is what makes the result reproducible.
 |---|---|---|---|
 | npu | `rocket` | RK3588, plugin ABI, spec matcher set (`--elementwise` and `--batch-matmul` become profile features) | `rocket-core` admission and planner |
 | gpu | `vulkan-spirv` | `--iree-vulkan-target=valhall3` (G610 = G710 family) | IREE codegen, plus the target's feature list |
-| cpu | `llvm-cpu` | triple and `target-cpu` (`generic` default; `cortex-a76` option) | IREE codegen: everything |
+| cpu | `llvm-cpu` | triple, `target-cpu` (`generic` default; `cortex-a76` option), features (`+dotprod` on aarch64) and `--int8-data-tiling` | IREE codegen: everything |
 
 The runtime checks the same facts at load time: the Rocket flatbuffer
 format version, the Vulkan features the module needs, the CPU's ISA. A
@@ -482,6 +482,8 @@ What changed:
   | `iree_compiler` | API version, `ireeCompilerGetRevision()` (empty for every build here, so `unknown`), and the sha256 of `libIREECompiler.so` itself |
   | `rocket_plan_abi` | `ROCKET_PLAN_ABI_VERSION` the driver was built against. The library checks its own plugin against its own planner; the library hash is what pins the pair |
   | `llvmcpu_target_triple`, `llvmcpu_target_cpu` | as given |
+  | `llvmcpu_target_cpu_features` | the features added to the CPU's own: `+dotprod` for an aarch64 triple by default, `none` when nothing is added ([qdq-bert-profile.md](qdq-bert-profile.md), "Lever 1, measured") |
+  | `int8_data_tiling` | `attention` (int8 batch matmuls on the `mmt4d` ukernel; the aarch64 default), `all` or `off` |
   | `ranges` | `none` (room for the calibration hash) |
 
   No timestamps, no paths. The record describes the resolved configuration,
