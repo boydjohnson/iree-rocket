@@ -271,6 +271,11 @@ rocket-compiler with the name-preserving import.
 --dim NAME=V1,V2,...  a shape set: one static specialization per value (section 5)
 ```
 
+As landed (Phase 4), the lists of a shape set are **zipped**, not
+multiplied: `--dim height=224,160 --dim width=224,192` is two shapes. A name
+given one value applies to every shape, and an element may be a range, which
+makes that specialization a symbolic body.
+
 - **Every `dim_param` must be named on the command line.** An unnamed one is
   an error, as in `import_onnx.py` today. A symbolic dim nobody bounded
   can't be admitted, and the user should learn that at compile time, not
@@ -324,6 +329,8 @@ or the vmfb doubles per shape. That is a measurement, not an assumption.
   ResNet50 shape costs +16 KB.
 - The dispatch must sit at the ABI level, around out-of-line bodies. An
   `scf.if` inside the model function defeats IREE's constant hoisting.
+
+**Landed 2026-11-28; see "Phase 4 results".**
 
 ## Phase 0 results (2026-11-28)
 
@@ -1109,8 +1116,9 @@ Setup:
 
 ### How the module was built: one script, no compiler change
 
-`tools/shape_set_splice.py` is the whole hand-built part, about 100 lines of
-text splicing.
+`tools/shape_set_splice.py` was the whole hand-built part, about 100 lines
+of text splicing. It came in with PR #157 and was removed when Phase 4 landed
+(see "Phase 4 results"); git history has it.
 
 1. Import once per shape.
 2. Lower each import with
@@ -1291,7 +1299,7 @@ it needs no new compiler pass.**
    `--shapes 224x224,160x192`, and imports once per shape with
    `tools/import_onnx.py`'s pinning.
 2. Lower each import to input level.
-3. Splice as `tools/shape_set_splice.py --dispatch` does: one
+3. Splice as `tools/shape_set_splice.py --dispatch` did: one
    `@main_<shape>$async` per shape, `#util.inline.never`, under one public
    ABI stub that switches on `hal.buffer_view.dim`.
    - With an optional `--dim NAME=LO:HI`, the generic symbolic body becomes
@@ -1314,6 +1322,134 @@ Two things to settle when building it:
 - **The audit and report.** They already see 108 candidates as 2 x 54 and
   sum hardware jobs (fp16 132 + 94 = 226, int8 72 + 60 = 132). They should
   say per shape which body each candidate belongs to.
+
+## Phase 4 results (2026-11-28)
+
+Shape sets landed as the gate's design, with one change: the splice moved
+up to the torch level, and the dispatcher went into `rocket-compiler`.
+
+### What landed
+
+- **`tools/import_onnx.py --dim NAME=V1,V2,...`** builds the set.
+  - **Shapes:** set-valued names are zipped position by position, and a name
+    with one value applies to every shape.
+  - **Imports:** each shape is the script run once on its own, into
+    `<stem>.shapes/<tag>/`. So a specialization *is* the single-shape import:
+    the 224x224 body is byte-identical to a plain `--dim height=224 --dim
+    width=224` import.
+  - **The splice:** the bodies are spliced into one `<stem>.mlir`:
+    - one `func.func @main_graph$<tag>` per shape;
+    - the `#loc` aliases prefixed per body;
+    - one `dense_resource` block, refused if two imports' blocks differ;
+    - a `rocket.shape_set` module attribute giving, per body, the
+      `[arg, dim, lo, hi]` extents that select it.
+  - **Ranges:** an element can be `LO:HI` or `?`. `--dim height=224,128:224`
+    is a static 224x224 body plus the symbolic body for everything else in
+    the range.
+- **`rocket-compiler compile` and `audit`** (`rocket-compiler/src/shapeset.rs`)
+  read the attribute and run the module to the `abi` phase. There IREE has
+  given each torch function its own stubs, `@F` and `@F$async`
+  (`#util.inline.never`). Then the driver:
+  - **Builds `@main_graph$async`.** It reads each selecting extent once
+    (`hal.buffer_view.dim`), tests the bodies in order and calls the first
+    match with the caller's fences. Otherwise it fails with
+    `util.status.check_ok`: `INVALID_ARGUMENT; main_graph: the input's shape
+    matches no specialization in this module's shape set: height=224
+    width=224 (@main_graph$224x224), ...`.
+  - **Builds `@main_graph`.** This is IREE's own sync stub for the first
+    body, re-pointed at the dispatcher, so the ABI is exactly the
+    single-shape one.
+  - **Parses both** in a scratch module that declares the bodies, because
+    parsing verifies `util.call`'s callee, and moves them in.
+  - **Cleans up.** It erases the bodies' stubs, makes the `$async` bodies
+    private, and takes the attribute off.
+  - **Records the set** in the build record as `shape_set`, in dispatch
+    order (`main_graph$224x224(0.2=224,0.3=224) main_graph$160x192(...)`).
+    The key appears only on a shape-set build, so every other module's bytes
+    are unchanged.
+- **Refusals**, at compile time:
+  - fewer than two bodies;
+  - a body named like the entry point;
+  - an empty range;
+  - **a body an earlier one shadows** (first match wins, so a range listed
+    before a static shape inside it would make that shape dead code);
+  - bodies whose calling conventions differ;
+  - `--place` or `--strict`. Placement reads one graph, and a shape set has
+    every ONNX node once per body.
+
+### Gates (`main` @ `3178396` + this change, same lib and board setup as the gate)
+
+- **Unchanged without a set:**
+  - a single-shape `import_onnx.py` writes a byte-identical `.mlir`;
+  - `rocket-compiler` compiles a byte-identical `.vmfb` for it;
+  - rebuilding the shape-set module is byte-identical;
+  - unit tests 93/93, including the dispatcher text, ranges, several
+    results, the miss arm and shadowing.
+- **Size**, against the gate's hand-built dispatcher:
+
+  | build | total | constants | NPU exe | CPU exe | VM |
+  |---|---|---|---|---|---|
+  | fp16 224 + 160x192 | 51,131,069 | 51,072,896 (md5 = static 224's) | 1,904 (8, 7 packed) | 12,040 | 41,532 |
+  | int8 224 + 160x192 | 25,816,914 | 25,764,224 | 1,504 (6, 4 packed) | 7,800 | 41,084 |
+  | int8 224 + `128:224` | 25,818,114 | 25,764,224 | 1,504 (6, 4 packed) | 8,352 | 41,724 |
+
+  That is +720 B (fp16) and +608 B (int8) over the gate's modules: the miss
+  message and the record entry. Against one static build it is still
+  +16.4 KB and +16.4 KB.
+- **The `--no-offload` arm and the audit** work on a shape set.
+  - The audit reports 108 candidates, 142 Rocket sites and 132 hardware jobs
+    (72 + 60), and names each CPU site by its body
+    (`main_graph$160x192$async_dispatch_1_reduction_2048x30_i8xi32`).
+  - It does not yet say which body each *candidate* belongs to: both bodies
+    carry the same ONNX locations.
+- **Board, correctness:**
+  - `main_graph` on the fp16 and int8 sets is bit-exact against the
+    standalone static build at 224x224 and at 160x192.
+  - On the `224 + 128:224` module:
+    - 224 is bit-exact against the static build;
+    - 160x192 and 201x199 are bit-exact against the standalone `128:224`
+      symbolic build;
+    - 256x256 gets the miss error.
+- **Board, latency** (ms, median of 20, two interleaved passes, waiting for an
+  idle board):
+
+  | | static, own module | shape set |
+  |---|---|---|
+  | fp16 224 | 29.1, 28.7 | 28.8, 28.7 |
+  | fp16 160x192 | 20.6, 21.0 | 20.8, 20.7 |
+  | int8 224 | 18.3, 17.6 | 17.3, 18.4 |
+  | int8 160x192 | 12.9, 12.7 | 14.4, 12.9 |
+
+  With a range body, int8 224 is 16.9 ms (static: 17.8 in the same pass).
+  160x192 through the generic body is 13.8 ms (standalone `128:224`: 15.0;
+  both are the same body, so that gap is the board's int8 noise of about
+  1 ms).
+
+### Use
+
+```bash
+tools/import_onnx.py model.onnx --out-dir r50 --dim height=224,160 --dim width=224,192
+rocket-compiler compile --input r50/model.mlir --output r50.vmfb
+iree-run-module --module=r50.vmfb --device=rocket --device=local-task --task_topology_cpu_ids=4,5,6,7 \
+  --function=main_graph --input=1x3x160x192xf32=@r50/model.shapes/160x192/model.pixel_values.bin
+```
+
+### Not done
+
+- **`--place` / `--strict` with a set.** They need placement to read one
+  body's graph and to check each body's dispatches against it. Refused
+  until then.
+- **Per-body candidates in the audit.**
+- **Checking for shadowing at import time.** Today `rocket-compiler`
+  refuses a shadowed body, but only after every import has run. Import time
+  would be the cheaper place.
+- **A multi-input model.** The importer computes the selecting dims for every
+  graph input carrying a set-valued name, e.g. BERT's `input_ids` and
+  `attention_mask` both on `sequence_length`, and the dispatcher tests each.
+  Only single-input ResNet50 ran on the board.
+- **Import time scales with the set:** one full import per shape, plus one
+  oracle each unless `--skip-oracle` is given. Compile time adds about 1.5 s
+  per shape (the gate).
 
 ## Phases and gates
 
@@ -1356,15 +1492,20 @@ stem.**
 - The global avgpool's runtime divisor.
 - Gate: symbolic mnv2 int8, exact against the static int8 module at 224.
 
-**Phase 4: shape sets (section 5).** The gate measurement is done
-(2026-11-28, above).
-- Two ResNet50 specializations cost +16 KB (0.03-0.06%), with the weights
-  stored once.
-- Each runs at its standalone static latency, bit-exact.
-- int8 gains 12-14% over the best symbolic range.
-- What is left is the feature: a set-valued CLI and the
-  `tools/shape_set_splice.py --dispatch` structure inside `rocket-compiler`,
-  with an explicit miss arm.
+**Phase 4: shape sets (section 5). Done 2026-11-28; see the gate and the
+results above.**
+- The gate: two ResNet50 specializations cost +16 KB (0.03-0.06%), with the
+  weights stored once. Each runs at its standalone static latency,
+  bit-exact. int8 gains 12-14% over the best symbolic range.
+- The feature: a set-valued `import_onnx.py --dim`, and the dispatching
+  entry point that `rocket-compiler` installs after the `abi` phase, with an
+  explicit miss arm and an optional symbolic body.
+- Gates met: each specialization bit-exact against its standalone build on
+  the board, at its latency; static single-shape builds byte-identical to
+  before.
+- Left:
+  - `--place` and `--strict` with a shape set;
+  - the audit attributing each candidate to its body.
 
 **Out of scope: symbolic batch (DS2).** It is a wire-format and
 `conv::Shape` change, `N == 1` still covers every model here, and a batch is

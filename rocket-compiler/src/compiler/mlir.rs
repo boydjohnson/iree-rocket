@@ -168,6 +168,19 @@ api! {
     fn mlirValueGetLocation(value: MlirValue) -> MlirLocation;
     fn mlirBlockArgumentSetLocation(value: MlirValue, loc: MlirLocation);
 
+    // Building and removing top-level ops (the shape-set dispatcher).
+    fn mlirOperationCreateParse(ctx: MlirContext, source: MlirStringRef<'_>, source_name: MlirStringRef<'_>) -> MlirOperation;
+    fn mlirOperationPrint(op: MlirOperation, callback: StringCallback, user_data: *mut c_void);
+    fn mlirOperationRemoveFromParent(op: MlirOperation);
+    fn mlirOperationDestroy(op: MlirOperation);
+    fn mlirOperationGetNextInBlock(op: MlirOperation) -> MlirOperation;
+    fn mlirBlockGetFirstOperation(block: MlirBlock) -> MlirOperation;
+    fn mlirBlockAppendOwnedOperation(block: MlirBlock, op: MlirOperation);
+    fn mlirOperationGetNumDiscardableAttributes(op: MlirOperation) -> isize;
+    fn mlirOperationGetDiscardableAttribute(op: MlirOperation, pos: isize) -> MlirNamedAttribute;
+    fn mlirAttributeIsAInteger(attr: MlirAttribute) -> bool;
+    fn mlirIntegerAttrGetValueInt(attr: MlirAttribute) -> i64;
+
     fn mlirIdentifierGet(ctx: MlirContext, text: MlirStringRef<'_>) -> MlirIdentifier;
     fn mlirIdentifierStr(ident: MlirIdentifier) -> MlirStringRef<'static>;
     fn mlirStringAttrGet(ctx: MlirContext, text: MlirStringRef<'_>) -> MlirAttribute;

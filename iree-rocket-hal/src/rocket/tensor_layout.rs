@@ -10,6 +10,28 @@ use crate::rocket::conv::AccumulatorOutputTile;
 /// Physical byte width of one NC1HWC2 inner-channel block.
 pub const FEATURE_ATOMIC_BYTES: usize = 16;
 
+/// Copies one channel block between the dense and the atomic layout.
+///
+/// Every pack and compaction loop below moves one block per pixel per
+/// channel group. A `copy_from_slice` whose length is only known at run time
+/// compiles to an out-of-line `memcpy` call, and for a 16-byte atom the call
+/// costs more than the copy: on QDQ BERT the libc small-copy path was 7.9 of
+/// the 11.4 CPU-ms per inference spent in pack and compaction
+/// (agent-docs/qdq-bert-profile.md). A whole atom is therefore copied as a
+/// `[u8; 16]`, which is one load and one store. Partial tails and the
+/// accumulator's 128-byte blocks keep the general copy. `dst` and `src` must
+/// have the same length, as for `copy_from_slice`.
+#[inline(always)]
+fn copy_block(dst: &mut [u8], src: &[u8]) {
+    match (
+        <&mut [u8; FEATURE_ATOMIC_BYTES]>::try_from(&mut *dst),
+        <&[u8; FEATURE_ATOMIC_BYTES]>::try_from(src),
+    ) {
+        (Ok(dst), Ok(src)) => *dst = *src,
+        _ => dst.copy_from_slice(src),
+    }
+}
+
 // The coefficient layout and its packers live in `rocket_core::weights`
 // (COMPILER_ROADMAP.md 6.3) and are re-exported here so every caller and
 // test keeps its `tensor_layout::` path.
@@ -180,8 +202,10 @@ pub fn pack_nhwc_to_nc1hwc2_padded(
             let src_offset = dense_pixel + copied;
             let dst_offset =
                 surface * pixel_count * FEATURE_ATOMIC_BYTES + pixel * FEATURE_ATOMIC_BYTES;
-            packed[dst_offset..dst_offset + chunk_len]
-                .copy_from_slice(&dense[src_offset..src_offset + chunk_len]);
+            copy_block(
+                &mut packed[dst_offset..dst_offset + chunk_len],
+                &dense[src_offset..src_offset + chunk_len],
+            );
             if chunk_len < FEATURE_ATOMIC_BYTES {
                 packed[dst_offset + chunk_len..dst_offset + FEATURE_ATOMIC_BYTES].fill(0);
             }
@@ -229,8 +253,10 @@ pub fn compact_atomic_output(
             if src_off + chunk_len > scratch.len() || dst_off + chunk_len > dst.len() {
                 return written;
             }
-            dst[dst_off..dst_off + chunk_len]
-                .copy_from_slice(&scratch[src_off..src_off + chunk_len]);
+            copy_block(
+                &mut dst[dst_off..dst_off + chunk_len],
+                &scratch[src_off..src_off + chunk_len],
+            );
             written += chunk_len;
             pixel_written += chunk_len;
         }
@@ -278,8 +304,10 @@ pub fn compact_atomic_output_rect(
                 if src_off + chunk_len > scratch.len() || dst_off + chunk_len > dst.len() {
                     return written;
                 }
-                dst[dst_off..dst_off + chunk_len]
-                    .copy_from_slice(&scratch[src_off..src_off + chunk_len]);
+                copy_block(
+                    &mut dst[dst_off..dst_off + chunk_len],
+                    &scratch[src_off..src_off + chunk_len],
+                );
                 written += chunk_len;
                 pixel_written += chunk_len;
             }
@@ -324,8 +352,10 @@ pub fn compact_tiled_accumulator_output(
                     if src_off + chunk_len > tile_end || dst_off + chunk_len > dst.len() {
                         return written;
                     }
-                    dst[dst_off..dst_off + chunk_len]
-                        .copy_from_slice(&scratch[src_off..src_off + chunk_len]);
+                    copy_block(
+                        &mut dst[dst_off..dst_off + chunk_len],
+                        &scratch[src_off..src_off + chunk_len],
+                    );
                     written += chunk_len;
                     pixel_written += chunk_len;
                 }
@@ -1195,5 +1225,199 @@ mod chain_identity_tests {
                 consumer: CONSUMER_PIXELS,
             })
         );
+    }
+
+    // `copy_block` replaced four `copy_from_slice` calls. These are the loops
+    // as they were before that change, byte for byte, so the test below
+    // compares the fast paths with the old code, not with a second
+    // derivation of the layout.
+    fn reference_pack(dense: &[u8], pixels: usize, bpp: usize, packed_bpp: usize) -> Vec<u8> {
+        let mut packed = vec![0xA5; nc1hwc2_storage_size(pixels, packed_bpp).unwrap()];
+        let written = bpp.div_ceil(FEATURE_ATOMIC_BYTES) * pixels * FEATURE_ATOMIC_BYTES;
+        let len = packed.len();
+        if written < len {
+            packed[written..len].fill(0);
+        }
+        for pixel in 0..pixels {
+            let mut copied = 0;
+            while copied < bpp {
+                let surface = copied / FEATURE_ATOMIC_BYTES;
+                let chunk = (bpp - copied).min(FEATURE_ATOMIC_BYTES);
+                let src = pixel * bpp + copied;
+                let dst = surface * pixels * FEATURE_ATOMIC_BYTES + pixel * FEATURE_ATOMIC_BYTES;
+                packed[dst..dst + chunk].copy_from_slice(&dense[src..src + chunk]);
+                packed[dst + chunk..dst + FEATURE_ATOMIC_BYTES].fill(0);
+                copied += chunk;
+            }
+        }
+        packed
+    }
+
+    fn reference_compact(
+        scratch: &[u8],
+        source_pixels: usize,
+        pixels: impl Iterator<Item = (usize, usize)>,
+        bpp: usize,
+        block: usize,
+        dst: &mut [u8],
+    ) -> usize {
+        // (source pixel, destination pixel) pairs.
+        let mut written = 0;
+        for (src_pixel, dst_pixel) in pixels {
+            let mut done = 0;
+            while done < bpp {
+                let surface = done / block;
+                let chunk = (bpp - done).min(block);
+                let src = surface * source_pixels * block + src_pixel * block;
+                let dst_off = dst_pixel * bpp + done;
+                if src + chunk > scratch.len() || dst_off + chunk > dst.len() {
+                    return written;
+                }
+                dst[dst_off..dst_off + chunk].copy_from_slice(&scratch[src..src + chunk]);
+                written += chunk;
+                done += chunk;
+            }
+        }
+        written
+    }
+
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn atom_copies_match_the_variable_length_copy_they_replaced() {
+        let mut seed = 1;
+        for pixels in [1, 3, 7, 128] {
+            for bpp in [1, 2, 8, 15, 16, 17, 31, 32, 48, 130, 768] {
+                for (block, pad) in [(16, 0), (16, 16), (16, 40), (128, 0)] {
+                    seed += 1;
+                    let dense = noise(pixels * bpp, seed);
+                    if block == 16 {
+                        let packed_bpp = bpp + pad;
+                        let mut packed =
+                            vec![0xA5; nc1hwc2_storage_size(pixels, packed_bpp).unwrap()];
+                        let len = pack_nhwc_to_nc1hwc2_padded(
+                            &dense,
+                            pixels,
+                            bpp,
+                            packed_bpp,
+                            &mut packed,
+                        )
+                        .unwrap();
+                        assert_eq!(len, packed.len());
+                        assert_eq!(
+                            packed,
+                            reference_pack(&dense, pixels, bpp, packed_bpp),
+                            "pack pixels={pixels} bpp={bpp} packed_bpp={packed_bpp}"
+                        );
+                    }
+
+                    // Compaction reads whole blocks, so the cube is block-rounded.
+                    let surfaces = bpp.div_ceil(block);
+                    let scratch = noise(surfaces * pixels * block, seed + 1000);
+                    let mut fast = vec![0x5A; pixels * bpp];
+                    let mut slow = fast.clone();
+                    let a = compact_atomic_output(&scratch, pixels, pixels, bpp, block, &mut fast);
+                    let b = reference_compact(
+                        &scratch,
+                        pixels,
+                        (0..pixels).map(|p| (p, p)),
+                        bpp,
+                        block,
+                        &mut slow,
+                    );
+                    assert_eq!(
+                        (a, &fast),
+                        (b, &slow),
+                        "compact pixels={pixels} bpp={bpp} block={block}"
+                    );
+
+                    // A short destination stops both at the same block.
+                    let short = pixels * bpp - 1;
+                    let mut fast = vec![0; short];
+                    let mut slow = fast.clone();
+                    let a = compact_atomic_output(&scratch, pixels, pixels, bpp, block, &mut fast);
+                    let b = reference_compact(
+                        &scratch,
+                        pixels,
+                        (0..pixels).map(|p| (p, p)),
+                        bpp,
+                        block,
+                        &mut slow,
+                    );
+                    assert_eq!(
+                        (a, &fast),
+                        (b, &slow),
+                        "short compact pixels={pixels} bpp={bpp}"
+                    );
+
+                    // The rectangle variant: an image `width` wide, one sub-rectangle.
+                    if pixels >= 6 && pixels % 2 == 0 {
+                        let width = 2;
+                        let (row, rows, column, columns) = (1, pixels / 2 - 1, 1, 1);
+                        let mut fast = vec![0x5A; pixels * bpp];
+                        let mut slow = fast.clone();
+                        let a = compact_atomic_output_rect(
+                            &scratch, pixels, width, row, rows, column, columns, bpp, block,
+                            &mut fast,
+                        );
+                        let rect = (row..row + rows).flat_map(|r| {
+                            (column..column + columns).map(move |c| (r * width + c, r * width + c))
+                        });
+                        let b = reference_compact(&scratch, pixels, rect, bpp, block, &mut slow);
+                        assert_eq!((a, &fast), (b, &slow), "rect pixels={pixels} bpp={bpp}");
+                    }
+
+                    // The tiled accumulator variant: two tiles side by side.
+                    if pixels >= 2 && pixels % 2 == 0 {
+                        let tile_pixels = pixels / 2;
+                        let tile_bytes = surfaces * tile_pixels * block;
+                        let tiled = noise(2 * tile_bytes, seed + 2000);
+                        let tiles: Vec<AccumulatorOutputTile> = (0..2)
+                            .map(|t| AccumulatorOutputTile {
+                                scratch_offset: t * tile_bytes,
+                                scratch_bytes: tile_bytes,
+                                output_row: 0,
+                                output_column: t * tile_pixels,
+                                output_rows: 1,
+                                output_columns: tile_pixels,
+                            })
+                            .collect();
+                        let mut fast = vec![0x5A; pixels * bpp];
+                        let a = compact_tiled_accumulator_output(
+                            &tiled, &tiles, pixels, bpp, block, &mut fast,
+                        );
+                        let mut slow = vec![0x5A; pixels * bpp];
+                        let mut b = 0;
+                        for (t, tile) in tiles.iter().enumerate() {
+                            let local =
+                                &tiled[tile.scratch_offset..tile.scratch_offset + tile_bytes];
+                            b += reference_compact(
+                                local,
+                                tile_pixels,
+                                (0..tile_pixels).map(|p| (p, t * tile_pixels + p)),
+                                bpp,
+                                block,
+                                &mut slow,
+                            );
+                        }
+                        assert_eq!(
+                            (a, &fast),
+                            (b, &slow),
+                            "tiled pixels={pixels} bpp={bpp} block={block}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
