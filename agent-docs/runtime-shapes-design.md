@@ -1701,6 +1701,152 @@ different graph.
   arithmetic: 12 more CPU dispatches per body. Its output is still bit-exact
   against the static export at both lengths, at the same latency.
 
+## ResNet50's symbolic-vs-static gap, profiled (2026-11-29, `main` @ `f9f28ec`)
+
+Phases 2 and 3 left ResNet50 slower with symbolic H/W than static: int8
+18.2 against 16.6 ms, fp16 30.2 against 28.8. This finds the int8 cause,
+fixes it, and accounts for the fp16 remainder.
+
+How it ran:
+
+- Both models were imported from the same symbolic ONNX
+  (`r50q_hw.onnx`, the per-channel QDQ export, and `r50_hw.onnx`, fp16), at
+  `--dim height=224 --dim width=224` and at a range: `128:224` for int8,
+  `128:256` for fp16.
+- The compiler lib was relinked from `main`.
+- Board `orangepi`, 600 MHz, performance governor, NPU IRQs on cpu6,
+  `--task_topology_cpu_ids=4,5,6,7`. Three interleaved passes, median of 15
+  each, idle-checked.
+
+**int8: the three edges around the 3x3 max pool are the whole gap.**
+
+- The two builds differ in exactly three layout edges: stem conv -> max pool,
+  and max pool -> `layer1.0.conv1` and `layer1.0.downsample`. Static packs
+  all three. Symbolic leaves them dense: the PPU rounds its surface stride
+  up to four pixels, and at the 1x1 placeholder `rocket-assign-layout`
+  can't prove that `round4(H*W) == H*W`.
+- The refusal is correct. At 201x199 the pool's output is 51x50 = 2550
+  pixels, which the PPU strides at 2552.
+- The experiment compared symbolic edges at a 2x2 placeholder instead,
+  which assumes every pixel count is a multiple of 4. All three edges then
+  pack (85/85, like static).
+
+| ms | pass 1 | pass 2 | pass 3 |
+|---|---|---|---|
+| int8 static | 16.9 | 18.7 | 18.6 |
+| int8 `128:224` | 19.6 | 20.0 | 19.6 |
+| int8 `128:224`, 2x2 placeholder | 16.8 | 18.8 | 16.6 |
+| fp16 static | 27.9 | 28.0 | 28.2 |
+| fp16 `128:256` | 28.8 | 28.7 | 29.1 |
+
+- Static int8 is bimodal (16.6-16.9 or 18.6-18.8) on this board; the
+  symbolic build never reaches the low mode.
+- Correctness of the experiment build:
+  - bit-exact against static at 224 and against the shipped symbolic build
+    at 160x192;
+  - at 201x199 the driver refuses with `INTERNAL: conv input was declared
+    packed but the producer's cube does not match: producer surfaces 2552
+    pixels apart, consumer packs at 2550`.
+
+  So the 2x2 placeholder is a measurement, not a fix.
+- `ROCKET_PROFILE`, per inference, symbolic against static:
+  - `pack.input` 0.63 against 0.004 ms, and `compact` 0.39 against 0.09;
+    the pool's own repack is 0.47 ms of that `pack.input`;
+  - in that one run `record` (2.4 against 1.3 ms) and `outside` (2.7
+    against 1.3) also doubled, with 62% of host time on cpu6, the NPU IRQ
+    core;
+  - the experiment build matches static on every phase.
+
+**The fix: an edge checked at dispatch (2026-11-29).** The driver already
+had nearly everything:
+
+- `chainable_cube` compares the real geometries at dispatch.
+- A consumer that repacks calls `note_dense_read`, which makes the producer
+  keep its compaction, so lazy compaction stays sound.
+
+What it lacked was permission to fall back: a declared edge whose geometries
+disagreed was `INTERNAL`. That stays right for a static model, where it can
+only mean a compiler bug. The change:
+
+- **The layout word** gains `checked_inputs`, one bit per input in bits
+  8-15, on top of the packed bit. `DispatchLayout::input` decodes three
+  cases: `Dense`, `Packed`, and `PackedIfMatching`. Only bindings 0-7 can
+  be declared now; the conv's four is the most any kind has.
+- **`rocket-assign-layout`** compares a symbolic edge again at a 2x2
+  placeholder when the 1x1 comparison refuses it. A 2x2 placeholder stands
+  for any pixel count that is a multiple of four. If the edge holds there,
+  the PPU stride was the only refusal, and the edge is declared packed with
+  its checked bit set. The record's verdict is `packed`, and its reason
+  says "packed if the pixel count is a multiple of four, checked at
+  dispatch".
+- **The driver** repacks on a checked edge whose geometries disagree.
+  Every other mismatch is still `INTERNAL`.
+
+Gates:
+
+- Unit tests: rocket-core 66, rocket-plan-ffi 21, rocket-hal-driver 69,
+  rocket-compiler 104. Lit 68/68, where `rocket_assign_layout.mlir`'s
+  symbolic pool case now expects word 257 and the pool's reader count.
+- **Byte gate**, base lib (`main` @ `85b4986`) against the new one, NPU arm,
+  same spec path. Six builds are identical apart from the record's library
+  hash: int8 static and `128:256` ResNet50, fp16 static and `128:256`
+  ResNet50, and int8 static and `128:256` MobileNetV2. Only int8 `128:224`
+  ResNet50 changes, now with 85/85 packed edges like static. At `128:256`
+  the max pool's input is past the int8 s2 pool envelope, so it is on the
+  CPU and has no such edge.
+- **Board correctness.** Every output is bit-exact against the base build
+  of the same model:
+  - the symbolic build at 224 (= static), 160x192 and 201x199;
+  - fp16 static and int8 MobileNetV2 under the new runtime.
+- **What happens at 201x199.** Under `ROCKET_LAYOUT=debug`:
+  - The stem -> pool edge chains (101x100 = 10100 pixels).
+  - The two pool -> conv edges repack ("producer surfaces 2552 pixels
+    apart, consumer packs at 2550"). At 224 nothing repacks.
+- **Old runtimes.** A new `.vmfb` on an older runtime still fails `INTERNAL`
+  at a size whose pixel count isn't a multiple of four. The old runtime
+  reads only the packed bit.
+
+`ROCKET_PROFILE`, per inference, base -> new symbolic build:
+
+| size | `pack.input` ms | `compact` ms | compactions skipped |
+|---|---|---|---|
+| 224 | 0.60 -> 0.003 | 0.38 -> 0.09 | 67 -> 69 (static: 0.003, 0.09, 69) |
+| 160x192 | 0.42 -> 0.003 | 0.23 -> 0.05 | 67 -> 69 |
+| 201x199 | 0.50 -> 0.16 | 0.33 -> 0.14 | 67 -> 68 |
+
+Latency at 224, three interleaved passes, median of 15 each:
+
+| ms | pass 1 | pass 2 | pass 3 |
+|---|---|---|---|
+| static, base | 19.3 | 17.0 | 18.6 |
+| symbolic, base | 19.6 | 19.6 | 19.9 |
+| symbolic, new | 17.6 | 17.0 | 18.8 |
+| static, new | 18.7 | 18.6 | 18.8 |
+
+- At 224 the symbolic build is now within static's spread, where it used to
+  sit at the top of it. That is the int8 gap closed.
+- At 160x192 and 201x199 the wall difference is inside the board's int8
+  noise of about 1.5 ms. Base 13.3-14.4 against new 12.8-15.0 at 160x192;
+  15.9-17.5 against 15.8-17.1 at 201x199. The phase counts above are the
+  measurable change.
+
+Asking the user for divisibility (`--dim height=128:224/8`, which
+BindSymbolicShapes can carry as `udiv`) would prove these edges at compile
+time instead, but only for inputs that honour it. It isn't needed now.
+
+**fp16: about 0.8 ms, all of it on the CPU.** `perf` with
+`tools/bench/perf_wall_by_dispatch.py`, wall ms per inference, symbolic
+against static:
+
+- the CPU 3x3 max pool compiled for dynamic sizes, 1.32 against 0.97;
+- the stem's pad-then-slice memcpy (Phase 2's one extra CPU site), 0.38
+  against 0.16;
+- host time, 3.68 against 3.36.
+
+Every NPU edge packs in both builds. Static fp16 runs that max pool on the
+CPU too, so putting it on the NPU is a lever for both builds, not for this
+gap.
+
 ## Phases and gates
 
 **Phase 0: compiles at all. Done 2026-11-28; see above.**

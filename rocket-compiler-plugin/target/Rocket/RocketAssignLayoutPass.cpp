@@ -44,9 +44,22 @@
 // one buffer, and with equal pixel widths (checked) they describe it with
 // equal pixel counts. What stays unprovable is the PPU's surface stride,
 // rounded up to four pixels, against an exact one; comparing the two at the
-// placeholder refuses exactly those mixed edges. The driver checks the real
-// geometry of every declared edge per dispatch and fails INTERNAL on a
-// mismatch, so a wrong declaration would be loud, not wrong numbers.
+// placeholder refuses exactly those mixed edges.
+//
+// Those edges are not dense, though: at 224x224 ResNet50's max pool and its
+// three neighbours have pixel counts that are multiples of four, and the
+// stride then matches (agent-docs/runtime-shapes-design.md, "ResNet50's
+// symbolic-vs-static gap, profiled"). An edge refused at 1x1 is compared
+// again at 2x2, which is any pixel count that is a multiple of four. If it
+// holds there, the PPU stride was the only refusal, and the edge is declared
+// packed *if matching* (`InputDeclaration::PackedIfMatching`, the checked
+// bit): the driver compares the real geometries at dispatch and repacks the
+// dense bytes when they differ. The dense read makes the producer keep its
+// compaction, so the reader count stays a ceiling.
+//
+// The driver checks the real geometry of every other declared edge per
+// dispatch and fails INTERNAL on a mismatch, so a wrong declaration would be
+// loud, not wrong numbers.
 
 #include <optional>
 #include <string>
@@ -67,7 +80,10 @@ namespace {
 using namespace rocket_query;
 
 constexpr StringLiteral kLayoutDecisionsAttrName = "rocket.layout_decisions";
+constexpr uint32_t kCheckedShift = 8;
 constexpr uint32_t kReadersShift = 16;
+// Input bindings the layout word can declare (`DispatchLayout::DECLARABLE_INPUTS`).
+constexpr unsigned kDeclarableInputs = 8;
 
 // One side of an edge, as rocket_plan_cube_geometry describes it.
 struct Cube {
@@ -118,6 +134,8 @@ struct Site {
   bool symbolic = false;
   // Decisions.
   uint32_t packedInputs = 0;
+  // The subset of packedInputs whose identity is checked at dispatch.
+  uint32_t checkedInputs = 0;
   uint32_t packedReaders = 0;
 };
 
@@ -331,6 +349,8 @@ struct Edge {
   // "argument", "cpu", "other" when `producer` is null.
   std::string producerKind;
   bool packed = false;
+  // Packed only if the real geometries match at dispatch.
+  bool checked = false;
   std::string reason;
 };
 
@@ -405,7 +425,7 @@ struct RocketAssignLayoutPass
         if (index >= arguments.size()) {
           continue;
         }
-        Edge edge{site.get(), binding, nullptr, "", false, ""};
+        Edge edge{site.get(), binding, nullptr, "", false, false, ""};
         if (site->op.isOperandTied(site->op.getWorkload().size() + index)) {
           edge.producerKind = "tied";
           edge.reason = "the binding is a tied operand";
@@ -443,11 +463,30 @@ struct RocketAssignLayoutPass
                                          "equal pixel widths)"
                                        : "geometries identical";
               } else if (symbolic) {
-                edge.reason = std::string(message) +
-                              " (symbolic extents: compared at 1x1, so a four-rounded PPU "
-                              "stride against an exact one cannot be proven equal)";
+                // A pixel count that is a multiple of four: the PPU's
+                // rounding is then the identity, and nothing else
+                // `chain_identity` checks depends on the extent.
+                rocket_plan_cube_desc_t produced4 = produced, consumed4 = consumed;
+                produced4.width = produced4.height = 2;
+                consumed4.width = consumed4.height = 2;
+                char ignored[256] = {0};
+                if (rocket_plan_chain_identity(&produced4, &consumed4, ignored,
+                                               sizeof(ignored)) == ROCKET_PLAN_OK) {
+                  edge.packed = true;
+                  edge.checked = true;
+                  edge.reason = std::string("packed if the pixel count is a multiple of four, "
+                                            "checked at dispatch (symbolic extents: ") +
+                                message + " at 1x1)";
+                } else {
+                  edge.reason = std::string(message) +
+                                " (symbolic extents: compared at 1x1 and 2x2)";
+                }
               } else {
                 edge.reason = message;
+              }
+              if (edge.packed && binding >= kDeclarableInputs) {
+                edge.packed = edge.checked = false;
+                edge.reason = "the layout word declares input bindings 0-7 only";
               }
             }
           } else {
@@ -460,6 +499,9 @@ struct RocketAssignLayoutPass
         }
         if (edge.packed) {
           site->packedInputs |= 1u << binding;
+        }
+        if (edge.checked) {
+          site->checkedInputs |= 1u << binding;
         }
         edges.push_back(edge);
       }
@@ -527,7 +569,8 @@ struct RocketAssignLayoutPass
                                  << position << " is not an i32 push constant";
           return signalPassFailure();
         }
-        uint32_t word = (site->packedInputs & 0xFFFFu) |
+        uint32_t word = (site->packedInputs & 0xFFu) |
+                        ((site->checkedInputs & 0xFFu) << kCheckedShift) |
                         (std::min<uint32_t>(site->packedReaders, 0xFFFFu) << kReadersShift);
         Value constant = arith::ConstantOp::create(
             builder, site->op.getLoc(), builder.getI32IntegerAttr(static_cast<int32_t>(word)));
