@@ -52,10 +52,10 @@ def Rocket_MatchAdmittedOp : Op<Transform_Dialect, "rocket.match.admitted",
     and `int8_requant`. Omitted, the rung is read from the operand types,
     which is right for every fp16 matcher.
 
-    `no_offload` makes the op decline unconditionally. That is how
-    `rocket-compiler --no-offload` defeats the match loop now that the
-    matchers carry no dimension bounds to rewrite; see
-    `rocket-compiler/src/spec.rs`.
+    It also declines an op that `rocket-compiler`'s placement keeps off the
+    NPU: every op under `rocket.no_npu` (`--cpu`), and an op whose location
+    names a node `rocket.sections` places elsewhere (`--place`). See
+    `RocketSections.h`.
 
     #### Return modes
 
@@ -66,8 +66,7 @@ def Rocket_MatchAdmittedOp : Op<Transform_Dialect, "rocket.match.admitted",
   }];
 
   let arguments = (ins TransformHandleTypeInterface:$operand_handle,
-                       OptionalAttr<StrAttr>:$precision,
-                       UnitAttr:$no_offload);
+                       OptionalAttr<StrAttr>:$precision);
   let assemblyFormat = "$operand_handle prop-dict attr-dict `:` type($operand_handle)";
   let extraClassDeclaration = SingleOpMatcher.extraDeclaration;
 
