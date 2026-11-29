@@ -1,5 +1,6 @@
 mod audit;
 mod bindings;
+mod calibrate;
 mod cli;
 mod compiler;
 mod decisions;
@@ -7,6 +8,7 @@ mod devices;
 mod identity;
 mod layout;
 mod numerics;
+mod ort_bindings;
 mod placement;
 mod quantize;
 mod report;
@@ -32,6 +34,7 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         cli::Command::Compile(args) => run_compile(args),
         cli::Command::Audit(args) => run_audit(args),
+        cli::Command::Calibrate(args) => calibrate::run(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

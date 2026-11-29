@@ -27,6 +27,11 @@ pub enum Command {
     /// each, what ended up on Rocket vs CPU, and the reconciliation between
     /// them.
     Audit(AuditArgs),
+    /// Calibrate a float model for `--quantize-ranges`: run it with
+    /// onnxruntime over `.npy` inputs and write the min and max of every
+    /// tensor the `rocket-quantize` pass reads a range for, as
+    /// `ranges.json`. agent-docs/quantize-in-compiler-design.md, Phase 1.
+    Calibrate(CalibrateArgs),
 }
 
 #[derive(Args, Clone)]
@@ -332,11 +337,12 @@ pub struct QuantizeArgs {
     /// DequantizeLinear form `tools/quantize_onnx_int8.py --per-channel`
     /// writes. The file is tied to one import of one model and one set of
     /// these options by a fingerprint of its tap list, and the compile is
-    /// refused when they do not match. Phase 0 writes it with
-    /// `quantize_onnx_int8.py --quantize-taps ... --ranges-output ...` from
-    /// onnxruntime's own calibration. The file's hash is recorded in the
-    /// module's build record. A shape set is quantized body by body from the
-    /// one file, made for one of its shapes.
+    /// refused when they do not match. `rocket-compiler calibrate` writes
+    /// it, as does `quantize_onnx_int8.py --quantize-taps ... --ranges-output
+    /// ...` (Phase 0); both take the ranges from onnxruntime's own kernels.
+    /// The file's hash is recorded in the module's build record. A shape set
+    /// is quantized body by body from the one file, made for one of its
+    /// shapes.
     #[arg(long, value_name = "RANGES")]
     pub quantize_ranges: Option<PathBuf>,
 
@@ -366,6 +372,80 @@ pub struct QuantizeArgs {
     /// `tools/import_onnx.py` import keeps. Repeatable.
     #[arg(long, value_name = "NODE")]
     pub quantize_exclude: Vec<String>,
+}
+
+/// `rocket-compiler calibrate`. The only subcommand that loads onnxruntime;
+/// compiling never does.
+#[derive(Args, Clone, Debug)]
+pub struct CalibrateArgs {
+    /// Path to libIREECompiler.so, for the `rocket-quantize-taps` pass; see
+    /// `compile --iree-compiler-lib`.
+    #[arg(long)]
+    pub iree_compiler_lib: Option<PathBuf>,
+
+    /// The float model's import (`tools/import_onnx.py` of the `--onnx`
+    /// model): the MLIR `compile --quantize-ranges` will quantize.
+    #[arg(long)]
+    pub input: PathBuf,
+
+    /// The ONNX model the import was made from. For the Phase 0 reference,
+    /// the prepared model (`quantize_onnx_int8.py --keep-prepared`). Taps map
+    /// to its tensors by op ordinal, checked by op type, node name and shape.
+    #[arg(long)]
+    pub onnx: PathBuf,
+
+    /// A directory of `.npy` files, read in name order. Each holds one input
+    /// of the model's input shape, or a stack of them along a leading batch
+    /// dimension when the model's batch is 1. The data type must be the
+    /// input's.
+    #[arg(long, value_name = "DIR")]
+    pub calibration_inputs: PathBuf,
+
+    /// Where to write `ranges.json` for these options.
+    #[arg(long)]
+    pub output: PathBuf,
+
+    /// Calibrate for `compile --quantize-residual-skip`. The tap list, and so
+    /// the file, depends on the options: use the same ones to compile.
+    #[arg(long)]
+    pub quantize_residual_skip: bool,
+
+    /// Calibrate for `compile --quantize-classifier`.
+    #[arg(long)]
+    pub quantize_classifier: bool,
+
+    /// Calibrate for `compile --quantize-exclude=NODE`. Repeatable.
+    #[arg(long, value_name = "NODE")]
+    pub quantize_exclude: Vec<String>,
+
+    /// Also write the ranges for another option set from the same run:
+    /// `OPTIONS=PATH`, OPTIONS being `none` or a comma list of
+    /// `residual-skip`, `classifier` and `exclude:NODE`. The model runs once
+    /// over the union of every set's tensors. Repeatable.
+    #[arg(long, value_name = "OPTIONS=PATH")]
+    pub also_output: Vec<String>,
+
+    /// libonnxruntime.so, 1.23 or later. Falls back to $ORT_DYLIB_PATH, then
+    /// to the dynamic loader's search path. The pip wheel's
+    /// `onnxruntime/capi/libonnxruntime.so.<version>` works as is.
+    #[arg(long, value_name = "LIB")]
+    pub onnxruntime_lib: Option<PathBuf>,
+
+    /// onnxruntime's intra-op thread count. It changes the ranges: ORT's
+    /// conv kernels split the work by thread, and MobileNetV2 calibrated on
+    /// 1, 2, 4 and 8 threads gives four different sets of ranges (up to 9
+    /// ulp apart). So the default is 1, which gives the same file on any
+    /// machine with the same ORT build and CPU features. 0 is ORT's own
+    /// default, one thread per physical core, which is what
+    /// `tools/quantize_onnx_int8.py` calibrates with: use it to reproduce
+    /// that script's ranges on the same machine.
+    #[arg(long, default_value_t = 1)]
+    pub intra_op_threads: usize,
+
+    /// Also write the augmented ONNX model (the model plus its ReduceMin and
+    /// ReduceMax outputs) here, to compare with ORT's own.
+    #[arg(long, value_name = "PATH")]
+    pub save_augmented: Option<PathBuf>,
 }
 
 #[derive(Args)]

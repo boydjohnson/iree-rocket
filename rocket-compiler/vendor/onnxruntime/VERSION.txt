@@ -1,0 +1,10 @@
+onnxruntime v1.23.2 (ORT_API_VERSION 23), include/onnxruntime_c_api.h and
+include/onnxruntime_ep_c_api.h, unmodified, from the Microsoft.ML.OnnxRuntime
+1.23.2 NuGet package (build/native/include/), 2026-11-29.
+sha256 onnxruntime_c_api.h    820cc6c379d259045d96dcce9d30f2505fdb31ba526e294a283083d015914466
+sha256 onnxruntime_ep_c_api.h d0b1fbec98ad50d900dcc97ca081b34df6a0b6ba70a155b36563f9fee7018340
+
+Pinned to the oldest onnxruntime `rocket-compiler calibrate` supports: the C
+API is backward compatible, so a header at API version N runs against any
+library at N or later (the board-conversion venv has 1.23.2, optimum-onnx
+1.28.0). Only `calibrate` loads the library, at run time.
