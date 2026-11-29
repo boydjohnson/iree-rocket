@@ -76,7 +76,26 @@ impl Decision {
             "hardware" => "a fixed hardware bound; no plan under the current policy",
             "validation" => "validation policy: register-representable, not measured",
             "cost" => "cost policy: offloading this was measured to be slower",
+            "placement" => "placed off the NPU by a --place rule",
             _ => "the planner failed internally; this is a bug report",
+        }
+    }
+}
+
+impl DecisionRecord {
+    /// Marks every candidate whose node a `--place` rule put off the NPU, so
+    /// the audit reports it as placed rather than as declined by a matcher.
+    /// `placed` maps node name -> the rule that placed it, for those nodes.
+    pub fn mark_placed(&mut self, placed: &std::collections::HashMap<String, String>) {
+        for decision in &mut self.decisions {
+            if let Some(rule) = placed.get(&decision.location) {
+                decision.decision = "cpu".to_string();
+                decision.status = "placed".to_string();
+                decision.limit = "placement".to_string();
+                decision.detail = format!("placed by `{rule}`");
+                decision.jobs = 0;
+                decision.columns = 0;
+            }
         }
     }
 }

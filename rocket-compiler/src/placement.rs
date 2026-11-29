@@ -295,6 +295,30 @@ pub struct Node {
     pub name: String,
     pub op_type: String,
     pub operands: Vec<Source>,
+    /// Each result's type as printed (`!torch.vtensor<[1,32,112,112],f16>`).
+    pub result_types: Vec<String>,
+    /// Each result's ONNX tensor name, when the import recorded them.
+    pub outputs: Vec<String>,
+}
+
+/// Bytes in a `!torch.vtensor<[d0,d1,...],dtype>`; `None` for a symbolic
+/// extent or a type this doesn't know.
+pub fn tensor_bytes(ty: &str) -> Option<u64> {
+    let inner = ty.strip_prefix("!torch.vtensor<[")?;
+    let (dims, rest) = inner.split_once("],")?;
+    let dtype = rest.strip_suffix('>')?;
+    let element: u64 = match dtype {
+        "f64" | "si64" | "ui64" | "i64" => 8,
+        "f32" | "si32" | "ui32" | "i32" => 4,
+        "f16" | "bf16" | "si16" | "ui16" | "i16" => 2,
+        "si8" | "ui8" | "i8" | "i1" => 1,
+        _ => return None,
+    };
+    let mut count = 1u64;
+    for dim in dims.split(',').filter(|d| !d.is_empty()) {
+        count = count.checked_mul(dim.trim().parse::<u64>().ok()?)?;
+    }
+    count.checked_mul(element)
 }
 
 /// The ONNX graph as the module shows it right after parsing.
@@ -445,7 +469,7 @@ pub fn resolve(graph: &Graph, rules: Vec<Rule>, set: DeviceSet) -> Result<Resolu
 impl Resolution {
     /// The audit's table: every node, the device and numerics it was given,
     /// and the rule that gave them; `default` for the rest.
-    pub fn render(&self, graph: &Graph) -> String {
+    pub fn render(&self, graph: &Graph, outcome: Option<&crate::sections::Outcome>) -> String {
         let placed = self.placed_by.iter().filter(|r| r.is_some()).count();
         let mut out = format!(
             "Placement rules ({} rule(s); {} of {} node(s) placed by a rule, the rest by \
@@ -464,7 +488,10 @@ impl Resolution {
             .map(|n| n.op_type.len())
             .max()
             .unwrap_or(0);
-        for (node, rule) in graph.nodes.iter().zip(&self.placed_by) {
+        for (index, (node, rule)) in graph.nodes.iter().zip(&self.placed_by).enumerate() {
+            let ran = outcome
+                .map(|o| format!("  runs on {}", o.ran_on[index].label(&o.fallback)))
+                .unwrap_or_default();
             let placement = match rule {
                 Some(i) => {
                     let rule = &self.rules[*i];
@@ -478,7 +505,7 @@ impl Resolution {
                 None => "default".to_string(),
             };
             out.push_str(&format!(
-                "    {:width$}  {:op_width$}  {placement}\n",
+                "    {:width$}  {:op_width$}  {placement}{ran}\n",
                 node.name, node.op_type
             ));
         }
@@ -486,9 +513,12 @@ impl Resolution {
     }
 
     /// `"node_placement"` for `--report-json`.
-    pub fn to_json(&self, graph: &Graph) -> String {
+    pub fn to_json(&self, graph: &Graph, outcome: Option<&crate::sections::Outcome>) -> String {
         let mut out = String::from("  \"node_placement\": [\n");
         for (i, (node, rule)) in graph.nodes.iter().zip(&self.placed_by).enumerate() {
+            let ran = outcome
+                .map(|o| crate::audit::json_string(&o.ran_on[i].label(&o.fallback)))
+                .unwrap_or_else(|| "null".to_string());
             let comma = if i + 1 == graph.nodes.len() { "" } else { "," };
             let (device, numerics, origin) = match rule {
                 Some(r) => {
@@ -506,12 +536,32 @@ impl Resolution {
             };
             out.push_str(&format!(
                 "    {{\"node\": {}, \"op\": {}, \"device\": {device}, \"numerics\": \
-                 {numerics}, \"rule\": {origin}}}{comma}\n",
+                 {numerics}, \"rule\": {origin}, \"ran_on\": {ran}}}{comma}\n",
                 crate::audit::json_string(&node.name),
                 crate::audit::json_string(&node.op_type),
             ));
         }
         out.push_str("  ]");
+        if let Some(outcome) = outcome {
+            out.push_str(",\n  \"boundaries\": [\n");
+            for (i, b) in outcome.boundaries.iter().enumerate() {
+                let comma = if i + 1 == outcome.boundaries.len() {
+                    ""
+                } else {
+                    ","
+                };
+                out.push_str(&format!(
+                    "    {{\"tensor\": {}, \"from\": {}, \"to\": {}, \"bytes\": {}}}{comma}\n",
+                    crate::audit::json_string(&b.tensor),
+                    crate::audit::json_string(&b.from.label(&outcome.fallback)),
+                    crate::audit::json_string(&b.to.label(&outcome.fallback)),
+                    b.bytes
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "null".to_string())
+                ));
+            }
+            out.push_str("  ]");
+        }
         out
     }
 }
@@ -614,11 +664,20 @@ pub fn read_graph(api: &MlirApi, module: MlirOperation) -> Graph {
                     }
                 }
             }
+            let mut result_types = Vec::new();
+            unsafe {
+                for i in 0..(api.mlirOperationGetNumResults)(op) {
+                    let ty = (api.mlirValueGetType)((api.mlirOperationGetResult)(op, i));
+                    result_types.push(print_type(api, ty));
+                }
+            }
             self.node_of.insert(op, self.graph.nodes.len());
             self.graph.nodes.push(Node {
                 name: names.into_iter().next().unwrap_or_default(),
                 op_type,
                 operands,
+                result_types,
+                outputs: Vec::new(),
             });
         }
     }
@@ -653,15 +712,30 @@ pub fn read_graph(api: &MlirApi, module: MlirOperation) -> Graph {
         .map(|(i, n)| (n.name.as_str(), i))
         .collect();
     let mut tensors = Vec::new();
+    let mut named = Vec::new();
     for (node, names) in &outputs {
         if let Some(&i) = by_name.get(node.as_str()) {
             for (k, tensor) in names.iter().enumerate() {
                 tensors.push((tensor.clone(), Source::Node(i, k)));
             }
+            named.push((i, names.clone()));
         }
     }
     graph.tensors.extend(tensors);
+    for (i, names) in named {
+        graph.nodes[i].outputs = names;
+    }
     graph
+}
+
+fn print_type(api: &MlirApi, ty: crate::compiler::mlir::MlirType) -> String {
+    unsafe extern "C" fn append(piece: MlirStringRef<'static>, user_data: *mut c_void) {
+        let out = unsafe { &mut *user_data.cast::<String>() };
+        out.push_str(&unsafe { piece.to_owned_string() });
+    }
+    let mut out = String::new();
+    unsafe { (api.mlirTypePrint)(ty, append, (&mut out as *mut String).cast()) };
+    out
 }
 
 /// `rocket.onnx.node_outputs`, then removes it from the module.
@@ -726,6 +800,8 @@ mod tests {
             name: name.to_string(),
             op_type: op.to_string(),
             operands,
+            result_types: vec!["!torch.vtensor<[1,8,4,4],f16>".to_string()],
+            outputs: vec![format!("{name}_output_0")],
         };
         let nodes = vec![
             node("/a/Conv", "Conv", vec![Source::Input(0)]),
@@ -751,6 +827,18 @@ mod tests {
     }
 
     const BOTH: DeviceSet = DeviceSet::DEFAULT;
+
+    #[test]
+    fn tensor_bytes_reads_torch_types() {
+        assert_eq!(
+            tensor_bytes("!torch.vtensor<[1,32,112,112],f16>"),
+            Some(802_816)
+        );
+        assert_eq!(tensor_bytes("!torch.vtensor<[1,1000],f32>"), Some(4000));
+        assert_eq!(tensor_bytes("!torch.vtensor<[],ui8>"), Some(1));
+        assert_eq!(tensor_bytes("!torch.vtensor<[1,?],f32>"), None);
+        assert_eq!(tensor_bytes("!torch.none"), None);
+    }
 
     #[test]
     fn rules_parse_with_and_without_numerics() {
@@ -920,16 +1008,16 @@ mod tests {
             BOTH,
         )
         .unwrap();
-        let text = r.render(&g);
+        let text = r.render(&g, None);
         assert!(text.contains("3 of 4 node(s)"), "{text}");
         assert!(
             text.contains("/a/Conv        Conv     npu fp16 t:1"),
             "{text}"
         );
         assert!(text.contains("/b/Conv        Conv     default"), "{text}");
-        let json = r.to_json(&g);
+        let json = r.to_json(&g, None);
         assert!(
-            json.contains(r#"{"node": "/head/Softmax", "op": "Softmax", "device": "cpu", "numerics": null, "rule": "t:1"}"#),
+            json.contains(r#"{"node": "/head/Softmax", "op": "Softmax", "device": "cpu", "numerics": null, "rule": "t:1", "ran_on": null}"#),
             "{json}"
         );
     }

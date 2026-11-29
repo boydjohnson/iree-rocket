@@ -63,6 +63,11 @@ pub fn validate_module_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// `sha256:<hex>` of a string.
+pub fn sha256_text(text: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
+}
+
 /// `sha256:<hex>` of a file's contents, streamed so a 300 MB library is not
 /// read into memory at once.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
