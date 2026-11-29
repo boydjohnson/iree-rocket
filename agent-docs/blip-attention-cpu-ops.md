@@ -8,6 +8,15 @@ and measured), [ROADMAP.md](../ROADMAP.md) "Attention, and which FlashAttention
 ideas transfer", and [ISSUES.md](../ISSUES.md) C15 (the attention offload) and
 P10 (the CPU softmax tile).
 
+> **Current state (2026-11-29).** Every "789 ms" below is the 2026-11-28
+> baseline before D1 (the figures were not re-measured here).
+> - Static BLIP after D1: **745 ms** (#130: "783 -> 745 ms"). On the
+>   3.14 survey it is **779 ms** on 4xA76 (817 -> 779 ms;
+>   [iree-3.14-bump.md](iree-3.14-bump.md), "10-model survey").
+> - Symbolic BLIP at 384: **803-811 ms** against static 739-750 (#181;
+>   [runtime-shapes-design.md](runtime-shapes-design.md), "Both levers,
+>   symbolic"). The measurements below are historical; section 6 marks only D1 as landed.
+
 Evidence tags: **[measured]** means taken for this note or quoted from a dated
 measurement. **[projection]** means arithmetic on measured parts, not run.
 **[hypothesis]** means an untested register or compiler behaviour.
@@ -22,7 +31,8 @@ measurement. **[projection]** means arithmetic on measured parts, not run.
    dispatch cycles [measured 2026-11-24, `perf cycles:u`]: the softmax 24%,
    the QKᵀ and AV batch_matmuls 19.5% and 18.7%, and the head split/merge
    reshapes about 8%. That is roughly 350 ms of CPU-dispatch time on the
-   11-24 build. The wall today is 789 ms.
+   11-24 build. The wall then was 789 ms (2026-11-28; 745 ms after D1,
+   779 ms on the 3.14 survey, see "Current state").
 2. **The cheapest real lever needs no NPU work: defer the normalisation.**
    `softmax(S)·V = (exp(S−m)·V) / rowsum(exp(S−m))`. Computing it this way
    deletes IREE's second `exp` pass and the per-element divide over the
@@ -222,7 +232,7 @@ All forms agree with an f64 reference and with each other (def vs cur max
 1.6–14. The real-activation numerics are §4's.
 
 Per inference (12 vision layers), `def2` saves **about 42 ms on four A76s**
-(5.3% of 789 ms) and **about 20 ms on eight cores** (2.9% of 691 ms). The
+(5.3% of the 789 ms of the day; whole-model result 783 -> 745 ms, #130) and **about 20 ms on eight cores** (2.9% of 691 ms). The
 gain shrinks on eight cores because the matmul halves do not speed up and
 the A55s set the tail.
 
@@ -359,7 +369,7 @@ confirmation in BLIP itself.
 
 Together [projection]: QKᵀ and AV cost about 275 ms per inference NPU-side,
 against about 196 ms of CPU batch_matmul removed. That puts the arm at
-**~860 ms, about 8% slower than the 789 ms default**, down from 1522. So D2
+**~860 ms, about 8% slower than the 789 ms default of the day** (the default is 745 ms since D1), down from 1522. So D2
 is necessary but not enough on its own.
 
 ### D3. One NPU dispatch per layer per matmul, heads as tasks
@@ -452,7 +462,7 @@ do there.
 
 ## 6. Order of work and expected result
 
-| step | work | CPU dispatches per vision layer | projected wall (789 today) |
+| step | work | CPU dispatches per vision layer | projected wall (789 on 2026-11-28; 745 measured after D1) |
 |---|---|---|---|
 | D1 | **landed**: `rocket-defer-softmax-normalization` | 8 (one extra) | **~745 ms measured** (−40) |
 | D2 (a,b,c) | unbatch pass + spec + padding | 5 | (flag arm) ~860 → stays off |

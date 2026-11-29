@@ -90,7 +90,7 @@ the matching runtime (4xA76, `iree-benchmark-module` median of 6).
 
 ## Cost to land
 
-- **Code:** about 500 lines (above), plus 20 re-vendored headers. Already done on this branch.
+- **Code:** about 500 lines (above), plus 20 re-vendored headers. Landed: `main` has been on IREE 3.14 since b37a044.
 - **Build:** a cold LLVM/IREE compiler build is about 48 min at -j14 on laplace (16 cores). The board runtime is about 90 s.
-- **Nightly / CI:** nothing else pins the old IREE. The nightly's `compiler-host` cache key follows the submodule, so the first nightly after merge is a cold build.
-- **Follow-ups:** check whether `RocketDemoteConvInputsPass` is still needed now that upstream keeps strides; diagnose the CPU-arm clamp fusion loss; re-import one model end to end with the 3.14 importer.
+- **Nightly / CI:** nothing else pins the old IREE. The nightly's `compiler-host` cache key follows the submodule, so the first nightly after the merge was a cold build.
+- **Follow-ups** (still open on 2026-11-29: `RocketDemoteConvInputsPass` is still in the plugin; the clamp-fusion loss and the 3.14-importer re-import have not been done): check whether `RocketDemoteConvInputsPass` is still needed now that upstream keeps strides; diagnose the CPU-arm clamp fusion loss; re-import one model end to end with the 3.14 importer.

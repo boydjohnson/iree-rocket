@@ -8,6 +8,19 @@
 > and it surveys everything built since. The sections below are kept for
 > their analysis; their status lines are as of 2026-09.
 
+**Status as of 2026-11-29** (`main` `ca02955`). "Where" names the section of
+[runtime-shapes-design.md](agent-docs/runtime-shapes-design.md) that settled
+it; the DS sections below still read as they did in 2026-09.
+
+| DS id | Severity | Status | Where |
+|---|---|---|---|
+| DS1 | S2 | **Done.** A bounded symbolic channel count or matmul M is admitted against its range (`--dim NAME=LO:HI`; an unbounded one is declined with a message naming the dim). The `flow.tensor.tie_shape` bound model and the pooling and element-wise `dim_bounds` matchers landed too. A symbolic channel count is admitted but not packed. | "Phase 1 results" (admission takes ranges, `RocketValueBounds.cpp`); "Phase 2 results" (`transform.rocket.match.dim_bounds`) |
+| DS2 | S3 | **Open, deliberately out of scope.** A symbolic batch still puts every conv on the CPU (measured); a batch is served by calling the N=1 module N times. | "Headline" item 4; "Phases and gates" (Out of scope) |
+| DS3 | S1 | **Partly.** The S1 part closed 2026-09-08 (below). The policy question is answered for ranged dims: the envelope is checked at compile time against `hi`, and the runtime check is a backstop. Still open: an input outside its declared range fails `INVALID_ARGUMENT`, with no CPU fallback. | "Design" section 3; "Phase 1 results"; "D. Runtime" item 3 |
+| DS4 | S2 | **Done 2026-09-09** (its own section below; unchanged since). | this file, DS4 |
+| DS5 | S4 | **Partly.** The `neutralize` half is done and now covers the new `match.dim_bounds` spelling. The audit prints `?` extents, counts `deferred` candidates ("at least N hardware jobs") and groups candidates and layout edges per shape-set body. Not found in the tree: the audit planning the `lo` and `hi` corners and printing their job counts, which the design proposed. | "Phase 0 results" (Audit); "Phase 2 results"; "Phase 4 results" (`--place` and `--strict` on a set, layout edges per body) |
+| DS6 | S4 | **Not applicable**: recorded non-problems, no action items. | n/a |
+
 What it would take to compile a model whose tensor dimensions are symbolic
 (`tensor<1x?x?x?xf16>`) through `rocket-compiler` and run it under
 `iree-run-module` with the extents supplied at invocation time. Written
@@ -434,6 +447,7 @@ Two smaller consequences of moving the decision to runtime:
    refusal: re-measured exact at every extent under the current planner's
    grant, and the original observation was a watchdog-killed job (ISSUES.md
    C12). Nothing on this list is S1 any more.
+   *Status 2026-11-29: closed, as written.*
 2. **DS1: give the admission query a channel bound.** Option 2 already
    landed (2026-09-09; conv and matmul admission is
    `transform.rocket.match.admitted`, and `neutralize` was ported with it),
@@ -444,15 +458,29 @@ Two smaller consequences of moving the decision to runtime:
    `?`-channel conv matches, plus an end-to-end run on the board. Option 1
    (`tie_shape` bounds) is now only for the pooling and element-wise
    matchers, which still use `dim_bounds`.
+   *Status 2026-11-29: done. `--dim NAME=LO:HI` bounds reach admission, and
+   the `tie_shape` bound model and `transform.rocket.match.dim_bounds` cover
+   the pooling and element-wise matchers (runtime-shapes-design.md, "Phase 1
+   results" and "Phase 2 results").*
 3. **DS3's policy decision**, which falls out of (2): make the assumed `umax`
    reproduce the matcher envelope so the compile-time decision stays
    compile-time.
+   *Status 2026-11-29: partly. Admission checks both corners of the declared
+   range ("Phase 1 results"); an input outside the range still fails
+   `INVALID_ARGUMENT` at dispatch, with no CPU fallback (open-questions.md
+   3.3.1).*
 4. ~~**DS4**, restating the verify pass on attributes rather than extents.~~
-   -- done 2026-09-09; see the section.
+   -- done 2026-09-09; see the section. *Status 2026-11-29: done.*
 5. **DS5**: the audit wording. The `neutralize` half was done with
    option 2 (see DS5).
+   *Status 2026-11-29: partly. The audit prints `?` extents, reports deferred
+   candidates and groups per shape-set body ("Phase 0 results", "Phase 4
+   results"); the `lo`/`hi` corner job counts the design proposed are not
+   built.*
 6. **DS2 last, separately.** It is a wire-format change and a `conv::Shape`
    change, and `N == 1` covers every model this repo currently measures.
+   *Status 2026-11-29: still open, and out of scope for the runtime-shapes
+   phases (runtime-shapes-design.md, "Phases and gates").*
 
 ---
 

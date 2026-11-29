@@ -274,6 +274,9 @@ plugin works both through `rocket-compiler` and direct IREE compiler invocation.
 Update `spec::neutralize`/`--no-offload`: it currently disables matchers by
 rewriting dimension bounds, which will no longer be sufficient once planner
 queries replace those bounds. Preserve the like-for-like CPU baseline pipeline.
+*(Done: `spec::neutralize` was retired in PR #151, 2026-11-28; `--no-offload`
+now marks the module `rocket.no_npu` and every matcher declines through
+`transform.rocket.match.admitted` or `.npu_section`.)*
 
 ## 3. Explain placement reliably
 

@@ -49,7 +49,9 @@ nightly's job.
   by the last rule that matches it, report where each one ran, and reject a
   rule that matches nothing. A further row moves a node
   (`cpu nodes: /proj/*`) and checks that the conv runs on the CPU and the
-  build is reproducible. It needs the nightly's plugin to have
+  build is reproducible. A last step, `--strict names every node that fell
+  back`, compiles the fixture with `--strict` and requires the failure to name
+  `/head/Softmax` and `/pool/GlobalAveragePool` as running on the CPU. It needs the nightly's plugin to have
   `transform.rocket.match.npu_section` (PR #149), and every nightly since
   2026-11-29 does. `--cpu` likewise needs `rocket.no_npu` (PR #151), and the
   driver refuses an older library.
@@ -75,7 +77,8 @@ There is no clippy job and no lit-test job.
 ### Nightly artifacts -- `nightly.yml`
 
 Builds the three things this repo exists to produce and attaches them to the
-run. All four jobs delegate to `iree-build.yml`; `runtime-aarch64` `needs:`
+run. All three jobs (`compiler-host`, `runtime-deb`, `runtime-aarch64`)
+delegate to `iree-build.yml`; `runtime-aarch64` `needs:`
 `compiler-host`, because the aarch64 configuration points `IREE_HOST_BIN_DIR`
 at the host build's `tools/` for the codegen tools IREE runs on the host even
 when cross-compiling. Runs overlapping an earlier nightly cancel it
@@ -99,7 +102,9 @@ ccache. `workflow_dispatch` takes a `retention-days` input, default 14.
   (`.github/scripts/build-debs.sh compiler`: `ROCKET_IREE_BUILD_DIR`, the
   `pkg.iree-rocket.noruntime` profile, a version naming the commit and the
   IREE pin), installs it with apt, runs `debian/tests/smoke` against it and
-  uploads `rocket-compiler-deb-amd64`. Default timeout 330 min -- deliberately under GitHub's 6 h ceiling, so a build that
+  uploads `rocket-compiler-deb-amd64`. It also builds the same compiler as a
+  pip wheel (`tools/build_wheel.py`, `pip/`), smoke-tests it, and uploads
+  `rocket-compiler-wheel-x86_64`. Default timeout 330 min -- deliberately under GitHub's 6 h ceiling, so a build that
   runs long still reaches its ccache save step.
 - **No `compiler-aarch64`.** A native arm64 compiler job
   (`iree-compile-aarch64`, `rocket-compiler-deb-arm64`) ran briefly in
@@ -168,6 +173,6 @@ restore-keys that deliberately fall back across IREE bumps. Restore and save
 are separate steps rather than `actions/cache`, so a build that fails or times
 out still banks the objects it did compile. Each target/runner pair gets its
 own cache (3 GB per `compiler-host` runner, 1 GB `runtime-aarch64`, 500 MB
-`runtime-deb`; 7.5 GB for the four nightly jobs) to stay under the 10 GB
+`runtime-deb`; 4.5 GB for the three nightly jobs) to stay under the 10 GB
 per-repo budget -- otherwise the jobs evict each other's LLVM objects every
 run.

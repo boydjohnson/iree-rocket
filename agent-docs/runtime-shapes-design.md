@@ -28,6 +28,22 @@ and the runtime hardening D1/D2.
   a dispatch whose filter differs from the one its packed weights were packed
   for, which the compiler now records (`packed_filter`).
 
+What closed, by phase (every row is taken from the phase's own results
+section; the survey below it is the 2026-11-28 starting point):
+
+| survey item | closed by | evidence in this file |
+|---|---|---|
+| A: compile errors on `?` (W1, W2, requant-epilogue empties); F: audit printing and `deferred` accounting | [Phase 0](#phase-0-results-2026-11-28) | symbolic ResNet50 CPU sites 71 -> 6 (static: 6); static builds byte-identical |
+| B conv and matmul admission, E: admission against a bound | [Phase 1](#phase-1-results-2026-11-28) | BERT `sequence_length=1:512`: 0 -> 72 matmuls on the NPU |
+| B pooling and element-wise `dim_bounds`; C layout contract, compaction, packed weights; depthwise pad fold; space-to-depth stem | [Phase 2](#phase-2-results-2026-11-28), [the stem](#phase-2-the-stem-2026-11-28) | ResNet50 symbolic 80.8 -> 39.4 -> 30.2 ms (static 28.8) |
+| B QDQ conv rewrite, signed residual add and max pool, global average pool divisor, QDQ Gemm / MatMul | [Phase 3](#phase-3-results-2026-11-28), [the QDQ matmul](#phase-3-the-qdq-matmul-2026-11-28) | symbolic NPU int8 builds bit-exact against the static int8 modules at 224 |
+| D: runtime hardening (EW envelope, packed filter) | [D1 and D2](#d-runtime), 2026-11-29 | `INVALID_ARGUMENT` on an out-of-envelope extent or a mismatched packed filter |
+| Shape sets (design section 5) | [Phase 4](#phase-4-results-2026-11-28) | each specialization bit-exact against its standalone build |
+
+Still open: symbolic batch (DS2, out of scope; see *Phases and gates*). The
+rest of table B (grouped to block-diagonal, patchify, `rocket-unbatch-matmul`,
+defer-softmax) is not claimed closed by a phase section above.
+
 This updates
 [DYNAMIC_SHAPES.md](../DYNAMIC_SHAPES.md) (2026-09). That file read the
 code; this one ran symbolic models through the compiler and on the board.
@@ -36,11 +52,14 @@ compaction, packed weights, the QDQ int8 path and epilogue fusion. It sits
 under the ONNX-in plan in
 [device-placement-design.md](device-placement-design.md) (#135).
 
-The goal:
+The goal, as two steps today (`--dim` belongs to `tools/import_onnx.py`;
+`rocket-compiler compile` takes `--input` MLIR and `--output`, and does not
+read ONNX):
 
 ```bash
-rocket-compiler compile model.onnx --npu --cpu \
-    --dim batch=1 --dim height=128:512 --dim width=128:512 -o model.vmfb
+tools/import_onnx.py model.onnx --out-dir out --dim batch=1 \
+    --dim height=128:512 --dim width=128:512    # writes out/model.mlir
+rocket-compiler compile --input out/model.mlir --npu --cpu --output model.vmfb
 iree-run-module --module=model.vmfb --input=1x3x320x256xf32=@x.bin ...
 ```
 
@@ -50,6 +69,18 @@ that used to need a static extent is made against the bound instead, and the
 runtime fills in the real extents per invocation.
 
 ## Headline (measured 2026-11-28, `main` @ `7c9169a`, board `orangepi` @ 600 MHz)
+
+*Historical: the Headline through section F (down to "Design") was written
+before Phase 0. The compile walls it reports (claim 2: W1 and W2; claim 3:
+the W2 workaround) were fixed in [Phase 0](#phase-0-results-2026-11-28), and
+the open items in B, C, E and F were closed by
+[Phase 1](#phase-1-results-2026-11-28) (E, admission),
+[Phase 2](#phase-2-results-2026-11-28) (C, layout and packed weights, and
+the pooling and element-wise bounds in B) and
+[Phase 3](#phase-3-results-2026-11-28) (the QDQ and int8 rows of B). See
+the "What closed, by phase" table at the top. Read this region for the
+reasoning and the baseline numbers, not as a to-do list. Source line numbers
+quoted in it are from 2026-11-28 and have drifted.*
 
 1. **Symbolic H/W already runs on the NPU, correctly, from one vmfb.** It
    needed one upstream fix and one of our passes switched off. ResNet50 fp16

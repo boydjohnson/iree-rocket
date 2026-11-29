@@ -1,0 +1,3346 @@
+# Closed issues: narratives and measurements
+
+Moved out of `ISSUES.md` on 2026-11-29, verbatim apart from this header. That
+file is what is still open, ranked; this one is what was settled and how, with
+the measurements behind it. Code comments, tests and other docs cite these by
+ID ("ISSUES.md C15"), so `ISSUES.md` keeps an index that maps each closed ID
+to its outcome and points here.
+
+Contents, in file order:
+
+- **P8**, the per-dispatch cost law. Closed as a verdict, 2026-11-25; the
+  mechanism stands.
+- **Closed, narratives kept**: P2, P7, C15, whose full text other files cite.
+- **Resolved**: everything else, newest first.
+- **Suggested order, as of 2026-11-27**: the old priority list, kept for its
+  record of verdicts that were overturned (P7, P8) and what moved them.
+
+Heading text below still says "ISSUES.md" and "this file" in places; read
+those as this file or `ISSUES.md` by context. Severity tags are as in
+`ISSUES.md`: S1 wrong results reach a user, S2 a developer or a measurement,
+S3 performance, S4 hygiene.
+
+---
+
+## P8 (S2) — the offload's cost is a flat per-dispatch tax that *parallelises*; the dispatches the offload adds are not it, and `taskset -c 4,5` doubles the deficit it reports
+
+**Superseded 2026-11-25 as a verdict; the mechanism stands.** The
+re-measurement in Suggested order item 2 found the offload faster than a
+fair, like-for-like CPU build on all ten surveyed models (P7 has
+MobileNetV2 at 3.1x precision-matched). Read "no configuration beats the CPU"
+and "more sites make the model slower" below as the starved-core int8
+reading of 2026-09, not a current law. What still holds is the cost model:
+a flat per-dispatch tax that parallelises.
+
+Measured on `planck` 2026-09-05 [verified], one MobileNetV2 int8 model
+(`mnv2.int8.mlir`) through the rocket-compiler pipeline, governor
+`performance`, NPU IRQs on cpu6, the post-C8 board binary, and every arm gated
+on all three NPU cores reading `suspended` before it starts. This was started
+as M4's lever 1 ("layout propagation ... this is the whole game") and it
+refutes it.
+
+### The law: cost is linear in offloaded convolutions and flat per convolution
+
+Same model, same pipeline, only the matcher list changed, app on cpu4-5:
+
+| arm | NPU sites | ms/inference | over CPU-only | per NPU site |
+|---|---:|---:|---:|---:|
+| `int8.cpu` (M4's like-for-like build) | 0 | 132 | — | — |
+| `int8.dwonly` (depthwise matchers only) | 13 | 211 | 79 | **6.1 ms** |
+| `int8.denseonly` (dense int8 matchers only) | 34 | 398 | 266 | **7.8 ms** |
+| `int8.base` (everything) | 50 | 500 | 368 | **7.4 ms** |
+
+`132 + 7.4 x sites` fits all four. The tax does not care *which* convolution:
+a 7x7x1344 depthwise costs what a 112x112x144 1x1 dense costs. It also matches
+`ROCKET_PROFILE`'s own `outside` figure exactly -- 7.46 ms averaged over 549
+dispatches.
+
+### Three things that should have removed it, and did not
+
+Each is a real, working mechanism, verified in the IR; each is worth close to
+nothing on the clock.
+
+| change | dispatch sites | ms/inference (cpu4-5) |
+|---|---:|---:|
+| `int8.base` | 265 | 501–514 |
+| + transpose propagation before the matcher loop | 263 | 498–501 |
+| + `inline` on the `@call_rocket_*` wrappers | 249 | 478–495 |
+| + int8 epilogue as `linalg.generic`, fused | **145** | 479–487 |
+| epilogue **deleted outright** (wrong results, an upper bound) | 171 | 467–483 |
+
+**Scope, stated precisely.** M4's lever 1 bundles two different mechanisms
+under one name: the *compiler*-level NCHW/NHWC transposes stranded around each
+opaque Rocket call (its "172 transposes and 39 memcpys"), and the *driver*-level
+NC1HWC2 round trip between chained NPU dispatches (its "820 ms of compaction",
+which is P2's cube aliasing). **Only the first is tested here.** The second is
+untouched and still open — but the profile now bounds it: `compact` is 1.03 ms
+of the ~10 ms an offloaded convolution costs, so P2 cannot be more than about a
+tenth of the deficit even if it removes the round trip entirely.
+
+1. **The transposes are free.** `iree-global-opt-propagate-linalg-transpose`,
+   run inside the transform spec *before* the matcher loop claims the convs,
+   really does make the whole activation chain NHWC:
+   `broadcast -> transpose -> conv -> transpose -> requant(NCHW)` becomes
+   `conv -> requant(NHWC)`, and `elementwise_transpose_144x12544_i32xi32xi8`
+   becomes `elementwise_12544x144_i32xi32xi8`. M4 counted 172 of those. Removing
+   them is worth **0%**, because a transpose fused into an elementwise op that
+   has to run anyway moves the same bytes in a different order. (It also costs
+   the classifier matmul its offload: propagation folds the constant RHS
+   transpose into the matmul's indexing maps, giving the N-K form that
+   `@match_rocket_matmul` correctly declines. So it is not landed.)
+2. **The dispatch count is not the cost.** Cutting 120 of 265 sites buys 4%.
+3. **Neither is the epilogue.** Deleting the `%raw + %init` add and the
+   full-size `linalg.broadcast` that feeds it -- the ceiling on any fusion or
+   hardware-bias fix for it -- buys 7%.
+
+So "17 offloaded convolutions cost +112 net dispatches, and that is what the
+5079 ms of `outside` is" (M4) is **wrong** — `outside` contains no driver
+compaction at all, and the dispatches it does contain are not what costs. The dispatch count and the cost
+happen to correlate because both scale with the number of offloaded
+convolutions; ablating one without the other separates them.
+
+### What does move it: CPU slots
+
+| | cpu4,5 | cpu4-7 | cpu0-7 |
+|---|---:|---:|---:|
+| `int8.base` | 501 / 509 ms | 321 / 318 ms | 262 / 265 ms |
+| `int8.cpu` | 130–132 ms | 130–131 ms | — |
+
+**The CPU-only arm does not care how many cores it gets and the offloaded arm
+nearly halves.** `ROCKET_PROFILE` says where: per NPU dispatch, `outside` goes
+7.46 -> 3.36 -> 2.83 ms across the three, while every phase the driver owns is
+flat (`compact` 1.03 / 1.06 / 0.88, `record` 0.72 / 0.81 / 0.48, `wait.npu`
+0.71 / 0.75 / 0.55). None of the win is in this driver.
+
+The reading that fits: the CPU-only build is a serial chain of large fused
+kernels with few workgroups each, so it is latency-bound and two A76s are
+already enough; the offloaded build's extra work is unfused per-element passes
+over `i32` tensors, which is embarrassingly parallel and starves on two cores.
+The offload is losing to *unfused epilogue work*, not to dispatch overhead --
+and every offload number this repo has ever quoted was taken at `taskset -c
+4,5`, which is the configuration that punishes it most. **The deficit is 3.9x
+at two cores and 2.0x at eight.** Quote both, or quote the core count.
+
+### 284 threads per inference, and pooling them is a wash
+
+`strace -f -c` over one inference counts **284 `clone3`** against 50 NPU
+dispatches: `device::run_after_wait` does a `std::thread::spawn` for every
+`queue_*` operation whose wait is not already satisfied, and `queue_alloca` /
+`queue_dealloca` / barriers vastly outnumber `queue_execute`. Each carries a
+stack `mmap`, an `mprotect`, `set_robust_list`/`rseq`, and a `munmap`.
+
+Replacing the spawn with a condvar worker pool (same blocking semantics -- a
+new worker whenever every existing one is busy, so nothing serializes) cut it
+to **282 threads for a whole 11-inference run** instead of ~3200, and measured
+**-3% at cpu4-5 and +3% at cpu4-7**, consistently, three passes each. Not
+landed. The likely reason it does not help is that a freshly spawned thread
+starts runnable on the waker's own CPU while a parked one has to be woken and
+possibly migrated; the creation cost it saves was never the problem. Recorded
+so the idea does not get re-derived.
+
+### What landed
+
+The int8 epilogue is a plain `linalg.generic` instead of a hand-written
+`flow.dispatch.workgroups`, and `@__transform_main` runs `inline` on the
+`@call_rocket_*` wrappers. Both halves are needed: a pre-formed dispatch is
+opaque to dispatch-region formation, and a `linalg.generic` left inside a
+never-inlined `util.func` just becomes its own dispatch (P6 item 2's trap).
+Together IREE fuses the epilogue with the zero-point correction and
+requantization that follow it, const-eval hoists the depthwise HWC->CHW filter
+transpose that had been running as 13 CPU dispatches per inference over
+constant weights, and MobileNetV2 int8 goes **265 -> 145 dispatch sites**.
+
+Measured 2026-09-05 with each arm run **first** in half the passes, because
+the original A/B always ran `landed` second and this board drifts within a
+sequence. Six runs of each arm at each core count, medians:
+
+```text
+                    cpu4-5                          cpu4-7
+  int8.base     498 506 509 506 506 507  -> 506   318 316 315 319 318 313  -> 317
+  int8.landed   446 488 480 475 500 476  -> 478   285 291 292 286 281 288  -> 287
+                        -5.5%                            -9.5%
+```
+
+The sign is the same in both orders (base-first: 506 vs 480 and 317 vs 289;
+landed-first: 506 vs 476 and 317 vs 285), and at cpu4-7 the two distributions
+do not overlap at all. `int8.base` is the tighter of the two, 313-319 ms across
+six runs.
+
+**Where the difference is, per NPU dispatch, at cpu4-7:**
+
+```text
+  phase          int8.base   int8.landed
+  outside          3.512        2.970      <- all of it
+  execute          2.802        2.775
+    record         0.871        0.842
+    compact        1.101        1.117
+    wait.npu       0.745        0.736
+    pack.input     0.214        0.215
+    quiesce        1.062        1.061
+```
+
+Exactly as the change predicts: it removes CPU dispatches and touches nothing
+the driver does, so the gain is entirely in `outside` and every driver phase is
+flat. The weight cache is the independent confirmation that the inlining
+worked -- **478 misses over 34 inferences becomes 49 over 35**, one per binding
+on the first inference only. Those 429 recurring misses were the depthwise
+filter transposes: each inference produced a fresh transient buffer for the
+transposed filter, so the packed-coefficient cache could never hit it.
+
+**The per-op table is unchanged**, as it should be: it only covers phases the
+driver owns, and this change touches none of them. It does refine P2's bound,
+though, because compaction is *concentrated* rather than spread. Worst op,
+`int8.base` at cpu4-7, 35 calls:
+
+```text
+  conv int8acc 112x112x24->144 k1x1 s1   31.5 ms/call   npu 6.9   compact 18.1
+```
+
+18.1 ms of compaction on one op against a 1.10 ms average over all 1700
+dispatches -- this single convolution is a third of the model's entire
+`compact` total. So "P2 caps at ~10%" is right for the model and wrong for the
+op: a cube-aliasing fix would be worth little on the 7x7 tail and most of
+`112x112x24->144`. Pick the shapes before building it. (These figures are
+within noise of the ones M4 recorded at cpu4-5 -- 32 ms/call, 7 ms NPU, 17.7 ms
+compaction -- which is itself the point: nothing about this phase moved.)
+
+**Instrument warning.** `ROCKET_PROFILE=1` is not safe for an A/B at cpu4-5. It
+makes `int8.base` *faster* (478 ms median profiled against 506 unprofiled) and
+erases the whole difference (base 476/478/480 against landed 479/480/485,
+three interleaved passes). That is consistent with the rest of this issue --
+two CPUs is a scheduling-starved configuration, so an instrument that adds a
+mutex and a yield per phase changes the thing it is measuring. At cpu4-7 the
+profile and the un-profiled A/B agree. Use `ROCKET_PROFILE` for composition,
+and a plain interleaved run for totals.
+
+Logits are **bit-identical** to the pre-change build (all 1001, max|diff| 0.0)
+— the change is purely structural. fp16 is unaffected in placement (37
+NPU sites either way, 148 -> 145 CPU sites from the inline alone); its own
+epilogue still carries a genuine `f16 -> f32` widen and was left alone.
+
+### Measured 2026-09-06: the requantized path makes the int8 offload FASTER than the CPU
+
+This is P8's lever 1, built and measured. **MobileNetV2-static-int8 with 29 of
+its 34 dense convolutions on the requantized path is 1.54x faster than a
+like-for-like CPU build on a full machine**, where the accumulator build it
+replaces was 1.5x *slower*. Same model, same input, same pipeline; the only
+difference between the two offload arms is `rocket-fuse-int8-requant-epilogue`
+and the raised channel bounds.
+
+Protocol, because a number here means nothing without it: `planck`, governor
+`performance` on both A76 clusters, `iree-benchmark-module
+--benchmark_min_time=3s`, six interleaved passes with the arm order rotating
+each pass so no arm is ever always second, a quiet-NPU wait and a 2 s dwell
+before every run. The CPU arm is `rocket-compiler --no-offload`, not plain
+`iree-compile` (see the NHWC baseline trap). Medians of six:
+
+| cpus | cpu-only | accumulator | requantized | requant vs cpu | requant vs accumulator |
+|---|---:|---:|---:|---:|---:|
+| `4,5` | 277.5 ms | 485.0 ms | 371.5 ms | 1.34x slower | **-23.4%** |
+| `4-7` | 277.0 ms | 283.0 ms | 198.0 ms | **1.40x faster** | **-30.0%** |
+| `0-7` | 267.0 ms | 240.5 ms | 173.5 ms | **1.54x faster** | **-27.9%** |
+
+Spread is tight (the `0-7` requantized arm is 172-177 ms across six passes)
+and the CPU arm is 267 ms in all six.
+
+**Where the win is, from `ROCKET_PROFILE` at `0-7`** -- composition only, one
+run each, which is what that instrument is for:
+
+| phase | accumulator | requantized | delta |
+|---|---:|---:|---:|
+| `compact` | 50.3 ms | 21.0 ms | **-29.3** |
+| `outside` | 182.5 ms | 162.5 ms | -20.0 |
+| `wait.npu` | 43.4 ms | 30.6 ms | -12.8 |
+| `record` | 34.4 ms | 26.2 ms | -8.3 |
+| `pack.weights` | 65.8 ms | 65.8 ms | 0 |
+
+Both arms issue the same 47 NPU dispatches, so none of this is dispatch count.
+The largest single term is **compaction, more than halved**, which is the
+mechanism working exactly as stated: the accumulator path writes `i32` through
+128-byte native accumulator blocks, the requantized path writes `i8` into
+16-byte slots, so there is a quarter of the output traffic to compact. `outside`
+falls because the CPU requantization epilogues are gone, and the device itself
+is quicker writing `i8`.
+
+**What this does and does not overturn.** P8's law -- cost is flat per offloaded
+dispatch and it parallelises -- still holds in shape: at `4,5` the requantized
+arm is still 1.34x slower than the CPU, and the offload still needs cores. What
+changed is the constant. The right reading is P8's own: the deficit was `i32`
+activation traffic and unfused epilogues, and removing them removes it.
+`pack.weights` at 65.8 ms is now the largest driver-side phase in both arms and
+is untouched by this work -- it is the next thing to look at, and the weight
+cache reports 0 hits over 49 misses, which is worth a look on its own.
+
+### Where the remaining time is, and two levers measured to be worth nothing
+
+Measured 2026-09-06 on the requantized build, after it started beating the CPU.
+
+**`pack.weights` is a cold-start cost, not a steady-state one.** The single-run
+profile shows 65.8 ms and reads like the largest driver phase; over 35
+inferences it runs **49 times in total**, once per weight binding, with the
+weight cache reporting **1666 hits, 49 misses**. It is doing exactly what
+`weight_cache.rs` says it does. The visible effect is on the first inference
+only:
+
+    1 iteration    262 ms
+    3 iterations   214 ms
+    50 iterations  176 ms
+
+So packing the coefficients at compile time -- expressing the blocked layout
+as MLIR on the constant filter and letting const-eval fold it, with a
+`Conv2DDef` flag telling the driver to skip its packer -- would buy about 68
+of the ~86 ms cold-start penalty and 7.5 MiB of driver cache, and **nothing at
+all in steady state**. Worth doing for first-inference latency; not a
+throughput lever. Weigh it against carrying a second implementation of the
+blocked coefficient layout, which is the kind of duplication that produced the
+depthwise tap-major bug.
+
+**Done 2026-09-10** (COMPILER_ROADMAP.md 6.3), without the second
+implementation: the packers moved into `rocket_core::weights`, and the
+`rocket-pack-weights` pass calls them over `rocket-plan-ffi`. Measured on the
+fp16 survey models: MobileNetV2 `pack.weights` 39.8 ms and the 6.5 MiB cache
+gone, cold wall 184-195 -> 146-149 ms; Wide ResNet50 815 ms gone, 1290 ->
+551 ms; bit-identical.
+
+**Transpose propagation is still worth nothing, re-measured under conditions
+that had changed.** P8 measured `iree-global-opt-propagate-linalg-transpose`
+at 0% when every transpose fused into an `i32` epilogue that had to run
+anyway. Those epilogues are now gone for 29 convolutions, so the premise
+looked different and it was re-run. It is not:
+
+| placement | 4-7 | 0-7 |
+|---|---:|---:|
+| shipped (29 requant / 5 accumulator) | 198.0 ms | 172.0 ms |
+| + propagation, after the fusion pass | 196.0 ms | 175.5 ms |
+
+-1.0% and **+2.0%**, six interleaved passes each, and it costs the classifier
+matmul its offload exactly as P8 recorded (propagation folds the constant RHS
+transpose into the matmul's indexing maps). Running it *before* the fusion
+pass is worse still: it rearranges the epilogue chain enough that
+`rocket-fuse-int8-requant-epilogue` declines, and placement inverts to 5
+requantized / 29 accumulator. The transposes remain fused into elementwise
+passes that run regardless. **Do not spend on this a third time.**
+
+**What the CPU is actually doing**, 93 dispatch sites in the shipped build,
+by kind:
+
+| count | kind |
+|---:|---|
+| 13 | `elementwise_i32xi32xi32xi8` |
+| 12 | `elementwise_transpose_i8` |
+| 10 | `slow_memcpy` |
+| 9 | `elementwise_i8` |
+| 5 | `transpose_i8` |
+
+The largest category was **one `i32` epilogue per depthwise convolution** --
+all 13 depthwise convolutions were still on the `int8_accumulator` path, each
+materializing an `i32` activation tensor and requantizing it on the CPU, the
+exact cost the dense path had just shed for a 28% win. **That lever was taken
+the same day; the next section has the result.** This breakdown is left as it
+was measured, because it is what pointed at it.
+
+### Requantized depthwise, 2026-09-06: 1.80x faster than the CPU
+
+The follow-through on the section above. All 13 of MobileNetV2's offloaded
+depthwise convolutions moved from `int8_accumulator` to the requantized path,
+so the `elementwise_i32xi32xi32xi8` per layer -- the largest remaining CPU
+dispatch category -- is gone. 42 of the model's 47 convolution dispatches are
+now requantized.
+
+| cpus | cpu-only | dense requant | + depthwise | vs cpu |
+|---|---:|---:|---:|---:|
+| `4,5` | 277.5 ms | 375.0 ms | 279.0 ms | **1.01x -- parity** |
+| `4-7` | 277.0 ms | 196.5 ms | 158.5 ms | **1.75x faster** |
+| `0-7` | 267.0 ms | 171.5 ms | 148.5 ms | **1.80x faster** |
+
+Same protocol as the dense measurement. -13% to -26% against the dense-only
+build. The two-core column is the one to notice: this configuration has
+punished the offload in every measurement this repo has ever taken -- 3.9x
+slower at its worst, 1.34x after the dense conversion -- and it is now level.
+Accuracy is unchanged (max|diff| 0.3298, same argmax and top-5).
+
+The hardware was measured first (`conv_depthwise_requant_hw.rs`, bit-exact at
+six widths including all four MobileNetV2 asks for), so nothing here was built
+on hope.
+
+**A failure mode worth naming, because it is silent.** The first depthwise
+matcher checked for a 1x1 kernel, copied from the dense 1x1 variant, and every
+depthwise convolution in this model is 3x3. It declined everything and the
+accumulator matchers claimed the convolutions straight back: no error, no test
+failure, placement simply unchanged -- exactly what "the matcher does not
+exist" looks like. The only instrument that catches it is a matched-case test
+asserting the dispatch reaches the *specific* executable, which
+`rocket_int8_requant_match.mlir` now carries for both dense and depthwise.
+
+### Cin 1344 is exact in every isolated test and wrong inside the model
+
+**Resolved 2026-09-08 as C13 -- see Resolved.** It was never this
+convolution. The section below is kept as it was measured, because its
+method (every shape-level instrument exact, the model wrong) is what pointed
+at the chain rather than the dispatch. The bound now ships at 1344 and the
+`Cout` floor at 16.
+
+Open, 2026-09-06. Raising the requantized matchers' `Cin` bound from 512 to
+1344 puts 32 of MobileNetV2-static-int8's 34 dense convolutions on the
+requantized path and **breaks the model**: logits go from max|diff| 0.33
+against a CPU arm to 5.01, mean 0.07 to 0.92, and the argmax moves from 447
+to 977. Bisected by raising the bound one step at a time -- `Cin` 528 and 816
+are both clean (max 0.43 and 0.33, argmax correct) -- to exactly one
+convolution: **7x7 `Cin` 1344 -> `Cout` 448**.
+
+That convolution is exact everywhere it is tested on its own:
+
+| instrument | result |
+|---|---|
+| `dtype_boundary_probe`, `selectors-affine` | exact |
+| `dtype_boundary_probe`, `onehot` (the addressing-sensitive read map) | exact |
+| `dtype_boundary_probe`, `Cin` ladder to 1792, `Cout` ladder to 2048 | exact |
+| `e2e_conv_regression` at the identical shape | **max error 0**, not 1 |
+| same shape with a million-scale bias (`requant_int8_1x1_large_bias`) | exact |
+
+So neither the shape, the addressing, nor the folded bias magnitude is the
+discriminator, and the compiled differential -- which is the strongest
+instrument here, since it runs the real compiler against a CPU reference on
+real data -- is *bit-exact* for the convolution that ruins the model. What
+differs in the model and not in the fixture is unidentified.
+
+The bound therefore ships at `Cin` 816: the widest the model is measured
+correct at, well below everything the isolated tests support. `Cout` was
+raised 768 -> 1792 in the same session and is clean on the model.
+
+~~**Do not raise `Cin` past 816 on isolated evidence.** This issue exists
+because isolated evidence said 1792 and the model said 816. The next step is
+an instrument that can see *which* dispatch first diverges inside a real
+model -- comparing intermediate tensors, not logits -- because every
+shape-level instrument this repo has already says the shape is fine.~~
+Superseded by C13 (Resolved): the divergence was a chained dispatch packed
+before its producer ran, not the shape, and the requantized int8 1x1 bound is
+1344 now (`rocket-core/src/admission.rs`). The intermediate-tensor
+instrument is still worth having; it is open question 3.4.2.
+
+### The ranked levers this leaves
+
+1. ~~**Stop materializing `i32` activations and stop leaving their epilogues
+   unfused.**~~ **Done and measured 2026-09-06. This was the whole 7.4 ms, and
+   removing it reversed the deficit: MobileNetV2-static-int8 is now 1.80x
+   faster than a like-for-like CPU build on a full machine and level with it
+   at two cores, from 1.5x slower.** The structural version is the requantized
+   int8 path -- `i8` out, bias on the BS plane, no CPU epilogue at all -- which
+   removes the `i32` tensor rather than fusing passes over it.
+
+   Three things had to happen and all three are in the tree: the path itself,
+   which had been built on 2026-09-03 and left unmerged while both this file
+   and ROADMAP.md ranked work against it; `rocket-fuse-int8-requant-epilogue`,
+   which puts a real quantized model into the canonical form its matchers
+   claim; and the same treatment for depthwise. 42 of the model's 47
+   convolution dispatches are requantized. The two measured sections above
+   carry the numbers and the protocol.
+
+2. ~~**Re-take every offload number at a realistic core allocation.**~~ Done
+   2026-09-05; see the re-measurement table below. It confirms this issue's law
+   across a second precision and shows the 7.4 ms constant is the `4,5` value
+   of one that falls to 1.6 ms at `0-7`.
+3. **P2 (the driver-level NC1HWC2 round trip) is still open** and is the one
+   part of M4's lever 1 this did not test. Size it against `compact`'s 1.10 ms
+   average out of ~10 ms per convolution before building it -- but note the
+   cost is concentrated, not spread: one convolution
+   (`112x112x24->144 k1x1`) carries 18.1 ms of compaction per call and a third
+   of the model's total, so the lever is shape-selective.
+4. Compiler-level transposes, dispatch counts, and thread churn are all
+   measured and all worth ~nothing. Do not spend on them again.
+
+### Moved here from M4, 2026-09-05
+
+M4 is resolved and its narrative is gone, but three of its measurements are
+evidence for the open question this issue is about, so they are kept here
+rather than in the ledger. The first two were taken at `cpu4-5` before the
+allocation rule below existed; read them with that in mind.
+
+### The first hang-free int8 numbers, 2026-09-05, and where the time goes
+
+**The fp16 half of the phase numbers below is superseded** — P7 carries the
+2026-09-07 profile, in which `record` is 1.5 ms rather than 15 and `outside`
+is 70.9 rather than 88. The int8 figures here have not been retaken.
+
+
+With ISSUES.md C8 fixed the int8 offload finally completes a benchmark loop, so
+these are the first int8 figures that are not contaminated by watchdog kills or
+by a per-boundary dwell. Both arms are MobileNetV2 (`mnv2.int8.mlir`) through
+the **same** rocket-compiler pipeline -- the CPU arm built with the matcher
+`dim_bounds` rewritten to `umin = umax = 999999`, which is what
+`--no-offload` now automates --
+and both are aarch64 modules run on `planck` with the governor on
+`performance`, NPU IRQs on cpu6 and the app on cpu4-5:
+
+    int8.npu   17 NPU sites of 265 dispatch sites   484-515 ms   2.07 items/s
+    int8.cpu    0 NPU sites of  64 dispatch sites   131-132 ms   7.60 items/s
+
+**The offload is 3.7x slower than the like-for-like CPU build.** Five
+consecutive 5 s runs of the NPU arm, zero hangs.
+
+`ROCKET_PROFILE=1` says why, and it is not the NPU:
+
+    outside      5079.0 ms   IREE's non-driver work: the CPU dispatches
+    execute      2195.0 ms   the driver's own per-dispatch work
+      compact     820.0 ms   DPU atomic slots -> IREE's dense ABI buffer
+      wait.npu    772.8 ms   the hardware jobs themselves
+      record      627.7 ms
+      quiesce     207.0 ms   195 depthwise<->dense dwells at 1.06 ms
+      pack.input  153.4 ms
+      pack.weights 78.0 ms
+    wall         7901.7 ms   host 7112.3, npu 789.4, npu share 10.0%
+
+Two things fall out. **The device is 10% of the wall clock**, so nothing about
+the NPU's 200 MHz clock (M2) or its IRQ placement (M3) can move this much.
+And **output compaction alone (820 ms) costs more than every hardware job put
+together (773 ms)** -- the per-dispatch NC1HWC2 round trip is the offload's
+actual price, exactly as `rocket-layout-repack-per-dispatch` predicted.
+
+The per-op table makes it concrete. The worst op,
+`conv int8acc 112x112x24->144 k1x1 s1`, spends 32 ms per call: 7 ms on the NPU
+and **17.7 ms in compaction**. Offloading it is a loss no matter how fast the
+DPU gets.
+
+So the lever is layout propagation between chained NPU dispatches, not clock,
+not IRQ affinity, and not more offload sites -- more sites at this cost make it
+worse, which is what the 17-site build against 0-site's 3.7x is already saying.
+
+**Corrected 2026-09-05.** "More sites make it worse" holds and is now
+quantified: a flat 7.4 ms per offloaded convolution, whichever convolution it
+is. "The lever is layout propagation" does not: it was built and measures 0%.
+The 3.7x is also configuration-dependent — it is 2.0x when the process is not
+confined to two CPUs.
+
+### What the 64% `outside` actually is: fusion the offload destroys
+
+`outside` is IREE's own dispatches, and the question it raises is whether the
+answer is more HAL coverage. Counting dispatch entry points by family in the
+two arms -- the same two modules, `strings`ed for
+`main_graph$async_dispatch_N_<family>` -- says no:
+
+| family | NPU build | CPU-only | delta |
+|---|---:|---:|---:|
+| `elementwise_transpose` | 172 | 0 | **+172** |
+| `matmul_like` | 0 | 136 | **-136** |
+| `elementwise` | 96 | 36 | +60 |
+| `conv` | 16 | 72 | -56 |
+| `slow_memcpy` | 39 | 0 | **+39** |
+| `transpose` | 24 | 4 | +20 |
+| `elementwise_broadcast` | 20 | 0 | +20 |
+| `matmul` / `reduction` | 0 | 8 | -8 |
+| **total** | **368** | **256** | **+112** |
+
+**These are not ops we failed to offload. They are ops offloading created.**
+The CPU-only build fuses conv + bias + dequant/requant + activation into 136
+`matmul_like` kernels; the NPU build has none, because nothing fuses across a
+Rocket dispatch boundary. Every epilogue becomes its own dispatch, and 172 of
+them carry a transpose because the NPU wants a different layout than its
+neighbours. `slow_memcpy` x39 is IREE's own name for the unfused fallback copy:
+39 dispatches that exist only to move bytes, none of which the CPU build needs.
+
+So 17 offloaded convolutions cost **+112 net dispatches**, and that is what the
+5079 ms of `outside` is.
+
+**Does the HAL already support these?** Partly, and it does not help. The HAL
+has `build_add_regcmd`, `build_unary_regcmd` and `build_conv_then_add_regcmd`
+(`iree-rocket-hal/src/rocket/elementwise.rs`), but the transform spec matches
+none of them -- every `@match_*` is a convolution except
+`@match_pooling_nchw_sum_avg` and `@match_rocket_matmul`. Adding an elementwise
+or transpose matcher would treat the symptom: each one is another Rocket
+dispatch and another pack/compact round trip, and at the measured 17.7 ms of
+compaction against a 7 ms convolution an elementwise op would be almost pure
+overhead.
+
+**The ranked lever list this supports** — item 1 was built and measured on
+2026-09-05 and is **refuted** by this issue's own measurements above, which
+replace this list:
+
+1. ~~**Layout propagation between chained dispatches.** Removes the 172
+   transposes and the 39 memcpys at their source *and* the driver's 820 ms of
+   compaction. This is the whole game; see
+   `rocket-layout-repack-per-dispatch`.~~ The mechanism works — the transposes
+   really do disappear — and it is worth **0%**. Cutting 120 of 265 dispatch
+   sites is worth 4%. The cost is a flat 7.4 ms per *offloaded convolution*
+   that scales with available CPUs, not with dispatches. Only the
+   compiler-level half of this item was tested; the driver-level NC1HWC2 round
+   trip (P2) is still open, and the profile bounds it at ~10%.
+   **Scope of the refutation, stated 2026-09-09 so it is not over-read:**
+   what was built and measured was transpose propagation
+   (`iree-global-opt-propagate-linalg-transpose`) in a build whose every
+   NPU result went through an `i32` CPU epilogue. It refutes *that*. It does
+   not bear on the driver chain P2 later landed (which is worth 1.24x on
+   ResNet50) nor on the compiler owning the packed layout as an edge
+   encoding, which is COMPILER_ROADMAP.md section 6 and has not been
+   measured at all.
+2. **Epilogue fusion into the Rocket dispatch.** The requantized int8 path
+   already does this for requantization -- that is why it returns i8 with no
+   CPU epilogue -- and `build_conv_then_add_regcmd` is the same idea for a
+   residual add. It recovers part of the `matmul_like` fusion the offload lost.
+3. Standalone elementwise/transpose matchers, **not before (1)**: each adds a
+   boundary rather than removing one.
+
+Stated plainly, because every past instinct in this repo has been the
+opposite: at the current per-dispatch cost, **more offload sites make the model
+slower**. The 17-site build losing to the 0-site build by 3.7x is not a
+coincidence, it is +112 dispatches.
+
+### Re-measured 2026-09-05: both precisions, both arms, three core allocations
+
+Every arm built by the flag, `planck`, governor `performance` on both A76
+clusters, NPU IRQs on cpu6, post-C8 board binary (`62e3ca3d`), every run gated
+on all three NPU cores reading `suspended`, three interleaved passes at
+`--benchmark_min_time=5s` (two at `0-7`). **Zero hangs in 32 runs.** Medians:
+
+| arm | sites (rocket / cpu) | `4,5` | `4-7` | `0-7` |
+|---|---|---:|---:|---:|
+| `int8.cpu` (`--no-offload`) | 0 / 64 | 132 ms | 132 ms | 156 ms |
+| `int8` offload | 50 / 95 | 482 ms | 282 ms | 240 ms |
+| **int8 deficit** | | **3.65x** | **2.14x** | **1.53x** |
+| `fp16.cpu` (`--no-offload`) | 0 / 55 | 91.9 ms | 91.4 ms | 82.0 ms |
+| `fp16` offload | 37 / 145 | 313 ms | 168 ms | 140-169 ms |
+| **fp16 deficit** | | **3.41x** | **1.84x** | **1.71x** |
+
+Three things fall out, none of which the old numbers could have shown.
+
+**The deficit is a property of the measurement as much as of the offload.**
+Same four binaries, same board, same minute: int8 is 3.65x slower or 1.53x
+slower depending only on which cores the process may use. Any single figure
+quoted without its allocation is arbitrary within a 2.4x band. The standing
+"3.7x" was the worst cell in this table.
+
+**The CPU baselines do not scale and the NPU arms do.** Going from two A76s to
+four moves `int8.cpu` 132 -> 132 ms and `fp16.cpu` 91.9 -> 91.4 ms -- nothing --
+while the offload arms move 482 -> 282 and 313 -> 168. The extra cores are not
+speeding up the model; they are absorbing the offload's own overhead. That is
+this issue's "the cost parallelises" seen from the other side, and it is why
+`taskset -c 4,5` inflates the deficit: it starves the overhead, not the work.
+
+**The flat per-site tax holds across precisions, and its constant is set by
+the core allocation.** The law above was established within int8 alone.
+Dividing (offload - baseline) by offloaded sites here:
+
+| allocation | int8 (50 sites) | fp16 (37 sites) |
+|---|---:|---:|
+| `4,5` | 7.00 ms | 5.98 ms |
+| `4-7` | 3.00 ms | 2.07 ms |
+| `0-7` | 1.67 ms | 1.57 ms |
+
+The two precisions agree to within 15% at every allocation and to within 6% at
+`0-7`, so the tax is indifferent to precision as well as to shape. And the
+constant itself falls **4.4x** between the narrowest and widest allocation.
+The 7.4 ms is not a hardware or driver constant; it is the two-A76 value of
+one.
+
+**What is still true.** No configuration beats the like-for-like CPU build, at
+either precision, at any allocation -- the best cell in the table is still 1.5x
+slower. M4's conclusion is unchanged; only its magnitude was wrong, and it was
+wrong in the pessimistic direction by up to 2.4x.
+
+**Rule, restated.** Quote the allocation next to the number, run both arms at
+the same one, and prefer `0-7` or `4-7` -- `4,5` measures a starved machine.
+`~/bench/m4sweep.sh` on planck takes the whole table.
+
+---
+
+---
+
+## Closed, narratives kept
+
+These three are closed, but code comments, tests and the other docs cite
+their measurements and method notes, so their full text is kept here rather
+than cut to a Resolved entry. Moved out of the open section 2026-11-27,
+verbatim apart from P2's header. Read each one's header for its outcome.
+
+---
+
+## P2 (S3) — CLOSED 2026-09-08 (steps 2, 4 and 5 landed; ResNet50 169 -> 114 ms bit-identically): cross-op chaining is HW-proven for fp16, and this repo's fp16 output cube is already the right layout
+
+`rocket-layout-repack-per-dispatch` records the per-dispatch NC1HWC2 pack/unpack
+as debt with no mechanism to avoid it, and correctly says no scaffolding exists.
+`encodings/cross-op-chaining.md` [notes] supplies the hardware fact that makes
+the fix legal:
+
+> For an fp16 matmul whose output is the default fp16-narrowed cube
+> (`fp32tofp16=1`), the **output cube and the input feature cube are the same
+> layout**: both `feat_idx`, channel atom C2=8. ... The host does not need to
+> de-tile `C1` to row-major and re-scatter it; the second matmul can read the
+> first's output BO at the same IOVA.
+
+proven two ways: A's raw output BO is byte-identical to `C1` de-tiled then
+re-packed (`memcmp`, 0/4096 lanes differ), and B reading A's output BO directly
+is bit-exact to the host round-trip.
+
+**This repo is already in that configuration** [verified]:
+`DpuOutCvtScale.fp32tofp16_en` is set whenever `quantization.is_none()`
+(the `DpuOutCvtScale` push in `iree-rocket-hal/src/rocket/conv.rs`, ~:1916;
+now also gated on `!writes_fp32_result()`), and
+`Precision::Fp16::output_element_bytes()` is 2 (`rocket-core/src/conv.rs`), so C2 = 16/2 = 8 on both the input and the output side. The
+aliasing precondition holds today, for free.
+
+It is fp16-only, and the notes tabulate why: int8 (int32 C2=4 out vs int8 C2=16
+in) and the fp32-accumulator fp16 output (C2=4) both mismatch. Element-wise ops
+preserve the cube, so a `conv → activation → conv` run chains too.
+
+Also carry the two costs the notes measured, so this is not oversold: matched
+tiling pins the consumer's K-tile to the producer's N-tile, which fragments the
+consumer's K-accumulation (they measured pack −30% but wait +14%); and the whole
+chain is single-fd, so it forfeits P1. On their transform-bound encoder it was
+net-positive; on compute-bound LLM prefill the ceiling was 2–3% and not worth
+building. Which regime MobileNetV2's back-to-back 1x1 convs sit in is the thing
+to measure first — and measure it under a pinned governor (M1), because the term
+being removed is exactly the host-side term the governor penalizes.
+
+**Resized 2026-09-04.** The round trip was 53 ms per inference when this was
+written; P6 item 3 found that most of that was the transforms running on the
+little cluster plus a redundant zero pass, and it is now 26 ms (`compact` 18,
+`pack.input` 8.4) against a 146 ms model. Still the largest thing in the
+driver, and still worth doing — but the "measure the regime first" advice
+above now has a second half: measure it *after* P6 item 3, or the case for
+chaining will look twice as strong as it is. MobileNetV2 fp16 does have
+adjacent NPU dispatch pairs (roughly 15 of 37 dispatches follow another NPU
+dispatch immediately), so the mechanism has somewhere to apply here.
+
+**Resized again 2026-09-07.** 24.4 ms (`compact` 17.7, `pack.input` 6.7)
+against a **127 ms** model — 19% of wall, and the second-largest term after
+P7's `outside`. See P7 for the profile. Two things to carry into any attempt:
+
+- **The cost is concentrated, not spread.** One convolution,
+  `112x112x24->144 k1x1`, is 5.4 ms of compaction per inference on its own —
+  30% of the whole `compact` budget. P8's lever 3 said this and the current
+  profile confirms it: the lever is shape-selective, and a chaining
+  implementation that pays a fixed cost per dispatch to save an average one
+  will lose.
+- **The reach is gated on P7.** Chaining needs producer *and* consumer on the
+  NPU, and this model alternates dense (NPU) with depthwise (CPU). The
+  biggest compaction, the one above, feeds a *depthwise* convolution — so it
+  is not chainable at all until P7 moves. Sizing P2 against the whole 24.4 ms
+  overstates what it can reach today.
+
+---
+
+**Sized on ResNet50 fp16, 2026-09-08 -- the model where the NPU wins.**
+The reach of chaining is the set of edges where one NPU dispatch feeds
+another with nothing between them, and on the current ResNet50 build that
+set is **empty**: all 51 NPU results feed the plain fp16 shim's CPU epilogue
+(`extf` + bias add against a full-size hoisted f32 bias tensor), then a
+second CPU dispatch (ReLU + `truncf`) before the next convolution, and the
+bottleneck outputs go through a CPU residual add as well. Measured from the
+per-op profile (`taskset -c 4-7`, rebuilt runtime, 245 ms/inference:
+`outside` 100.1, `wait.npu` 79.2, `compact` 28.6, `pack.input` 15.7) and
+split by the role each shape plays in a bottleneck:
+
+| edge class | calls/inf | `pack.input` | `compact` | `npu` |
+|---|---:|---:|---:|---:|
+| conv1 (1x1 in, reads the block input) | 16 | 8.6 | 4.1 | 23.8 |
+| conv2 (3x3) | 16 | 3.5 | 2.1 | 33.2 |
+| conv3 (1x1 out, feeds the residual add) | 13 | 1.3 | 8.9 | 10.7 |
+| conv3 + downsample at 56x56x64->256 | 4 | 1.1 | 12.6 | 6.0 |
+| downsample 56x56x256->512 s2 | 1 | 1.2 | 0.9 | 4.0 |
+
+So the order of work, with what each step is worth per inference:
+
+1. **Fuse the fp16 epilogue into the dispatch** -- bias on the BS plane for
+   every convolution and ReLU on the BN stage where the model has one. This
+   is the ReLU6 machinery generalised to `relu` and to bias-only, on the
+   f16-import chain (`truncf` then a `cmpf ugt`/`select` clamp) rather than
+   the demoted one. It is not chaining, but it is the prerequisite for it
+   *and* the larger lever: it removes two full-tensor CPU passes behind each
+   of 51 convolutions, most of the 100 ms `outside`, and leaves conv1 ->
+   conv2 -> conv3 as direct NPU -> NPU edges once the shim's `extf` and the
+   graph's `truncf` cancel.
+2. **Chaining on those edges** (the driver keeps conv1's and conv2's output
+   cube and conv2 and conv3 read it): `pack.input` 4.7 + `compact` 6.2 =
+   **10.9 ms**, 4.5 % of wall. Bounded by the fact that the *wide* tensors
+   (conv3's Cout 256..2048 outputs, 21.5 of the 28.6 ms of compaction) all
+   cross the residual add.
+3. **Residual add on the NPU** (`build_conv_then_add_regcmd`, ROADMAP Phase
+   3's epilogue field) makes every edge direct: the whole `pack.input` +
+   `compact` term, **~44 ms**, 18 % of wall, plus the 16 CPU adds.
+
+Nothing in this list is worth building before step 1, and step 1 pays on
+its own.
+
+**Step 1 landed 2026-09-08.** `rocket-fuse-conv-relu6` gained two patterns:
+bias-only (every dense fp16 1x1/3x3 convolution seeded with a per-channel
+bias now hands it to the BS plane through the plain executables' bias
+binding, which had only ever carried zeros) and bias + ReLU on the
+f16-import chain (`truncf` then `cmpf ugt`/`select`, the clamp moving onto
+the BN stage through four new `relu` targets: stride 1 and 2, with and
+without the folded pad 1). The shims widen with a `linalg.generic` rather
+than a pre-formed dispatch, so the widen and the model's own narrow cancel
+once the wrapper is inlined -- that is what makes the edge direct. Two
+match-loop facts fell out: an epilogue-rooted matcher must live in the
+first loop, and a conv-rooted one in the second, because the walk reaches
+the convolution before its epilogue and a conv-rooted matcher in the first
+loop pre-empts everything behind it (the pad-1 matchers moved for this).
+
+ResNet50 fp16 on `planck`, `taskset -c 4-7`, 3 repetitions, medians:
+
+| | dispatches (NPU / CPU) | NPU results feeding an NPU dispatch | ms |
+|---|---|---|---:|
+| before | 51 / 130 | 0 of 51 | 230 |
+| after | 53 / 22 | **32 of 53** | **162** |
+
+1.42x on the model, max|diff| 0.0116 against onnxruntime (the CPU arm is
+0.0151), same argmax and top-5; the CPU arm is 1035 ms. MobileNetV2 fp16
+(f32 import, the demoted spelling) is unchanged in placement at 37 sites,
+129 ms, max|diff| 0.028 against onnxruntime with the same top-5. Every
+conv1 -> conv2 -> conv3 edge is now NPU -> NPU with nothing between, which
+is exactly the set step 2 chains; what still crosses the CPU is the 16
+residual adds, the 7x7 stem, the padded max pool and the head.
+
+**Re-sized after step 1** (`ROCKET_PROFILE`, same build, per inference;
+the profiler inflates wall to 237 ms, composition only): `wait.npu` 108.2
+(46 %), `outside` 47.9, `compact` 37.0, `pack.input` 20.6. By role, the
+edges step 2 can chain are conv1 -> conv2 and conv2 -> conv3:
+
+| edge class | `pack.input` | `compact` |
+|---|---:|---:|
+| conv1 (reads the block input, from the CPU add) | 9.2 | 3.7 |
+| conv2 | 3.2 | 3.9 |
+| conv3 (feeds the CPU residual add) | 1.6 | 9.7 |
+| conv3 + downsample at 56x56x64->256 | 1.5 | 15.0 |
+
+So **step 2 is worth 12.4 ms**, 5 % of the profiled wall and at most 7 % of
+the real one: conv2's and conv3's packing plus conv1's and conv2's
+compaction. Three quarters of the remaining `compact` is conv3 writing the
+wide block output for the residual add, and half of `pack.input` is conv1
+reading it back, so **step 3 (the residual add on the NPU) is now the
+larger lever by four to one**: it unlocks ~57 ms of pack and compact plus
+the 16 CPU adds, against step 2's 12. Build step 3 first, and step 2 on
+the edges it leaves.
+
+**Step 3 landed 2026-09-08.** `Conv2DDef.epilogue_add` and
+`epilogue_activation` put the residual add and its ReLU in the DPU's EW
+core after the convolution's own tiles, inside the same dispatch, with the
+skip as a fourth binding; the driver runs the tiles, then one EW task on
+the same in-order queue (no fan-out for such a dispatch), and compacts the
+sum. `conv_residual_add_hw` validated the multi-tile cube handoff and the
+EW-stage ReLU exactly before any wire or compiler work. The pass rewrites
+the f16-import chain `conv -> truncf -> linalg.add(skip) -> relu` (a named
+`linalg.add`, since specialisation runs first) into one epilogue generic
+over the accumulator, with the skip collapsed to the convolution's rank.
+
+ResNet50 fp16 on `planck`, `taskset -c 4-7`, medians:
+
+| | dispatches (NPU / CPU) | NPU results feeding an NPU dispatch | ms |
+|---|---|---|---:|
+| after step 1 | 53 / 22 | 32 of 53 | 162 |
+| after step 3 | 53 / 8 | **51 of 53** | 164 |
+
+Correctness is unchanged (max|diff| 0.0116 against onnxruntime, same top-5)
+and the wall is flat, and the profile says exactly why: `outside` fell
+47.9 -> 26.4 ms (the sixteen CPU adds), but each residual dispatch now
+packs its skip tensor (`pack.input` 20.6 -> 29.5) and its EW task is
+hardware time (`wait.npu` 108 -> 131). An even trade on its own. What it
+buys is the reach of step 2: `pack.input` + `compact` is now **61.5 ms**
+per inference and 51 of the 53 edges it sits on are NPU -> NPU, so the
+driver chain -- consumer reads the producer's cube, no compaction, no
+repack, the skip too -- is worth up to 37 % of the model. That is the next
+thing to build, and it is what P2 always was.
+
+What stays on the CPU: the 7x7 stem, the padded max pool, the head's
+pooling transpose and the classifier epilogue. MobileNetV2's residual adds
+have no ReLU after them (linear bottlenecks) and are not claimed; a
+`NONE`-activation twin of the target is one matcher away. **(Done
+2026-11-24 -- and it was a pattern and a driver fix away too; see Resolved,
+"MobileNetV2's residual adds run on the NPU".)**
+
+**Step 2 landed 2026-09-08 -- the input half.** A dispatch whose input was
+written by an earlier dispatch on the same command buffer now reads that
+dispatch's output cube in place (`OutputCube`, `chainable_cube`,
+`ROCKET_CHAIN=0` to turn it off, `=debug` to trace every edge -- both
+switches retired 2026-09-10 when the decision moved to the compiler,
+COMPILER_ROADMAP.md 6.2; `ROCKET_LAYOUT=debug` traces the declarations
+now). No wire or
+compiler change: the producer already writes feature-atomic NC1HWC2 surfaces
+into scratch, and the repack the consumer used to do reproduces those exact
+bytes, so the consumer simply points its regcmd at the producer's scratch BO
+and the pack is skipped. This is the aliasing `encodings/cross-op-chaining.md`
+proved legal and the section above has carried since.
+
+The claim is `pack(compact(cube)) == cube`, and it holds when the two
+dispatches name the identical device byte range, the pixel counts are equal
+(surfaces are `pixels * 16` apart, so a producer with physical height padding
+strides differently), the logical pixel widths are equal with no channel
+padding beyond them, and the pixel is a whole number of 16-byte atoms -- the
+last two because a repack zeroes padding lanes where a producer leaves its
+padding channels. Fanned-out and accumulator dispatches offer no cube: the
+first has no single scratch (each context wrote its own tiles), the second
+writes 128-byte blocks. `tensor_layout.rs`'s `chain_identity_tests` pins the
+identity and each way it fails, since nothing at runtime can check it. Since
+2026-09-10 the identity is a pure function, `rocket_core::layout::
+chain_identity` over `CubeGeometry` (COMPILER_ROADMAP.md 6.1): the driver's
+`OutputCube` and every consumer geometry are built through it, those tests
+assert its verdict beside each byte-level case, and the compiler can ask it
+over `rocket-plan-ffi` ABI 4.
+
+ResNet50 fp16 on `planck`, `taskset -c 4-7`, medians of 3, same
+`resnet50.res.vmfb` with the feature only turned off and on:
+
+| | `pack.input` | `compact` | ms |
+|---|---:|---:|---:|
+| chaining off | 24.0 | 26.0 | 169 |
+| chaining on | **0.6** | 25.6 | **145** |
+
+**1.17x**, and the output is bit-identical to the same build with chaining
+off and to the step-3 reference -- byte for byte, not within a tolerance,
+which is the point of the identity above. 66 of the 68 conv operand repacks
+are gone: all 50 feature inputs and all 16 residual skips. The 2 that remain
+have no NPU producer on their command buffer (the stem, behind the CPU max
+pool). MobileNetV2 fp16 is 134 -> 132 ms and bit-identical, with 1 of 34
+edges chained -- its depthwise convolutions sit on the CPU between every pair
+of dense ones, so its reach is gated on P7, exactly as the 2026-09-07 sizing
+above said. **Corrected 2026-09-08 by measuring it** (P7): with the seven
+admissible depthwise offloaded the chain still takes that same one edge.
+The model's edges are behind the CPU residual add (10), the explicit pad
+in front of every depthwise (7) and the whole-atom rule (8 of the 14 direct
+NPU -> NPU edges, at 88/136/24 channels); P7 alone opens nothing.
+
+~~**What is left of P2 is the compaction, and it needs something this layer
+does not have.**~~ `compact` was unmoved at 25.6 ms, 18% of wall, because the
+producer still wrote the dense IREE buffer: nothing in a command buffer can
+prove that buffer has no other reader -- a later CPU dispatch, a later
+submission, or the model's own output -- and eliding the write on a guess is
+silent corruption. **Landed 2026-09-08 as step 4 below**, with the signal
+coming from the compiler. The other open edges are the elementwise, pooling
+and matmul dispatch kinds, which record no cube yet: on a matmul-heavy model
+(ViT, Qwen3) that is where the same lever would apply.
+
+**A trap worth keeping.** The first cut matched producers by
+`iree_hal_buffer_t` pointer alone and chained **zero** residual skips: IREE
+packs neighbouring transients into one allocation, so the most recent write
+to that buffer is usually a different tensor at a different offset, and every
+skip -- the wide tensors, `Cout` 512..2048 -- was declined as if blocked. The
+fix is to compare device byte *ranges* and skip writes that miss: 0 of 16
+skips became 16 of 16. `ROCKET_CHAIN=debug` printed the offsets that said so.
+
+**Step 4 landed 2026-09-08 -- the compaction half.** A dispatch skips
+writing its dense output buffer when every reader of its result took the
+output cube in place. The proof that there is no other reader is a count,
+not a flag, and it comes from the compiler: `rocket-mark-dense-readers`
+(run by `rocket-compiler` at the flow phase, next to the placement pin)
+walks each Rocket convolution's result once dispatch regions are final and
+counts the Rocket dispatches that read it, through `flow.tensor.reshape`;
+any other reader -- a CPU dispatch, `util.return`, a tied operand -- makes
+the count 0. The count rides as one more push constant
+(`Conv2DDef.runtime_dense_readers`, the trailing constant of every
+convolution target, literal 0 in every shim). The driver tallies, per
+recorded dispatch, how many later dispatches on the same command buffer
+chained to its cube and whether anything read its dense bytes instead (a
+consumer that declined, a kind that records no cube, a copy), and
+`apply_ops` drops the compaction iff `chained == count > 0` and no dense
+read was seen (`compaction_elidable`). Every failure mode keeps the write:
+a reader on a *later* command buffer leaves the tally short, which is why a
+count survives IREE's partitioning where a boolean would not; an executable
+compiled without the constant says 0. A driver-only version was considered
+and rejected: a transient from `queue_alloca` is not proof of a single
+command buffer, because IREE also allocas a result consumed by a later
+execute region.
+
+`planck`, `taskset -c 4-7`, medians of 4 interleaved passes, same binary
+and same `.vmfb`, `ROCKET_LAZY_COMPACT=1` against `=0` (the knob was retired
+in #52, when the compiler started declaring each dispatch's layout; the
+table is the measurement from before that):
+
+| model | kept / skipped per inference | off | on | |
+|---|---|---:|---:|---:|
+| ResNet50 fp16, 224x224 | 2 / 51 | 142 ms | **114 ms** | **1.25x** |
+| ResNet50 fp16, 512x512 | 2 / 51 | 858 ms | **626 ms** | **1.37x** |
+| VGG19 fp16 | 5 / 11 | 533 ms | 502 ms | 1.06x |
+| MobileNetV2 fp16 (f16 import) | 45 / 2 | 87 ms | 88 ms | noise |
+
+Output bit-identical on and off for all four, and identical to the same
+model compiled before this change. ResNet50-224's profile: `compact` 0.45
+ms x 2650 calls -> 0.26 ms x 118 over the run, `wait.npu` share 62 -> 74 %.
+The compiler's own census matches the driver's: 51 of ResNet50's 52
+convolutions are read only by Rocket dispatches (66 reader edges, the 16
+residual skips counted twice), VGG19 11 of 16 (the other five feed max
+pools, which are Rocket dispatches that cannot chain), MobileNetV2 2 of 46.
+The two kept on ResNet50 are the stem (read by the CPU max pool) and the
+last conv (read by the head).
+
+With step 2 and step 4 together, ResNet50-224 is 169 -> 114 ms, and what
+the driver still does on the host for it is ~10 % of wall (`outside` is the
+CPU stem/pool/head). ~~What is left of P2 is breadth, not depth: the
+elementwise, pooling and matmul kinds publish no cube, so nothing chains
+through them and nothing feeding them elides.~~ Step 5, below.
+
+**Step 5 landed 2026-09-08 -- breadth.** Matmul, pooling and element-wise
+dispatches now publish an output cube, take a producer's cube for their
+inputs, and carry the reader count (`runtime_dense_readers` on
+`MatmulDef`, `PoolingDef` and the three `Elementwise*Def`s; every shim
+passes it). `OutputCube` grew a `surface_pixel_count`: the PPU strides its
+surfaces by the pixel count rounded up to four, so a pool's cube matches a
+conv's only when the count is a multiple of four (VGG's 224/112/56/28
+images all are; a 7x7 is not), and `chain_identity_tests` pins the
+mismatch. Matmul's cube is width M, height 1, no row padding; the `[K,N]`
+operand is a coefficient stream and never chains.
+
+That was the smaller half. The larger one was that on every plain-conv,
+pool and matmul edge nothing could have chained anyway, because the shims
+widened their f16 result inside a `flow.dispatch.workgroups` that also
+folded in linalg's accumulator init -- opaque to fusion, so a CPU dispatch
+sat between the two Rocket dispatches on every such edge. Only the fused
+bias/ReLU shims (ResNet50's) used a plain generic, which is why ResNet50
+chained and MobileNetV2's f32 import did not. Two compiler changes fix it:
+every shim's widen is a plain `linalg.generic` (the placement pin, which
+postdates the workgroups form, keeps it off the NPU), and
+`rocket-fold-neutral-init`, run after inlining, drops the `+ init` /
+`max(.., init)` term when the init is a `linalg.fill` of the neutral element
+-- which arith itself never does, since `x + 0.0` is not `x` at `-0.0` --
+leaving a bare `extf` that the consumer's `truncf` cancels. And on an f32
+import the demote pass now narrows *through* a zero `tensor.pad`
+(`pad(truncf(x))`, not `truncf(pad(x))`), so `rocket-fold-conv-pad` and
+the pad-1 matchers see the same `pad -> conv` an f16 import gives them; the
+promote pass rebuilds the f32 pad for anything left unclaimed.
+
+Two chain fixtures joined the conv gate, both bit-exact and both chaining
+end to end with the middle compaction skipped: `fp16_conv_pool_conv_chain`
+(pool reads conv A's cube, conv B reads the pool's) and
+`fp16_matmul_chain`. On the models, `planck`, `taskset -c 4-7`, chain on
+vs `ROCKET_CHAIN=0`, medians:
+
+| model | NPU -> NPU edges chained | compactions skipped | chain off | on | |
+|---|---|---|---:|---:|---:|
+| VGG (f32 import, 16 conv + 5 pool), 10 s runs x3 | **20 of 20** (11 conv, 5 conv->pool, 4 pool->conv) | 20 of 21 | 676 ms | **617 ms** | **1.10x** |
+| VGG19 (f16 import, 16 conv; pools on CPU), 10 s x3 | 11 of 16 | 11 of 16 | 544 | **498** | 1.09x |
+| ResNet50 fp16 224x224 | 66 of 68 (unchanged) | 51 of 53 | 142 | 115 | 1.24x |
+| MobileNetV2 fp16 (f16 import) | 1 -> 6 of 47 | 2 | 87 | 88 | noise |
+
+All bit-identical chain on/off and against the earlier builds. The first
+row is the one this step is about: before it, the same model had 50 CPU
+dispatch sites (15 explicit pads, 16 widens, the rest shims' narrows) and
+5 chained edges; it now has 4 CPU sites, all of them the classifier, whose
+K = 25088 is past the matmul caps -- that is the `outside` 195 ms per
+inference in its profile and the whole reason the model is not faster.
+`pack.input` and `compact` are 0.0 and 0.1 ms per inference on it.
+
+Two things measured on the way that are not wins: a 3 s
+`--benchmark_min_time` on a 600 ms model is six iterations and the arms
+overlap by 15 % run to run -- the 10 s runs above are what settled both
+VGGs -- and the CNA padding the input itself was not faster than IREE's CPU
+pad plus a repack on this VGG (617 ms either way); it is the chaining the
+fold enables that pays, not the pad itself. Once during these measurements
+the board wedged (a benchmark left the NPU busy and the next process hung
+in `PREP_BO`, uninterruptible); it did not reproduce after a reboot in six
+further runs of both arms and is recorded rather than explained.
+
+What is left is coverage, not chaining: VGG19's torchvision export pools in
+f16 and the pooling matchers were f32-only, so its five pools stay on the
+CPU (and break the chain between blocks) -- since #49 the f16 NCHW average
+pool is matched (`@match_pooling_nchw_sum_avg_f16`), and since #173
+(2026-11) f16 max pooling is matched too, but only the stride-2, pad-1 form
+(ResNet's stem pool); VGG's 2x2 stride-2 pools are probably still on the CPU,
+unchecked; ViT/Qwen3's matmul edges chain
+where the M/K/N caps admit both sides; and a matmul or pool whose consumer
+is the CPU (every classifier) keeps its dense write, as it must.
+
+---
+
+## P7 (S2) — CLOSED: the depthwise demote is on by default and the pads fold into the CNA, and MobileNetV2 is 10.0 ms against a four-worker `--no-offload` arm of 30.9 (f32 import) or 54.2 (fp16 export) — so the "whole fp16 offload loses to a fair CPU baseline" verdict this entry carried is overturned, 3.1x precision-matched, with the NPU arm itself down 7.3x from 73.1 (2026-11-25)
+
+**Superseded 2026-11-24: the depthwise demote is on by default, and
+MobileNetV2 fp16 ties `--no-offload` (30.8 ms each, base 35.3).** Everything
+below predates removing the quiescence dwell, which was the whole deficit;
+see the Resolved entry. What is left of P7 is host work around the 17 CPU pad
+copies (`pack.input`, `compact`), i.e. conv padding, not the demote.
+**And that is resolved too (2026-11-24): the pads fold into the CNA and
+MobileNetV2 fp16 is 13.5 ms, 2.3x faster than `--no-offload`.** See the
+Resolved entry "Depthwise padding folds into the CNA".
+
+> **The 30.8 ms `--no-offload` arm behind both figures in this note is the
+> f32 import**, not the fp16 export the survey builds for this model -- which
+> is 54.2 ms at the same allocation and clock. Both claims are sound; the
+> precision just was not labelled. The f32 arm is the fairer baseline, and
+> the last subsection of this entry has why, plus the one thing about it that
+> is still open.
+
+They are the whole of the `outside` term (70.9 ms of a 127 ms model; see
+the profile below): ten executables over 17 dispatch
+sites, `112x112x48` down to `7x7x1344`, all `linalg.depthwise_conv_2d_nhwc_hwc`
+at f32. They stay on the CPU for one reason —
+`RocketDemoteConvInputsPass` deliberately excludes depthwise, so an f32
+depthwise never becomes the f16/f16/f32 the matchers require and no depthwise
+matcher can ever fire.
+
+### The fp16 depthwise channel ceiling moved 512 -> 1536 (2026-09-09), and this verdict did not
+
+Separate from the demote gate above, and worth keeping apart from it. The
+*already-f16* MobileNetV2 import needs no demotion, so its depthwise
+convolutions reach the matchers directly -- and six of the seventeen were
+still on the CPU, because the fp16 depthwise admission ceiling was 512 while
+the model's own widest are C=576 and C=960. That 512 was where the depthwise
+matchers were first written and nothing had gone back to it: `ConvPlan`
+plans fp16 depthwise to `MAX_DEPTHWISE_CHANNELS` (1792), and the int8
+depthwise rung had already moved to 1344.
+
+Raised to 1536 in `rocket-core`'s `admission` table, backed end to end:
+`tools/e2e_conv_regression.py` gained `depthwise_fp16_c576`, `_c960`,
+`_c1536` and `_c1536_s2` (the last NCHW, the only layout the stride-2 fp16
+depthwise matcher exists in), each compiled to a Rocket and a CPU module from
+the same MLIR and compared on `planck`: max|error| 1.6e-4 to 2.4e-4, 0
+mismatches, at atol 1e-3.
+
+MobileNetV2 fp16 goes 47 -> 53 dispatch sites, all 17 depthwise convolutions
+now offloaded, max|diff| 0.0156 against its own `--no-offload` arm with top-1
+and top-5 unchanged. The wall time says the same thing this section already
+said, on `planck` at 600 MHz, `performance` governor, medians of three:
+
+| arm | sites | 4 A76 workers | all 8 cores |
+|---|---|---|---|
+| NPU, depthwise <= 512 | 47 | 58.9 ms | 77.5 ms |
+| NPU, depthwise <= 1536 | 53 | 63.5 ms | 77.3 ms |
+| `--no-offload` | 0 | **47.0 ms** | 81.4 ms |
+
+The six extra sites cost 4.6 ms at four workers and nothing at eight. A
+depthwise convolution here is still the cheapest op in the model and still
+does not pay for its own dispatch, which is what the rest of this section is
+about; the raise changes what is *admissible*, not that verdict. It is kept
+because admission is a statement about what has been measured, and because a
+model whose depthwise convolutions are not this cheap -- a wide MobileNetV3
+or EfficientNet stage -- can now reach the NPU at all. Nothing in that class
+has been measured here.
+
+### The recorded reason for that exclusion does not apply to this model
+
+The pass's scope comment, and `depthwise-f16-demote-breaks-model`, say
+demoting depthwise makes MobileNetV2 wrong: max|err| 3.5 on the logits, top-1
+incorrect on every input, with every isolation passing. That was measured on
+**static-int8** — a command buffer mixing fp16 depthwise with int8 dispatches,
+which is C8's territory, not a statement about depthwise.
+
+Measured on the plain fp16 model, 2026-09-04, against a CPU-only aarch64 f32
+build of the same MLIR:
+
+```text
+  37 sites (today)          max|err| 0.0192   top-1 and top-5 stable
+  44 sites (+7 depthwise)   max|err| 0.0500   top-1 and top-5 stable
+```
+
+against a top-2 logit gap of 0.257, and byte-identical across five consecutive
+single-shot runs with no hang. **Correctness is not the blocker for fp16.**
+
+### It is slower
+
+```text
+  147/149 ms   37 sites
+  185/188 ms   44 sites
+```
+
+Only 7 of the 17 match at all: the fp16 depthwise matchers cap at `Cin <= 512`
+and ten of these are 528, 816 or 1344 (the HAL itself is exact to 1536, see
+`depthwise-channel-ceiling-split`). Those seven cost 32.7 ms of driver time per
+inference, of which 9.6 ms is the NPU:
+
+```text
+  op                                     total   rec  pk.in   npu  cmpct
+  113x113x144->144 k3x3 s2 dw            10.13  2.46   3.19  2.85   1.22
+  114x114x48->48   k3x3 s1 dw             6.12  1.76   1.26  2.04   0.90
+  58x58x192->192   k3x3 s1 dw             6.10  1.37   1.11  1.71   1.72
+  30x30x288->288   k3x3 s1 dw (x2)        5.08  1.13   0.97  1.52   1.19
+  57x57x192->192   k3x3 s2 dw             3.70  0.86   1.11  1.03   0.51
+  29x29x288->288   k3x3 s2 dw             1.54  0.38   0.44  0.45   0.15
+```
+
+Two costs on top of that, both of which only exist because these are the ops
+being moved:
+
+- **`quiesce` 7.4 ms per inference**, 1.06 ms x 7. That is
+  `DEPTHWISE_TO_DENSE_QUIESCENCE`, the dwell after a depthwise completion and
+  before a dense submit. A model whose depthwise and dense convolutions
+  alternate pays it at every boundary.
+- **`outside` *rises* 88 -> 118 ms.** Offloading these does not remove CPU
+  work, it adds some: the matched depthwise needs explicit padding
+  (`112x112 -> 114x114`), which IREE forms as its own CPU dispatch. The
+  padding is why the shapes above read 113/114/58/30 rather than
+  112/56/28.
+
+So the arithmetic is: 9.6 ms of NPU work bought with 23 ms of driver host
+time, 7.4 ms of hardware dwell and 30 ms of extra CPU padding. The
+depthwise convolutions are the cheapest ops in the model per byte moved —
+one filter per channel, no Cout reduction — which is exactly the profile that
+loses to a per-dispatch layout round trip.
+
+### Re-measured 2026-09-07 with depthwise ReLU6 fused: the verdict holds, at a quarter of the cost
+
+This is item 0 below, done. The hypothesis was right in direction and too
+small to change the answer.
+
+|   | ms | vs 37 sites |
+|---|---:|---:|
+| 37 sites (dense ReLU6 fused) | 133.0 | — |
+| 44 sites, depthwise clamps on the CPU | 142.5 | 1.071x slower |
+| 44 sites, depthwise ReLU6 fused into BN | **140.0** | **1.053x slower** |
+
+Six interleaved passes each, `taskset -c 4-7`, governor `performance`,
+medians. Accuracy at 44 sites is max|diff| 0.0320 against a `--no-offload`
+CPU arm (0.0184 at 37 sites), top-1 and top-5 stable.
+
+**So the 26% is now 5.3%**, and two separate things did that. Most of it is
+M2's scratch pool, which removed the per-dispatch allocation the seven extra
+depthwise dispatches were each paying -- the 186-vs-148 above predates it.
+The rest, 2.5 ms of the 9.5 ms gap, is the depthwise clamps: the section
+below was right that offloading un-fuses them and that the recorded
+`outside` rise contains them, but they are a fifth of the gap, not the bulk
+of it.
+
+**What is in the tree.** All of the depthwise fusion machinery, and it is
+hardware-validated: `rocket-fuse-conv-relu6` handles
+`DepthwiseConv2DNchwChwOp` (the NCHW chain is
+`conv -> transpose -> expand_shape -> clamp`, and the bias broadcast retains
+dimension 1, so the canonical clamp is NCHW with a `(d1)` bias map),
+`#rocket_dynamic_depthwise_relu6_target` and its stride-2 twin exist with
+their shims and matchers, and `conv_fp16_bias_activation_hw` runs bias alone,
+bias + ReLU and bias + ReLU6 under the depthwise register program as well as
+the dense one -- all six exact. What was *not* in the tree then is the demote,
+which stayed off until 2026-11-24 (it is on by default now;
+`ROCKET_DEMOTE_DEPTHWISE=0` turns it off -- see Resolved).
+
+**What is left of the gap** is items 2-4 below, unchanged: the explicit pad
+IREE materializes as its own dispatch, the `DEPTHWISE_TO_DENSE_QUIESCENCE`
+dwell, and the `Cin` 512 matcher cap. Item 1, P2's chaining, is the one that
+would move it most and is also the one gated on this item -- see P2.
+
+### The 2026-09-07 profile, and why the earlier accounting understated the clamps
+
+Two things happened after the measurement above, and both move it.
+
+**The `outside` rise has a second cause the measurement never named.** It is
+attributed entirely to the explicit padding IREE materializes. But IREE
+currently fuses each depthwise convolution's ReLU6 **into the depthwise
+dispatch itself** — read the flow IR and one dispatch does depthwise + bias +
+clamp + `truncf` to f16 in a single pass. Offloading the depthwise breaks
+that fusion and hands back 17 more standalone CPU clamp dispatches. Those are
+inside the 88 -> 118 ms rise and were paid but not attributed. The mechanism
+to fuse them into the NPU instead now exists for dense convolutions
+(`rocket-fuse-conv-relu6`, `#rocket_dynamic_relu6_target`); extending it to
+depthwise is an increment on work that has landed, not new ground —
+though it does need a depthwise arm of `conv_fp16_bias_activation_hw` first,
+because that test covers the dense path only.
+
+**The denominator moved.** The 147/149 ms baseline is now 133 ms (the dense
+ReLU6 fusion), so the same absolute cost is a larger fraction, and P6's
+`record` term — which is 2.46 + 1.76 + 1.37 + ... of the per-op table above —
+has largely gone with the M2 scratch pool.
+
+### The current profile, 2026-09-07
+
+`ROCKET_PROFILE=1`, `taskset -c 4-7`, m2 driver, ~39 inferences, per
+inference. Both arms are the same binary and the same input; the fused arm is
+the ReLU6 build.
+
+| phase | 37 sites, unfused | 37 sites, ReLU6 fused |
+|---|---:|---:|
+| `outside` | 79.6 | **70.9** |
+| `wait.npu` | 25.9 | 25.4 |
+| `compact` | 17.7 | 17.7 |
+| `pack.input` | 6.6 | 6.7 |
+| `record` | 1.6 | 1.5 |
+| wall | 136.7 | 127.2 |
+
+The whole 9.4 ms is `outside` and every driver phase is flat, which is what
+removing a CPU dispatch should look like — and it is also the evidence that
+moving the bias onto the BS plane and turning BN on costs the hardware
+nothing (`wait.npu` -0.6 ms, noise).
+
+**What this profile says about where to spend.** `outside` is **54% of the
+model** and P7 is what it is made of: these 17 convolutions. `compact` plus
+`pack.input` is 24.4 ms, 19%, and that is P2 — but P2's cross-op chaining
+only pays between *adjacent* NPU dispatches, and this model alternates dense
+(NPU) with depthwise (CPU), so P2's reach is itself gated on this item. The
+knot is P7 -> P2 -> ROADMAP's conv padding row, and P7 is the end to pull.
+
+### Re-measured 2026-09-08 with the driver chain on: chaining reaches nothing here, and the verdict holds
+
+P2 step 2 landed (the consumer reads its NPU producer's output cube in
+place), and item 1 below said that was the lever that would move this most.
+Measured, it moves it by nothing, and the reason is structural rather than a
+tuning.
+
+Same two-line demote (`DemoteInputsToF16<linalg::DepthwiseConv2D{NhwcHwc,
+NchwChw}Op>` and the promote twins), same source model rebuilt for the run
+(`mnv2.fp16.mlir` is no longer on disk; the width-1.4 f32-constant form is
+the fp16 export widened with `widen_to_f32.py`, batch pinned, imported at
+opset 20 -- 37 sites, and 44 with the demote, exactly the 2026-09-07
+placement). `planck`, six interleaved passes, medians, governor
+`performance`, NPU IRQs on cpu6. All three arms are the same binary; the
+third is the 44-site build with `ROCKET_CHAIN=0`.
+
+|   | `taskset -c 4-7` | + `--task_topology_cpu_ids=4,5,6,7` |
+|---|---:|---:|
+| 37 sites | **130.5** ms | **108** ms |
+| 44 sites, chain on | 137.0 (1.050x slower) | 127.5 (**1.18x slower**) |
+| 44 sites, chain off | 136.5 | 126.5 |
+
+Correctness is unchanged: max|diff| 0.0078 against the `--no-offload` arm
+at 44 sites (0.0073 at 37), same top-5, and chain on/off are bit-identical.
+
+**Chaining took one edge in both arms -- the same one.** `ROCKET_CHAIN=debug`
+on the 44-site build: 1 taken (the 7x7x448 -> 1792 head), 32 declined for
+*no producer on this command buffer*, 8 declined because the consumer's
+pixel is not a whole number of 32-byte atoms (88-, 136- and 24-channel
+project outputs, which pack 176 -> 192, 272 -> 288 and 48 -> 64 bytes).
+Classifying every Rocket call's input operand in the post-match IR says what
+the 32 are:
+
+| Rocket conv inputs (44-site build) | fed by | chainable today |
+|---|---|---|
+| 10 expand 1x1 | `linalg.add` -- the residual add, on the CPU | no |
+| 10 project 1x1 | the CPU clamp after a still-unclaimed wide depthwise | no |
+| 7 depthwise 3x3 | `tensor.pad` -- the explicit pad, on the CPU | no |
+| 7 project 1x1 | the offloaded depthwise, directly | only if whole-atom |
+| 7 expand 1x1 | a project conv, directly (no residual) | only if whole-atom |
+
+So the reach was never "17 depthwise convolutions sitting between NPU pairs".
+Offloading the seven admissible ones opens at most 14 direct NPU -> NPU
+edges, 8 of which the whole-atom rule declines, and every other edge on the
+model is behind one of three CPU ops: the residual add (10 edges), the pad
+(7), and the clamps of the depthwise the `Cin` 512 cap leaves behind (10).
+On this model P2's reach is gated on those three, not on P7 alone; the
+2026-09-07 statement above that "P2's reach is itself gated on this item"
+was the right direction and too small a claim.
+
+**The hardware term is the binding one, and chaining cannot touch it.**
+Whole-run profile, 37 vs 44 sites at `taskset -c 4-7`: `outside` -1030 ms
+(the CPU depthwise and their clamps, gone), against `wait.npu` **+633**,
+`pack.input` +354, `compact` +265, `record` +47. The seven depthwise
+convolutions cost 60 % of the CPU time they replace *in NPU time alone*, at
+the 200 MHz M2 leaves the clock at; the layout round trip is the other 600.
+A perfect chain -- every pack and compact on those seven edges free -- would
+leave 44 sites at roughly 125 ms against 130, a 4 % win at best, and the
+four-worker column says the CPU side has more headroom than that
+(108 -> ~127 is the CPU depthwise getting four workers while the NPU path
+gains nothing).
+
+What this changes in the list below: item 1 is done and worth ~0 until the
+pad, the residual add and the whole-atom rule move; item 2 (the pad) is now
+also a P2 blocker and the first thing to build; and M2 is the only lever
+that touches the term that actually binds. The demote stays off.
+
+### Re-measured 2026-09-09 at 600 MHz: the clock is worth 8-10 points, and it is not the thing that decides this
+
+M2 is resolved (see **Resolved**), and it was the term this issue named as
+binding. Governor `performance`, four interleaved passes, medians,
+`mnv2_14.f32.mlir`, against a `--no-offload` arm from the same pipeline:
+
+| allocation | clk | base (37) | dw (44) | nooff | dw vs base |
+|---|---|---:|---:|---:|---|
+| default topology | 200 MHz | 99.4 | 99.8 | 108.0 | 1.004x slower |
+| default topology | 600 MHz | 87.5 | **81.0** | 108.0 | **1.080x faster** |
+| four workers | 200 MHz | 83.1 | 93.2 | **54.5** | 1.122x slower |
+| four workers | 600 MHz | 73.1 | 74.7 | **54.5** | 1.022x slower |
+
+The clock moves the depthwise arm 8-10 points relative to the baseline in
+*both* allocations, enough to flip the sign at the default one. That is what
+this issue predicted, and the prediction was the reason it ranked the clock
+first. `max|diff|` vs `--no-offload` is 0.0051 (dw) and 0.0050 (base), top-1
+stable at both clocks, zero faults in ~60 runs.
+
+> **Superseded 2026-11-25 — read the note at the end of this entry first.**
+> The paragraph below concluded that MobileNetV2 fp16's offload is underwater
+> at a fair allocation. It is not: the same comparison, precision-matched to
+> this one's f32 import, is now 10.0 ms offloaded against 30.9 ms
+> `--no-offload` -- 3.1x the other way. The table above is kept as the
+> 2026-09-09 record.
+
+**The verdict holds anyway, and the reason has moved.** At four workers
+`--no-offload` is **54.5 ms** against a best NPU arm of 73.1 — the CPU is
+**1.34x faster**, at either clock. The CPU baseline nearly doubles from four
+workers (108.0 → 54.5, 1.98x) while every NPU arm gains 8-14%. So this is no
+longer "depthwise loses to the layout round trip"; the whole fp16 offload on
+this model is underwater once the CPU is allocated fairly, and whether the
+depthwise demote is on is a detail inside a losing trade. The 81.0-vs-108.0
+row is the only arm here that beats its CPU baseline and it does so only at an
+allocation that starves the CPU of workers — `taskset` does not set IREE's
+worker count. This is M4's baseline trap and P8's "what moves it: CPU slots"
+arriving together.
+
+**Two corrections to the 2026-09-08 entry above.** Its edge census is stale:
+compaction now skips 67 dense output writes in the 37-site build against
+**464** in the 44-site one, because the residual-add-on-NPU and lazy-compaction
+work landed the same day it was taken. And **governor `ondemand` cannot
+measure this**: it read the four-worker control at 1.078x against the
+documented 1.18x and gave the default-topology control the wrong *sign*. Under
+`performance` both controls reproduce. See the method note.
+
+**Reproducing it is one compiler build.** Since 2026-11-24 the demote is **on
+by default**: `rocketDemoteDepthwiseEnabled()` in `RocketDemoteConvInputsPass`
+reads `ROCKET_DEMOTE_DEPTHWISE` and only `=0` turns it off; unset or any other
+value leaves it on. The `PromoteInputsToF32` twins are registered
+unconditionally because they only fire on ops carrying `kDemotedAttrName`.
+Verify by dispatch-site count rather than by trusting the variable (37 off and
+44 on when this entry was measured; 54 on and 37 off at main, per Resolved), and pass
+`--llvmcpu-target-triple aarch64-linux-gnu` or the vmfb is x86. Board script:
+`planck:~/p7ab.sh`.
+
+---
+
+### What would change the verdict, in order
+
+0. ~~**Re-measure the 44-site arm with depthwise ReLU6 fused**~~ — done
+   2026-09-07, see above. Worth 2.5 ms of the 9.5 ms gap; the verdict holds
+   at 1.053x rather than 1.26x.
+1. ~~**P2's cross-op chaining.**~~ Built (P2 step 2) and measured
+   2026-09-08 above: it takes the same single edge with or without the
+   depthwise offloaded, because every depthwise input sits behind the
+   explicit pad and 8 of the 14 direct edges fail the whole-atom rule. It
+   cannot reach the `wait.npu` term, which is the one that binds.
+2. **The pad.** Folding it into the dispatch (the driver already pads on the
+   input packing path) removes the added CPU dispatch and its buffer -- and,
+   since 2026-09-08, it is what stands between every offloaded depthwise and
+   its producer's cube, so it is a P2 blocker on this model too.
+3. **The quiesce dwell.** 7.4 ms is pure empirical caution; it is C8's
+   neighbour and should be re-derived rather than kept at a millisecond.
+   (Off by default since 2026-11-24; see Resolved.)
+4. **The `Cin <= 512` matcher cap**, last, because raising it only adds more
+   of a currently-losing trade until the three above land. The HAL is exact
+   to 1536.
+
+Reproducing either arm needs no source edit now: the default build demotes
+every depthwise (the 54-site arm at main), and `ROCKET_DEMOTE_DEPTHWISE=0`
+builds the arm that keeps them f32.
+
+---
+
+### Overturned 2026-11-25: the four-worker verdict has inverted, and the NPU arm fell 7.3x
+
+The paragraph above -- "the whole fp16 offload on this model is underwater
+once the CPU is allocated fairly" -- was the number this file's **Suggested
+order** told readers to rank work against. It is no longer true, on either
+CPU baseline. `orangepi`, governor `performance`, NPU 600 MHz, cpu 4-7,
+medians of 5 warm repetitions:
+
+| arm | 2026-09-09 | now | source |
+|---|---:|---:|---|
+| NPU, best arm | 73.1 ms | **10.0 ms** (9.90-10.2) | measured 2026-11-25 |
+| `--no-offload`, f32 import | 54.5 ms | **30.9 ms** | #81, 2026-11-24 |
+| `--no-offload`, fp16 export | — | **54.2 ms** (54.1-54.2) | measured 2026-11-25 |
+| verdict | CPU 1.34x faster | **NPU 3.1x faster** | precision-matched |
+
+**The NPU arm fell 7.3x, from 73.1 to 10.0, and that is the whole of the
+change.** The verdict flips on either baseline: 3.1x against the f32 CPU arm
+and 5.4x against the fp16 one.
+
+**3.1x is the figure to quote.** The 2026-09-09 claim was f32 on both sides,
+so the precision-matched successor is the f32 CPU arm, and the f32 arm is
+1.76x faster than the fp16 one because IREE's CPU codegen is good at f32 on
+an A76 and poor at fp16. The subsection below has the evidence and what is
+still open about it; **the first version of this note got that wrong**, taking
+54.5 and 54.2 for the same measurement and calling the CPU arm unmoved. It
+is not unmoved -- those are two different baselines, and the f32 one halved.
+
+What moved it is not one thing, which is why no single entry claimed it: the
+depthwise pad fold (item 2 of the list just above, now done), the fp16
+epilogue fusion and residual-add-on-NPU of P2, lazy compaction, and P3's
+sized constant sync. Each was recorded against its own baseline and none
+went back to this row.
+
+**Two caveats, stated because they are the reason to re-run rather than
+trust this table.** The 2026-09-09 arm is `mnv2_14.f32.mlir`, an f32 import
+with per-op demotion at 37 or 44 NPU sites; the 2026-11-25 arm is
+`mobilenet_v2.fp16.npu.vmfb` from `tools/model_survey.py`, an fp16 export at
+54 NPU sites and 5 CPU ones. Those are different pipelines, and the matching
+`--no-offload` arms are the evidence that they are nonetheless the same
+comparison. And a single model is a single model -- but the 2026-11-24
+ten-model survey has every one of them beating its own `--no-offload` arm by
+2.6x to 35x, so this is not a MobileNetV2 artefact.
+
+**What this does to P7 itself.** Nothing directly: the depthwise demote
+question is still decided by the rows above it, and the demote is on by
+default since 2026-11-24. What changes is the frame -- "a detail inside a
+losing trade" was the reason this entry gave for not caring which way the
+demote went, and the trade is not losing any more. The three remaining items
+in the list above are worth re-pricing against a 10.0 ms model rather than a
+73.1 ms one, where a 7.4 ms dwell or a CPU pad is a far larger share.
+
+### The 30.8 ms baseline is the f32 import, and it is the fairer one
+
+The first pass at this reconciliation flagged the 30.8 ms `--no-offload` arm
+behind "ties `--no-offload`" and "2.3x faster" as unattributable, because no
+core allocation reproduces it. Measured 2026-11-25 on
+`mobilenet_v2.fp16.cpu.vmfb`, medians of 5 warm repetitions:
+
+| `--task_topology_cpu_ids` | ms |
+|---|---:|
+| `4,5,6,7` | 54.4 |
+| `0,...,7` | 57.8 |
+| omitted (default topology) | 181 |
+
+So allocation is not it, and the default topology is 3.3x *slower* rather
+than faster. **The answer is in #81's own commit body**, which says it in one
+line: *"The survey mnv2 is an f32 import"*. The 30.8/30.9 ms arm is
+`--no-offload` on the **f32** import; the 54.2 ms arm is `--no-offload` on
+the **fp16** export, which is what `tools/model_survey.py` builds for this
+model. Both are real, neither is wrong, and nothing labelled which.
+
+**The fp16 CPU arm is 1.76x slower than the f32 one, so a precision-matched
+comparison is the honest one.** IREE's CPU codegen is good at f32 on an A76
+and poor at fp16, so quoting an fp16 NPU arm against an fp16 CPU arm flatters
+the offload by that factor. Both multiples, same conditions (cpu 4-7,
+600 MHz):
+
+| baseline | `--no-offload` | NPU | ratio |
+|---|---:|---:|---|
+| f32 import (#81, 2026-11-24) | 30.9 ms | 10.0 ms | **3.1x faster** |
+| fp16 export (survey, 2026-11-25) | 54.2 ms | 10.0 ms | 5.4x faster |
+
+**3.1x is the number to quote**, because it is precision-matched and because
+the 2026-09-09 claim it overturns was f32 on both sides. The verdict does not
+depend on the choice -- the old claim was that the CPU is 1.34x *faster*, and
+on either baseline the NPU now wins -- but the magnitude does, and 5.4x
+overstates it.
+
+**Still open: the f32 arm reads 54.5 in September and 30.9 in November.** The
+2026-09-09 four-worker row is `mnv2_14.f32.mlir` at 54.5; #81's f32 arm is
+30.9 at the same allocation and clock. That is another 1.76x, and it is
+either a different model file or eleven weeks of CPU-side change in IREE and
+the spec. Settling it needs an f32 `--no-offload` build from current `main`
+measured beside the fp16 one, which this pass could not do: no host
+`libIREECompiler.so` newer than the pad fold exists in this checkout. Until
+then the September row and the November row should not be subtracted from
+each other.
+
+---
+
+## C15 (S3) — RESOLVED as *implemented and off by default*: attention offloads correctly and is slower on every arm measured (ViT-B f32 1.16x, BERT-384 1.41x, ViT-B fp16 1.30x on the strided packer); the CPU was barely spending anything on it, and re-measuring on a 4.1x faster coefficient packer moved that by 36 ms of 97 and did not change the sign
+
+**[verified]** `rocket-compiler audit` on ViT-B/16 (f32 import) reports 74
+convolution/matmul candidates: 73 matmuls accepted and one refusal, the
+`224x224 Cin 3 Cout 768 k16x16 s16` patch-embed stem. But the section 3
+*reconciliation* -- the half that reads final placement rather than the
+decision record -- showed 25 contraction-shaped CPU dispatch sites, 24 of them
+`batch_matmul`: twelve layers times `Q K^T` and `attn V`, the attention core.
+They were absent from the decision record entirely, because
+`readRocketCandidate` reads row-major `linalg.matmul` and these are
+`linalg.batch_matmul` with a real head batch.
+
+Worth noting what found this. The decision record alone said "74 candidates,
+73 accepted" and read as near-total coverage; only reconciling it against
+final placement showed 24 contraction sites the record had never heard of.
+
+**Implemented** as `rocket-unbatch-matmul` (`RocketUnbatchMatmulPass.cpp`),
+which splits a static-batch `linalg.batch_matmul` into one `linalg.matmul`
+per batch element so the existing matmul path claims them, behind
+`rocket-compiler --batch-matmul`. There is no way to give the descriptor a
+batch instead: every batch element has its own right-hand operand and a
+convolution shares one coefficient set across every pixel, so B independent
+matmuls is what the hardware can run.
+
+It works, and it is **correct**: ViT-B/16 goes 73 -> **361 NPU dispatch
+sites**, the reconciliation drops to a single contraction-shaped CPU dispatch
+(the k16x16 stem), and the logits are max|diff| **0.0074** against the ONNX
+Runtime f32 oracle with top-1 and top-5 unchanged.
+
+**And it is 1.16x slower**, so it stays off. `planck`, 8 workers,
+`iree-benchmark-module`:
+
+| arm | sites | ms |
+|---|---:|---:|
+| NPU, attention on CPU (default) | 73 | **592** |
+| NPU, attention offloaded (`--batch-matmul`) | 361 | 687 |
+| `--batch-matmul --no-offload` (like-for-like CPU) | 0 | 3471 |
+
+**Why, from `ROCKET_PROFILE=1` on both arms** -- and this is the number that
+settles it rather than the wall time:
+
+| phase | 73 sites | 361 sites | delta |
+|---|---:|---:|---:|
+| `outside` (everything not this driver) | 208.8 | 205.8 | **-3.0** |
+| `record` | 117.0 | 158.7 | +41.7 |
+| `wait.npu` | 130.3 | 163.3 | +33.0 |
+| `compact` | 93.1 | 128.7 | +35.6 |
+| `pack.input` | 28.2 | 43.2 | +15.0 |
+
+Offloading the entire attention core bought **3 ms** of CPU time and cost 125.
+The CPU was barely spending anything on it: 24 dispatch sites, ~1.4 % of
+`outside`. A FLOP count agrees -- attention is roughly 4 % of this model's
+arithmetic, against the projections and the MLP -- but the measured share is
+lower still, because those matmuls are small and the CPU runs small
+contractions well.
+
+Two details worth keeping. `wait.npu` went *up* 33 ms: the NPU takes longer
+doing the attention matmuls than not doing them, because `[197,64] x
+[64,197]` is a poor shape for the array. And these are the only matmuls in
+the model whose *right-hand operand is an activation* -- attention multiplies
+two things the model just computed -- so their coefficient packs can never
+hit the weight cache the way a projection's do (288 fresh packs per
+inference, ~0.16 ms each, ~45 ms).
+
+**What would change the verdict.** `record` is 20 % of this model's wall at 73
+sites and grows with dispatch count; that is COMPILER_ROADMAP section 4's
+target, and section 4's status note now carries this measurement. If
+compile-time plan materialization removed `record`, this trade would be
+roughly 125 - 42 = 83 ms of cost against 3 ms of benefit -- still losing.
+The honest conclusion is that attention offload needs the *shape* to get
+better (a batched descriptor, or fusing the pair so the intermediate never
+lands), not the dispatch tax to get cheaper.
+
+**Confirmed on a second model, 2026-09-09: BERT-base at 384 tokens, 1.41x
+slower.** The ViT measurement above could have been an artifact of one model,
+one head width, or the per-dispatch cost as it stood that week -- so it was
+re-run through `tools/model_survey.py` on a graph with no convolution in it at
+all, whose attention has twelve heads against ViT-B's twelve at a wider
+sequence, and after the epilogue-fusion and lazy-compaction work landed.
+`planck`, f32 import, medians of 7 warm repetitions:
+
+| arm | candidates | NPU sites | contraction on CPU | cpus 4-7 |
+|---|---:|---:|---:|---:|
+| NPU, attention on CPU (default) | 72 | 72 | 24 | **636 ms** |
+| NPU, attention offloaded (`--batch-matmul`) | 360 | 360 | **0** | 894 ms |
+| `--no-offload` (like-for-like CPU) | 72 | 0 | 96 | 5074 ms |
+
+Same shape of result, larger margin. It is again *correct* -- every one of the
+360 candidates offloads, `max|err|` 0.0165 against the f32 oracle on a
+distribution of sd 0.60, argmax and top-5 unchanged -- and again the failure
+is dispatch granularity rather than the matcher or the hardware. 24 sites
+become 288, each a `384x64 x 64x384` too small to amortize its own dispatch,
+and `ROCKET_PROFILE` on the default arm puts the per-dispatch host tax
+(`pack.input` + `compact` + `record` + submit) at about 1.6 ms averaged over
+72 dispatches -- so 288 more of them is a few hundred milliseconds of new cost
+against attention work the CPU was not spending much on. The CPU dispatch
+count *rises* too, 199 -> 1063, because splitting the batch multiplies the
+surrounding reshape and transpose glue.
+
+The same profile says where this model's time actually is, which is not
+attention: of 636 ms, **314 ms (48%) is `outside`** -- layernorm, GELU,
+softmax and the transposes -- **206 ms (32%) is `wait.npu`**, and **110 ms
+(17%) is the NC1HWC2 round trip** (`compact` 69, `pack.input` 41). One
+asymmetry in there is worth its own look: the MLP down-projection
+(`384x3072x768`, `K` = 3072) takes **9.87 ms** per dispatch on the hardware
+against the up-projection's (`384x768x3072`, `N` = 3072) **2.99 ms** for
+identical arithmetic, because `K` becomes `Cin` and charges CBUF feature
+residency while `N` becomes `Cout` and charges none. The up-projection pays
+instead on the way out, 31 ms of `compact` per inference against 7.5.
+
+**Re-measured end to end on the strided packer, 2026-11-25: the packing is
+11 ms an inference, not 45, it recovers 36 of the 97 ms, and the verdict is
+unchanged.** The paragraph above prices attention's one structural
+disadvantage -- its right-hand operands are activations, so their coefficient
+packs can never hit the weight cache -- at 288 fresh packs an inference,
+~45 ms, and that figure was arrived at by arithmetic. It is now measured, on
+both sides, and it was right.
+
+`orangepi` (Armbian 7.3.5, governor `performance`, NPU 600 MHz),
+ViT-B/16 **fp16** this time rather than the f32 import above,
+`--task_topology_cpu_ids=4,5,6,7`, medians of 5 warm repetitions, arms
+ABBA-interleaved, two full passes each:
+
+| arm | NPU sites | contraction on CPU | per-coefficient packer | strided packer |
+|---|---:|---:|---:|---:|
+| NPU, attention on CPU (default) | 50 | 24 | **205 ms** | **205 ms** |
+| NPU, attention offloaded (`--batch-matmul`) | 338 | 0 | **302 ms** | **266 ms** |
+| delta | | | +97 ms (1.47x) | **+61 ms (1.30x)** |
+
+Both arms are correct: `max|err|` 0.0410 against the ONNX Runtime oracle on
+the same inputs, argmax and top-5 unchanged, on both packers. The default arm
+does not move, which is the control -- it has no `pack.weights` phase at all,
+because its filters are constants the 6.3 hoist already packed at compile
+time.
+
+**Two independent A/Bs agree.** The table above is cross-binary: the board's
+`iree-benchmark-module` of 2026-11-24 predates the strided packer, and
+`git diff` over the three directories the board binary statically links
+(`rocket-core/src`, `iree-rocket-hal/src`, `rocket-hal-driver/src`) shows
+only `weights.rs` and a comment-only hunk of `weight_cache.rs` between it and
+the fresh build -- so the packer is the only behavioural difference. Its
+`pack.weights` rate of 163 MB/s confirms it empirically, against 674 for the
+new one. `ROCKET_WEIGHTS_REFERENCE_PACKER` then does the same comparison
+*inside one binary against one module*, with the packer as the only variable:
+298 ms forced down the per-coefficient arm against 268 ms, -30 ms. So the
+saving is 30-36 ms by two routes that share no binary.
+
+To reproduce the two arms,
+`tools/model_survey.py run --model vit_b_16 --arm npu --arm npu-bmm --board
+orangepi`; `npu-bmm` is the `--batch-matmul` arm. The board binary has to be
+built *after* 2026-11-24 or it is the per-coefficient arm, which is the whole
+point of the table -- `check_binary_is_current` in that harness warns about
+exactly this.
+
+**`ROCKET_PROFILE` at 11 repetitions, same module, same pinning, shows the
+change is confined to one phase** -- these are one profile's totals over its
+repetition count, which is fine for a *difference between two packers* on one
+arm and not fine for attributing the arm's own cost, which is done further
+down -- which is what makes this a controlled
+result rather than two walls that happened to differ:
+
+| phase, ms an inference | per-coefficient | strided | delta |
+|---|---:|---:|---:|
+| `pack.weights` (3168 calls = 288 x 11) | **44.9** | **10.9** | **-34.0** |
+| `outside` | 108.2 | 106.0 | -2.2 |
+| `record` | 28.0 | 28.9 | +0.9 |
+| `pack.input` | 15.0 | 14.9 | -0.1 |
+| `wait.npu` | 102.6 | 102.3 | -0.3 |
+| `compact` | 30.2 | 29.8 | -0.4 |
+
+`pack.weights` moves by 34 ms and nothing else moves at all. The profiled
+wall falls 339.6 -> 303.3 ms an inference, a 36.2 ms drop against that 34.0
+ms of host work, so the transfer is about 1:1 -- as it has to be, because
+this driver does not overlap host and device: the same profile reports
+`host 2565.5 ms, npu 1169.5 ms, wall 3735.1` for eleven inferences, and the
+first two sum to the third.
+
+**The in-situ factor is 4.13x, not the microbenchmark's 7.7x**, and that gap
+is the one number here worth carrying forward. `weight_pack_rate_hw` on this
+board measures 1x1 fp16 `[197, 197]` at 0.3725 -> 0.0483 ms, 7.72x at 208 ->
+1609 MB/s, `taskset -c 4-7` with nothing else running. The same packs driven
+by IREE's dispatches reach 163 -> 674 MB/s. A packing microbenchmark on this
+board overstates what the model will see by about 1.8x; price the next one
+accordingly.
+
+**That factor was measured independently, on a different arm, and the two
+agree -- but the mechanism is the other one's, not the one guessed here.**
+COMPILER_ROADMAP.md 6.3's unhoisted cold-start A/B (#93) prices the same
+packer on *constant* filters in ResNet50-224 and MobileNetV2 and gets
+**4.0-4.1x in situ against a 5.5-7.4x harness**: a different model, a
+different filter kind, and a cold first inference rather than this entry's
+steady state, landing on the same number. So ~4x is a property of the board
+under a real dispatch stream rather than an artifact of either setup.
+
+It also falsifies the explanation this entry first gave. The obvious guess is
+worker-thread contention -- four IREE workers competing for the same cores and
+bandwidth -- and 6.3 rules that out as the main cause: over the same 48.62 MiB
+the *per-coefficient* arm moves 181 MB/s in situ against the harness's 205,
+inside the rebuild spread, so the slow arm behaves identically in both
+settings. Contention would have slowed it too. What moves is the fast arm,
+732 against 1133, and the cause is **first touch**: the harness re-packs one
+filter in a loop with source and destination resident, while the driver packs
+each filter once out of pages nothing has touched. With five times less
+arithmetic left, that traffic stops being hidden.
+
+Whether that is the mechanism *here* is not established, and the difference
+matters for anyone extending this. 6.3's operands are cold constant pages;
+this entry's are activations the previous dispatch just wrote, 288 times an
+inference, into scratch buffers the pool reports as 94% reused (15146 against
+925 allocated over eleven inferences) -- so they should be warmer than 6.3's,
+yet the factor is the same. Either first touch still dominates even on a
+reused scratch destination, or contention contributes here where it did not
+there. Neither measurement separates them, so the honest reading is that
+**the 4x is reproducible while its cause is established only for the constant
+case.**
+
+**What this does and does not change.** It recovers **36 of the 97 ms, 37% of
+the loss** -- SOFTMAX.md section 11.4 predicted 39 ms and 41% from the
+prototype at one shape, so the projection was good to within the in-situ
+factor. It is still the largest single nameable piece of the delta and still
+not enough to flip the sign.
+
+**Where the remaining 61 ms sits, taken as marginal cost rather than from one
+profile.** Section 4 of COMPILER_ROADMAP.md retracted its own `record`
+numbers for a reason that applies here: `record` is mostly `CREATE_BO`, the
+`mmap` and the first-touch page faults, paid once per buffer rather than once
+per dispatch, so dividing one profile's total by its repetition count charges
+a per-process cost to every inference. Taking the difference between 11 and
+31 repetitions removes it:
+
+| phase, ms an inference | default | `--batch-matmul` | marginal delta | naive at 11 reps |
+|---|---:|---:|---:|---:|
+| `outside` | 108.32 | 108.31 | **-0.02** | -2.31 |
+| `compact` | 3.05 | 27.58 | +24.52 | +24.98 |
+| `record` | 3.20 | 21.94 | **+18.74** | +22.74 |
+| `wait.npu` | 83.82 | 101.10 | +17.28 | +17.87 |
+| `pack.weights` | 0 | 11.10 | +11.10 | +10.86 |
+| `pack.input` | 3.27 | 12.32 | +9.05 | +9.85 |
+| everything else | 2.74 | 7.72 | +4.99 | +4.96 |
+
+Two of those columns differ in ways worth naming. `record` is 18.7 marginal
+against 22.7 naive, so about 4 ms an inference of what the first table read
+as a per-dispatch tax was section 4's amortizing allocation -- the trap is
+real, and on this arm it is modest. `pack.weights`, by contrast, is 11.10
+marginal against 10.86 naive: it does **not** amortize, which is the direct
+confirmation that attention's packs are per-inference work and the central
+claim of this entry.
+
+**The phase deltas are an upper bound, because instrumenting them costs
+something.** They sum to +85.7 ms against a profiled wall delta of +87.3,
+so the table is internally consistent -- but the *un*-profiled warm median
+delta is 61 ms. The default arm's profiled marginal wall is 205.3 ms against
+a 205 ms median, i.e. free; the offloaded arm's is 292.7 against 266, because
+`ROCKET_PROFILE` times ten phases per dispatch and this arm has 338 of them
+rather than 50. So scale the column by 61/87 for each phase's real share:
+`compact` ~17, `record` ~13, `wait.npu` ~12, `pack.weights` ~8,
+`pack.input` ~6. The ordering is what matters and it does not change --
+`compact` and `record` lead, and packing is now third.
+
+And the benefit side is the real verdict, which this sharpens rather than
+softens. Moving the *entire* attention core onto the NPU changes `outside`
+by **-0.02 ms an inference**: not the ~2 ms the single-profile reading
+suggested, but **nothing measurable at all, for 61 ms spent.** The f32 ViT
+measurement above bought 3 ms for 125; the shapes, the precision, the board
+and nine weeks of per-dispatch work have all changed, and the answer has
+only got cleaner. The conclusion stands as written: attention offload needs
+a better *shape* -- a batched descriptor, or fusing the pair so the
+intermediate never lands -- not a cheaper tax.
+
+---
+
+## Resolved
+
+What was settled and how, newest first, in place of the narratives — those are
+in this file's git history (`git log -p ISSUES.md`). Everything cited below is
+something that still exists: a commit, a file, or a memory.
+
+**C11 (S2) — CLOSED 2026-11-29. VGG int8 does not abort under a repeated
+benchmark loop any more: 1,984 benchmark iterations, 0 hung jobs, 89 ms per
+iteration steady state. It was C17.** The 2026-09-05 report was "VGG int8
+aborts at the hung-job floor under `iree-benchmark-module` once
+`--benchmark_min_time` reaches 2 s, on `main` as well as with the pooling
+matchers, while every single `iree-run-module` is clean". Its own later note
+guessed C17 (the dense `Cin <= 4` feature DMA over-reading its input; VGG's
+first convolution is a `Cin` 3 input) and asked for a re-run, because VGG was
+not on the re-flashed board. This is that re-run.
+
+- **Conditions.** `orangepi` (RK3588), Armbian `7.3.6-edge-rockchip64`,
+  `rocket.ko` with PPU + 600 MHz clock + `088` (`rocket_npu_clk_hz` 600000000,
+  `rocket_autosuspend_ms` 1000), governors `performance`, NPU IRQs 85-87 on
+  cpu6. Nightly run 46295465148 (`rocket-compiler`, `iree-benchmark-module`,
+  repo SHA `ef75796`, iree-src `5332c68`). `main` was `a36c394` that day; the
+  commits between them are #182-#189, whose code changes are the row-major
+  int8 requantized *height-1 pointwise* conv path (`command_buffer.rs`, QDQ
+  BERT) and a CPU-target flag, neither of which a VGG conv-and-pool graph
+  reaches. Model: torchvision VGG19 f32 (`tools/export_onnx.py vgg19`),
+  `quantize_prepare.py --synthetic-calibration 32`, `import_onnx.py`,
+  `rocket-compiler calibrate` and `compile --quantize-ranges` (accuracy is
+  meaningless with synthetic ranges; this is an offload and loop test).
+  Placement: 19 candidates, 18 accepted (the 16 convolutions and two of
+  the three FC layers) in 23 Rocket dispatch sites, the 5 extra being max
+  pools; 81 hardware jobs; 1 CPU contraction (the 4096x1000 FC).
+- **Method.** `taskset -c 4-7 ./iree-benchmark-module
+  --device=rocket --device=local-task --task_topology_cpu_ids=4,5,6,7
+  --function=main_graph --input=1x3x224x224xf32=@vgg19.prepared.input.bin
+  --benchmark_min_time=<T>`, one process per run, all three NPU cores
+  `suspended` before each, `journalctl -k | grep -c "job timed out"` before and
+  after (the abort prints medians, so the count is the check), board max
+  temperature logged (39.8 C before the first run, 55.5 C after the last).
+- **Result, full offload (pooling on the NPU):**
+
+  | `--benchmark_min_time` | runs | iterations per run | ms / iteration | aborts |
+  |---|---|---|---|---|
+  | 0.001s | 1 | 1 | 113 (cold first call) | 0 |
+  | 0.5s | 1 | 6 | 92.2 | 0 |
+  | 2s | 6 | 31-32 | 87.7-89.5 | 0 |
+  | 5s | 6 | 77-79 | 88.3-89.5 | 0 |
+  | 30s | 2 | 475 | 88.2, 88.4 | 0 |
+
+- **Result, pooling kept on the CPU** (`--place 'cpu op: MaxPool'`, 18
+  Rocket sites, the original "main arm" column; the same board state):
+  0.001s 97.4 ms (1 iteration), 0.5s 82.4 (7), 2s x3 80.3-80.4 (34), 5s x3
+  80.0-80.6 (86-87); 0 aborts. So neither the pooling matchers nor the int8
+  convolutions alone hang in a loop.
+- **Kernel log.** No `job timed out` in any run (count 8 before and after: all from before
+  this session), and nothing but the 50 `NPU clk -> 600000000
+  Hz` runtime-resume lines between 15:17 and the end.
+- **Correctness spot check.** One `iree-run-module` on each arm of the
+  full-offload module: NPU vs the module's `--no-offload` twin, argmax 632 on
+  both, max|diff| 0.070 on logits spanning -3.49..4.44.
+- **Steady state.** The like-for-like `--no-offload` arm is 835 ms per
+  iteration (3 iterations, 2 s run, short on purpose: [`board-thermal-cpu-arms`
+  memory]), so the NPU arm is 9.4x faster. The old table's 982 and 792 ms were
+  one iteration per process on the 200 MHz `planck` era module; they are not
+  comparable and nothing here should be read against them.
+
+The "what this blocks" caveat -- every VGG number includes a cold weight cache
+-- is retired for VGG int8: it can be timed in a loop. The only VGG timing
+figures that remain in `ISSUES.md` and `LIMITS.md` are max|error| values, not
+times, so there was nothing else to restate. `ROCKET_DISPATCH_TIMES` and the
+conv-only arm were not needed: nothing hung. The mechanism, per C17, is that
+the driver read the last stem tile past the end of IREE's exactly sized input
+buffer, and whether the next page was mapped depended on where the allocator
+had put it, which is why it was per-process and stochastic. The fix (staging
+a short-mapped dense input) is in `rocket-core`
+(`ConvPlan::dense_input_read_bytes`) with kernel patch `088` as the other half.
+
+Not re-run: the 2026-09-05 session's exact `vgg.int8.mlir` (untracked, gone),
+so "fixed by C17" rests on the symptom disappearing under the conditions that
+produced it plus C17's measured mechanism, not on a before/after of one
+binary. A pre-C17 runtime was not rebuilt to confirm the abort there.
+
+The original entry, unchanged:
+
+> Found 2026-09-05 while benchmarking VGG for the Phase 0 pooling work. **Not
+> introduced by that work**: the arm built from `main`'s own transform spec,
+> with no pooling offloaded at all, hangs identically.
+>
+> `iree-benchmark-module` on `bench-vgg/vgg.int8.mlir`, `taskset -c 4-7`,
+> governors `performance`:
+>
+> | `--benchmark_min_time` | main arm | branch arm |
+> |---|---|---|
+> | 0.001s | 982 ms, clean | 792 ms, clean |
+> | 0.5s | 997 ms, clean | 799 ms, clean |
+> | 2s | **abort**, hung-job floor | **abort**, hung-job floor |
+> | 5s | **abort**, hung-job floor | **abort**, hung-job floor |
+>
+> Single `iree-run-module` invocations are clean and produce correct logits, so
+> the discriminator is repeated invocation in one process -- the same shape as
+> C8, but **not the same cause**: C8's `ROCKET_PM_DWELL=suspend
+> ROCKET_PM_DWELL_AT=transition` workaround does not clear this (still 1 hang,
+> both arms), and C8 itself is resolved. (Neither knob is in the tree any more:
+> the `ROCKET_PM_DWELL` family was removed with C8's fix, 62056c1, and
+> `ROCKET_PM_DWELL_AT` survives only in docs.)
+>
+> VGG's int8 convolutions reach the NPU through the same `int8_accumulator`
+> path MobileNetV2 uses, and MobileNetV2's int8 arm no longer hangs, so
+> whatever this is either scales with something VGG has more of, or is a
+> different mechanism wearing the same symptom.
+>
+> **What this blocks.** VGG can only be timed one iteration per process, which
+> means every VGG number in this file and in LIMITS.md includes a cold weight
+> cache. The comparisons are still valid -- every arm pays it equally -- but the
+> absolute numbers are pessimistic for the NPU arms and should not be quoted
+> against a steady-state figure from another model.
+>
+> Next step: `ROCKET_DISPATCH_TIMES` to name which dispatch hits the floor and
+> at which iteration, then whether it is the int8 path alone (build a VGG arm
+> with only the conv matchers, no pooling) or the mix. **C16 does exactly that
+> for ResNet50 int8 and names the pooling dispatches** -- which this arm has
+> none of. C16 is resolved (2026-11-23) as a *pooling* program that leaves PPU
+> state behind (see Resolved), and this arm offloads no pooling, so C11 is a
+> different mechanism unless VGG's pools reach the NPU in some build.
+>
+> **Probably C17 (2026-11-23), not re-run.** VGG's first convolution is a
+> `Cin` 3 dense input (`features.0`, lowered to 226x226), read straight out of
+> IREE's buffer, and C17 is exactly "clean once, hangs under a repeated
+> benchmark loop, depending on what the allocator put after that buffer". The
+> fix there should clear this; the VGG model was not on the re-flashed board
+> to confirm it.
+
+**MobileNetV2's residual adds run on the NPU — 2026-11-24. fp16 12.0 ->
+10.0 ms, 3.1x faster than `--no-offload`.** The ten linear-bottleneck adds
+(`conv + skip`, nothing after) were CPU dispatches between NPU ones. The
+residual epilogue (conv tiles + one EW task, P2 step 3) had only ever been
+built as `relu(conv + skip)`, and only for the f16-import spelling.
+
+- `rocket-fuse-conv-relu6`'s `FuseConvResidualLinear` builds the linear
+  epilogue for a 1x1 s1 conv with `Cout % 16 == 0`, in both spellings: an
+  f16 import (truncf, f16 skip) and an f32 import the demote narrowed (no
+  truncf, f32 skip -- added as is, so a declined match stays exact), through
+  an NCHW transpose or the rank-5 expand. A sum something ReLUs is left
+  alone.
+- Spec: `#rocket_dynamic_residual_target` (`epilogue_activation = "none"`;
+  the driver, serializer and layout pass already carried it), executable,
+  an f16-skip shim and a `_wide` one that narrows an f32 skip, four matchers
+  ({plain, demoted} x {f16, f32 skip}).
+
+9 of 10 adds fold (the 56x56 Cout-24 one fails the EW cube's 16-channel
+rule). CPU dispatch sites 18 -> 5, NPU->NPU edges packed 36 -> 58.
+
+**It was slower until a driver fix: 12.0 -> 14.4 ms.** With the CPU islands
+gone the model became one long command buffer, and `note_dense_read`
+marked *every* recorded op whose write overlapped a dense read -- every
+dispatch that had ever written bytes IREE's transient allocator later
+reused. `ROCKET_LAYOUT=debug`: 25 compactions per inference kept with every
+declared reader chained ("dense read seen"), `compact` 1.1 -> 4.5 ms, and
+the host work serialized on one CPU. `observed_writes` marks only the most
+recent writer of each byte read (walking back, subtracting each writer's
+extent; unit-tested), which is the bytes the read can actually see. Kept
+compactions 30 -> 5 per inference, the 5 being the dispatches with a CPU
+reader. Outputs bit-identical across the two runtimes on both builds.
+
+cpu 4-7, 600 MHz, medians of five, three interleaved passes, 0 NPU
+timeouts (old = main's runtime, new = with the fix):
+
+    nooff 31.1 / 30.8 / 30.8
+    main (stem)   old 11.9 / 12.1 / 12.0   new 11.7 / 11.6 / 11.6
+    residual      old 14.4 / 14.4 / 14.4   new 9.98 / 10.2 / 9.96 ms
+
+So the driver fix alone is worth 0.4 ms on main and the pair 2.0 ms. Per
+inference on the residual build: `queue` 4, host 4.4 ms, `compact` 0.4,
+`wait.npu` 7.3 -- the NPU is now 63% of wall. Correctness: f32-oracle
+max|err| 0.0639 (= `--no-offload`), top-5 unchanged, max|diff| vs main
+0.0039 (the sum now formed in the EW core and stored f16).
+
+Gates: lit 55/55 (new `rocket_fuse_conv_residual_linear.mlir`: rank-5 f32,
+NCHW f32, Cout-24 and ReLU declines; `rocket_fp16_residual_match.mlir`: the
+spec claims it), `lazy_compaction_tests`, compiled e2e. Hardware: the EW
+task with its ReLU off is `conv_residual_add_hw` (exact since 2026-09-08).
+
+What is left on this model: the input transpose, the Cout-24 add (two CPU
+dispatches), the head's two small elementwise ops, and the conv -> avgpool
+edge (49 vs 52 surface stride).
+
+**The stem's pad and ReLU6 fold — 2026-11-24. MobileNetV2 fp16 13.4 ->
+12.2 ms, 2.55x faster than `--no-offload`.** After the depthwise fold, the
+stem was the last convolution with work around it on the CPU: its pad ran
+fused into the input transpose, and its clamp ran as its own CPU elementwise
+(`dispatch_1`, 112x112x32), because no *dense* stride-2 ReLU6 matcher existed
+-- only stride 1 -- and the fold pass's "a ReLU6 convolution keeps its pad"
+rule covered dense convolutions.
+
+- Spec: `#rocket_dynamic_pad1_relu6_target` (+ `_s2`), executables, shims
+  and four matchers (`@match_dynamic_conv2d_3x3_pad1_relu6{,_s2}{,_undemoted}`).
+- `rocket-fold-conv-pad` marks a ReLU6 dense convolution in the form those
+  claim (`isClaimablePaddedDense`: 3x3, pad 1, stride 1/2) and only in the
+  rank-5 channels-last spelling the templates use -- a rank-4 NHWC pad would
+  be marked, claimed by nothing, and lose the plain ReLU6 matcher.
+
+CPU dispatch sites 19 -> 18, NPU->NPU edges packed 35 -> 36 (the stem ->
+first-depthwise edge). cpu 4-7, 600 MHz, medians of five, three interleaved
+passes, 0 NPU timeouts:
+
+    nooff 31.1 / 31.2 / 31.2   fold 13.6 / 13.4 / 13.3   stem 11.9 / 12.4 / 12.4 ms
+
+Per inference: `queue` 18 -> 17, `outside` 4.0 -> 2.4 ms, `pack.input`
+1.2 -> 0.6, `compact` 1.5 -> 1.1. **Not bit-identical to the fold build, by
+design**: max|diff| 0.0029, f32-oracle max|err| 0.0639 -> 0.0659, top-5
+unchanged. The stem's bias now rides the f16 BS plane, the same one-rounding-
+per-channel trade every other fused-ReLU6 convolution here already makes (the
+same 0.0029 / 0.0659 the fused base arm showed against dw).
+
+Hardware: `stem_3x3_pad1_matches_oracle` (conv2d_oracle_hw.rs) runs the dense
+ARGB input path with the CNA padding at 224x224 Cin 3 -> 32 s2 (5 tiles,
+`Dense` and `Counting`), s1, Cin 1 and 4, and 112x112 -- 7/7 exact. Every
+padded Cin <= 4 case before was one 28x28 tile at stride 1. Gates: lit 53/53
+(`rocket_fold_conv_pad.mlir` marked/5x5/rank-4 cases,
+`rocket_fp16_pad1_relu6_match.mlir` stem s2 + s1 claims), compiled e2e.
+
+What is left on this model: the residual adds (the linear bottleneck's
+`conv + skip`, no activation) run on the CPU and feed the next blocks'
+1x1 expansion convolutions dense (`rocket-assign-layout`: "the producer is a
+CPU dispatch"); and the final conv -> avgpool edge (49 vs 52 surface
+stride).
+**The residual adds: done the same day, 12.0 -> 10.0 ms; see the entry
+above.**
+
+**Depthwise padding folds into the CNA — 2026-11-24. MobileNetV2 fp16
+30.8 -> 13.5 ms, 2.3x faster than `--no-offload`, bit-identical.** Each of
+MobileNetV2's 17 depthwise convolutions read its "same" pad from a CPU
+`tensor.pad` copy, so every depthwise sat in a CPU island between two NPU
+dispatches. The fold pass could not see those pads: the channels-last
+conversion leaves a depthwise NCHW and pads its input while still NHWC, so the
+chain is `transpose(collapse(pad(x)))`, and the pad-1 targets were all dense.
+
+- `rocket-demote-conv-inputs-to-f16` demotes through that transpose (truncf on
+  `x`, where the producer's widen cancels it).
+- `rocket-fold-conv-pad` moves a zero pad below the NCHW transpose and marks
+  the convolution, for the form a template claims (3x3, pad 1, stride 1/2,
+  fused ReLU6 after it); the old "a ReLU6 convolution keeps its pad"
+  tie-break now exempts exactly that form.
+- `rocket-promote-unclaimed-conv-inputs` rebuilds either chain in f32 for an
+  unclaimed convolution.
+- The spec gains `#rocket_dynamic_depthwise_pad1_relu6_target` (+ `_s2`), their
+  shims and four matchers (demoted / undemoted x stride 1/2).
+
+The survey export pads every convolution symmetrically (the asymmetric
+stride-2 pads in the conv-padding note were an older ONNX import's), so all
+17 fold. CPU dispatch sites 69 -> 19 (`rocket-pin-unclaimed-dispatches`),
+`slow_memcpy` executables 7 -> 0, NPU->NPU edges packed by
+`rocket-assign-layout` 19 -> 35. cpu 4-7, 600 MHz, medians of five, three
+interleaved passes, 0 NPU timeouts:
+
+    nooff 30.7 / 31.2 / 30.8   dw 30.8 / 31.5 / 31.3   fold 13.5 / 13.9 / 13.2 ms
+
+Output bit-identical to the dw build (f32-oracle max|err| 0.0639, top-5
+unchanged). The profile says why the gain is larger than 17 copies: per
+inference `queue` submissions 34 -> 18 (each CPU island was a round trip),
+host 24.8 -> 8.9 ms (`outside` 9.1 -> 4.0, `compact` 7.1 -> 1.5,
+`pack.input` 5.6 -> 1.2), `wait.npu` 7.9 -> 7.2.
+
+Hardware: `iree-rocket-hal/tests/depthwise_pad1_hw.rs` runs all ten distinct
+MobileNetV2 depthwise shapes with the CNA padding, bit-exact, plus C12, 16,
+136, 152 and 112x112 C144. **Harness trap it hit:** size a depthwise output
+from `Shape::padded_out_channels` (granule 32 fp16 channels), not `Cin`. A
+cube sized for `Cin` 144 is overrun by the DPU's 160 and the job hangs, at
+every `Cin % 32 != 0`, padded or not -- which reads exactly like a hardware
+channel limit, and briefly looked like one. `depthwise_7x7_probe_hw.rs` had
+the same sizing and only ran multiples of 32; fixed. Gates: lit 53/53 (new
+`rocket_fold_depthwise_pad.mlir`, `rocket_fp16_depthwise_pad1_match.mlir`, a
+depthwise case in `rocket_demote_through_pad.mlir`), compiled e2e.
+
+What is left on this model: the dense stem's pad (a ReLU6 dense conv keeps its
+pad; it would need a dense pad-1 ReLU6 template) and the stem -> depthwise
+edge, which still repacks (`pack.input` on the first depthwise, 0.6 ms).
+**Both done the same day; see "The stem's pad and ReLU6 fold" above.**
+
+**Depthwise demotion on by default — 2026-11-24. MobileNetV2 fp16 35.3 ->
+30.8 ms, tying `--no-offload`.** P7 kept `ROCKET_DEMOTE_DEPTHWISE` off
+because the 54-site arm lost; the 2026-09-10 profile pinned that loss on the
+quiescence dwell, which the entry below retired. Re-measured on the survey's
+`mobilenet_v2` fp16 export, one compiler, cpu 4-7, 600 MHz, medians of five,
+three interleaved passes, 0 NPU timeouts:
+
+    nooff 30.8   base(37) 35.3   dw(54) 30.8   dw + ROCKET_QUIESCE_DEPTHWISE=1 49.2 ms
+
+f32-oracle max|err| 0.0639 / 0.0659 / 0.0639 (dw / base / nooff), top-5
+identical across all three; dw vs base max|diff| 0.0029. So
+`RocketDemoteConvInputsPass` demotes every depthwise by default and
+`ROCKET_DEMOTE_DEPTHWISE=0` builds the old arm (7x7 stride-1 still demoted).
+Verified by site count: 54 by default, 37 with `=0`, and the default `.vmfb`
+is byte-identical to the measured dw arm. Per inference, dw still spends
+`outside` 9.8 ms, `compact` 7.1 and `pack.input` 5.7 against `wait.npu` 7.8:
+the 17 CPU pad copies in front of each depthwise break the NPU chain on both
+sides, so folding that pad (conv padding) is the next lever on this model.
+Gates: lit `rocket_demote_large_depthwise.mlir` (both gate settings, 51/51),
+compiled e2e (pass).
+
+**The depthwise -> dense quiescence dwell is off by default — 2026-11-24.
+ConvNeXt-T fp16 103 -> 93.5 ms.** `DEPTHWISE_TO_DENSE_QUIESCENCE` slept
+1 ms between a depthwise completion and the next dense submit, against a
+report -- with no recorded rate, and from before C8's fix -- that the dense
+job then intermittently wrote only its first 16 channels. Earlier campaigns
+had bounded the rate at ~0.15% and kept it.
+
+`depthwise_to_dense_transition_campaign` (iree-rocket-hal/tests/
+dpu_mode_multicore_hw.rs) runs three depthwise -> dense pairs with no dwell:
+MobileNetV2's original 3x3 s2 pair, and ConvNeXt-T's 7x7 depthwise ->
+pwconv1 at stages 1 and 3. Each pair runs two ways: two jobs with the dense
+SUBMIT issued the instant the depthwise PREP_BO returns (the depthwise output
+copied at that instant, so an early fence would show as an unwritten tail),
+and one job whose dense tasks the kernel's IRQ thread starts microseconds
+after the depthwise task retires -- tighter than any path the driver takes. A
+detector self-check proves an unwritten output fails first. On `orangepi`
+(Armbian 7.3.5 rocket + PPU/600 MHz/088 patches), 10000 rounds of each: **60000
+transitions, 0 wrong outputs, 0 NPU timeouts.** Then 500 whole ConvNeXt-T fp16
+inferences with the dwell off (18 transitions each), **all bit-identical** to
+a dwell-on golden. With the earlier ~2020 that is ~71000 transitions, a rule-
+of-three bound of ~0.004%.
+
+So the dwell is opt-in (`ROCKET_QUIESCE_DEPTHWISE=1`, which replaces
+`ROCKET_QUIESCE_OFF`). ConvNeXt-T fp16 ABAB on cpu 4-7, same `.vmfb`:
+104/102/103 -> 93.1/93.5/93.8 ms, 0 timeouts. The fp16 MobileNetV2 depthwise
+arm paid the same 17 ms per inference (P7). What stays open is whether a conv
+can retire on a PPU bit (agent-docs/open-questions.md 1.1.2); the campaign
+shows only that no transition this driver makes exhibits the hazard. Gates:
+the campaign (500 rounds by default), compiled e2e 54/54 incl. the `mixed_*`
+transition cases.
+
+**ConvNeXt's 7x7 depthwise convolutions on the NPU — 2026-11-24.
+ConvNeXt-T fp16 113 -> 103 ms.** The four-model survey left ConvNeXt's 18
+depthwise convolutions (all 7x7, stride 1) on the CPU in f32. Two things
+held them there: the depthwise demotion was then an experiment gate
+(`ROCKET_DEMOTE_DEPTHWISE`; on by default since later that day, see the entry
+above), off because MobileNetV2's small 3x3 depthwise
+convolutions lose on the NPU; and depthwise admission stopped at 3x3, with
+the planner applying the *dense* 7x7 `Cin` ceiling (208) to depthwise too.
+
+`depthwise_7x7_convnext_probe` measured all four ConvNeXt stages (62x62x96,
+34x34x192, 20x20x384, 13x13x768) exact against an f32 reference, max|err| 0,
+0.21-0.90 ms each -- the dense ceiling is a coefficient-stream limit, and a
+depthwise filter streams one 7x7 plane per channel. (Harness trap, caught by
+running the same probe at 3x3, which is gated exact: the depthwise packer
+takes the filter `[C][kh][kw]`, not HWC; handing it HWC reads as max|err|
+1-3 at every kernel size.)
+
+So: the planner exempts 7x7 depthwise from the dense ceiling up to
+`DEPTHWISE_7X7_MAX_CHANNELS` (768); admission covers fp16 7x7 stride-1
+depthwise to 768; `@match_dynamic_depthwise_conv2d_nchw_7x7` claims it; and
+`rocket-demote-conv-inputs-to-f16` demotes a 7x7 stride-1 depthwise
+regardless of the gate (`DemoteLargeDepthwise`) -- ~5x a 3x3's work per
+dispatch. 3x3 depthwise stays gated, so MobileNetV2 does not change.
+
+ConvNeXt-T: 18 more NPU sites (42 -> 60), nothing refused; 114/112/114 ->
+102/102/104 ms ABAB on cpu 4-7, 0 timeouts; f32-oracle max|err| 0.0053 ->
+0.0061, top-5 unchanged. With `ROCKET_QUIESCE_OFF=1` it is 94 ms: the
+depthwise -> dense quiescence dwell costs ConvNeXt ~9 ms (every block
+alternates the two), and is the next lever there. Gates: board
+`depthwise_7x7_convnext_probe` (all four stages exact), lit
+`rocket_demote_large_depthwise.mlir` (51/51), compiled e2e
+`fp16_depthwise_7x7` (54/54), admission unit tests.
+
+**Grouped convolutions run as per-channel-slice tasks — 2026-11-24.
+ResNeXt50 fp16 102 -> 57 ms, bit-identical.** The block-diagonal rewrite
+(entry below) made ResNeXt's grouped convolutions offloadable at G x the
+multiply-adds and filter bytes: ~51 ms of NPU per inference, half of it
+stage 4, and a 138 MB `.vmfb`. A grouped convolution is independent dense
+convolutions over channel slices, and in NC1HWC2 a slice of whole atoms is a
+contiguous run of surfaces whose stride depends only on the pixel count --
+so slice `s` is the ordinary dense plan for its `Cs -> Fs` channels with its
+input and output bases moved `s * Cs` / `s * Fs` channels' worth of surfaces
+into the full cubes, and every slice's tasks go in one job.
+
+`grouped_conv_probe_hw.rs` measured it first: bit-identical to the
+block-diagonal convolution at every ResNeXt stage and slicing, and 0.29-0.49
+ms against 1.35-14.95 ms per conv (stage 4's 14x14 stride-2 site 34x). 32-64
+channel slices were fastest everywhere; 16-channel ones paid ~2x per slice.
+
+- **rocket-core `grouped`**: `GroupedConv` -- validation (fp16, dense, whole
+  input atoms and an unpadded output granule per slice), the slice policy
+  (32-channel slices, 64 at >= 512 channels), surface/bias/weight offsets,
+  the slice-by-slice packer -- and `detect_block_diagonal_groups`. The
+  compile-time packer and the driver both read it, so the stream and the
+  programs cannot disagree.
+- **plan-FFI ABI 6**: `rocket_detect_block_diagonal_groups`,
+  `rocket_pack_grouped_conv_weights`.
+- **Schema**: `Conv2DDef.groups` (default 1, compatible append; > 1 requires
+  `weights_packed`), serialized by `RocketTarget.cpp`.
+- **`rocket-pack-weights`**: a block-diagonal fp16 constant filter is packed
+  per slice and the dispatch moves to an `_packed_g<G>` clone carrying
+  `groups`; a grouping the lowering refuses falls back to the dense packing.
+  Detection is always safe: a filter zero off its blocks computes the same
+  thing grouped.
+- **Driver**: `groups` > 1 plans the slice shape once and relocates its tile
+  programs per slice (input/output surfaces, weight chunk, bias channels);
+  no fan-out for grouped dispatches. Refuses a grouped executable it cannot
+  slice rather than running it dense.
+
+ResNeXt50 fp16: 16 grouped dispatches, packed weights 138 -> 55 MB (`.vmfb`
+55 MB), output **bit-identical** to the block-diagonal build;
+102/102/103 -> 59.6/56.8/56.8 ms ABAB on cpu 4-7, 0 timeouts; f32-oracle
+max|err| 0.031 unchanged. Across both changes ResNeXt50 is 189 -> 57 ms.
+Gates: board `grouped_conv_matches_block_diagonal` (rocket-core's own
+slicing and packing at every stage, stride 1 and 2, plus 8 groups of 8:
+bit-identical), lit `rocket_pack_weights.mlir` (+grouped case; 50/50),
+compiled e2e `fp16_grouped_conv` now required to dispatch through
+`_packed_g8` (53/53), unit tests in rocket-core, plan-FFI and the driver
+(+decode of `groups`).
+
+**Grouped convolutions run as block-diagonal dense ones — 2026-11-24.
+ResNeXt50 fp16 189 -> 103 ms.** ResNeXt's sixteen 3x3 convolutions have 32
+groups (4-32 channels each) and import as `linalg.conv_2d_ngchw_gfchw`, which
+nothing converted or claimed: they ran on the CPU in f32 (~125 ms of
+`outside` per inference against ResNet50's ~6.5) and broke every chain
+around them (3 NPU->NPU edges against ResNet50's 35).
+
+`rocket-block-diagonal-grouped-conv` rewrites one into the dense
+`conv_2d_nchw_fchw` it equals, with the filter zero off the diagonal blocks,
+before the channels-last conversion -- so the importer's expand/collapse
+cancel and the pad, bias and ReLU reach the dense op as a dense model's do,
+and every later pass applies unchanged. It costs G x the MACs and filter
+bytes. Three guards, each learned the hard way:
+
+- **The filter is folded to a constant in the pass** (through the reshapes
+  and the `extf` an fp16 import puts in front of it). Left as a constant
+  expression, IREE's const-expr hoisting will not lift a value that grows
+  32-fold, and the expansion ran on the CPU every inference (the `.vmfb`
+  stayed 50 MB with `elementwise_broadcast_9x32x...` dispatches). Raising
+  `--iree-opt-const-expr-max-size-increase-threshold` also works but is
+  global and would hoist every bias broadcast. A non-constant filter is
+  declined.
+- **Only inside the fp16 dense envelope** (1x1/3x3, stride <= 2, `Cin` 1152
+  at 3x3): an unclaimed block-diagonal conv would run on the CPU at G x.
+- **Offload builds only**: the pass takes `offload`, true in the spec;
+  `rocket-compiler --no-offload` flips it (`spec::neutralize`), so the CPU
+  baseline keeps the true grouped convolution.
+
+ResNeXt50 fp16: all 16 convs accepted on the NPU, 35 packed NPU edges, CPU
+dispatch sites 34 -> 21, `.vmfb` 50 -> 138 MB (the dense filters, packed at
+compile time); 189/190/188 -> 103/103/103 ms ABAB on cpu 4-7, 0 timeouts;
+max|err| vs the f32 oracle 0.031 (unchanged), argmax equal. Per inference
+the block-diagonal convs cost ~51 ms of NPU, **half of it stage 4** (1024
+channels: 14.8 ms for the stride-2 site, ~5 ms each at 7x7) -- the inflation
+and ~19 MB filters bite there. A true grouped conv in the HAL (one job, a
+task per channel slice; groups of >= 16 channels need no inflation at all)
+is the follow-up for stages 3-4. Gates: lit
+`rocket_block_diagonal_grouped_conv.mlir` (exact block values, the extf
+fold, `offload=false`, three declines; 50/50), compiled e2e
+`fp16_grouped_conv` (8 groups of 8, max|err| 0.0011; 53/53), `rocket-compiler`
+spec tests (the shipped no-offload spec turns the pass off).
+
+**fp16 stem on the NPU by space-to-depth, chained into its pool —
+2026-11-24. ResNet50-224 fp16 55.3 -> 52.3 ms.** The direct fp16 7x7
+stride-2 stem loses on the NPU (entry below: ~3.4 ms at `Cin` 3 on the CNA's
+dense image path). Stride 2 over an image is stride 1 over the image folded
+2x2 into channels, so `rocket-space-to-depth-stem` rewrites a float 7x7 s2
+convolution over <= 4 channels into a 4x4 s1 convolution over 4x the
+channels (the 8x8-padded kernel regrouped, `w'[a, b, (dy, dx, c)] = w[2a+dy,
+2b+dx, c]`), which the CNA reads as feature surfaces: 1.5 ms against 4.0 ms
+per dispatch, exact under every pattern at `Cout` 32/64/128
+(`stem_space_to_depth_4x4_matches_oracle`). fp16 admission for 4x4 s1 at
+`Cin` <= 16 / `Cout` <= 128, 4x4 twins of the stride-1 plain and ReLU
+matchers, and 4x4 s1 added to `RocketFuseConvRelu6Pass`'s fusable set so the
+stem's bias and ReLU go to the BS/BN stages.
+
+**That alone measured flat** (55.1 -> 55.5 ms): the CPU stem it replaces is
+only ~1.5-2 ms, and the stem's output was compacted to dense and repacked
+for the max pool (~0.9 + ~1.0 ms) because a CPU -inf `tensor.pad` sat
+between them. So the fp16 pool's pad moved to the PPU as the int8 one did
+(the fp16 max fill is inert, `fp16_max_pad_fill_probe`):
+`rocket-fold-conv-pad` marks an f32 max pool over a symmetric -inf pad,
+direct or through the rank-5 channels-last collapse, and rewrites the
+importer's `pooling_nchw_max(transpose(...))` over such a pad into the NHWC
+pool plus a transpose back (which cancels against the next conv's);
+`@match_pooling_nhwc_max_s2_pad1` claims pad and pool into
+`#rocket_pooling_max_pad1_target_s2`. Stem -> pool now chains: ResNet50 34 ->
+35 packed NPU edges, CPU dispatch sites 24 -> 21.
+
+ABAB on cpu 4-7, 0 timeouts: ResNet50-224 fp16 55.3/55.2/55.3 ->
+52.1/52.4/52.3 ms; ResNeXt50 ~194 -> ~190 ms (noisier). Both match the f32
+oracle (ResNeXt's top-5 is the same near-tie reorder its base build has);
+vs the base build max|d| 0.006. Gates: lit `rocket_space_to_depth_stem.mlir`
+and `rocket_fp16_max_pool_pad.mlir` (49/49), compiled e2e
+`fp16_stem_space_to_depth` (NCHW stem -> padded pool, max|err| 0.0015; 52/52),
+pooling e2e 20/20, `padded_max_pooling_matches_oracle` +fp16 112x112x64 pad 1.
+
+**fp16 7x7 stride-2 stem stays on the CPU, re-measured at 600 MHz —
+2026-11-24.** The 2026-11-24 survey found the fp16 stem refused in ResNeXt50
+and ResNet50 ("no fp16 dense 7x7 stride-2"). Correctness was never the
+question -- `stem_7x7_stride2_matches_oracle` has gated fp16 exact all along
+-- and the refusal was a 200 MHz measurement with "revisit at 600 MHz"
+attached. Revisited: with fp16 admission plus 7x7 twins of the plain,
+ReLU and demoted-ReLU stride-2 matchers, the stem is claimed in both models
+(ResNet50 then has every conv on the NPU), and both get slower -- ResNet50-224
+fp16 55.2/55.5/55.3 -> 57.2/57.4/57.3 ms, ResNeXt50 191/192/192 ->
+193/203/194 ms (ABAB, cpu 4-7, oracle-correct, 0 timeouts). `ROCKET_PROFILE`:
+the stem is ~3.4 ms of NPU time and ~0.9 ms of compaction per inference; at
+`Cin` 3 the CNA runs its dense image path and most of the array idles.
+Reverted; the measurement lives in `admission.rs`'s comment. The lever was a
+space-to-depth rewrite -- done, see the entry above.
+
+**Patchify convolutions run as matmuls — 2026-11-24. vit_b_16 254 -> 202
+ms, ConvNeXt-T 170 -> 112 ms, BLIP 951 -> 825 ms.** A convolution whose
+stride equals its kernel tiles the image without overlap: ViT/BLIP's 16x16
+s16 patch embedding, ConvNeXt's 4x4 s4 stem and its three 2x2 s2
+downsamples. The planner refused every one as a convolution (kernel above
+11; even kernels have capture backing only at stride 1), and the
+2026-11-24 survey found them on the CPU in all three models. None needs a
+convolution engine: `out[oh, ow, f]` reads its own `kh x kw x C` patch, so
+it is a `[N*OH*OW, kh*kw*C] x [kh*kw*C, F]` matmul after a space-to-depth
+transpose of the input (HWCF filters need no movement).
+
+`rocket-patchify-conv-to-matmul` (`RocketPatchifyConvPass.cpp`) does that
+rewrite on `linalg.conv_2d_nhwc_hwcf` with stride == kernel > 1x1, unit
+dilation and static shapes, cropping the rows/columns a floor-mode
+convolution never reads; it runs before record/demote/plan, so the matmul
+is planned and claimed like any other (and gets the row-major input and
+output). Placement: vit_b_16 49 -> 50 NPU sites, ConvNeXt 38 -> 42, BLIP
+169 -> 170; no patchify refusal is left. ABAB on cpu 4-7, 0 timeouts:
+254/253 -> 203/201 ms, 169/172 -> 113/112 ms, 952/950 -> 826/823 ms. All
+three match the f32 oracle on argmax and top-5 (max|err| 0.0037, 0.0053,
+0.029). **The win is ~10x what an isolated CPU benchmark of BLIP's patch
+conv predicted (14 ms vs 126 ms)** -- in the model the conv is f32 x f16 and
+fused with the channels-last transpose; measure in-model, not the op alone.
+Gates: lit `rocket_patchify_conv.mlir` (rewrite, remainder crop, and the
+overlapping/dilated/1x1 declines), compiled e2e `fp16_patchify_conv` (patch
+embedding and odd-extent downsample, max|err| 0.0014), e2e 51/51, lit
+47/47.
+
+**Row-major matmul input: the CNA reads `[M, K]` in place — 2026-11-24.
+BLIP fp16 ~970 -> ~947 ms, bit-identical.** The mirror of the row-major
+output below. With the width-1 lowering a CNA line is one input row, so a
+row-major input needs `line_stride = K * 2 / 16` atoms, `surf_stride = 0` and
+`CNA_CONV_CON1.group_line_off` set (every write of it) -- the planner's
+horizontal-tile rule `surface_pitch - input_width` at a one-atom surface and
+a one-pixel line (`matmul_dense_input_probe`). The packed rule transcribed
+(grouped fetch, `line = 4 * Kc`, `surf = 1 - 4 * Kc`) and two other
+encodings hang the NPU; two more compute garbage. `K` must be whole atoms
+(the CNA reads `datain_channel`, `K` rounded to 8); exact at K 32, 40, 88
+(the fp16 coefficient bump), 768 and 3072, M 1 to 577
+(`row_major_matmul_input_matches_cube`).
+
+The driver uses it on every row-major plan whose input is not chained:
+"packing" becomes one contiguous copy into scratch (the existing `Dense`
+packing layout). `ROCKET_MATMUL_INPUT=packed` forces the NC1HWC2 packing.
+It costs 1-8% NPU time per matmul (577x768x768: 1.37 -> 1.48 ms). BLIP per
+inference: pack.input ~59 -> ~29 ms (the copy runs at 3.4 GB/s), NPU
+~271 -> ~287 ms; 972/966/973 -> 949/945/948 ms ABAB on cpu 4-7, 0 timeouts,
+output bit-identical; compiled e2e 49/49. **Left on the table:** the copy
+itself -- reading the IREE binding directly (`stage_direct`) would drop it,
+but every input handle gets a whole-BO `FINI_BO` before submit, so its cost
+depends on how large IREE's transient BO is; unmeasured.
+
+**Row-major matmul output: the DPU writes `[M, N]` itself — 2026-11-24.
+BLIP fp16 1300 -> 968 ms, bit-identical.** BLIP's re-survey showed matmul
+compaction (NC1HWC2 -> the dense IREE buffer) costing ~309 ms per inference,
+as much as the NPU's own ~330 ms, and none of it avoidable by chaining: every
+BLIP matmul feeds a CPU LayerNorm, GELU, softmax or add (0 NPU->NPU edges).
+
+The DPU has no destination line stride, but `DPU_DATA_CUBE_NOTCH_ADDR` skips
+atoms at the end of every output line. Lower the matmul as a width-1,
+height-`M` 1x1 convolution (every line is one row), set the surface stride to
+one atom, the notch to `N * 2 / 16 - 1` and `DPU_SURFACE_ADD` to 2, and
+channel group `c1` of row `m` lands at byte `m * N * 2 + c1 * 16`: row-major.
+`matmul_dense_output_probe_hw.rs` measured it: bit-identical to the width-`M`
+lowering on all seven BLIP shapes, never slower on the NPU, and faster at
+wide K (577x3072x768: 28 tasks/12.5 ms -> 19 tasks/8.9 ms). `SURFACE_ADD` 0,
+1, 4 and the planner's whole-image value all misplace channel groups.
+**Padded output channels must be empty:** the DPU writes every programmed
+channel, so at N 8 (padded to 16) the last pad atom lands past `[M, N]` and
+at N 24 each row's pad atom overwrites the next row.
+
+`rocket_core::fc::Plan::try_new_row_major_output` (fp16, K >= 32, no padded
+channels, notch <= 8191) and the HAL's `place_row_major_output` implement it;
+the driver's matmul arm uses it whenever the compiler declares no packed
+reader (`packed_readers == 0`), and compaction becomes a row copy (fanned-out
+tiles copy their own rows). A result with packed readers keeps the cube.
+`ROCKET_MATMUL_OUTPUT=cube` forces the old path for A/B. BLIP per inference:
+compact ~309 -> ~30 ms, NPU ~330 -> ~269 ms; 1297/1301/1301 -> 966/970/968 ms
+ABAB on cpu 4-7, output bit-identical, 0 timeouts. Gates:
+`row_major_matmul_output_matches_cube` (six shapes incl. M 1, odd M,
+multi-tile, nothing written past `[M, N]`), compiled e2e 49/49.
+
+**Padded max and min: the PPU ignores the fill at both precisions —
+2026-11-24.** The int8 max probe generalized to `pad_fill_probe` and run four
+ways: int8 max (13 encodings), int8 min (10, incl. 0, -5 at 8/16/35 bits and
+the 35-bit maximum), fp16 max and fp16 min (6 each: +/-inf, +/-1.0, 0,
++/-65504). Every candidate gives the clamp-to-image answer in every border
+window, under a worst-case constant input and under `input_at`. The
+fp16 max run was meant as the positive control (the vendor programs -inf
+there) and was inert too, so `avg_pad_fill_control_probe` is the real one: an
+average must add the fill into its sum, and an int8 fill of +9 moves the
+3- and 5-padded-tap windows to exactly 3 and 5. The field is live; max and
+min ignore it. (Incidentally, the average reads an int8 fill as an unsigned
+byte that wraps rather than saturates, fp16 fills are not fp16 bits, and at
+pad 2 only windows with two image rows take it -- irrelevant while averages
+program 0.)
+
+So `PoolingMethod::pad_fill_value` is now infallible -- each format's
+identity (min `0x7C00`/`0x7F`), programmed for register dumps, not for
+correctness -- `required_pad_fill` and the driver's padded-pool refusal are
+gone, and pad < kernel (`PoolingShape::validate`) is the only rule a padded
+pool needs. `min_pooling_matches_oracle` gains padded fp16/int8 cases (3x3 s2
+pad 1 at 32x32 and the 112x112x64 stem shape, plus leading-pad), all exact;
+the compiled pooling gate (`tools/e2e_pooling_regression.py`) passes, min and
+max at atol 0, 0 timeouts. No padded min target exists: no model pads a min
+pool.
+
+**Padded int8 max pool: the fill is inert (S3) — 2026-11-24. ResNet50-224
+int8 20.8 -> 20.2 ms, bit-identical.** `PoolingMethod::pad_fill_value` had
+no answer for (Max, Int8), so the stem pool's padding stayed a CPU
+`tensor.pad`. `int8_max_pad_fill_probe` (`pooling_oracle_hw.rs`) measured it:
+thirteen encodings of the 35-bit `PPU_PADDING_VALUE` (0, +5, +127, 0x80, -5 at
+8/16/32/35 bits, -128 at 35 bits, fp16 -inf, 0x8000, 0x80000000, the 35-bit
+minimum) all give the clamp-to-image answer in every border window, under a
+constant -128 input and under `input_at`, whose corner windows hold a single
+-8 a fill of 0 or +127 would beat. **The int8 PPU max never lets a padded tap
+win.** The HAL now programs 0x80 (the identity at the format's width).
+
+Second finding: **pad >= kernel hangs the PPU** (3x3 pad 3: 13 of 13
+dispatches killed by the watchdog; pad 2 exact). `PoolingShape::validate`
+now refuses it on every axis, at every method and precision.
+
+Compiler: `rocket-fold-conv-pad` also marks an int8 `pooling_nhwc_max` that
+reads a symmetric -128 pad below the kernel (a -128 pad never wins a max
+either, so the two agree exactly), and `@match_pooling_nhwc_max_s2_i8_pad1`
+claims the pad and the pool together into
+`#rocket_pooling_max_int8_pad1_target_s2`. A pad no target bakes (pad 2)
+keeps the CPU pad and the unpadded matcher. ResNet50 (relu-fused, int8 skip):
+CPU dispatch executables 6 -> 5, NPU edges 82/82 packed, 20.7/20.9/20.9 ->
+20.1/20.6/20.0 ms ABAB on cpu 4-7, 0 timeouts, output bit-identical. Gates:
+`padded_max_pooling_matches_oracle` gains the int8 stem shape (112x112x64 3x3
+s2 pad 1) and an int8 leading-pad case, both exact; compiled e2e passes
+(`int8_max_pool_stem` now on the pad1 executable, 0 mismatches at atol 0);
+lit `rocket_int8_max_pool.mlir` gains `@pad2_stays_on_the_cpu`. (Min: see
+the entry above.)
+
+**ResNet's int8 stem on the requantized path (S3) — 2026-11-24. ResNet50-224
+int8 24.6 -> 21.2 ms.** The stem (7x7 stride 2, `Cin` 3 -> 64) ran on the
+int8 accumulator: the NPU wrote a 3.2 MB `i32` cube, the driver compacted it
+(~2.8 ms per inference), and a CPU pass requantized it. The requantized 7x7
+stride-2 target and matcher already existed (and the shape is gated at
+requantized int8 by `stem_7x7_stride2_matches_oracle`); the stem never reached
+them because `rocket-fuse-int8-requant-epilogue` required the zero-point
+correction `acc - x_zp * sum_k(w)`, and the stem has none. Its input zero
+point is 0 in the signed encoding (`ui8` 128, what an image input calibrated
+on [-1, 1] gets), so `quantized-conv-to-conv` emits the convolution straight
+into the dequantization. The pass now takes that form: no correction, the
+bias (or zeros) as the folded bias.
+
+ResNet50 (relu-fused, int8 skip, shared max-pool quantization): the stem's
+CPU requantization gone, CPU dispatch executables 7 -> 6; 24.6/24.6 -> 21.3/
+21.0 ms ABAB on cpu 4-7, 0 timeouts. Against its own `--no-offload` build
+max|d| **0.20** (was 0.25), same top-5 in the same order -- the old 0.25 was
+partly the stem's own requantization. The output differs from the previous
+NPU build by the requantizer's tie rule (the NPU rounds ties away from zero).
+MobileNetV2 int8 is bit-identical to the previous compiler's build. Compiled e2e 50/50; e2e `requant_int8_stem_zero_zp` (the
+pre-fusion form, 802816 elements) 0 mismatches at atol 1; lit case
+`@zero_input_zero_point_stem`. What is left between stem and pool is the int8
+pad, which a padded int8 max pool needs a measured fill to take (since taken;
+see the entry above).
+
+**int8 max pool on the NPU (S3) — 2026-11-24. ResNet50-224 int8 26.7 ->
+24.3 ms, bit-identical.** QOperator quantization leaves MaxPool in float, so
+the stem's pool ran as: requantize to `ui8`, dequantize to f32, pad with
+-inf, transpose and narrow to fp16, an fp16 NPU pool, then quantize f16 ->
+`ui8` on the CPU -- four full-tensor CPU passes around a 0.6 ms pool.
+
+- `tools/quantize_onnx_int8.py` now gives each MaxPool's QuantizeLinear its
+  DequantizeLinear's own scale and zero point (ONNX Runtime's QDQ quantizer
+  does the same). Every value a max pool outputs is already on its input's
+  grid, so this only removes a rounding; on this model the calibrated scales
+  were already equal (max|d| 0.0 in onnxruntime).
+- `rocket-fuse-int8-max-pool` (in `RocketFuseInt8QdqPass.cpp`, which now holds
+  both QDQ rewrites) turns `Q(max_pool(pad(DQ(x), -inf)))` with shared
+  parameters into an int8 NHWC max pool on the codes, padded with -128. Exact:
+  max commutes with a monotone dequantization, `Q(DQ(c)) == c`, and the -inf
+  pad never wins because every window holds a real element (the pass checks
+  pad < kernel). `@match_pooling_nhwc_max_s2_i8` claims it into
+  `#rocket_pooling_max_int8_target_s2`; the pad stays a CPU `tensor.pad`
+  because padded int8 max still has no measured fill.
+- `rocket-fold-neutral-init` learned the integer neutrals (`addi` 0, `maxsi`
+  the minimum, `minsi` the maximum), so the int8 shim's init fold disappears
+  and the pool's two conv readers chain.
+
+Hardware: `max_pooling_matches_oracle` gains ResNet's 114x114x64 3x3 stride 2
+at int8, exact. ResNet50 (relu-fused, int8 skip): 81 NPU->NPU edges, all
+packed (was 79; the pool feeds both stage-1 convs in place), CPU dispatch
+executables 10 -> 7; output bit-identical to the fp16-pool build (whose pool
+was already exact here), deterministic, 0 timeouts; 27.1/26.2 -> 24.2/24.4 ms
+ABAB on cpu 4-7. e2e `int8_max_pool_stem` exact at atol 0; lit
+`rocket_int8_max_pool.mlir`.
+
+**int8 residual add on the NPU, with an int8 skip (S2) — 2026-11-24.
+ResNet50-224 int8 50.6 -> 27.5 ms (1.84x), now faster than its fp16 build
+(42.5 ms). Lossy by construction, and opt-in in the model.** After the conv
+chaining every remaining int8 CPU cost was the residual tail
+`relu(dequant(conv3) + skip)` with the skip an f32 tensor, read and rewritten
+whole every block.
+
+- **The model change.** `tools/quantize_onnx_int8.py --quantize-residual-skip`
+  (off by default) points each Add's float skip at `DequantizeLinear` of the
+  QuantizeLinear the skip already feeds, so both operands are int8 -- the
+  form a fully quantized ResNet deploys. 12 of ResNet50's 16 Adds change (the
+  four downsample blocks already were). onnxruntime: max|d| 0.22 on the
+  logits against the model without it, same top-5 (synthetic calibration, so
+  this is the only accuracy statement available).
+- **The hardware, measured.** `build_add_regcmd`'s int8 branch had never run,
+  and its capture-inferred encoding saturated nearly every element. Fitting
+  the applied gains from the readback (`tests/ew_int8_add_hw.rs`) gave the
+  real arithmetic: both operands go into a common unit with 2^14 of headroom,
+  each scaled relative to the *larger* of the two scales -- the primary
+  through `BS_MUL_CFG.bs_mul_operand` (the capture constant `0x4000` is that
+  gain when the primary carries the larger scale), the second through
+  `EW_CVT` -- and `OUT_CVT` divides the 2^14 back out. Fixing only the 2^14
+  overflowed the second gain once `sb > 2 * sa`. `EwInt8Quant` encodes it;
+  the gate is 0 wrong over 11 configurations (scale ratios 0.08..12, distinct
+  zero points, ReLU on and off, ResNet50's three residual geometries up to
+  802816 elements), every off-by-one at a real-valued tie.
+- **Wire.** `ElementwiseBinaryDef` gains `precision`, `relu` and
+  `runtime_quantization:[ElementwiseQuantParam]` (six push constants),
+  appended compatibly (`docs/compatibility.md`).
+- **Compiler.** `rocket-fuse-int8-residual-add` rewrites
+  `Q(relu(DQ(a) + DQ(b)))` on the importer's NCHW `ui8` tensors into one
+  signed NHWC generic with every scale, zero point and bound as an operand,
+  wrapped in shifts and transposes that cancel against the convolutions' own;
+  `@match_elementwise_add_int8_relu` claims it into
+  `#rocket_elementwise_add_int8_relu_target`. A build that declines it (or
+  `--no-offload`) computes the same arithmetic on the CPU.
+
+ResNet50 (relu-fused, int8 skip): 15 of 16 residual adds on the NPU (the last
+feeds the float average pool), **79 NPU->NPU edges, every one packed** (was
+32), CPU dispatch executables 28 -> 10. Against its own `--no-offload` build:
+max|d| 0.25 (the f16 stem's, as before), same top-5 set; deterministic, 0 NPU
+timeouts. 50.4/50.8 -> 27.0/27.9 ms, ABAB on cpu 4-7 at 600 MHz.
+
+Gates: compiled e2e 48/48 (new `int8_residual_add_relu`, whose second scale
+is 4.5x the first -- the case the half-fixed encoding overflowed), lit 45/45
+(new `rocket_int8_residual_add.mlir`), `ew_int8_add_hw` plus the fp16
+`ew_binary_hw`/`conv_with_add_hw`/`conv_residual_add_hw` on the board, driver
+decode tests for the int8 wire. MobileNetV2 int8, ResNet50-224 fp16 and int8
+and the chained int8 build are bit-identical on the new runtime. One trap
+cost a gate run: the fixture's first version returned `ui8` values in an i8
+tensor, and a rounding tie at 127.5 (127 against 128) reads as an error of
+255 there. It now returns the signed shift every consumer applies.
+
+**Requantized int8 1x1 `Cin` 1344 -> 2048 (S3) — 2026-11-24. ResNet50-224
+int8 chains all 32 conv -> conv edges; worth ~0.5 ms.** The last two
+unchained edges (below) were layer4's 7x7 `Cin` 2048 -> 512 bottleneck
+inputs, the model's last convolutions on the int8 accumulator, each with a
+CPU requantization. `int8_requant_cin2048_matches_oracle` is exact at 7x7
+`Cin` 1792 and 2048 -> 512 under `Counting` and `SelectorsAffine`, and the
+admission ceiling went to 2048. The model, the relu-fused ResNet50, is
+**bit-identical** to the build before (no accumulator tie landed on the
+logits path), 32 of 32 edges packed, no accumulator executable left, CPU
+dispatch executables 30 -> 28. Time is within noise: 50.9-52.8 against
+51.4-52.0 ms, ABAB on cpu 4-7 -- the stage-4 tensors are 7x7, so there was
+little to remove. Compiled e2e `requant_int8_1x1_cin2048`; the lit boundary
+case moved to `Cin` 2064.
+
+**int8 conv -> conv chaining (S2) — 2026-11-23. ResNet50-224 int8 had no
+NPU->NPU edge at all; now 30 of 32 conv->conv edges chain, 64.8 -> ~52 ms.**
+`rocket-assign-layout` declared `0 NPU->NPU edge(s) packed` on the int8
+build, and the reason was not the driver. Two things sat on every edge:
+
+- **Our quantizer left ReLU in float.** `tools/quantize_onnx_int8.py`
+  quantized only `Conv`, so each edge was QLinearConv -> DequantizeLinear ->
+  Relu -> QuantizeLinear -> QLinearConv: a CPU dequantize + ReLU + requantize
+  to the ReLU's own scale (33 dispatches on ResNet50). That is two roundings,
+  so no compiler fusion of it could be exact. Quantizing `Relu` as well (now
+  the default) is ORT's own Conv+ReLU fold: the ReLU is removed and the conv
+  takes its output scale with zero point 0. It changes the model, so compare
+  against that model's own `--no-offload` arm: max|d| 0.26 on the logits (the
+  f16 stem's, as before), same top-5. Alone: 16 edges (conv2 -> conv3),
+  64.8 -> 57.6 ms.
+- **Every 3x3's pad was three CPU dispatches.** A QLinearConv's "same"
+  padding is an NCHW `tensor.pad` filled with the input zero point, and
+  `rocket-transpose-quantized-conv-to-nhwc` put its transpose between that pad
+  and the conv, so IREE emitted transpose -> `slow_memcpy` -> transpose in
+  front of each one, and `rocket-fold-conv-pad` (zero fills only) could not
+  see it. The pass now transposes the pad's *source* and pads in NHWC; the
+  fold marks an i8 pad filled with exactly -128 (the signed encoding of a ui8
+  zero point of 0, every ReLU output's) on a dense 3x3 pad-1 conv that feeds
+  the requantization epilogue; and `#rocket_dynamic_int8_requant_pad1{,_s2}_target`
+  bake `input_zero_point = -128`, which the driver already programs into
+  `CNA_PAD_CON1.pad_value` (the encoding Mesa and rocket-userspace use,
+  `(zp_u8 & 0xff) - 0x80`). No wire or driver change. 30 edges, CPU
+  dispatch executables 58 -> 30.
+
+The relu-fused ResNet50 with the CNA padding is **bit-identical** to the same
+model with the pad on the CPU, which is the check that the fill is right; e2e
+`requant_int8_3x3_pad1`, `_pad1_s2` and `requant_int8_1x1_then_pad1` are 0
+mismatches at atol 1. Medians of 15 on cpu 4-7, 600 MHz, 0 NPU timeouts:
+main 64.8-67.4 ms, ReLU fold alone 57.2-57.8, both 51.3-54.1; the CPU arm of
+the same model is 1068 ms. The two edges left dense are in stage 4, where
+conv1 (1x1 `Cin` 2048 -> 512) is still on the int8 accumulator with a CPU
+requantization. Lit `rocket_int8_requant_pad1.mlir`; full compiled e2e
+gate 46/46.
+
+The padding on its own is worth little: the old model (ReLU in float) built
+with this compiler takes the pad1 targets on all 16 3x3s too -- its pads are
+also -128-filled -- and is bit-identical to main at 63.5-65.1 vs 64.9-65.1 ms.
+Three CPU dispatches per 3x3 cost about 1 ms; what pays is the edge they were
+blocking, 57.6 -> ~52 ms once the ReLU fold leaves nothing else on it.
+
+**P9 (S2) — 2026-11-23. Every IREE transient was a fresh GEM object,
+created and freed on every inference; reusing them makes ResNet50-224 int8
+1.46x faster and MobileNetV2 fp16 1.63x.** Found from a C17 diagnostic: growing
+every `allocate_buffer` GEM object by >= 4 KiB took ResNet50 int8 from ~94 to
+~78 ms, bit-identically. That was a leak, not a fast path. `buffer::destroy`
+munmapped `base.allocation_size` (IREE's size), so the slack's tail page stayed
+mapped, the VMA held the GEM object, and no IREE buffer was ever freed. Slack
+plus a munmap of the true length measured 94.6 ms, and under `ROCKET_PROFILE`
+the leaking arm died in `CREATE_BO` with `ENOSPC`. (The C17 staging decision,
+which the slack also flips for the stem input, was ruled out with an arm that
+kept `mapped_bytes` unslacked: the same 77.5 ms.)
+
+- **What the leak skipped.** ResNet50 int8 makes ~85 `queue_alloca`s per
+  inference (~20 MB). A trace over 30 inferences: `CREATE_BO` 14.6 ms,
+  `GEM_CLOSE` 18 ms (~0.78 us per KiB: 2.4 ms for a 3.2 MB tensor) and
+  `munmap` 2 ms per inference, plus a first-touch fault per page. In the
+  profile it is all `outside` (1.08 -> 0.76 ms per gap); `execute`,
+  `wait.npu` and `compact` did not move. `replace_device_allocator` is a stub
+  and `queue_alloca` calls the device allocator directly, so IREE's
+  `--device_allocator=caching` could not reach it.
+- **Fix.** `rocket-hal-driver/src/buffer_cache.rs`: a free list per allocator,
+  keyed on the exact page-rounded size (no size classes: `fini_bo` walks every
+  page an IREE buffer has, and those are synced far more often than scratch).
+  `buffer::destroy` returns the GEM object to it. A buffer that outlives its
+  allocator finds the cache closed and frees itself, now by the mapping's real
+  length. Nothing a buffer held in a previous life is visible: IREE promises
+  no zero fill, `weight_cache::forget` still runs in `destroy`, constant-sync
+  state lives on the new `RocketBuffer`, and every job's output is
+  `prep_bo`-synced after the job. `ROCKET_BUFFER_CACHE=0` restores
+  allocate-and-free, `ROCKET_BUFFER_CACHE_MB` sets the budget (default 256),
+  and `ROCKET_PROFILE` reports `buffer cache: N reused, M allocated`.
+- **Checked.** All seven board models are bit-identical to their C17
+  references on three back-to-back invocations in one process (a wrapper
+  module that imports `module.main_graph` and calls it three times; one
+  `iree-run-module` call reuses only 7 buffers), at one NPU context and at
+  three, with 0 timeouts. Rocket CTS identical both ways: the same 8
+  pre-existing queue failures (all 8 fixed since
+  [#112](https://github.com/boydjohnson/iree-rocket/pull/112): queue is 41
+  passed, 5 skipped, 0 failed). The `iree-rocket-hal` gate does not link the
+  HAL driver, so it cannot see this change and was not re-run.
+- **Measured.** 600 MHz, medians of 15 repetitions, ABBA (off on on off):
+
+| model | cpu 4-7 off -> on (ms) | cpu 0-7 off -> on (ms) |
+|---|---|---|
+| ResNet50 int8 (stem) | 96.8 -> 64.8 | 84.6 -> 61.0 |
+| ResNet50 int8 (pre-stem) | 179 -> 146 | 170.5 -> 160.5 |
+| ResNet50 fp16 | 46.4 -> 42.5 | 49.6 -> 46.3 |
+| ResNet50 fp16 (stem) | 46.9 -> 41.7 | 48.5 -> 45.7 |
+| MobileNetV2 fp16 | 58.5 -> 36.0 | 53.1 -> 40.5 |
+| MobileNetV2 int8 | 56.0 -> 41.1 | 52.8 -> 44.2 |
+| Wide ResNet50-2 fp16 | 121 -> 107 | 116 -> 108.5 |
+
+`run_after_wait` still spawns a thread per `queue_dealloca` (P8, "284 threads
+per inference"); the free now costs a mutex on that thread instead of a
+`GEM_CLOSE`.
+
+**C17 (S1) — 2026-11-23. The dense (ARGB, `Cin <= 4`) feature DMA reads past
+the end of its input; when the page there is unmapped the job hangs, and on
+Armbian's stock reset path that can corrupt kernel memory.** Found validating
+the 600 MHz clock patch: ResNet50-224 int8 with the 7x7 stem (the entry
+below) hit the watchdog on its stem in 6 of 8 benchmark processes, at 200
+and 600 MHz alike, while every single `iree-run-module` run was clean and
+bit-identical. Once a process hit it, every later stem in that process
+timed out. The 200 MHz session that admitted the stem had the same bursts
+in its kernel log; nobody had checked.
+
+- **Mechanism.** A dense tile fetches `CNA_CBUF_CON1.data_entries` pixels as
+  one contiguous run from its feature address, and `data_entries` is
+  `cbuf_input_width(in_cols) * in_rows`: the row rounded up to the CBUF's
+  channel-atom width (230 -> 240 at int8). The last tile therefore reads
+  `(240 - 230) * 69` pixels past its own rows, 2070 bytes, and past the end
+  of the tensor. The driver hands a dense input to the hardware straight
+  out of IREE's buffer (`stage_direct`), and IREE sizes that buffer exactly.
+  Whether the next page is mapped depends on where the allocator put it,
+  which is why the scratch pool decided it: `ROCKET_SCRATCH_POOL=0` was
+  clean (0 of 12 processes), zero-filling reused buffers did nothing,
+  a 1024-deep reuse quarantine did nothing, and the stem's program differed
+  between hanging and clean iterations only in `CNA_FEATURE_DATA_ADDR` (and
+  an unread `BS_BASE_ADDR`; `BRDMA` is off).
+- **Measured, not inferred.** With the input moved to the top of the IOVA
+  space (`stem_int8_loop_probe`, `ROCKET_STEM_TAIL`, behind
+  `hardware-characterization`), the stem hangs 5 of 5 with 20 mapped bytes
+  after the tensor and never with 4116. Bisected to 64 bytes at five shapes
+  (7x7 at 230x230, 230x226, 230x232, 200x230; 3x3 at 226x226), the read ends
+  at the last tile's offset plus `data_entries` dense pixels every time.
+- **Fix.** `ConvPlan::dense_input_read_bytes` (`rocket-core`) returns that
+  bound (and a line-by-line one, for column tiles nobody has measured).
+  `RocketBuffer.mapped_bytes` records how much IOVA a GEM object really
+  maps. `stage_direct` uses a binding directly only when the mapping covers
+  the read, and otherwise stages it into a scratch buffer big enough; fan-out
+  replica inputs are sized to the bound too. Register programs are
+  unchanged. Gate `dense_input_overfetch_stays_inside_the_planned_bound`
+  maps exactly the bound for int8 and fp16, `Cin` 1/3/4, at both kernels:
+  12 of 12 exact, no timeouts. At fp16 the bound equals the tensor (an
+  8-channel atom rounds 230 to 232 and the tiling ends short of it).
+- **Result.** ResNet50-224 int8 (stem build), 600 MHz: 0 timeouts in 10
+  benchmark processes, from 30-50 per 6, at 95 ms median on cpu 4-7 (the
+  staging copy is ~1 ms). Seven board models (ResNet50 int8 two builds and
+  fp16 two builds, MobileNetV2 fp16 and int8, Wide ResNet50-2 fp16)
+  bit-identical to their pre-fix outputs. `iree-rocket-hal` gate 410/410.
+- **The kernel half.** Armbian's `rocket_reset` detaches the IOMMU while the
+  hung core is still mid-DMA, so every timeout logged `Enable stall request
+  timed out` / `Disable paging request timed out` and an `iommu.c:157` WARN.
+  One burst during this work was followed by page-table corruption in the
+  submitting process (`free_pgtables` WARN, an `exit_mmap` Oops, "reboot is
+  needed"). That arm freed every data buffer after each dispatch, so the
+  probable route is in-flight DMA landing in freed pages. Patch `088`
+  (reset, then detach) ported to that module
+  (`~/projects/patches/rocket/088-rocket-drv-reset-before-iommu-detach-armbian-7.3.5.patch`
+  at the time; the repo now carries it, carried to 7.3.6, as
+  [`kernel-patches/088-rocket-drv-reset-before-iommu-detach-armbian-7.3.6.patch`](../kernel-patches/088-rocket-drv-reset-before-iommu-detach-armbian-7.3.6.patch),
+  #103, #108):
+  dozens of deliberate hangs afterwards, every one recovered with a bare
+  `NPU job timed out` and nothing else.
+- C11 (VGG int8 aborting under a benchmark loop) was this bug: it no
+  longer reproduces (closed 2026-11-29, above).
+
+**ResNet's 7x7 stride-2 stem on the NPU at int8 (S2) — 2026-11-23.
+ResNet50-224 int8 150 -> 126 ms, bit-identical.** After the downsample, `perf`
+put ~62% of ResNet50 int8's remaining CPU-worker time in the stem
+(`230x230 Cin 3 -> 64`, 7x7, stride 2). The planner refused every kernel
+above 3x3 at stride 2 for want of a capture. Measured instead
+(`dtype_boundary_probe`, new `ROCKET_DTYPE_SWEEP_PAD`): 30 of 30 exact at
+fp16, requantized int8 and the int8 accumulator, `Cin` 1..=4 and `Cout`
+32..=128 at padding 0, plus `Dense` repeats at fp16 and the accumulator.
+(Requantized int8 fails `Dense` on *every* shape, a 16x16 1x1 included: the
+pattern has no affine form, which is why the int8 suites use
+`SelectorsAffine`. Not a stem result.)
+
+- `conv::stride_two_dense_stem` admits exactly that grid; gate
+  `stem_7x7_stride2_matches_oracle` (18 cases) and a unit test without any
+  probing override.
+- The int8 stem is **not** in the canonical requantized form -- its bias is
+  folded into the convolution's init and its requantization ends in `divf`
+  and `fptoui` -- so it takes a new stride-2 int8-accumulator path
+  (`@match_dynamic_conv2d_7x7_int8_s2`, `#rocket_dynamic_int8_target_s2`),
+  whose call adds the init back on the CPU. A requantized 7x7 stride-2 twin
+  is in for a stem that does arrive canonical.
+- **fp16 is left on the CPU on measurement**: offloaded, ResNet50-224 fp16
+  went 105 -> 115 ms (~16 ms of NPU at 200 MHz against ~11 ms on four A76s),
+  so admission has no fp16 entry at 7x7. Revisit at 600 MHz.
+- `rocket-hal-driver/CMakeLists.txt` did not list `rocket-core`'s sources as
+  dependencies of the driver's cargo step, so a planner change rebuilt
+  nothing and the board kept refusing the plan the compiler now made. Fixed.
+
+ResNet50-224 int8 against `main`, median of 15, ABBA, 200 MHz: 150/151 ->
+125/128 ms on cpu 4-7, 127/129 -> 113/114 ms on all eight; CPU contraction
+sites 1 -> 0; output bit-identical. Full `iree-rocket-hal` gate 409/409;
+plugin lit 43/43.
+
+**int8 downsample at `Cout` 2048 (S2) — 2026-11-23. ResNet50-224 int8 204 ->
+150 ms.** After the stride-2 matchers, ResNet50 int8 was still 70% CPU, and
+`perf` put ~46% of its CPU cycles in one dispatch: layer4's 14x14 `Cin` 1024
+-> 2048 stride-2 downsample, past the requantized 1x1 `Cout` ceiling of 1792
+(and the accumulator path has no dense stride-2 matcher). The same ceiling
+sent layer4's three 7x7 `Cin` 512 -> 2048 expansions down the accumulator
+path with a CPU requantization. The ceiling is policy, not hardware (the HAL
+int8 constant is 4096): `int8_requant_cout2048_matches_oracle` runs both
+shapes exact on the board, and `admission.rs` now admits requantized 1x1
+`Cout` 2048 (`Cin` stays 1344; unit test
+`requant_1x1_admits_cout_2048_at_both_strides`).
+
+ResNet50-224 int8, built by a compiler from this change, against `main`'s
+build, median of 15, ABBA, 200 MHz: **203/205 -> 150/149 ms on cpu 4-7,
+203/201 -> 128/127 ms on all eight** (1.36x / 1.58x). CPU contraction
+sites 2 -> 1 (the 7x7 stem is what is left), Rocket sites 54 -> 55, two
+accumulator jobs left (the 7x7 2048 -> 512 projections, past the requantized
+`Cin` 1344). **Output bit-identical to `main`'s build.** The compiler also
+carried newer IREE sources; its `--no-offload` arm is bit-identical to the
+old one and the same speed (1080 vs 1083 ms), so the gain is the offload.
+Phase split at cpu 4-7: outside the driver 61% (~91 ms), NPU 25%, `compact`
+7%, `pack.input` 5%.
+
+**C16 (S2) — 2026-11-23. A pooling program with an unread trailing input row
+poisoned the core for the next pool; the PPU's cube height is now the rows the
+windows read.** ResNet50 int8 hung its pooling dispatches at ~510 ms (5 of 8
+benchmark iterations), and with the int8 stride-2 matchers above, its final
+avg pool hung on every single run. The int8-accumulator lead was a
+coincidence of placement. Found on `planck` re-flashed to 7.3.5
+(`ssh orangepi`):
+
+- **Per core, cleared by a power cycle -- C8's signature.** A dwell of 100 ms
+  or more before the pool (past the 50 ms autosuspend; driver knob
+  `ROCKET_PRE_POOL_DWELL_MS`) cleared it, 30 ms did not, and
+  `ROCKET_QUIESCE_ALL` and one NPU context did not. `ROCKET_DISPATCH_TIMES`
+  now prints each job's core (from `/proc/interrupts`): jobs alternate c0/c1,
+  and in the hanging build both pools landed on c0.
+- **Not the address.** `pool_iova_probe` runs the hanging pool alone at IOVAs
+  from 0 to 128 MiB: exact everywhere.
+- **The poisoner is the first pool, and it is any 3x3 stride-2 pool.**
+  `c8_precision_transition_hw::c16_pool_sequences` runs short sequences from a
+  suspended domain so chosen jobs share a core: `max pool -> conv -> avg pool`
+  hangs when the pools share a core and is clean when they do not;
+  int8-accumulator, requantized stride-1 and stride-2 convolutions poison
+  nothing; every 3x3/s2 pool poisons (max or avg, 16x16x8 to 114x114x64) and
+  any later pool is a victim (down to an 8x8x8 2x2/s2 avg); 2x2/s2, 3x3/s1
+  and 7x7/s1 pools poison nothing.
+- **The mechanism.** `PoolingPlan` trims each tile's input *width* to the
+  columns its windows read -- as RKNN does (`wide_plan_reproduces_the_
+  unpadded_vendor_tiles`) -- but programmed `PPU_DATA_CUBE_IN_HEIGHT` and
+  `PPU_RDMA_CUBE_IN_HEIGHT` at the full input height. A 3x3/s2 window on an
+  even height never reads the last row; the PPU was told to take it anyway,
+  and what it left behind hung the next pool on that core. Exactly the shapes
+  that poisoned are the shapes with an unread trailing row.
+
+Fix: both heights are `(out_h - 1) * stride_y + kernel_h - pad_top`, capped at
+the input height (`pooling.rs`, unit test `cube_in_height_is_the_consumed_rows`).
+Every C16 sequence is clean; `overlapping_stride2_pooling_matches_oracle` (new,
+in the gate, ResNet50's own 114x114x64 stem pool among four even-extent 3x3/s2
+cases) is exact; the full `iree-rocket-hal` gate passes 407/407; MobileNetV2
+fp16/int8, ResNet50-224 fp16 and Wide ResNet50 fp16 are bit-identical before
+and after; ResNet50-224 int8 runs 20-iteration loops without a hang in both
+the old and the stride-2 build. `rocket-userspace`'s `gen_pool` programs both
+dimensions at full extent and was never seen to poison, which fits: the
+inconsistency was trimming one dimension and not the other.
+
+**int8 stride-2 coverage (S2) — 2026-11-23, built and gated.** Every dense stride-2 int8 convolution in ResNet50-224 int8
+ran on the CPU: the planner accepted them, but no int8 matcher claimed stride
+2, and they were ~91% of that model's CPU-dispatch cycles (found by `perf`;
+see memory `default-task-topology-trap` for the recipe). Added a stride-2
+requantized target, executable and call, and 1x1 and 3x3 stride-2 twins of
+the requantized matchers. Gated on hardware first by
+`conv2d_oracle_hw::int8_requant_stride2_matches_oracle` -- ResNet50's own five
+shapes inside the requantized envelope, `Counting` and `SelectorsAffine`, 10
+of 10 exact -- and by two new `rocket_int8_requant_match.mlir` lit cases. The
+14x14 `Cin` 1024 -> 2048 stride-2 1x1 is past the requantized `Cout`
+ceiling (1792) and stays on the CPU with the 7x7 stem.
+
+ResNet50-224 int8, both builds with the pooling matchers removed so C16
+cannot fire, median of 10, ABBA, workers pinned, 200 MHz: **378/382 -> 200/196
+ms on cpu 4-7, 442/434 -> 197/196 ms on all eight** (1.9-2.2x); `--no-offload`
+is 1082 / 1983 ms. NPU dispatches 47 -> 52. Output against `--no-offload`:
+mean |d| 0.076 (was 0.082) on logits of sd 1.8, argmax unchanged; not
+bit-identical to the old build (max |d| 0.33), as expected when five more
+layers switch from the CPU's round-half-even requantization to the NPU's
+round-half-away (memory `int8-tie-rule-half-away`). With the pooling matchers
+in, the model hung every run on C16 -- the pool fix below cleared it: with
+both, ResNet50-224 int8 runs 54 NPU dispatches, 206 ms median over a
+20-iteration loop with no hangs, mean |d| 0.052 against `--no-offload` (the
+old build: 0.082, and 5 of 8 iterations hung).
+
+**P3, constant half (S3) — 2026-11-23. A constant buffer is cache-synced
+once per write, not once per dispatch.** COMPILER_ROADMAP 6.3 bound packed
+weights straight out of the `.vmfb`, so `in_bo_handles` named IREE's whole
+combined constant buffer and every dispatch's `FINI_BO` walked its page list:
+0.84 ms per dispatch on ResNet50-224, 2.36 on Wide ResNet50, 41% of
+ResNet50's wall. IREE gives every `Lifetime::Constant` resource
+`IREE_HAL_BUFFER_USAGE_SHARING_IMMUTABLE`, so `buffer::constant_sync_due`
+skips the sync when the buffer's `generation` has not moved since this driver
+last synced it for an NPU read. The sync is recorded only at that read, never
+at `unmap_range`: the one write `generation` cannot see is a CPU dispatch
+through `local-task`'s persistent mapping (`block_command_buffer.c` maps
+PERSISTENT and never unmaps), and a constant is fully initialized before
+anything reads it. Only context 0 qualifies -- the allocator `dup`s its file,
+so the buffer's `fd` is a different number for the same open file, and other
+contexts stage bindings into scratch whose handle numbers can collide.
+`ROCKET_SYNC_CONSTANTS=1` restores the per-dispatch sync.
+
+Measured on `planck` re-flashed to 7.3.5 (`ssh orangepi`), NPU at 200 MHz,
+`ondemand`. Outputs bit-identical to `ROCKET_SYNC_CONSTANTS=1` on MobileNetV2
+fp16/int8, ResNet50-224 fp16/int8 and Wide ResNet50 fp16, at one and at three
+NPU contexts; Rocket CTS identical both ways (the same 8 pre-existing queue
+failures, all fixed since
+[#112](https://github.com/boydjohnson/iree-rocket/pull/112)).
+
+| model | `sync.inputs` per dispatch | median ms, ABBA |
+|---|---|---|
+| ResNet50-224 fp16 | 0.835 -> 0.024 | 151, 152 -> 115, 114 |
+| Wide ResNet50 fp16 | 2.355 -> 0.040 | 445, 454 -> 326, 329 |
+| MobileNetV2 fp16 | 0.154 -> 0.009 | 104, 105 -> 97.1, 102 |
+| MobileNetV2 int8 | 0.116 -> 0.006 | 86.3, 87.0 -> 83.2, 85.8 |
+| ResNet50-224 int8 | 0.588 -> 0.015 | 703, 763 -> 696, 666 (noisy) |
+
+1.32x on ResNet50 and 1.37x on Wide ResNet50, the size the 2026-09-10 sizing
+predicted ("roughly 40 ms of a 104 ms inference"). It is host cost, so it does
+not shrink at a higher NPU clock.
+
+**C4 (S3) — 2026-11-23. Multi-task jobs work; the driver now uses them.**
+`device.rs` had written them off ("task 0 completes correctly, but every later
+split leaves its output rows untouched") and gave every tile its own job, while
+the notes read the mainline source as handling them correctly. Measured on
+`planck`'s board re-flashed to Armbian `7.3.5-edge-rockchip64` (`ssh orangepi`;
+`rocket` is Armbian's RK3576 series plus the unconditional PPU patch):
+`conv2d_oracle_hw::multi_task_job_matches_oracle` runs the 58 multi-program
+cases of the gated matrices (fp16, fp16→fp32, bf16, int16, tf32, requantized
+int8, int8 accumulator; up to 64 tasks, CBUF splits 1/11 to 11/1) each as ONE
+job, exact six times back to back. `ROCKET_SUBMIT=one-job` puts all 20
+hardware tests / 812 cases in that file through the same path, all exact.
+
+`queue_execute` now submits a dispatch's tiles as one multi-task job per file
+(`submit_groups`; fanned-out tiles live on other files, so one job each).
+Wide ResNet50: 233 tasks → 54 jobs. Every model output is bit-identical to
+`ROCKET_JOB_PER_TILE=1`, the per-tile A/B switch that was kept: MobileNetV2
+fp16/int8, ResNet50-224 fp16/int8 and Wide ResNet50 fp16, plus MobileNetV2
+and Wide ResNet50 at `ROCKET_NPU_CORES=3`. MobileNetV2 fp16 also matches the
+September survey's NPU output exactly. Median ms, ABBA, NPU at 200 MHz,
+`ondemand`:
+
+| model | per tile | one job per file |
+|---|---|---|
+| ResNet50-224 fp16 | 158, 170 | 151, 151 |
+| Wide ResNet50 fp16 | 462, 465 | 446, 426 |
+| MobileNetV2 fp16 | 107, 99.8 | 104, 110 |
+| MobileNetV2 int8 | 85.6, 86.2 | 89.3, 85.7 |
+
+About 6-8% on the ResNets, noise on MobileNetV2 (few multi-tile dispatches).
+Why v7.1 failed cannot be re-checked, since that kernel is gone from the board.
+This kernel's completion path differs (Armbian's series takes the completion
+writes under `job_lock`), and an incomplete per-task regcmd would also explain
+it. Int4 has no multi-tile case in the gate. Unblocks P4's reuse bits, which
+need an uninterrupted job.
+
+**M2 (S3) — 2026-09-09. The NPU ran at 200 MHz; it now runs at 600, and the
+lever was a driver patch that was already built.** `scmi_clk_npu` boots pinned
+at 200 MHz (the vendor's idle `POWER_DOWN_FREQ`) because mainline `rocket` has
+no NPU devfreq and the DT sets `assigned-clock-rates = <200000000>`. A patched
+`rocket.ko` ([`kernel-patches/081-rocket-drv-npu-clk-armbian-7.3.6.patch`](../kernel-patches/081-rocket-drv-npu-clk-armbian-7.3.6.patch)) — `clk_set_rate` plus a coupled `regulator_set_voltage` in
+runtime-resume, exposed as the module parameters `rocket_npu_clk_hz` and
+`rocket_npu_uv` — is installed on `planck` and the board now defaults to
+600 MHz at 0.80 V. Measured, bit-identical output, zero faults:
+
+| model | 200 MHz | 600 MHz | speedup | npu share @200 | `wait.npu` mean/dispatch |
+|---|---:|---:|---|---:|---|
+| ResNet50-224 fp16 | ~123 ms | ~59.6 ms | **2.06x** | 76.0% | 1.888 → 0.656 ms (2.88x) |
+| MobileNetV2 fp16 | ~87.5 ms | ~78.2 ms | 1.12x | 34.0% | 0.674 → 0.417 ms (1.62x) |
+| MobileNetV2 int8 | ~81.3 ms | ~72.8 ms | 1.12x | 26.9% | 0.445 → 0.287 ms (1.55x) |
+
+This issue estimated ~1.43x and ranked itself sixth of seven on "low ceiling
+for the risk". The ceiling was 2.06x on the model where the NPU is the
+bottleneck, and the risk was zero: the two shortcuts it warned about (a DT
+override, a standalone `clk_set_rate` module) are genuinely dangerous, but the
+in-driver version is not. What the estimate missed is that the payoff is
+Amdahl-bound per model — `wait.npu` scales with the clock almost exactly
+(2.88x against a 3x ratio) when dispatches are large, and barely at all
+(~1.6x) when they are small enough that fixed submission latency dominates.
+
+**Three consequences for the rest of this file.** Every board number recorded
+before 2026-09-09 is a 200 MHz number, and their host/NPU balance no longer
+holds — ResNet50's NPU share is 60%, not 76%. ROADMAP's per-op bar ("a site is
+worth offloading when the op does more work than the dispatch tax") moved in
+the offload-favouring direction for every op at once. And it makes multicore
+fan-out *less* attractive, not more: `MULTICORE.md` §12 found fan-out pays only
+above ~1 ms of hardware time per dispatch, and raising the clock shrinks
+exactly that term.
+
+Two traps. The suspend-time park to `ROCKET_NPU_POWER_DOWN_HZ` is itself gated
+on `rocket_npu_clk_hz != 0`, so writing `0` while raised strands the clock at
+600 and the "stock" arm silently runs fast — use an explicit `200000000`
+baseline, and to truly restore stock write `200000000`, wait for every core to
+read `suspended`, then write `0`. And `updates/` only wins over
+`kernel/drivers/` after `depmod -a` runs; a KO dropped there without it is
+inert. Board script: `planck:~/clkab.sh`. Memory:
+`npu-clock-lever-600mhz`.
+
+**C13 (S1) — 2026-09-08. A dispatch that consumed another dispatch's output
+in the same command buffer read it before it was written.** `apply_ops`
+walked the whole recorded command buffer up front -- packing every
+dispatch's input, then handing `queue_execute` the list of jobs to submit,
+wait on and compact -- so the second of two chained dispatches packed the
+transient before the first had compacted into it, and the hardware saw an
+all-zero input. IREE emits exactly that command buffer whenever two Rocket
+dispatches have nothing on the CPU between them: one `hal.command_buffer`,
+two dispatches, an `execution_barrier` the driver records as a no-op.
+
+This is what P8's `Cin` 1344 anomaly and the requantized path's "`Cout` 24
+is wrong" rule both were. Those two convolutions -- `1344 -> 448` and
+`48 -> 24` -- are MobileNetV2's only two projection layers whose output feeds
+the next convolution alone; every other projection also feeds a residual
+add, and every expansion or depthwise output passes through a CPU ReLU6.
+With both convolutions on the requantized path, the producer's s8->u8 shift,
+the consumer's u8->s8 shift and the transpose pair fold away and the two
+dispatches touch. Nothing else in any measured model does: fp16 convolutions
+keep a CPU bias or clamp between them, ViT's matmuls have adds between them,
+and the accumulator path always leaves an `i32` epilogue on the CPU. So the
+bug hid behind two channel bounds that happened to exclude exactly those
+edges.
+
+Found by elimination on the board. Every value-shaped hypothesis was refuted
+first with a new `magnitude` oracle pattern (constant input, unit weights,
+optional BS-plane bias): accumulators to 877,824, a cancelling bias of
+either magnitude, 0x80 feature bytes and the exact 7x7 `Cin` 1344 `Cout`
+448 shape are all exact on the requantized path, both signs. Then the
+structural one reproduced at `Cin` 64: `requant_int8_chain`, two 1x1
+convolutions with the first's output as the second's input, 4048/4096
+wrong (max error 181), and its output is bit-for-bit `requant(0 + bias)` --
+a zero input. `requant_int8_chain_cpu_between`, the same pair with one CPU
+clamp between them, is exact.
+
+Fixed in `rocket-hal-driver`: `apply_ops_until_dispatch` applies the
+recorded ops in call order and stops at each dispatch, and `queue_execute`
+runs that dispatch to completion before asking for the next. M2's batched
+tile submission inside a dispatch is untouched. Gates: the full compiled
+conv gate (28 cases, chain and control included), matmul and pooling e2e,
+and MobileNetV2-static-int8 with the requant bounds widened to `Cin` 1344
+and `Cout` >= 16 -- max|diff| **0.35** against the CPU arm, same argmax and
+top-5, where the same build was 5.01 / 4.71 and a different class. The CPU
+arm itself is bit-identical to onnxruntime. Both bounds ship widened.
+
+Two things worth keeping. **A hazard that hides behind a shape bound looks
+like a shape rule**: both "rules" were measurements of the same bug, taken
+on the only two shapes that exercised it. **And the model was the only
+instrument that could see it**, because every fixture in every gate ran one
+dispatch per function; chaining is now in the gate.
+
+**C12 (S1) — 2026-09-08. The "11/1 silent-zero" 3x3 hazard was a
+watchdog-killed job on a planner that no longer exists.** LIMITS.md's
+*Hazards inside the limits* carried, and DYNAMIC_SHAPES.md DS3 escalated,
+a finding this file never tracked: `Cin`=256/`Cout`=256/3x3 at 26x26 through
+48x48 deterministically all-zero on an 11/1 CBUF split, recorded in
+`@match_dynamic_conv2d_3x3`'s comment against a `Cout<=256` rule since widened
+to 1792, with both evidence files gone from the tree. Re-measured on `planck`,
+one extent per process: the current planner grants the shape **7/5 at every
+extent from 20 to 58** (the streamed working set is five banks), and every
+one is exact -- fp16 under `selectors` and `dense`, int8 under
+`selectors-affine`. Forcing the old split back with `ROCKET_CBUF_SPLIT` at
+30x30 brackets the mechanism: **9/3 and 8/4 exact, 10/2 and 11/1 a device
+timeout** with the output unwritten (`0xa5a5` sentinel, `tile_mismatches`
+covering every element), and the device clean afterwards. So the fault was a
+starved coefficient grant -- the same class as C9 -- and the "all-zero
+output" was the pre-C3 harness zero-filling a killed job and reading it as a
+shape result. `streamed_weight_bank_preference` has prevented the grant since
+it landed; `dense_k3_plan_never_starves_the_streamed_coefficient_working_set`
+now pins it across both precisions, `Cin` 64..512, `Cout` 64..512 and every
+even extent 8..64; no wire field can force a split, so a compiled model can
+only reach `ConvPlan::new`. No runtime refusal was needed. Spec comments (both
+copies), LIMITS.md and DYNAMIC_SHAPES.md corrected. Not a fix, a closure --
+which is the point: a hazard nothing tracked cost a doc a severity it had not
+had for a month.
+
+**C9 (S2) — 2026-09-07. Neither half was what it looked like.** The `Cin`
+cliff above 3x3 — a watchdog kill at ~500 ms, read as a hardware ceiling — was
+our own CBUF split. The above-3x3 policies are read off the fp16 capture sweep
+and never consulted `streamed_weight_bank_preference`; 7x7's fallback
+hardcoded `(8, 4)`, four coefficient banks regardless of the stream. Forcing
+every partition at the first hanging shape settles it: 7x7 fp16 `Cin` 72 is
+exact at 1/11 through 7/5 and hangs only from 8/4 down.
+`unstarved_large_kernel_partition` raises the captured grant to the streamed
+preference and never lowers it; ceilings roughly triple (7x7 64 -> **208** for
+the 2-byte family and int8, 32 -> **96** tf32, 128 -> **224** int4; 9x9 64 ->
+**128**; 11x11 unchanged at 64). Same fault as the tf32 k=3 hang: **a grant,
+not a size, is what breaks.** What is left is real — at 7x7 `Cin` 224 no
+partition works, and 11x11 above 64 hangs at 1/11, the maximum grant — so the
+old "ceilings fit `Cin * element_bytes`" reading is withdrawn; it was a fit to
+our starvation boundary.
+
+The **int8 half is retracted outright**: there was never a fault there. The
+probe had no `SelectorsAffine` branch that day, so int8 fell through to
+`Selectors`, which is not the int8 ABI and fails identically at 1x1 and 3x3.
+It looked kernel-specific only because 1x1/3x3 are gated by the ladders and
+never went through the probe.
+
+Gates: `large_kernel_ceiling_matrix_matches_oracle` (19 cases, every precision
+at its old cliff width and its new ceiling), `int8_large_kernel_matrix_matches_oracle`
+(36), `conv_kernel_size_hw` (27 shapes), `tools/e2e_conv_regression.py`. Table
+and reasoning in `large_kernel_max_in_channels` and LIMITS.md; memory
+[[large-kernels-above-3x3]]. Two method lessons, both cheap and both missed:
+**run the instrument at a shape already known good** (int8 at 1x1 refutes the
+coefficient story in two minutes), and **when a knob is suspected, turn it**
+(`ROCKET_CBUF_SPLIT` existed the whole time; "not a CBUF-split artifact" was
+inferred from the planner's choices, never measured by forcing one).
+
+**P6 (S3) — 2026-09-07. The residual closed itself.** Items 1-3 (packed
+coefficient caching, the classifier matmul's per-inference re-narrowing, and
+the host transforms' core placement) took MobileNetV2 fp16 from 198 to 146 ms
+and are in this ledger already. What P6 kept open was one thing: `record`'s
+15 ms per inference, still on a little core, with "one guard held across a
+whole command buffer's recording" named as the fix.
+
+**Do not build that guard.** `record` is now **1.5 ms** per inference, not 15
+(`ROCKET_PROFILE=1`, `taskset -c 4-7`, m2 driver, 2026-09-07). M2's
+per-context scratch pool removed it as a side effect -- a dispatch no longer
+pays `CREATE_BO` + `mmap` + first-touch faults per tile, and recording was
+mostly those faults. `rocket-hal-driver/MULTICORE.md` §12 predicted exactly
+this shape (`record` 1.4 -> 0.22 ms per ViT dispatch) without noticing it
+also discharged this item.
+
+The phase profile P6 carried is superseded; P7 has the current one.
+
+**C2 (S2) — 2026-09-07. Measured, and the finding is the opposite of the
+one this issue proposed: RK3588 rounds half *away from zero*, so the oracle
+was right and the change C2 asked for would have introduced the bug.**
+`tests/conv_requant_tie_rule_hw.rs` classifies the rule instead of assuming
+it. A 1x1 convolution at `Cin` 1 makes each output pixel's accumulator that
+pixel's input byte, so one 16x16 job sweeps every `i8` accumulator through
+`DPU_OUT_CVT`; coefficients are 1 and the BS plane is `BsEntry::default()`,
+whose `2^14` multiplier and `>> BS_MULTIPLIER_SHIFT` are exact, so the only
+rounding in the datapath is the one under test. Off a tie all three candidate
+rules agree, which the probe uses as its own validity gate.
+
+| shift | non-tie exact | ties | half-up wrong | half-away wrong | half-even wrong |
+|---|---|---|---|---|---|
+| 1 | 128/128 | 128 | 64 | **0** | 64 |
+| 2 | 192/192 | 64 | 32 | **0** | 32 |
+
+Both signs, 192 ties, no exceptions. Three consequences:
+
+- **`conv2d_oracle.rs`'s `rounded_shift` is correct as written** and now says
+  so with the measurement behind it. C2's action 1 is withdrawn.
+- **`../rockchip-npu-notes`' RK3588 prediction is falsified.** Its
+  `encodings/out-cvt-converter.md` measured round-half-to-even on RK3576 over
+  40 ties and explicitly scoped RK3588 as predicted, never probed — *"no probe
+  run there has separated truncation from round-to-even."* It has now been
+  probed and the two parts differ. This is the contribution back that C2
+  wanted; it is just the other answer.
+- **`DPU_OUT_CVT_SHIFT.cvt_round` does not select the tie rule on this path.**
+  It documents `0 = odd-in-even-not (round-half-to-even)` and `1 = carry 1 no
+  matter what`, and `conv.rs` has always left it 0 — which is why half-to-even
+  looked like the safe reading. Setting it changes **nothing** about the ties
+  (still 0/128 wrong for half-away) and moves exactly one non-tie value, the
+  most negative input: `-128 >> 1` returns `-65` rather than `-64`. So the
+  register documentation does not describe this silicon here, and the bit is
+  worth leaving clear for that stray value alone.
+
+C2's action 3 — adopting the QNNPACK `+1`/bit-14-forced derivation in
+`Multiplier::from_ratio` so the shipped path never sits on a tie — is dropped
+rather than done. Its entire motivation was "independent of which rounding
+rule wins"; the rule is now known and the model matches it, so forcing every
+multiplier odd would perturb every shipped scale to buy nothing. Ties stay
+reachable and stay correctly modelled.
+
+One real defect fell out of it. `conv_kernel_shape_hw.rs` attributed its
+rounding model to `conv_int8_probe_hw`, which measured the BS *gain* and never
+drove a tie; the attribution is now the probe above. The model itself was
+never wrong there — that harness's accumulator is a `usize`, so half-up and
+half-away-from-zero coincide, and its `Int8` tolerance of 1.0 is wide enough
+that the site could not have told them apart either way.
+
+**C5 (S2) — 2026-09-06. Neither LUT quirk reaches this stack; the one real
+defect the sweep found was a doc comment.** C5 asked whether QUIRK 4 (a `q = 0`
+table entry mis-decoding to a garbage `~4.0`) and QUIRK 2 (a discrete `+128`
+mux spike within ~±0.0015 of `x = 0` on signed-output kinds) apply to this
+crate's int8-output `build_lut_regcmd`, and noted the existing gates could not
+have seen either: each drives 6-13 hand-picked *uniform* fills per kind, and
+the notes say a sparse gate steps straight over QUIRK 2's band.
+`tests/lut_zero_join_hw.rs` answers both, board-run on `planck`, all green.
+
+The mechanism that makes it cheap: `push_lut_tables_and_config` sets
+`LE_START=-16384, LE_END=0, LO_START=0, LO_END=16384`, so **`LE[512]` and
+`LO[0]` are both fixed-domain index 0, i.e. real `x = 0`** — the LE/LO join.
+Every `q = 0` entry C5 lists except `LOG_LO[128]` (`log 1 = 0`) sits exactly
+there, so QUIRK 4's target and QUIRK 2's band are the same neighbourhood and
+one dense probe tests both.
+
+- **QUIRK 2 does not occur.** At `input_scale = 1/32768` all 256 int8 codes
+  collapse into `x` in `[-0.0039, +0.0039]` — ~100 of them inside the quoted
+  band, and *every* code within the single 32-wide table cell on each side of
+  the join. `tanh`, `erf` (the signed-output kinds C5 names), `square`,
+  `sigmoid` and `exp`: **0 spikes, worst error 1.08 LSB**, and `tanh`/`erf`
+  return exactly byte 0 at `x = 0`. int8 input is also why this is *complete*
+  rather than a denser-sample-please: the reachable inputs are a lattice of
+  spacing `input_scale`, so exactly one of them is `x = 0` and there is
+  nothing finer to probe.
+- **QUIRK 4 does not occur.** The `square` near-zero probe drives nothing but
+  the six `q = 0` entries (`SQUARE_LE[510..512]`, `SQUARE_LO[0..2]`) and
+  returns byte 0 at every code, worst error 1.5e-5. Stronger still:
+  `SQRT_LE`/`RSQRT_LE`/`LOG_LE` are all-zero *placeholder* tables — 513
+  consecutive `q = 0` entries each — and a negative input to `sqrt` returns
+  ~0, not garbage, for all 128 negative codes. Every saturation the sweep does
+  observe is a documented in-table clamp (`RSQRT_LO`/`LOG_LO`/`RECIPROCAL_*`
+  at their Q15 limits), never a `q = 0` decode.
+- **Tails driven.** The full-code sweep runs all 256 codes per kind in **one
+  NPU job** (the LUT is pointwise and both cubes share geometry, so element
+  `i` out is `f(element i in)`), covering both saturating ends of all nine
+  kinds. 9 of 10 sweeps pass at **≤ 1 LSB** first time.
+
+**The one real finding: `LutTable::log`'s domain was documented an order of
+magnitude too wide.** Both doc comments claimed accuracy for `x` in
+`[0.02, e)` while the same paragraph said the ceiling is `log(e) = 1.0` — a
+Q15 encoding that cannot hold `log x` past `+1` cannot hold it past `−1`
+either, so the floor is `1/e`, not 0.02. Hardware agreed with the table: codes
+2..23 returned a flat `−1.0`, the `−32768` clamp, exactly as `LOG_LO[0..47]`
+holds it. The true window is `[1/e, e)`, entries `48..=347`, `x` in
+`[0.375, 2.711]`. `lut_log_hw.rs` already said `[1/e, e)` and its fills
+already started at code 24; only the two library doc comments were wrong, and
+both are fixed. A caller trusting the old bound and feeding `x = 0.05` got a
+silent `−1.0`.
+
+Method note for anything that reuses the patterned harness:
+`lut_ramp_agrees_with_uniform_fill` is not decoration. It asserts that a
+monotone input ramp yields monotone output *and* that the ramp's answer at four
+codes equals the established uniform-fill harness's answer at those same codes.
+Without it, a DPU_RDMA/DPU_WDMA walk-order mismatch would have failed every
+oracle in the file for a harness reason and read as a hardware hazard.
+
+**C10 (S2) — 2026-09-05. A wide input row returned silently wrong data, and
+the planner never split it.** Two faults, both in `conv.rs`, neither in the
+CBUF capacity arithmetic the issue first blamed. (1) A surface-layout line is
+held in the CBUF in 32-channel slabs (one 64-byte entry of four atoms per
+pixel) laid slab-major, and each slab's base offset is **11 bits**:
+`(ceil(atoms/4) - 1) * in_cols` past 2047 wraps to the front of the line, so
+the last slab of every pixel is read from slab 0. Boundary exact at 2048 at
+every depth tried (fp16 K 96..1792, K 72/40, bf16, int16, tf32, int8
+accumulator), per line not per tile (90x2 fails like 90x1), and independent of
+the bank grant (fails at 9/3 as at 5/7); the `onehot` read map decodes the wrap
+exactly. `Shape::max_tile_input_width` now bounds `in_cols`, `plan_grid`
+declines a wider column, and the emitter refuses one. (2)
+`max_tile_input_rows_for_width_and_data_banks` ended in `.max(1)`, forcing a
+row through a grant it did not fit — what a 3x3 at height one hit, because the
+coefficient floor leaves it 3-4 data banks (86x1 K 768: 2064 entries against
+2048, wrong; 85x1 exact; the same 86x1 at 6/6 exact). It returns zero now.
+Both fixes engage the existing column tiling, which is now board-validated at
+1x1 and 3x3: M 90, 128, 197, 296 and every 3x3 point above, plus two clean
+read maps through the split path. The matmul `M <= 32` matcher bound is no
+longer load-bearing for correctness; see D1 for the geometry question that
+remains. Memory `cbuf-entry-slab-base-limit` has the rule and the three
+harness traps found on the way.
+
+**M4 (S2) — 2026-09-05. Every NPU-vs-CPU number before 2026-09-04 was measured
+against the wrong CPU baseline.** The spec runs
+`iree-preprocessing-convert-conv-to-channels-last` before its match loop, so a
+rocket-pipeline build is NHWC whether or not anything offloads, while a plain
+`iree-compile` build stays NCHW and is 2.8x slower on MobileNetV2. Isolated by
+bisection (10.94 -> 3.94 items/s on deleting just those two
+`apply_registered_pass` lines). `rocket-compiler --no-offload` now builds the
+like-for-like arm and refuses to emit a spec that would offload anyway; its
+output is bit-identical to the hand-edited builds it replaces. Commits
+`411b7cc`, `df07d56`; developer-tools.md "The CPU-only baseline"; memory
+`nhwc-cpu-baseline-trap`. The numbers it produced are in P8.
+
+**C8 (S1) — 2026-09-05. An int8 dispatch hung the next fp16 one.** The cause
+was `brdma_data_use` left set on the int32-accumulator path, which fetches
+through a plane the BS stage bypasses. Not runtime-PM, which was the leading
+hypothesis for a day and had a working mitigation, and not the regcmd, which
+was exonerated end to end against `../rocket-userspace`. Commits `59eaec0`
+(root cause), `dfd1410` (fix), `cd80179` (gating case); memory
+`c8-runtime-pm-poisoning-lead`.
+
+**P6 items 1-3 (S2) — 2026-09-04. MobileNetV2 fp16 spent 30% of its time
+repacking constant weights.** Packed coefficients are now cached across
+inferences (1.47x); the classifier matmul's operands are no longer re-narrowed
+every inference; and the host-side layout transforms ask for the big cluster
+(`rocket-hal-driver/src/cpu_affinity.rs`) after `layout_bench` showed identical
+code running 13.8 ms on A76 and 52.4 ms on A55. Together 198 -> 146 ms. Commits
+`021f0de`, `9f6426c`, `1bc3f62`. The residual P6 kept open after these
+closed itself in turn -- see the 2026-09-07 entry above.
+
+**P5 (S3) — 2026-09-04. A pool submit does not cost 507 ms on this board.** The
+loaded module already unmasks the PPU_0/PPU_1 completion interrupts, and a pool
+dispatch takes 2.6-3.9 ms. The section's other half is stale too: a pooling
+matcher now exists and routes (`@match_pooling_nchw_sum_avg`). Memory
+`planck-measurement-environment`. What it keeps: any *other* board running a
+module without that patch still pays the 507 ms.
+
+**M1 (S2) and M3 (S3) — applied 2026-09-03, measured not to bind.** The A76
+governors are pinned to `performance` and the NPU IRQs are on cpu6; both are
+free and are now the standing board configuration. But with them applied, both
+fp16 arms land within noise of their pre-fix values -- the 3.2x the notes
+measured needs idle gaps between invocations, which a benchmark loop never
+provides. The confound that did bind was the baseline's conv layout (M4).
+Memory `planck-measurement-environment`. **Residual:** the
+`depthwise-channel-cap-960` A/B was taken under `ondemand` and has still not
+been re-run pinned, so that lever is not actually closed.
+
+**C3 (S1) — 2026-09-03. A watchdog-killed NPU job read as a shape result.** The
+dispatch clock is now in both `run_hardware_case_matrix` and
+`rocket-hal-driver`: any SUBMIT -> PREP_BO round trip over
+`DISPATCH_TIMEOUT_FLOOR` is labelled a hung job rather than a wrong answer.
+Commit `0dbbaae`; memory `npu-wedges-after-failed-job`.
+
+**C1 (S1) — 2026-09-03. There is no coefficient-per-channel limit at any kernel
+size.** The accumulator was writing the wrong output cube and the readback
+modelled the wrong one to match, which looked like a channel cap. Both were
+fixed, the caps were raised, and MobileNetV2 was re-audited: every int8
+convolution in it now offloads. The retraction is recorded in memory
+`accumulator-per-channel-coefficient-limit`; the method lesson it produced is
+in **Method note** below.
+
+---
+
+---
+
+## Suggested order, as of 2026-11-27
+
+Revised 2026-09-09, after M2 (the 200 MHz clock) was resolved. **Read the
+denominator warning first: every profile share below this line that predates
+2026-09-09 was measured with the NPU at 200 MHz.** Raising it to 600 shrinks
+`wait.npu` by 1.5-2.9x depending on dispatch size and leaves every host term
+untouched, so host work is now a larger fraction of every model than the
+numbers in this file say. ResNet50's NPU share is 60%, not 76%.
+
+~~The 2026-09-09 re-measurement of P7 also produced the single most important
+number in this list, and it is not about P7: **at four workers MobileNetV2
+fp16's `--no-offload` arm is 54.5 ms against a best NPU arm of 73.1.**~~
+**Overturned 2026-11-25** (see the note at the end of P7). The NPU arm is
+**10.0 ms** against a `--no-offload` arm of **30.9 ms** on the f32 import
+that the 2026-09-09 row also used, so the offload is **3.1x faster** rather
+than 1.34x slower. The NPU arm itself fell 73.1 to 10.0, a factor of 7.3;
+the CPU arm roughly halved over the same period, which is why the ratio
+moves by less. (Against the fp16 export's `--no-offload` arm, 54.2 ms, it is
+5.4x -- but IREE's CPU codegen is 1.76x worse at fp16 than f32 on an A76, so
+that comparison flatters the offload and 3.1x is the one to quote.) The
+2026-11-24 ten-model survey agrees on the direction -- every model beats its
+own `--no-offload` arm, 2.6x to 35x -- so this is not one model's artefact.
+
+**Rank work against that instead, and note what it does to the ranking.** The
+old number said the per-dispatch tax dominated, so the first question about
+any new offload was whether it added sites. It does not dominate any more:
+the 10.0 ms build offloads **54** sites where the 73.1 ms one offloaded 37 to
+44. More sites, and the NPU arm 7.3x faster. What displaced the tax was P2's
+epilogue fusion
+and residual adds, lazy compaction, P3's sized constant sync and the
+depthwise pad fold -- each measured against its own baseline, none of which
+came back to re-price this line.
+
+So the bar for a new offload is the one ROADMAP's "Recommended order" already
+states per-op -- *does this op do more work than its dispatch costs* -- and
+not a blanket rule about site counts. That bar still refuses element-wise
+offload, on its own evidence rather than this one: ViT with `--elementwise`
+is 2.0x slower at eight cores (re-measured 2026-11-27 after P2, ROADMAP.md
+Phase 1; 1.17x before it) and no matcher cut point rescues it.
+
+1. ~~**P3's first half — the whole-BO cache sync, ∝ pages not bytes.**~~
+   Done 2026-11-23 (see Resolved): a constant buffer is synced once per
+   write. ResNet50-224 fp16 151 -> 114 ms, Wide ResNet50 450 -> 327 ms,
+   bit-identical.
+2. ~~**P8's allocation finding, made actionable.**~~ **Closed 2026-11-25 by
+   the re-measurement above**, which is the one item on this list that
+   changed without anyone working on it. It asked for the difference between
+   "the NPU helps" and "the NPU helps only when the CPU is handicapped"; the
+   answer is the former, on all ten surveyed models, at a fair allocation.
+   P8's *mechanism* stands -- the tax is flat per dispatch and parallelises,
+   and its 7.4 ms on two A76s against 1.6 on eight is still the best
+   measurement of it -- but it is no longer the term that decides a model.
+   What replaced it as the largest host term is the NC1HWC2 round trip:
+   C15's marginal attribution puts `compact` first on a 338-site arm, ahead
+   of `record`.
+3. **P2's remaining matcher coverage** — f16 max pooling beyond the
+   stride-2, pad-1 form that #173 matched (and f16 NHWC average and min; the
+   f16 NCHW average landed in #49) and the classifier matmuls past the caps. P2 itself is closed; steps 2, 4 and 5 landed
+   2026-09-08 and take ResNet50 169 -> 114 ms bit-identically.
+4. **~~P7~~ — re-measured 2026-09-09 and closed as "not the deciding term".**
+   The clock was worth the 8-10 points it was predicted to be worth, and flips
+   the sign at the default allocation (1.080x faster at 600 MHz). It does not
+   change the verdict, because the verdict is now set by item 2 rather than by
+   anything about depthwise. **Since 2026-11-24 the demote is on by default**
+   (`ROCKET_DEMOTE_DEPTHWISE=0` builds the old arm) and MobileNetV2 is 10.0 ms
+   against a precision-matched four-worker `--no-offload` of 30.9, so there
+   is nothing left to revisit here.
+5. **P4 → P1** — the rest of the dispatch-path stack, in increasing
+   order of work.
+6. **C11** *(closed 2026-11-29: it did not reproduce, it was C17; see
+   Resolved)* — VGG int8 aborts under a repeated benchmark loop. C16, its
+   ResNet50 twin, is resolved as a pooling bug (see Resolved); VGG's main arm
+   offloads no pooling, so that is not the cause. The entry's own later note
+   says it is probably C17 (a `Cin` 3 input read past its buffer, fixed
+   2026-11-23), not yet re-run: the first step is re-running VGG int8 under
+   the benchmark loop, with `ROCKET_DISPATCH_TIMES` (which prints each job's
+   core) if it still hangs.
+7. **C6, C7, D1, D2** — limitations, hygiene and reconciliation.
+
+Done and in **Resolved**: the requantized int8 path (2026-09-06), C2
+(2026-09-07), P6 (2026-09-07), C9 (2026-09-07), C12 and C13 (2026-09-08),
+M2 (2026-09-09); then C4, P3's constant half, C16, C17 and P9 (2026-11-23),
+alongside the int8 stem, downsample and conv -> conv chaining (2026-11-23)
+and the 2026-11-24 int8 max pool, int8 residual add, row-major matmul
+operands, grouped and patchify convolutions, depthwise demotion and pad fold,
+the retired quiescence dwell and MobileNetV2's residual adds.
+
+**Naming hazard.** Two different things in this repo are called M2: this
+file's M2 was the 200 MHz clock (now resolved), and `MULTICORE.md`'s M2 is the
+scratch pool and tile fan-out. Several references above and below are to the
+latter. Check which one a sentence means before acting on it.
+
+---

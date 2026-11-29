@@ -1,5 +1,14 @@
 # Local branch audit, 2026-11-25
 
+> **History, not the current state (2026-11-29).** All 52 branches this audit
+> deleted are still gone, and the three keepers still exist locally and as
+> `origin/archive/*`. But the "about 14 local branches" end state did not hold:
+> there are now 113 local branches, 13 worktrees and 9 remote heads, almost
+> all of it new squash-merged work. What stays useful here is the method
+> below ("What works": match commit subjects, because squash-merge defeats
+> `--merged`, `git diff` and `merge-tree`) and the one outstanding action, the
+> 40-shape depthwise corpus at the end.
+
 Against `main` at `3e97ce8967`. 66 local branches stood against 7 live remote
 ones; this records what each one held before 52 of them were deleted.
 

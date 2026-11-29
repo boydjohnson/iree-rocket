@@ -162,10 +162,10 @@ and [`rocket-runtime/rust`](rocket-runtime/rust) the Rust bindings.
   f16-in/f32-accumulate). Where an f32 stem feeds int8 quantization, as in
   MobileNetV2, that is ~0.35-0.42 max|err| on the final logits, with the
   predicted class stable except on near-ties.
-- **Two known-wrong cases are open:** a HuggingFace float16-converted ViT
+- **One known-wrong case is open:** a HuggingFace float16-converted ViT
   mis-imports through torch-mlir -- on the host CPU, with no NPU involved
-  (ISSUES.md C14) -- and VGG int8 aborts under a repeated benchmark loop
-  (ISSUES.md C11).
+  (ISSUES.md C14). (VGG int8 aborting under a repeated benchmark loop,
+  ISSUES.md C11, was re-run on 2026-11-29 and no longer reproduces.)
 - **[`LIMITS.md`](LIMITS.md) records measurements, not capability.** A shape
   outside it is untested rather than unsupported; the register fields are
   almost always wider than the constants.
@@ -236,8 +236,9 @@ rather than within a tolerance. Job-by-job detail is in
 ## Documents
 
 [`LIMITS.md`](LIMITS.md) is what the stack is *measured* to do and which layer
-enforces each bound. [`ISSUES.md`](ISSUES.md) is every open defect with the
-measurements behind it. [`ROADMAP.md`](ROADMAP.md) is which operations the
+enforces each bound. [`ISSUES.md`](ISSUES.md) is every open defect, ranked, with
+the measurements behind it; closed ones are indexed there and kept in
+[`agent-docs/issues-resolved.md`](agent-docs/issues-resolved.md). [`ROADMAP.md`](ROADMAP.md) is which operations the
 hardware could reach and in what order; [`COMPILER_ROADMAP.md`](COMPILER_ROADMAP.md)
 is the compiler-side plan, with [`DYNAMIC_SHAPES.md`](DYNAMIC_SHAPES.md) and
 [`SOFTMAX.md`](SOFTMAX.md) as single-topic notes.
