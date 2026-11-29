@@ -164,12 +164,25 @@ Placement decisions (2 candidate(s) at selection time):
       input channels must be 1..=4096; beyond that the channel padding has no
       capture backing at this precision
   1 direct, 0 tiled, 1 cpu, 0 deferred; 1 hardware job(s) planned
+Contraction-shaped ops that are not candidates (1): no matcher reads their op kind, so the planner was never asked and they run on the CPU:
+  batch_matmul at model.mlir:21:9 -> CPU [no_matcher]
+      12x197x64 x 12x64x197 -> 12x197x197
+      the Rocket lowering does not express this operation
+      no matcher reads linalg.batch_matmul; --batch-matmul splits a static batch into the matmuls the matmul path claims (ISSUES.md C15)
   ...
 Reconciliation:
   1 accepted candidate(s) -> 1 Rocket dispatch site(s) running 1 hardware job(s)
   4 CPU dispatch site(s), 1 of them convolution- or matmul-shaped
     - main_dispatch_3 (1 site(s)): matmul_like
 ```
+
+The second list is what the candidate list cannot show by construction:
+every other contraction-shaped op -- a convolution of a rank or form no
+matcher reads, a `batch_matmul`, a contraction written as a `linalg.generic`
+-- recorded by `rocket-plan-candidates` as `rocket.plan_uncovered`. Without
+it a report counts candidates only, and "24 candidates, 24 accepted" read as
+full coverage on a Whisper encoder whose two Conv1d's were on the CPU
+(ISSUES.md P12). A clean record says `none` rather than printing nothing.
 
 Three counts, deliberately kept apart. **Candidates** are original
 operations. **Dispatch sites** are what actually ran where -- the number that
@@ -193,7 +206,8 @@ hardware measurements. Each refusal names its class: `shape`, `semantics`,
 `--report-json <path>`, on `audit` or `compile`, writes the same thing
 machine-readably. `--strict-offload`, on either, fails the compile instead of
 falling back: any candidate the planner, the envelope or the op's form ruled
-out, any accepted candidate with no Rocket dispatch to account for it, and
+out, any contraction that was never a candidate (unless a `--place` rule put
+it on the CPU), any accepted candidate with no Rocket dispatch to account for it, and
 any CPU dispatch whose export name says it is running a convolution or a
 matmul. It cannot see an operation IREE fused into a larger element-wise
 dispatch, so a pass means "nothing observably left on the CPU", not a proof.

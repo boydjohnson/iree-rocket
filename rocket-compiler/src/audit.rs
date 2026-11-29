@@ -40,6 +40,9 @@ pub struct Reconciliation {
     pub rocket_dispatches: usize,
     pub cpu_dispatches: usize,
     pub contraction_cpu_dispatches: usize,
+    /// Contraction-shaped ops that were never candidates (ISSUES.md P12):
+    /// no matcher reads their op kind, so the planner was never asked.
+    pub uncovered: usize,
 }
 
 impl Reconciliation {
@@ -129,6 +132,7 @@ impl PlacementAudit {
             rocket_dispatches: self.placement.rocket_dispatches(),
             cpu_dispatches: self.placement.cpu_dispatches(),
             contraction_cpu_dispatches: self.placement.contraction_cpu_dispatches(),
+            uncovered: self.decisions.uncovered.len(),
         }
     }
 
@@ -136,10 +140,11 @@ impl PlacementAudit {
     /// candidate reached the NPU, otherwise the reason it did not.
     ///
     /// Documented scope. This fails on (a) any candidate the planner, the
-    /// admission envelope or the op's own form ruled out, (b) any accepted
-    /// candidate with no Rocket dispatch site to account for it, and (c) any
-    /// CPU dispatch whose export name says it is running a convolution or a
-    /// matmul. It cannot see an operation IREE fused into a larger
+    /// admission envelope or the op's own form ruled out, (b) any
+    /// contraction-shaped op that was never a candidate at all (a Conv1d no
+    /// rewrite lowered, a `batch_matmul`), (c) any accepted candidate with no
+    /// Rocket dispatch site to account for it, and (d) any CPU dispatch whose
+    /// export name says it is running a convolution or a matmul. It cannot see an operation IREE fused into a larger
     /// element-wise dispatch, which leaves no named evidence anywhere in the
     /// module -- so a pass here means "nothing left that this compile can
     /// observe on the CPU", not a proof.
@@ -147,7 +152,7 @@ impl PlacementAudit {
     /// An empty decision record is itself a failure: with nothing to check
     /// against, a silent pass would be the worst possible answer.
     pub fn strict_offload_failure(&self) -> Option<String> {
-        if self.decisions.is_empty() {
+        if self.decisions.is_empty() && self.decisions.uncovered.is_empty() {
             return Some(
                 "--strict-offload: no rocket.plan_decisions record was found, so no candidate \
                  could be checked. Either the module holds no convolution or matmul, or \
@@ -174,6 +179,20 @@ impl PlacementAudit {
                 decision.decision,
                 decision.status,
                 decision.detail
+            ));
+        }
+        for uncovered in self.decisions.unplaced_uncovered() {
+            problems.push(format!(
+                "  {} at {}{} -> CPU [{}], not a candidate: {}",
+                uncovered.kind,
+                uncovered.location,
+                if per_function {
+                    format!(" in @{}", uncovered.function)
+                } else {
+                    String::new()
+                },
+                uncovered.status,
+                uncovered.detail
             ));
         }
         let reconciliation = self.reconciliation();
@@ -234,17 +253,38 @@ impl PlacementAudit {
                 json_string(&decision.location),
             ));
         }
+        out.push_str("  ],\n  \"uncovered\": [\n");
+        for (i, uncovered) in self.decisions.uncovered.iter().enumerate() {
+            let comma = if i + 1 == self.decisions.uncovered.len() {
+                ""
+            } else {
+                ","
+            };
+            out.push_str(&format!(
+                "    {{\"function\": {}, \"kind\": {}, \"shape\": {}, \"decision\": {}, \
+                 \"status\": {}, \"limit\": {}, \"detail\": {}, \"location\": {}}}{comma}\n",
+                json_string(&uncovered.function),
+                json_string(&uncovered.kind),
+                json_string(&uncovered.shape),
+                json_string(&uncovered.decision),
+                json_string(&uncovered.status),
+                json_string(&uncovered.limit),
+                json_string(&uncovered.detail),
+                json_string(&uncovered.location),
+            ));
+        }
         let r = self.reconciliation();
         out.push_str("  ],\n  \"summary\": {");
         out.push_str(&format!(
             "\"candidates\": {}, \"direct\": {}, \"tiled\": {}, \"cpu\": {}, \"deferred\": {}, \
-             \"hardware_jobs\": {}",
+             \"hardware_jobs\": {}, \"uncovered\": {}",
             r.candidates,
             self.decisions.count_of("direct"),
             self.decisions.count_of("tiled"),
             self.decisions.count_of("cpu"),
             self.decisions.count_of("deferred"),
             r.hardware_jobs,
+            r.uncovered,
         ));
         out.push_str("},\n  \"placement\": {\n");
         out.push_str(&format!(
@@ -387,6 +427,29 @@ impl fmt::Display for PlacementAudit {
                 r.hardware_jobs,
             )?;
         }
+        if self.decisions.uncovered.is_empty() {
+            if !self.decisions.is_empty() {
+                writeln!(
+                    f,
+                    "Contraction-shaped ops that are not candidates: none (every convolution and \
+                     matmul-shaped op above was offered to the planner)."
+                )?;
+            }
+        } else {
+            writeln!(
+                f,
+                "Contraction-shaped ops that are not candidates ({}): no matcher reads their op \
+                 kind, so the planner was never asked and they run on the CPU:",
+                r.uncovered
+            )?;
+            let several = self.decisions.functions().len() > 1;
+            for uncovered in &self.decisions.uncovered {
+                if several {
+                    writeln!(f, "  @{}:", uncovered.function)?;
+                }
+                write!(f, "{uncovered}")?;
+            }
+        }
         writeln!(f)?;
         write!(f, "{}", self.placement)?;
         writeln!(f)?;
@@ -428,6 +491,14 @@ impl fmt::Display for PlacementAudit {
             "  {} CPU dispatch site(s), {} of them convolution- or matmul-shaped",
             r.cpu_dispatches, r.contraction_cpu_dispatches
         )?;
+        if r.uncovered > 0 {
+            writeln!(
+                f,
+                "  {} contraction-shaped op(s) were never candidates (listed above); they are \
+                 among the CPU sites, or fused into them",
+                r.uncovered
+            )?;
+        }
         for executable in self.placement.contraction_cpu_executables() {
             writeln!(
                 f,
@@ -699,6 +770,112 @@ mod tests {
             PlacementReport::scan(ACCEPTED),
         );
         assert_eq!(audit.strict_offload_failure(), None);
+    }
+
+    /// Whisper-tiny before P12: every candidate accepted and claimed, which
+    /// read as total coverage, while its two Conv1d's -- never candidates --
+    /// ran on the CPU. The audit names them, the JSON lists them, and
+    /// --strict-offload fails on them.
+    const UNCOVERED_IR: &str = r#"
+  util.func public @main() attributes {rocket.plan_decisions = [{columns = 1 : i64, decision = "direct", detail = "cbuf 6/6", jobs = 1 : i64, kind = "matmul", layout = "row_major", limit = "none", loc = loc("/k_proj/MatMul"), precision = "fp16", shape = "1500x384 x 384x384", status = "ok"}], rocket.plan_uncovered = [{decision = "cpu", detail = "no matcher reads linalg.conv_1d_nwc_wcf", kind = "conv_1d_nwc_wcf", limit = "semantics", loc = loc("/inner/conv1/Conv"), shape = "1x3002x80 x 3x80x384 -> 1x3000x384", status = "no_matcher"}]} {
+    util.return
+  }
+  hal.executable private @rocket_matmul_executable attributes {rocket.final = "rocket"} {
+    hal.executable.variant public @v target(<"rocket", "rocket-flatbuffer-v1">) {
+      hal.executable.export public @rocket_matmul ordinal(0) layout(#layout) {
+      }
+    }
+  }
+  hal.executable private @main$async_dispatch_1 attributes {rocket.final = "cpu"} {
+    hal.executable.variant public @embedded_elf_arm_64 target(<"llvm-cpu", "embedded-elf-arm_64">) {
+      hal.executable.export public @main$async_dispatch_1_conv_3000x384x3x80_f32xf16xf32 ordinal(0) layout(#layout) {
+      }
+    }
+  }
+  util.func public @main$async() {
+    %0 = stream.cmd.execute with() {
+      stream.cmd.dispatch @rocket_matmul_executable::@v::@rocket_matmul() {
+      }
+      stream.cmd.dispatch @main$async_dispatch_1::@embedded_elf_arm_64::@main$async_dispatch_1_conv_3000x384x3x80_f32xf16xf32() {
+      }
+    } => !stream.timepoint
+    util.return
+  }
+"#;
+
+    fn uncovered_audit() -> PlacementAudit {
+        PlacementAudit::new(
+            DecisionRecord::scan(UNCOVERED_IR),
+            LayoutRecord::default(),
+            PlacementReport::scan(UNCOVERED_IR),
+        )
+    }
+
+    #[test]
+    fn a_contraction_that_was_never_a_candidate_is_named() {
+        let audit = uncovered_audit();
+        let r = audit.reconciliation();
+        assert_eq!((r.candidates, r.accepted, r.unclaimed()), (1, 1, 0));
+        assert_eq!(r.uncovered, 1);
+        let text = audit.to_string();
+        assert!(
+            text.contains("Contraction-shaped ops that are not candidates (1)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("conv_1d_nwc_wcf at /inner/conv1/Conv -> CPU [no_matcher]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("      1x3002x80 x 3x80x384 -> 1x3000x384\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 contraction-shaped op(s) were never candidates"),
+            "{text}"
+        );
+
+        let json = audit.to_json();
+        assert!(
+            json.contains(
+                "\"uncovered\": [\n    {\"function\": \"main\", \"kind\": \"conv_1d_nwc_wcf\""
+            ),
+            "{json}"
+        );
+        assert!(json.contains("\"uncovered\": 1}"), "{json}");
+
+        let strict = audit.strict_offload_failure().expect("must not pass");
+        assert!(
+            strict.contains(
+                "conv_1d_nwc_wcf at /inner/conv1/Conv -> CPU [no_matcher], not a candidate"
+            ),
+            "{strict}"
+        );
+    }
+
+    /// A clean record says so in words, so "no line about it" never has to
+    /// be read as coverage.
+    #[test]
+    fn full_coverage_is_stated() {
+        let text = audit().to_string();
+        assert!(
+            text.contains("Contraction-shaped ops that are not candidates: none"),
+            "{text}"
+        );
+        assert!(audit().to_json().contains("\"uncovered\": [\n  ],"));
+    }
+
+    /// A contraction a --place rule put on the CPU is placed, not a gap.
+    #[test]
+    fn a_placed_uncovered_contraction_does_not_fail_strict_offload() {
+        let mut audit = uncovered_audit();
+        let placed = std::collections::HashMap::from([(
+            "/inner/conv1/Conv".to_string(),
+            "cpu nodes: /inner/conv*".to_string(),
+        )]);
+        audit.decisions.mark_placed(&placed);
+        let strict = audit.strict_offload_failure().unwrap_or_default();
+        assert!(!strict.contains("not a candidate"), "{strict}");
     }
 
     #[test]

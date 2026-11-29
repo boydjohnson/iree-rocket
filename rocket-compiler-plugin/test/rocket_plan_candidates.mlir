@@ -486,3 +486,59 @@ util.func public @half_bounded_token_count_matmul_is_cpu(
       outs(%f : tensor<?x768xf32>) -> tensor<?x768xf32>
   util.return %0 : tensor<?x768xf32>
 }
+
+// Contraction-shaped ops that are not candidates (ISSUES.md P12): a Conv1d
+// no rewrite lowered, an attention `batch_matmul` and a contraction written
+// as a `linalg.generic` are each named in `rocket.plan_uncovered`, with a
+// remark, so a report cannot read as total coverage when they are on the
+// CPU. A sum pool has the convolution's indexing but no multiply, and an
+// elementwise generic is no contraction: neither is listed. Nothing is
+// tagged.
+// REMARK: remark: rocket-plan: not a candidate [no_matcher] conv_1d_nwc_wcf 1x3002x80 x 3x80x384 -> 1x3000x384: no matcher reads linalg.conv_1d_nwc_wcf
+// REMARK: remark: rocket-plan: not a candidate [no_matcher] batch_matmul 6x1500x64 x 6x64x1500 -> 6x1500x1500: no matcher reads linalg.batch_matmul; --batch-matmul splits
+// REMARK: remark: rocket-plan: not a candidate [no_matcher] generic_contraction 64x32 x 48x32 -> 64x48: a contraction written as linalg.generic
+// REMARK: remark: rocket-plan-candidates: 3 contraction-shaped op(s) no matcher reads
+// CHECK-LABEL: util.func public @contractions_no_matcher_reads
+// CHECK-SAME: rocket.plan_uncovered = [
+// CHECK-SAME: {decision = "cpu", detail = "no matcher reads linalg.conv_1d_nwc_wcf; {{.+}}", kind = "conv_1d_nwc_wcf", limit = "semantics", loc = #loc{{[0-9]*}}, shape = "1x3002x80 x 3x80x384 -> 1x3000x384", status = "no_matcher"},
+// CHECK-SAME: {decision = "cpu", detail = "no matcher reads linalg.batch_matmul; {{.+}}", kind = "batch_matmul", limit = "semantics", loc = #loc{{[0-9]*}}, shape = "6x1500x64 x 6x64x1500 -> 6x1500x1500", status = "no_matcher"},
+// CHECK-SAME: {decision = "cpu", detail = "a contraction written as linalg.generic; {{.+}}", kind = "generic_contraction", limit = "semantics", loc = #loc{{[0-9]*}}, shape = "64x32 x 48x32 -> 64x48", status = "no_matcher"}]
+// CHECK-NOT: rocket.plan_decisions
+// CHECK-NOT: rocket.plan_refused
+// CHECK: util.return
+util.func public @contractions_no_matcher_reads(
+    %x: tensor<1x3002x80xf16>, %w: tensor<3x80x384xf16>, %init: tensor<1x3000x384xf32>,
+    %q: tensor<6x1500x64xf16>, %k: tensor<6x64x1500xf16>, %s: tensor<6x1500x1500xf32>,
+    %a: tensor<64x32xf16>, %b: tensor<48x32xf16>, %c: tensor<64x48xf32>,
+    %image: tensor<1x8x8x4xf32>, %window: tensor<2x2xf32>, %pooled: tensor<1x4x4x4xf32>)
+    -> (tensor<1x3000x384xf32>, tensor<6x1500x1500xf32>, tensor<64x48xf32>, tensor<1x4x4x4xf32>, tensor<64x48xf32>) {
+  %0 = linalg.conv_1d_nwc_wcf {dilations = dense<1> : vector<1xi64>, strides = dense<1> : vector<1xi64>}
+      ins(%x, %w : tensor<1x3002x80xf16>, tensor<3x80x384xf16>)
+      outs(%init : tensor<1x3000x384xf32>) -> tensor<1x3000x384xf32>
+  %1 = linalg.batch_matmul ins(%q, %k : tensor<6x1500x64xf16>, tensor<6x64x1500xf16>)
+      outs(%s : tensor<6x1500x1500xf32>) -> tensor<6x1500x1500xf32>
+  %2 = linalg.generic {
+      indexing_maps = [affine_map<(m, n, k) -> (m, k)>, affine_map<(m, n, k) -> (n, k)>,
+                       affine_map<(m, n, k) -> (m, n)>],
+      iterator_types = ["parallel", "parallel", "reduction"]}
+      ins(%a, %b : tensor<64x32xf16>, tensor<48x32xf16>) outs(%c : tensor<64x48xf32>) {
+  ^bb0(%l: f16, %r: f16, %acc: f32):
+    %lw = arith.extf %l : f16 to f32
+    %rw = arith.extf %r : f16 to f32
+    %p = arith.mulf %lw, %rw : f32
+    %sum = arith.addf %acc, %p : f32
+    linalg.yield %sum : f32
+  } -> tensor<64x48xf32>
+  %3 = linalg.pooling_nhwc_sum {dilations = dense<1> : vector<2xi64>, strides = dense<2> : vector<2xi64>}
+      ins(%image, %window : tensor<1x8x8x4xf32>, tensor<2x2xf32>)
+      outs(%pooled : tensor<1x4x4x4xf32>) -> tensor<1x4x4x4xf32>
+  %4 = linalg.generic {
+      indexing_maps = [affine_map<(m, n) -> (m, n)>, affine_map<(m, n) -> (m, n)>],
+      iterator_types = ["parallel", "parallel"]}
+      ins(%c : tensor<64x48xf32>) outs(%c : tensor<64x48xf32>) {
+  ^bb0(%v: f32, %o: f32):
+    %sq = arith.mulf %v, %v : f32
+    linalg.yield %sq : f32
+  } -> tensor<64x48xf32>
+  util.return %0, %1, %2, %3, %4 : tensor<1x3000x384xf32>, tensor<6x1500x1500xf32>, tensor<64x48xf32>, tensor<1x4x4x4xf32>, tensor<64x48xf32>
+}

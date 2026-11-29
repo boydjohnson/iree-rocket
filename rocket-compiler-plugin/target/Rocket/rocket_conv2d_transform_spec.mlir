@@ -13254,6 +13254,18 @@ module attributes {transform.with_named_sequence} {
     %avg_pool_funcs = transform.apply_registered_pass
         "rocket-fuse-int8-global-avg-pool" to %max_pool_funcs
       : (!transform.any_op) -> !transform.any_op
+    // A rank-3 convolution (`Conv1d`: Whisper's stem, wav2vec2's feature
+    // extractor) as a 2-D one of unit height, so the planner and the
+    // matchers see it at all (ISSUES.md P12). A K-wide kernel is squared --
+    // zero rows above and below the taps, the input padded to K rows, which
+    // is exact -- only when the planner and the admission envelope accept
+    // the squared problem; otherwise it stays 1xK and is recorded with its
+    // reason. A 1xK window at stride K comes out in the form the patchify
+    // rewrite below takes. After the unit-extent fold above, which would
+    // otherwise reach the new pads. Stands down under `rocket.no_npu`.
+    %conv1d_funcs = transform.apply_registered_pass
+        "rocket-expand-conv1d-to-conv2d" to %avg_pool_funcs
+      : (!transform.any_op) -> !transform.any_op
     // A convolution whose stride equals its kernel -- a patch embedding
     // (ViT/BLIP 16x16 s16) or ConvNeXt's 4x4 s4 stem and 2x2 s2
     // downsamples -- is a space-to-depth transpose and a matmul, which the
@@ -13261,7 +13273,7 @@ module attributes {transform.with_named_sequence} {
     // convolution (kernel above 11, or an even kernel at stride > 1). Before
     // the record/demote/plan trio, so the matmul is planned like any other.
     %patchified_funcs = transform.apply_registered_pass
-        "rocket-patchify-conv-to-matmul" to %avg_pool_funcs
+        "rocket-patchify-conv-to-matmul" to %conv1d_funcs
       : (!transform.any_op) -> !transform.any_op
     // The fp16 7x7 stride-2 image stem at `Cin` <= 4 runs slowly on the
     // CNA's dense image path (~4 ms vs ~2 ms on the CPU); folded 2x2 into

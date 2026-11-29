@@ -69,7 +69,10 @@ in [ISSUES.md](../ISSUES.md): P12 (Conv1d), P11 (the M and N ceilings), P13
    every audio model that opens with Conv1d (wav2vec2's seven, with kernels up to
    10 and strides up to 5) has far more of its work in them. This is the
    `shape` class: closing it is compiler work (lower rank-3 conv through the
-   H=1 2-D path), not a hardware question.
+   H=1 2-D path), not a hardware question. **Fixed by ISSUES.md P12**
+   (2026-11-29, branch `claude/p12-conv1d-lowering-e85554`): 26 NPU sites, NPU
+   arm 625 -> 592 ms, max|err| 0.30 -> 0.096. The report now lists every
+   contraction that was not a candidate.
 2. **SegFormer's M ceiling is the largest declined class.** 13 matmuls at M =
    16384 stay on the CPU. A tiled-M plan (4 x 4096) would claim them if the
    ceiling is only the 11-bit register; per the repository's rule that a limit is

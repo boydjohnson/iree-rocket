@@ -82,15 +82,34 @@
 // The policy passed is "no overrides" (NULL), which is what a runtime with
 // a clean environment plans under; the two environment overrides that
 // widen the planner are research tools and not the compiler's business.
+//
+// # Contractions that are not candidates
+//
+// A candidate is an op `readRocketCandidate` reads: a named 2-D convolution
+// or a `linalg.matmul`. Anything else is invisible to the record above, and
+// a record that only lists candidates reads as total coverage when it is
+// not -- Whisper-tiny's two `Conv1d`s were never candidates, and its report
+// said "24 candidates, 24 accepted" (ISSUES.md P12); a ViT's 24 attention
+// `batch_matmul`s were the same gap (C15). So every *other*
+// contraction-shaped op -- a convolution of any rank (a multiply under the
+// convolution interface, which leaves pooling out), a `batch_matmul`, a
+// contraction written as a `linalg.generic` -- goes into a second array,
+// `rocket.plan_uncovered`, with its operand shapes, a reason and its
+// location, and gets a remark. Nothing is tagged and no placement changes:
+// these are already on the CPU, and the record only has to say so by name.
 
 #include <array>
 #include <cstring>
 #include <string>
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Pass/Pass.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include "RocketPlanQuery.h"
 #include "RocketTransformExtension.h"
@@ -100,6 +119,7 @@ namespace mlir::iree_compiler::IREE::HAL {
 namespace {
 
 constexpr StringLiteral kDecisionsAttrName = "rocket.plan_decisions";
+constexpr StringLiteral kUncoveredAttrName = "rocket.plan_uncovered";
 
 /// Why an operation is not on the NPU, in the three classes
 /// COMPILER_ROADMAP.md section 3 asks a report to distinguish. A reader has
@@ -402,6 +422,82 @@ Decision decide(const RocketCandidate &c) {
   return decision;
 }
 
+/// A contraction-shaped op that is not a candidate: its kind and why no
+/// matcher reads it, or nothing when `op` is not contraction-shaped.
+struct Uncovered {
+  std::string kind;
+  std::string detail;
+};
+
+std::optional<Uncovered> readUncovered(Operation *op) {
+  auto linalgOp = dyn_cast<linalg::LinalgOp>(op);
+  if (!linalgOp || !linalgOp.hasPureTensorSemantics() ||
+      linalgOp.getNumDpsInputs() != 2 || linalgOp.getNumDpsInits() != 1) {
+    return std::nullopt;
+  }
+  bool contraction = linalg::isaContractionOpInterface(linalgOp);
+  bool convolution = false;
+  if (!contraction && linalg::isaConvolutionOpInterface(linalgOp)) {
+    // A pooling op has the convolution's indexing too; what makes a
+    // convolution a contraction is the multiply.
+    linalgOp.getBlock()->walk([&](Operation *inner) {
+      if (isa<arith::MulFOp, arith::MulIOp>(inner)) {
+        convolution = true;
+      }
+    });
+  }
+  if (!contraction && !convolution) {
+    return std::nullopt;
+  }
+  Uncovered u;
+  StringRef name = op->getName().stripDialect();
+  if (isa<linalg::GenericOp>(op)) {
+    u.kind = convolution ? "generic_convolution" : "generic_contraction";
+    u.detail = "a contraction written as linalg.generic; the candidates are "
+               "the named linalg.matmul and 2-D convolutions";
+    return u;
+  }
+  u.kind = name.str();
+  if (isa<linalg::BatchMatmulOp>(op)) {
+    u.detail = "no matcher reads linalg.batch_matmul; --batch-matmul splits "
+               "a static batch into the matmuls the matmul path claims "
+               "(ISSUES.md C15)";
+  } else if (convolution) {
+    u.detail = "no matcher reads linalg." + name.str() +
+               "; the convolution path takes 2-D NHWC and NCHW convolutions "
+               "(rocket-expand-conv1d-to-conv2d lowers a static "
+               "conv_1d_nwc_wcf when the NPU may take it)";
+  } else {
+    u.detail = "no matcher reads linalg." + name.str();
+  }
+  return u;
+}
+
+/// `1x3002x80 x 3x80x384 -> 1x3000x384`, `?` for a symbolic extent.
+std::string operandShapes(linalg::LinalgOp op) {
+  std::string s;
+  llvm::raw_string_ostream os(s);
+  auto print = [&](Value value) {
+    auto type = cast<ShapedType>(value.getType());
+    llvm::interleave(
+        type.getShape(), os,
+        [&](int64_t extent) {
+          if (ShapedType::isDynamic(extent)) {
+            os << "?";
+          } else {
+            os << extent;
+          }
+        },
+        "x");
+  };
+  print(op.getDpsInputs()[0]);
+  os << " x ";
+  print(op.getDpsInputs()[1]);
+  os << " -> ";
+  print(op.getDpsInits()[0]);
+  return s;
+}
+
 struct RocketPlanCandidatesPass
     : public PassWrapper<RocketPlanCandidatesPass, OperationPass<>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RocketPlanCandidatesPass)
@@ -485,6 +581,37 @@ struct RocketPlanCandidatesPass
           builder.getNamedAttr("loc", op->getLoc()),
       }));
     });
+
+    SmallVector<Attribute> uncovered;
+    root->walk([&](Operation *op) {
+      if (readRocketCandidate(op)) {
+        return;
+      }
+      std::optional<Uncovered> u = readUncovered(op);
+      if (!u) {
+        return;
+      }
+      std::string shape = operandShapes(cast<linalg::LinalgOp>(op));
+      emitRemark(op->getLoc()) << "rocket-plan: not a candidate [no_matcher] "
+                               << u->kind << " " << shape << ": " << u->detail;
+      uncovered.push_back(builder.getDictionaryAttr({
+          builder.getNamedAttr("kind", builder.getStringAttr(u->kind)),
+          builder.getNamedAttr("shape", builder.getStringAttr(shape)),
+          builder.getNamedAttr("decision", builder.getStringAttr("cpu")),
+          builder.getNamedAttr("status", builder.getStringAttr("no_matcher")),
+          builder.getNamedAttr("limit",
+                               builder.getStringAttr(kLimitSemantics)),
+          builder.getNamedAttr("detail", builder.getStringAttr(u->detail)),
+          builder.getNamedAttr("loc", op->getLoc()),
+      }));
+    });
+    if (!uncovered.empty()) {
+      root->setAttr(kUncoveredAttrName, builder.getArrayAttr(uncovered));
+      emitRemark(root->getLoc())
+          << "rocket-plan-candidates: " << uncovered.size()
+          << " contraction-shaped op(s) no matcher reads";
+    }
+
     if (decisions.empty()) {
       return;
     }
