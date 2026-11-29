@@ -183,10 +183,19 @@ fn resolve_transform_spec(
 ) -> Result<SpecFile, Box<dyn Error>> {
     let source = transform_spec_path(common);
     let renames = device_renames(common);
-    // With a library that reads `rocket.no_npu`, `--cpu` is a module
-    // attribute (`mark_no_npu`), not a rewrite of the spec.
-    let neutralize = common.no_offload && !no_npu_marker;
-    if !neutralize && !common.elementwise && !common.batch_matmul && renames.is_empty() {
+    // `--cpu` is a module attribute (`sections::mark_no_npu`), which needs a
+    // plugin that reads it (2026-11-28, PR #151). An older library would
+    // simply claim everything, so it is refused here, before any compiling.
+    if common.no_offload && !no_npu_marker {
+        return Err(
+            "--cpu / --no-offload needs a libIREECompiler.so whose Rocket plugin reads \
+                    rocket.no_npu (built from 2026-11-28, PR #151, or later); this one does \
+                    not, and would offload. Use a newer library, or a rocket-compiler from \
+                    before 2026-11-29, which rewrote the spec instead."
+                .into(),
+        );
+    }
+    if !common.elementwise && !common.batch_matmul && renames.is_empty() {
         return Ok(SpecFile {
             path: source,
             temporary: false,
@@ -196,14 +205,10 @@ fn resolve_transform_spec(
     let mut text = fs::read_to_string(&source)
         .map_err(|err| format!("failed to read transform spec {}: {err}", source.display()))?;
 
-    // Order matters, and only one way round is correct: enable first, then
-    // neutralize. `neutralize` refuses a matcher in the `foreach_match` list
-    // that constrains no dimension, and it rewrites the bounds of every
-    // matcher it finds there -- so running it second means the element-wise
-    // matchers are checked and defeated along with the rest, and
-    // `--no-offload --elementwise` is a true baseline for
-    // `--elementwise`. The other order would leave them live in the
-    // "no-offload" arm.
+    // `--cpu --elementwise` is a true baseline for `--elementwise`: the
+    // enabled matchers read placement like every other one
+    // (`spec::matchers_without_placement_check`), so `rocket.no_npu` defeats
+    // them too.
     if common.elementwise {
         let enabled = spec::enable_elementwise(&text)?;
         eprintln!(
@@ -214,9 +219,8 @@ fn resolve_transform_spec(
         text = enabled.text;
     }
 
-    // Before neutralize for the reason elementwise is: the baseline arm has
-    // to run the identical pipeline, so the pass is spliced in and *then*
-    // every matcher is defeated.
+    // The same for `--batch-matmul`: the baseline arm runs the identical
+    // pipeline, pass included, and its matchers decline.
     if common.batch_matmul {
         let enabled = spec::enable_batch_matmul(&text)?;
         eprintln!(
@@ -227,8 +231,8 @@ fn resolve_transform_spec(
         text = enabled.text;
     }
 
-    // After the matcher edits and before neutralize's report, so the names
-    // every later message and the compiled module use are the renamed ones.
+    // After the matcher edits, so the names every later message and the
+    // compiled module use are the renamed ones.
     // `check_spec_device_names` runs on the file this writes, so a rename
     // that missed would be caught there rather than crashing the compiler on
     // a dangling attribute reference.
@@ -242,27 +246,13 @@ fn resolve_transform_spec(
         text = renamed.text;
     }
 
-    let mut suffix = if !renames.is_empty() {
+    let suffix = if !renames.is_empty() {
         "renamed"
     } else if common.batch_matmul {
         "batch-matmul"
     } else {
         "elementwise"
     };
-    if neutralize {
-        suffix = "no-offload";
-        let neutralized = spec::neutralize(&text)?;
-        // Said out loud because a baseline that silently stopped being a
-        // baseline is the failure this mode exists to prevent (ISSUES.md M4).
-        eprintln!(
-            "--no-offload: this libIREECompiler.so predates rocket.no_npu, so the spec is \
-             rewritten instead: {} matchers defeated, {} dim_bounds rewritten in {}",
-            neutralized.matchers,
-            neutralized.rewritten,
-            source.display()
-        );
-        text = neutralized.text;
-    }
 
     let path = env::temp_dir().join(format!(
         "rocket-compiler-{suffix}-{}.mlir",
@@ -276,13 +266,34 @@ fn resolve_transform_spec(
     })
 }
 
+/// Says out loud that this is a CPU-only build and which spec it compiles
+/// with, since a baseline that silently stopped being one is the failure
+/// this mode exists to prevent (ISSUES.md M4). The spec path is load-bearing:
+/// the nightly's and the Debian package's smoke tests check that a packaged
+/// `rocket-compiler --no-offload` found its own packaged spec by grepping for
+/// it here (`neutralize` used to print it).
+fn announce_no_npu(
+    common: &cli::CommonArgs,
+    lib_identity: &identity::LibraryIdentity,
+    transform_spec: &Path,
+) {
+    if common.no_offload && lib_identity.no_npu_marker {
+        eprintln!(
+            "--cpu: the NPU is not in the device set: compiling with {} as it is, and the \
+             module carries rocket.no_npu, so every matcher declines and the offload-only \
+             rewrites stand down",
+            transform_spec.display()
+        );
+    }
+}
+
 /// `--cpu` (through `rocket.no_npu`) and `--place` keep ops off the NPU only
 /// through matchers that read placement, and a spec given with
 /// `--transform-spec` may have one that does not.
 ///
 /// For `--cpu` that is an error before compiling: a "CPU-only" module that
-/// quietly offloads is the failure the baseline exists to prevent (this was
-/// `spec::neutralize`'s refusal; `cargo test` holds the shipped spec to it).
+/// quietly offloads is the failure the baseline exists to prevent (`cargo
+/// test` holds the shipped spec to it).
 /// For `--place` it is a warning: the check after the pin
 /// (`sections::check`) is what decides, node by node, and a spec that
 /// predates `npu_section` (the nightly a CI job borrows) still holds every
@@ -506,12 +517,6 @@ fn parse_with_identity(
         }
         placement::read_graph(api, module)
     })?;
-    if no_npu {
-        eprintln!(
-            "--cpu: the NPU is not in the device set; the module carries rocket.no_npu, so every \
-             matcher declines and the offload-only rewrites stand down"
-        );
-    }
     Ok(graph)
 }
 
@@ -775,12 +780,10 @@ fn pin_unclaimed_dispatches(
 /// The `--no-offload` baseline's last line of defence: after placement is
 /// pinned, refuse to emit a module with a single Rocket executable in it.
 ///
-/// `spec::neutralize` defeats each matcher through whichever predicate it
-/// carries -- `no_offload` on `transform.rocket.match.admitted` for the
-/// convolution and matmul matchers, a rewritten `dim_bounds` for the pooling
-/// and element-wise ones -- and refuses a matcher carrying neither. That
-/// check is on the spec text; this one is on the module, and it is the
-/// property the baseline actually needs. A "CPU-only" arm that quietly
+/// `rocket.no_npu` makes every matcher decline through the placement
+/// predicate it calls, and the driver refuses a spec with a matcher that calls
+/// none (`check_spec_reads_placement`). That check is on the spec text; this
+/// one is on the module, and it is the property the baseline actually needs. A "CPU-only" arm that quietly
 /// offloads is exactly the error ISSUES.md M4 exists to prevent, and it must
 /// fail loudly here rather than skew a measurement.
 fn assert_nothing_offloaded(report: &report::PlacementReport) -> Result<(), Box<dyn Error>> {
@@ -793,8 +796,8 @@ fn assert_nothing_offloaded(report: &report::PlacementReport) -> Result<(), Box<
         .map(|executable| executable.name.as_str())
         .collect();
     Err(format!(
-        "--no-offload produced {} Rocket executable(s) ({}); the neutralized spec did not \
-         defeat every matcher, so this is not a CPU-only baseline. Refusing to write it.",
+        "--cpu produced {} Rocket executable(s) ({}); some matcher claimed an op despite \
+         rocket.no_npu, so this is not a CPU-only baseline. Refusing to write it.",
         names.len(),
         names.join(", "),
     )
@@ -965,12 +968,9 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
     let transform_spec = resolve_transform_spec(common, lib_identity.no_npu_marker)?;
+    announce_no_npu(common, &lib_identity, transform_spec.path());
     check_spec_device_names(common, transform_spec.path())?;
-    check_spec_reads_placement(
-        common,
-        transform_spec.path(),
-        common.no_offload && lib_identity.no_npu_marker,
-    )?;
+    check_spec_reads_placement(common, transform_spec.path(), common.no_offload)?;
     let library = unsafe { Library::load(&lib_path) }?;
 
     let flags = compile_flags(common, transform_spec.path());
@@ -987,13 +987,7 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     let source = Source::open_file(&session, &common.input)?;
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
-    let graph = parse_with_identity(
-        &invocation,
-        &source,
-        common,
-        &record,
-        common.no_offload && lib_identity.no_npu_marker,
-    )?;
+    let graph = parse_with_identity(&invocation, &source, common, &record, common.no_offload)?;
     let rules = resolve_placement(common, &graph, resolved.set)?;
     if let Some(resolution) = &rules {
         apply_placement(&invocation, common, &graph, resolution)?;
@@ -1076,12 +1070,9 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
     let transform_spec = resolve_transform_spec(common, lib_identity.no_npu_marker)?;
+    announce_no_npu(common, &lib_identity, transform_spec.path());
     check_spec_device_names(common, transform_spec.path())?;
-    check_spec_reads_placement(
-        common,
-        transform_spec.path(),
-        common.no_offload && lib_identity.no_npu_marker,
-    )?;
+    check_spec_reads_placement(common, transform_spec.path(), common.no_offload)?;
     let library = unsafe { Library::load(&lib_path) }?;
 
     let flags = compile_flags(common, transform_spec.path());
@@ -1101,13 +1092,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     // Same name and record as `compile`, so `--emit-ir` shows the executables
     // a compile would build; the audit keeps file locations, since it prints
     // them and writes no module.
-    let graph = parse_with_identity(
-        &invocation,
-        &source,
-        common,
-        &record,
-        common.no_offload && lib_identity.no_npu_marker,
-    )?;
+    let graph = parse_with_identity(&invocation, &source, common, &record, common.no_offload)?;
     let rules = resolve_placement(common, &graph, resolved.set)?;
     if let Some(resolution) = &rules {
         apply_placement(&invocation, common, &graph, resolution)?;

@@ -90,8 +90,7 @@ pub fn write_sections(api: &MlirApi, module: MlirOperation, sections: &BTreeMap<
 
 /// The module attribute that says the device set has no NPU (`--cpu`,
 /// `--gpu`, `--no-offload`): every matcher declines and the offload-only
-/// rewrites stand down (`RocketSections.h`). It replaces rewriting the spec
-/// with `spec::neutralize`.
+/// rewrites stand down (`RocketSections.h`).
 pub const NO_NPU_ATTR: &str = "rocket.no_npu";
 
 pub fn mark_no_npu(api: &MlirApi, module: MlirOperation) {

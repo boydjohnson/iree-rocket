@@ -87,8 +87,7 @@ jobs:
       # Two inputs: an ONNX import that kept its node names (NameLocs), and a
       # lit test with no locations at all, which the parser fills with
       # file positions. Both arms: --no-offload marks the module
-      # `rocket.no_npu`, or, with a nightly library that predates it, compiles
-      # from a per-process temporary spec (spec::neutralize).
+      # `rocket.no_npu`, and every matcher declines.
       - name: Compile twice, compare bytes
         run: |
           set -euo pipefail
@@ -143,11 +142,9 @@ jobs:
           done
 
       # Phase 2: --place rules resolve on the ONNX graph, the last matching
-      # rule wins, and a rule that matches nothing is an error. The rules here
-      # hold whatever the plugin: the nightly's may predate the matcher check
-      # that moves a node, and the audit now fails a placement that did not
-      # hold. Moving a node is gated by rocket_place_sections.mlir (lit) and on
-      # the board (device-placement-design.md, Phase 2 step B).
+      # rule wins, a rule that matches nothing is an error, and a rule that
+      # moves a node moves it: /proj/Conv, which the NPU claims by default,
+      # runs on the CPU, and the build is still byte-for-byte reproducible.
       - name: Placement rules resolve by node, op and tensor
         run: |
           set -euo pipefail
@@ -159,6 +156,12 @@ jobs:
           grep -Eq '^ +/head/Softmax +Softmax +cpu - --place #2  runs on cpu$' place.txt
           grep -Eq '^ +/pool/GlobalAveragePool +GlobalAveragePool +cpu - --place #3  runs on cpu$' place.txt
           grep -q '^Device boundaries' place.txt
+          "${RC}" audit --input "${FIXTURE}" --place 'cpu nodes: /proj/*' | tee moved.txt
+          grep -Eq '^ +/proj/Conv +Conv +cpu - --place #1  runs on cpu$' moved.txt
+          grep -Eq '^ +/stem/Conv +Conv +default  runs on npu$' moved.txt
+          tools/check_determinism.sh \
+            --transform-spec "${PKG}/share/rocket/rocket_conv2d_transform_spec.mlir" \
+            "${RC}" "${FIXTURE}" -- --place 'cpu nodes: /proj/*'
           if "${RC}" audit --input "${FIXTURE}" --place 'cpu nodes: /typo/*' 2>err.txt; then
             echo "::error::a rule that matches nothing was accepted"; exit 1
           fi

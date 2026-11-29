@@ -1,34 +1,24 @@
-//! Rewrites the Rocket transform spec into one whose matchers cannot fire.
+//! Edits of the Rocket transform spec the CLI makes for one invocation, and
+//! the one property every spec has to have.
 //!
-//! This exists for measurement, not for compilation. ISSUES.md M4 found that
-//! every NPU-vs-CPU number this repo had ever quoted was measured against a
-//! CPU-only module built with plain `iree-compile`, which is 2.8x slower than
-//! it needs to be: `@__transform_main` runs
-//! `iree-preprocessing-convert-conv-to-channels-last` and
-//! `linalg-specialize-generic-ops` *before* the match loop, so a model
-//! compiled through this pipeline is NHWC whether or not anything offloads,
-//! and IREE's CPU backend is 2.8x slower on NCHW MobileNetV2. A baseline that
-//! never saw the spec is therefore not a baseline for the offload -- it is a
-//! measurement of the conv layout.
+//! - `--elementwise` and `--batch-matmul` uncomment marked entries
+//!   ([`enable_elementwise`], [`enable_batch_matmul`]).
+//! - `--rocket-device-name` / `--cpu-device-name` rename the device symbols
+//!   the spec hardcodes ([`rename_device`]).
+//! - Every matcher in every `transform.foreach_match` list must call a
+//!   predicate that reads placement, `transform.rocket.match.admitted` or
+//!   `transform.rocket.match.npu_section`
+//!   ([`matchers_without_placement_check`]). That is how `--cpu` (the module
+//!   attribute `rocket.no_npu`) and `--place` (`rocket.sections`) keep ops
+//!   off the NPU, with the same pipeline, spec and device topology as the
+//!   offload build, which ISSUES.md M4 showed a CPU baseline needs. A matcher
+//!   without one would still claim, and the "CPU-only" baseline would quietly
+//!   offload part of the model.
 //!
-//! The fix is to build the CPU arm with the *same* pipeline and only the
-//! match loop defeated, so the passes around the loop, the device topology
-//! and the placement pin are exactly what the offload arm sees.
-//!
-//! Every matcher in the loop carries one of two things this module can
-//! defeat, and it is checked rather than assumed -- a matcher that carried
-//! neither would still fire and the "CPU-only" baseline would quietly
-//! offload part of the model:
-//!
-//! - `transform.rocket.match.admitted`, on every convolution and matmul
-//!   matcher since the shape ceilings moved to `rocket-core`'s admission
-//!   table (COMPILER_ROADMAP.md section 2). Adding `no_offload` to it makes
-//!   the op decline unconditionally.
-//! - `transform.rocket.match.dim_bounds` (IREE's `transform.iree.match.
-//!   dim_bounds` until runtime-shapes Phase 2; both spellings are handled),
-//!   on the pooling and element-wise matchers, which have no planner to ask.
-//!   Rewriting every bound to `umin = umax = 999999` -- larger than any
-//!   dimension a real model has -- makes those decline.
+//! Until 2026-11-29 `--cpu` (then `--no-offload`) rewrote the spec instead:
+//! `no_offload` on every `admitted`, every `dim_bounds` bound set to
+//! 999999, the offload-only rewrites' `offload` option turned off.
+//! device-placement-design.md, Phase 2 step C, retired that.
 
 use std::{collections::BTreeSet, error::Error};
 
@@ -174,197 +164,9 @@ pub fn enable_elementwise(spec: &str) -> Result<ElementwiseSpec, Box<dyn Error>>
     })
 }
 
-/// The sentinel every `dim_bounds` bound is rewritten to. Both ends are set,
-/// so the interval is a single value no real dimension can take.
-const NO_OFFLOAD_BOUND: &str = "999999";
-
-/// The dimension-bounds matcher, in both spellings: the plugin's own, which
-/// the shipped spec uses since runtime-shapes Phase 2 (it sees bounds on
-/// symbolic extents the IREE op cannot), and IREE's, which a spec given with
-/// `--transform-spec` may still carry. Same syntax, so one rewrite defeats
-/// either.
-const DIM_BOUNDS_OP: &str = "transform.rocket.match.dim_bounds";
-const IREE_DIM_BOUNDS_OP: &str = "transform.iree.match.dim_bounds";
-
-fn is_dim_bounds(line: &str) -> bool {
-    line.contains(DIM_BOUNDS_OP) || line.contains(IREE_DIM_BOUNDS_OP)
-}
-
-/// The plugin's own admission matcher, and the unit attribute that makes it
-/// decline every operation. Both spellings are part of the contract with
-/// `RocketTransformOps.td`; a rename there has to land here.
+/// The plugin's admission matcher; it also reads placement
+/// (`RocketSections.h`). A rename in `RocketTransformOps.td` has to land here.
 const ADMITTED_OP: &str = "transform.rocket.match.admitted";
-
-/// The pass option an offload-only preprocessing rewrite carries in the spec
-/// (`rocket-block-diagonal-grouped-conv`, `rocket-fold-constant-dequant`): a
-/// rewrite that only pays when the NPU claims its result. [`neutralize`]
-/// turns it off, so the CPU baseline is not charged for work the offload
-/// exists to move.
-const OFFLOAD_ONLY_ON: &str = r#"with options = {"offload" = true}"#;
-const OFFLOAD_ONLY_OFF: &str = r#"with options = {"offload" = false}"#;
-const NO_OFFLOAD_ATTR: &str = "no_offload";
-
-/// Result of neutering a spec, kept together so the caller can report what it
-/// did rather than trusting it silently.
-#[derive(Debug)]
-pub struct NeutralizedSpec {
-    pub text: String,
-    /// How many matcher lines were rewritten: one per `dim_bounds` bounds
-    /// pair and one per `transform.rocket.match.admitted`.
-    pub rewritten: usize,
-    /// The matcher names taken from the `foreach_match` list.
-    pub matchers: usize,
-}
-
-/// Returns `spec` with every matcher in the `foreach_match` lists defeated.
-///
-/// Fails if any matcher in the lists carries neither an admission check nor
-/// a `dim_bounds`: that matcher would still fire, and the caller would get a
-/// "CPU-only" baseline that quietly offloads part of the model -- exactly
-/// the class of error this whole path exists to prevent. It is checked
-/// rather than assumed because the spec grows matchers over time and
-/// nothing else would notice.
-pub fn neutralize(spec: &str) -> Result<NeutralizedSpec, Box<dyn Error>> {
-    let matchers = foreach_match_matchers(spec);
-    if matchers.is_empty() {
-        return Err(
-            "found no matchers in the transform spec: its `transform.foreach_match` \
-                    list could not be read, so a no-offload spec cannot be derived from it"
-                .into(),
-        );
-    }
-
-    let unconstrained: Vec<&str> = matchers
-        .iter()
-        .copied()
-        .filter(|name| !sequence_is_defeatable(spec, name))
-        .collect();
-    if !unconstrained.is_empty() {
-        return Err(format!(
-            "cannot build a no-offload spec: matcher(s) {} carry neither `{ADMITTED_OP}` nor \
-             `{DIM_BOUNDS_OP}`, so nothing in them can be rewritten to make them decline. The \
-             baseline would silently offload. Give each one an admission check (every \
-             convolution and matmul matcher has one) or a dim_bounds, or defeat it another \
-             way.",
-            unconstrained
-                .iter()
-                .map(|name| format!("@{name}"))
-                .collect::<Vec<_>>()
-                .join(", "),
-        )
-        .into());
-    }
-
-    let mut text = String::with_capacity(spec.len());
-    let mut rewritten = 0usize;
-    for line in spec.split_inclusive('\n') {
-        // Prose mentions both op names -- the file's own header explains
-        // where the ceilings went -- and a comment is not a predicate.
-        if line.trim_start().starts_with("//") {
-            text.push_str(line);
-            continue;
-        }
-        if line.contains(OFFLOAD_ONLY_ON) {
-            text.push_str(&line.replace(OFFLOAD_ONLY_ON, OFFLOAD_ONLY_OFF));
-            continue;
-        }
-        if line.contains(ADMITTED_OP) {
-            let rewrite = disable_admission(line).ok_or_else(|| {
-                format!(
-                    "unrecognised `{ADMITTED_OP}` spelling, expected an optional \
-                     `{{...}}` attribute dictionary before the `:`: {}",
-                    line.trim()
-                )
-            })?;
-            rewritten += 1;
-            text.push_str(&rewrite);
-            continue;
-        }
-        if !is_dim_bounds(line) {
-            text.push_str(line);
-            continue;
-        }
-        let mut rewrite = line.to_string();
-        let min = replace_bound(&mut rewrite, "umin");
-        let max = replace_bound(&mut rewrite, "umax");
-        if min && max {
-            rewritten += 1;
-        } else {
-            return Err(format!(
-                "unrecognised `{DIM_BOUNDS_OP}` spelling, expected `umin = N, umax = M`: {}",
-                line.trim()
-            )
-            .into());
-        }
-        text.push_str(&rewrite);
-    }
-
-    if rewritten == 0 {
-        return Err(format!(
-            "transform spec contains neither `{ADMITTED_OP}` nor `{DIM_BOUNDS_OP}` to rewrite"
-        )
-        .into());
-    }
-
-    Ok(NeutralizedSpec {
-        text,
-        rewritten,
-        matchers: matchers.len(),
-    })
-}
-
-/// Adds the `no_offload` unit attribute to one `transform.rocket.match.admitted`
-/// line, keeping any attribute it already carries.
-///
-/// The op's assembly is `admitted $handle prop-dict attr-dict `:` type`, so
-/// the property dictionary `<{...}>` is optional and sits between the handle
-/// and the colon. (Before IREE 3.14's strict properties it was a plain
-/// `{...}` attribute dictionary, which the parser now rejects.)
-fn disable_admission(line: &str) -> Option<String> {
-    if line.contains(NO_OFFLOAD_ATTR) {
-        return Some(line.to_string());
-    }
-    let at = line.find(ADMITTED_OP)?;
-    let colon = line[at..].find(" : ").map(|i| at + i)?;
-    let middle = &line[at + ADMITTED_OP.len()..colon];
-    let replacement = match middle.trim_end().strip_suffix("}>") {
-        // Already has a property dictionary: prepend into it.
-        Some(head) => {
-            let open = head.rfind("<{")?;
-            format!(
-                "{}<{{{NO_OFFLOAD_ATTR}, {}}}>",
-                &head[..open],
-                head[open + 2..].trim()
-            )
-        }
-        None => format!("{} <{{{NO_OFFLOAD_ATTR}}}>", middle.trim_end()),
-    };
-    Some(format!(
-        "{}{ADMITTED_OP}{replacement}{}",
-        &line[..at],
-        &line[colon..]
-    ))
-}
-
-/// Replaces the integer after `<key> = ` with the sentinel, in place.
-fn replace_bound(line: &mut String, key: &str) -> bool {
-    let Some(at) = line.find(key) else {
-        return false;
-    };
-    let after = at + key.len();
-    let rest = &line[after..];
-    // Tolerate `umin = 1` and `umin=1` alike; the spec uses the former.
-    let digits_at = after + rest.len() - rest.trim_start_matches([' ', '=']).len();
-    let end = digits_at
-        + line[digits_at..]
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(line.len() - digits_at);
-    if end == digits_at {
-        return false;
-    }
-    line.replace_range(digits_at..end, NO_OFFLOAD_BOUND);
-    true
-}
 
 /// The matcher half of every `@matcher -> @action` pair in **every**
 /// `transform.foreach_match` list in the spec.
@@ -433,8 +235,12 @@ pub fn matchers_without_placement_check(spec: &str) -> Vec<String> {
         .collect()
 }
 
-/// The non-comment lines of `@name`'s `transform.named_sequence` body,
-/// delimited as [`sequence_is_defeatable`] delimits it.
+/// The non-comment lines of `@name`'s `transform.named_sequence` body.
+///
+/// Delimited by the next `transform.named_sequence` declaration rather than by
+/// brace matching: the spec's sequences are top-level and consecutive, and
+/// brace counting would have to understand MLIR's string and attribute
+/// literals to be correct.
 fn sequence_lines<'a>(spec: &'a str, name: &str) -> Vec<&'a str> {
     const DECL: &str = "transform.named_sequence @";
     let mut search = 0usize;
@@ -457,37 +263,6 @@ fn sequence_lines<'a>(spec: &'a str, name: &str) -> Vec<&'a str> {
         search = start;
     }
     Vec::new()
-}
-
-/// Whether `@name`'s `transform.named_sequence` body contains something
-/// [`neutralize`] can rewrite into a refusal.
-///
-/// Delimited by the next `transform.named_sequence` declaration rather than by
-/// brace matching: the spec's sequences are top-level and consecutive, and
-/// brace counting would have to understand MLIR's string and attribute
-/// literals to be correct.
-fn sequence_is_defeatable(spec: &str, name: &str) -> bool {
-    const DECL: &str = "transform.named_sequence @";
-    let mut search = 0usize;
-    while let Some(offset) = spec[search..].find(DECL) {
-        let start = search + offset + DECL.len();
-        let end = spec[start..]
-            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
-            .map(|i| start + i)
-            .unwrap_or(spec.len());
-        if &spec[start..end] == name {
-            let body_end = spec[end..]
-                .find(DECL)
-                .map(|i| end + i)
-                .unwrap_or(spec.len());
-            return spec[end..body_end]
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .any(|line| is_dim_bounds(line) || line.contains(ADMITTED_OP));
-        }
-        search = start;
-    }
-    false
 }
 
 #[cfg(test)]
@@ -615,15 +390,19 @@ mod tests {
         assert_eq!(enabled.enabled, 3, "three marked lines");
     }
 
+    /// Two loops, four matchers: two read placement through `admitted`, two
+    /// (pooling-style, with operand `dim_bounds`) through `npu_section`.
     const SPEC: &str = r#"
-  transform.named_sequence @match_a(%arg: !transform.any_op) {
-    transform.iree.match.dim_bounds %input_value[3], umin = 1, umax = 512 : !transform.any_value
-    transform.yield %arg : !transform.any_op
+  transform.named_sequence @match_a(%root: !transform.any_op) {
+    transform.match.operation_name %root ["linalg.pooling_nhwc_max"] : !transform.any_op
+    transform.rocket.match.npu_section %root : !transform.any_op
+    transform.rocket.match.dim_bounds %input_value[3], umin = 1, umax = 512 : !transform.any_value
+    transform.yield %root : !transform.any_op
   }
-  transform.named_sequence @match_b(%arg: !transform.any_op) {
-    transform.iree.match.dim_bounds %lhs_value[0], umin = 1, umax = 32 : !transform.any_value
-    transform.iree.match.dim_bounds %lhs_value[1], umin = 2, umax = 1792 : !transform.any_value
-    transform.yield %arg : !transform.any_op
+  transform.named_sequence @match_b(%root: !transform.any_op) {
+    transform.rocket.match.npu_section %root : !transform.any_op
+    transform.rocket.match.dim_bounds %lhs_value[0], umin = 1, umax = 32 : !transform.any_value
+    transform.yield %root : !transform.any_op
   }
   transform.named_sequence @match_admitted(%arg: !transform.any_op) {
     transform.rocket.match.admitted %arg : !transform.any_op
@@ -640,142 +419,57 @@ mod tests {
     transform.foreach_match in %func
         @match_a -> @cast_and_call_a,
         @match_b -> @cast_and_call_a,
-        @match_admitted -> @cast_and_call_a,
+        @match_admitted -> @cast_and_call_a
+      : (!transform.any_op) -> (!transform.any_op)
+    transform.foreach_match in %requant_func
         @match_admitted_int8 -> @cast_and_call_a
       : (!transform.any_op) -> (!transform.any_op)
   }
 "#;
 
     #[test]
-    fn an_offload_only_rewrite_is_switched_off() {
-        let spec = SPEC.replace(
-            "  transform.named_sequence @__transform_main(%module: !transform.any_op) {\n",
-            "  transform.named_sequence @__transform_main(%module: !transform.any_op) {\n    \
-             %u = transform.apply_registered_pass \"rocket-block-diagonal-grouped-conv\" \
-             with options = {\"offload\" = true} to %f : (!transform.any_op) -> !transform.any_op\n",
-        );
-        assert!(spec.contains(OFFLOAD_ONLY_ON));
-        let out = neutralize(&spec).expect("spec is well formed");
-        assert!(!out.text.contains(OFFLOAD_ONLY_ON), "{}", out.text);
-        assert!(out.text.contains(OFFLOAD_ONLY_OFF), "{}", out.text);
+    fn every_matcher_in_both_loops_is_read() {
+        assert_eq!(foreach_match_matchers(SPEC).len(), 4);
+        assert_eq!(matchers_without_placement_check(SPEC), Vec::<String>::new());
     }
 
+    /// A matcher nothing invokes cannot claim anything, so it needs no check.
     #[test]
-    fn every_bound_becomes_the_sentinel() {
-        let out = neutralize(SPEC).expect("spec is well formed");
-        assert_eq!(out.rewritten, 5);
-        assert_eq!(out.matchers, 4);
-        assert!(!out.text.contains("umax = 512"), "{}", out.text);
-        assert!(!out.text.contains("umin = 2"), "{}", out.text);
-        assert_eq!(out.text.matches("umin = 999999, umax = 999999").count(), 3);
-    }
-
-    #[test]
-    fn an_admission_check_is_defeated_by_the_attribute() {
-        // The convolution and matmul matchers carry no bounds at all since
-        // the ceilings moved to rocket-core; this is what stops them.
-        let out = neutralize(SPEC).expect("spec is well formed");
-        assert!(
-            out.text
-                .contains("transform.rocket.match.admitted %arg <{no_offload}> :"),
-            "{}",
-            out.text
-        );
-        // An attribute the matcher already carries survives alongside it --
-        // dropping `precision` would change which envelope is asked about,
-        // and a no-offload build must differ from the offload one only in
-        // that nothing matches.
-        assert!(
-            out.text.contains(
-                "transform.rocket.match.admitted %arg <{no_offload, precision = \"int8_requant\"}> :"
-            ),
-            "{}",
-            out.text
-        );
-        // Idempotent: neutralizing an already-neutralized spec is a no-op
-        // on these lines rather than a second attribute.
-        let twice = neutralize(&out.text).expect("already neutralized");
-        assert_eq!(twice.text, out.text);
-    }
-
-    #[test]
-    fn nothing_but_the_bounds_changes() {
-        let out = neutralize(SPEC).expect("spec is well formed");
-        // Same line count, same everything outside the bounds themselves.
-        assert_eq!(out.text.lines().count(), SPEC.lines().count());
-        assert!(out.text.contains("transform.foreach_match in %func"));
-        assert!(out.text.contains("%input_value[3]"));
-    }
-
-    #[test]
-    fn only_matchers_in_the_foreach_list_are_read() {
-        // @match_unused has no dim_bounds, but nothing invokes it, so it
-        // cannot offload and must not fail the build.
+    fn only_matchers_in_a_foreach_list_are_held_to_it() {
         let spec = SPEC.replace(
             "  transform.named_sequence @cast_and_call_a",
             "  transform.named_sequence @match_unused(%arg: !transform.any_op) {\n    \
              transform.yield %arg : !transform.any_op\n  }\n  \
              transform.named_sequence @cast_and_call_a",
         );
-        let out = neutralize(&spec).expect("an uninvoked matcher is not a problem");
-        assert_eq!(out.matchers, 4);
+        assert_eq!(
+            matchers_without_placement_check(&spec),
+            Vec::<String>::new()
+        );
     }
 
+    /// The failure this guards: a matcher in a later loop that reads no
+    /// placement would still claim, and `--cpu` would quietly offload.
     #[test]
-    fn an_invoked_matcher_without_bounds_is_refused() {
-        // The failure this guards: a matcher added to the loop that constrains
-        // no dimension would still fire, and the "CPU-only" baseline would
-        // quietly offload.
-        let spec = SPEC.replace(
-            "        @match_admitted_int8 -> @cast_and_call_a\n",
-            "        @match_admitted_int8 -> @cast_and_call_a,\n        \
-             @match_c -> @cast_and_call_a\n",
+    fn an_invoked_matcher_without_a_check_is_named_in_any_loop() {
+        let spec = SPEC
+            .replace(
+                "        @match_admitted_int8 -> @cast_and_call_a\n",
+                "        @match_admitted_int8 -> @cast_and_call_a,\n        \
+                 @match_c -> @cast_and_call_a\n",
+            )
+            .replace(
+                "  transform.named_sequence @cast_and_call_a",
+                "  transform.named_sequence @match_c(%arg: !transform.any_op) {\n    \
+                 transform.rocket.match.dim_bounds %v[3], umin = 1, umax = 512 \
+                 : !transform.any_value\n    \
+                 transform.yield %arg : !transform.any_op\n  }\n  \
+                 transform.named_sequence @cast_and_call_a",
+            );
+        assert_eq!(
+            matchers_without_placement_check(&spec),
+            vec!["match_c".to_string()]
         );
-        let spec = spec.replace(
-            "  transform.named_sequence @cast_and_call_a",
-            "  transform.named_sequence @match_c(%arg: !transform.any_op) {\n    \
-             transform.yield %arg : !transform.any_op\n  }\n  \
-             transform.named_sequence @cast_and_call_a",
-        );
-        let err = neutralize(&spec).expect_err("an unconstrained matcher must be refused");
-        let message = err.to_string();
-        assert!(message.contains("@match_c"), "{message}");
-        assert!(!message.contains("@match_a"), "{message}");
-    }
-
-    #[test]
-    fn every_foreach_match_list_is_read() {
-        // The shipped spec runs a second match loop for the requantized int8
-        // path. A matcher there offloads exactly as much as one in the first
-        // loop, so it has to be checked for bounds too -- reading only the
-        // first list is how a "CPU-only" baseline silently offloads.
-        let spec = SPEC.replace(
-            "      : (!transform.any_op) -> (!transform.any_op)\n  }",
-            "      : (!transform.any_op) -> (!transform.any_op)\n    \
-             transform.foreach_match in %requant_func\n        \
-             @match_c -> @cast_and_call_a\n      \
-             : (!transform.any_op) -> (!transform.any_op)\n  }",
-        );
-        let unconstrained = spec.replace(
-            "  transform.named_sequence @cast_and_call_a",
-            "  transform.named_sequence @match_c(%arg: !transform.any_op) {\n    \
-             transform.yield %arg : !transform.any_op\n  }\n  \
-             transform.named_sequence @cast_and_call_a",
-        );
-        let err = neutralize(&unconstrained)
-            .expect_err("a second loop's unconstrained matcher must be refused");
-        assert!(err.to_string().contains("@match_c"), "{err}");
-
-        let constrained = spec.replace(
-            "  transform.named_sequence @cast_and_call_a",
-            "  transform.named_sequence @match_c(%arg: !transform.any_op) {\n    \
-             transform.iree.match.dim_bounds %input_value[3], umin = 1, umax = 512 \
-             : !transform.any_value\n    \
-             transform.yield %arg : !transform.any_op\n  }\n  \
-             transform.named_sequence @cast_and_call_a",
-        );
-        let out = neutralize(&constrained).expect("a bounded matcher in either loop is fine");
-        assert_eq!(out.matchers, 5);
     }
 
     #[test]
@@ -815,32 +509,6 @@ mod tests {
         assert!(err.to_string().contains("--elementwise"));
     }
 
-    /// The two flags compose in one direction only. Enabling first and
-    /// neutralizing second means the element-wise matchers are checked for
-    /// `dim_bounds` and defeated along with everything else, so
-    /// `--no-offload --elementwise` is a true baseline for `--elementwise`.
-    #[test]
-    fn enabling_then_neutralizing_defeats_the_elementwise_matchers_too() {
-        let spec = "\
-transform.named_sequence @match_ew(%r: !transform.any_op) -> !transform.any_op {\n\
-  transform.iree.match.dim_bounds %v[2], umin = 1, umax = 3072 : !transform.any_value\n\
-}\n\
-transform.named_sequence @match_conv(%r: !transform.any_op) -> !transform.any_op {\n\
-  transform.iree.match.dim_bounds %v[3], umin = 1, umax = 512 : !transform.any_value\n\
-}\n\
-    transform.foreach_match in %func\n//@ROCKET_ELEMENTWISE@      @match_ew -> @call_ew,\n      @match_conv -> @call_conv\n";
-
-        let enabled = enable_elementwise(spec).expect("marked entry is enabled");
-        assert_eq!(enabled.enabled, 1);
-        let neutralized = neutralize(&enabled.text).expect("both matchers are bounded");
-        assert_eq!(
-            neutralized.matchers, 2,
-            "the element-wise matcher must be seen"
-        );
-        assert_eq!(neutralized.rewritten, 2);
-        assert!(!neutralized.text.contains("umax = 3072"));
-    }
-
     /// The shipped spec's own marked entries, checked against the file rather
     /// than a fixture: a renamed matcher or a dropped entry shows up here.
     #[test]
@@ -854,9 +522,8 @@ transform.named_sequence @match_conv(%r: !transform.any_op) -> !transform.any_op
             "expected the add/sub/mul element-wise entries"
         );
 
-        // Enabled, they must survive `neutralize` -- which is what proves
-        // each one carries a `dim_bounds`, since neutralize refuses a
-        // `foreach_match` matcher that does not.
+        // Enabled, they join a loop, so they are held to the placement check
+        // (`every_matcher_in_the_shipped_spec_checks_placement`).
         let matchers = foreach_match_matchers(&enabled.text);
         for name in [
             "match_elementwise_add_f32",
@@ -868,15 +535,14 @@ transform.named_sequence @match_conv(%r: !transform.any_op) -> !transform.any_op
                 "{name} must join the foreach_match list once enabled"
             );
         }
-        neutralize(&enabled.text).expect("the enabled spec must still yield a no-offload spec");
     }
 
     /// `--cpu` and `--place` keep an op off the NPU only through a matcher
     /// predicate that reads placement. A matcher without one would still
     /// claim, and `--cpu` would quietly offload (the run-time guard,
     /// `assert_nothing_offloaded`, would catch it, but only on a model that
-    /// reaches that matcher). This was `spec::neutralize`'s own refusal; it
-    /// is checked here on every variant of the shipped spec.
+    /// reaches that matcher). It is checked here on every variant of the
+    /// shipped spec.
     #[test]
     fn every_matcher_in_the_shipped_spec_checks_placement() {
         let spec = std::fs::read_to_string(crate::default_transform_spec_path())
@@ -919,62 +585,6 @@ transform.named_sequence @match_conv(%r: !transform.any_op) -> !transform.any_op
             matchers_without_placement_check(spec),
             vec!["match_b".to_string()]
         );
-    }
-
-    #[test]
-    fn the_shipped_spec_can_be_neutralized() {
-        let spec = std::fs::read_to_string(crate::default_transform_spec_path())
-            .expect("the shipped spec must be readable");
-        let out = neutralize(&spec).expect("the shipped spec must yield a no-offload spec");
-        // Counted over the ops' own lines rather than the whole text: the
-        // spec's prose names both ops -- its header explains where the
-        // channel ceilings went -- and a comment decides no offload.
-        let op_lines = |text: &str, op: &str| {
-            text.lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .filter(|line| line.contains(op))
-                .count()
-        };
-        assert_eq!(
-            out.rewritten,
-            op_lines(&spec, DIM_BOUNDS_OP)
-                + op_lines(&spec, IREE_DIM_BOUNDS_OP)
-                + op_lines(&spec, ADMITTED_OP)
-        );
-        assert!(out.matchers >= 20, "{} matchers", out.matchers);
-        // The convolution and matmul matchers are defeated through the
-        // admission op, the pooling and element-wise ones through their
-        // bounds; both must be live in the shipped spec, or this test would
-        // pass while only half the loop was disarmed.
-        assert!(op_lines(&spec, ADMITTED_OP) >= 60);
-        assert!(op_lines(&spec, DIM_BOUNDS_OP) >= 40);
-        // The shipped spec is on the plugin's matcher throughout: an IREE
-        // `dim_bounds` left in it would not see a symbolic model's bounds.
-        assert_eq!(op_lines(&spec, IREE_DIM_BOUNDS_OP), 0);
-        // The block-diagonal grouped-conv rewrite and the constant-dequant
-        // fold run only when offloading: the shipped spec turns them on and
-        // the no-offload spec turns them off.
-        assert_eq!(op_lines(&spec, OFFLOAD_ONLY_ON), 2);
-        assert_eq!(op_lines(&out.text, OFFLOAD_ONLY_ON), 0);
-        assert_eq!(op_lines(&out.text, OFFLOAD_ONLY_OFF), 2);
-        for line in out
-            .text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-        {
-            if is_dim_bounds(line) {
-                assert!(
-                    line.contains("umin = 999999, umax = 999999"),
-                    "left a live bound: {line}"
-                );
-            }
-            if line.contains(ADMITTED_OP) {
-                assert!(
-                    line.contains(NO_OFFLOAD_ATTR),
-                    "left a live admission check: {line}"
-                );
-            }
-        }
     }
 }
 

@@ -115,10 +115,8 @@ pub struct CommonArgs {
     /// rewrites stand down, and nothing reaches the NPU. A module that still
     /// has a Rocket executable is refused rather than written.
     ///
-    /// A `libIREECompiler.so` built before `rocket.no_npu` existed gets the
-    /// old mechanism instead, a rewritten copy of the spec
-    /// (`spec::neutralize`); the CI job that borrows the last nightly's
-    /// library relies on that until the nightly catches up.
+    /// A `libIREECompiler.so` built before `rocket.no_npu` existed (PR #151,
+    /// 2026-11-28) is refused: its plugin would offload regardless.
     ///
     /// This is the only correct CPU arm for an NPU-vs-CPU comparison. A module
     /// built with plain `iree-compile` never runs the spec's channels-last
@@ -137,7 +135,7 @@ pub struct CommonArgs {
     /// number decide.
     ///
     /// Composes with `--no-offload`: the element-wise entries are enabled
-    /// first and then neutralized with everything else, so the baseline arm
+    /// first and then declined with everything else, so the baseline arm
     /// runs the identical pipeline.
     #[arg(long)]
     pub elementwise: bool,
@@ -155,7 +153,7 @@ pub struct CommonArgs {
     /// measure against `--no-offload`, and let the number decide.
     ///
     /// Composes with `--no-offload` the same way `--elementwise` does: the
-    /// pass is spliced in first and every matcher neutralized afterwards, so
+    /// pass is spliced in first and every matcher declines afterwards, so
     /// the baseline runs the identical pipeline.
     #[arg(long)]
     pub batch_matmul: bool,
