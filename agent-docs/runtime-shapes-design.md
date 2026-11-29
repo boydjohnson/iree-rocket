@@ -1583,8 +1583,8 @@ shape-set modules, ms at `cpus=4,5,6,7`):
 | mobilenet_v2 | 160x192 | 7.0 | 24.9 | 3.6x | - |
 | resnext50_32x4d | 224x224 | 45.8 | 461 | 10.1x | 49.8 / 9.16x |
 | resnext50_32x4d | 160x192 | 31.9 | 291 | 9.1x | - |
-| convnext_tiny | 224x224 | 219 | 243 | 1.11x | 88.5 / 2.79x |
-| convnext_tiny | 160x192 | 140 | 139 | 0.99x | - |
+| convnext_tiny | 224x224 | 219 (81.3 after the fold below) | 243 | 1.11x (2.93x) | 88.5 / 2.79x |
+| convnext_tiny | 160x192 | 140 (54.0 after the fold) | 139 | 0.99x (2.61x) | - |
 | wide_resnet50_2 | 224x224 | 92.5 | 3367 | 36.4x | 84.7 / 23.4x |
 | wide_resnet50_2 | 160x192 | 58.9 (8-core column; see below) | 2040 | 34.6x | - |
 | bert_base | 128 | 98.4 | 1317 | 13.4x | 98.9 / 12.7x |
@@ -1613,6 +1613,23 @@ different graph.
   - Two fixes would close it: re-run ORT's BASIC folding on the pinned
     model (the import's shapes are static by then), or raise a rank-4
     MatMul with static leading dims to a 2D matmul in the spec.
+  - **Closed 2026-11-29 by `rocket-fold-broadcast-batch-matmul`**, the
+    second fix in a form that does not need static leading dims.
+    - torch-mlir lowers the rank-4 MatMul as a `linalg.batch_matmul` over
+      batch H, with the weight broadcast H times. Every batch element
+      multiplies by the same matrix, so the pass folds the batch into the
+      rows of one `[H*W,C] x [C,N]` matmul. It does the same for a
+      symbolic H or W.
+    - The set now places like the static export: 59 candidates per body
+      (was 23), 120 NPU sites, and no contraction on the CPU (was 72).
+    - Board, same session (`cpus=4,5,6,7`): 81.3 ms at 224x224 and
+      54.0 ms at 160x192, against 238 and 141 ms on the CPU arm (2.93x and
+      2.61x). The static export measured 83.7 ms alongside.
+    - Argmax and top-5 match the f32 oracle at both shapes. The outputs
+      are not bit-exact against the static export, because the graphs
+      differ (the dynamic export runs the second MLP matmul through f32
+      casts).
+    - The set is 57.42 MB, 120 KB above the static build.
 - **wide_resnet50_2, its static export is the odd one out.**
   - The dynamic export carries 107 `InsertedPrecisionFreeCast` nodes (f16
     initializers cast to f32), which ONNX Runtime's folding step in

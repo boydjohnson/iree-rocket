@@ -12998,6 +12998,21 @@ module attributes {transform.with_named_sequence} {
         "linalg-specialize-generic-ops" to %channels_last_funcs
       : (!transform.any_op) -> !transform.any_op
 
+    // A linear layer over an image-shaped activation -- ConvNeXt's MLP, an
+    // ONNX `MatMul` of `[1,H,W,C]` by `[C,4C]` -- imports as a
+    // `linalg.batch_matmul` over batch H whose right operand is the weight
+    // broadcast H times. Every batch element multiplies by the same matrix,
+    // so `rocket-fold-broadcast-batch-matmul` stacks the batches into the
+    // rows of one `[H*W,C] x [C,4C]` `linalg.matmul` that
+    // @match_rocket_matmul claims. A static export never shows the batched
+    // form, because onnxruntime fuses MatMul+Add into Reshape/Gemm/Reshape
+    // when every extent is known. A dynamic-H/W export keeps it, and
+    // ConvNeXt-Tiny then left all 36 MLP matmuls on the CPU. Runs before the
+    // unit-batch fold below, which would otherwise generalize these too.
+    %folded_batch_funcs = transform.apply_registered_pass
+        "rocket-fold-broadcast-batch-matmul" to %specialized_funcs
+      : (!transform.any_op) -> !transform.any_op
+
     // A transformer's projections import as `linalg.batch_matmul` with a
     // unit batch -- ONNX MatMul over a `[1, tokens, features]` activation --
     // and @match_rocket_matmul only sees `linalg.matmul`. Nothing upstream
@@ -13020,7 +13035,7 @@ module attributes {transform.with_named_sequence} {
     // matcher claims nothing, and `rocket_int8_requant_match.mlir` fails.
     // Scoping it keeps ViT's collapse and leaves a quantized convolution
     // graph, which has no batch matmul at all, exactly as it was.
-    transform.foreach %specialized_funcs : !transform.any_op {
+    transform.foreach %folded_batch_funcs : !transform.any_op {
       ^bb0(%func: !transform.any_op):
         %batch_matmuls = transform.structured.match ops{["linalg.batch_matmul"]}
             in %func : (!transform.any_op) -> !transform.any_op
@@ -13038,7 +13053,7 @@ module attributes {transform.with_named_sequence} {
         } : !transform.any_op
     }
     %canonical_funcs = transform.apply_registered_pass
-        "linalg-specialize-generic-ops" to %specialized_funcs
+        "linalg-specialize-generic-ops" to %folded_batch_funcs
       : (!transform.any_op) -> !transform.any_op
     // A GEMV is a matmul with one extent pinned to 1, and everything below
     // this point already handles a matmul with a unit extent -- the demotion
