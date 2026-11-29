@@ -250,6 +250,14 @@ an exit code -- section 5's trap is why. The first three arms run and agree.
 **`mixed` does not run**, and the rest of this section is why, because the
 reason is not where the spike expected it.
 
+> **Update 2026-11-29: `mixed` runs.** Option 1 below landed: the Rocket HAL
+> stages every dispatch binding that is a Vulkan buffer through one of its
+> own, and maps a Vulkan transient wrapper through its staged backing for
+> host-side copies. With the GPU as the lead device the arm matches the
+> `npu` arm to 1e-7 on both cases. The Vulkan HAL still refuses Rocket
+> buffers, so the other device order still fails. See
+> [device-placement-design.md, Phase 4](device-placement-design.md#phase-4-npu--gpu-results-2026-11-29).
+
 ### What it took to compile (one flag, no new mechanism)
 
 `rocket-compiler` grew `--cpu-device-backend`, which changes only the IREE
@@ -494,10 +502,10 @@ Rocket one.
 
 1. **A genuinely mixed module.** *Compile: closed* (section 6) -- one flag,
    `--cpu-device-backend=vulkan`, and the audit proves 1 `rocket` plus 2
-   `vulkan-spirv` dispatch sites in one module. *Run: open, and it is a
-   runtime problem, not an affinity or compiler one* -- IREE 3.14 shares one
-   buffer between the two devices and neither HAL driver can take the
-   other's. Section 6's last two subsections say exactly what is missing.
+   `vulkan-spirv` dispatch sites in one module. *Run: closed 2026-11-29* --
+   the Rocket HAL stages the Vulkan buffers IREE shares with it (section 6's
+   update; device-placement-design.md, Phase 4). It was a runtime problem,
+   not an affinity or compiler one.
 2. **Any performance number.** *Closed* (section 7): three arms, both
    fixtures, clock state recorded and residency-confirmed, phases attributed.
 3. **Whether the GPU is worth it for what the NPU refuses.** *Answered, no*
@@ -515,7 +523,9 @@ Rocket one.
    failure presents, and it will be how any future multi-device or
    external-buffer mistake presents. Returning
    `IREE_STATUS_INVALID_ARGUMENT` when the buffer's vtable is not this
-   driver's is cheap and turns a crash into a diagnostic.
+   driver's is cheap and turns a crash into a diagnostic. *Closed
+   2026-11-29, one better:* the driver checks the vtable (`buffer::is_rocket`)
+   and stages a foreign binding instead of refusing it.
 6. **Whether a Rocket BO can be handed to panvk as a dma-buf.** Not tried.
    The pieces look present: panvk exposes `VK_EXT_external_memory_host` *and*
    `VK_EXT_external_memory_dma_buf`, and a Rocket BO is a `drm_gem_shmem`

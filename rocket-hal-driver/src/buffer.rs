@@ -103,6 +103,103 @@ unsafe fn cast(buffer: *mut iree_hal_buffer_t) -> *mut RocketBuffer {
     buffer as *mut RocketBuffer
 }
 
+/// Whether `buffer` is one of this driver's own `RocketBuffer`s, which is
+/// what every cast to `RocketBuffer` needs to be true.
+///
+/// It is not always. A module placed on the NPU and the GPU shares buffers
+/// between the two devices, and IREE allocates each shared buffer once, from
+/// whichever device `hal.allocator.select` picks first; `iree-run-module`
+/// allocates a module's inputs and outputs from its lead device. So this
+/// driver can be handed a Vulkan buffer, and an IREE subspan of one of its
+/// own. Both have a different vtable (agent-docs/vulkan-panvk-spike.md,
+/// section 6).
+///
+/// # Safety
+///
+/// `buffer` must be null or a live HAL buffer.
+pub unsafe fn is_rocket(buffer: *const iree_hal_buffer_t) -> bool {
+    !buffer.is_null()
+        && std::ptr::eq(
+            unsafe { (*buffer).resource.vtable } as *const iree_hal_buffer_vtable_t,
+            &VTABLE,
+        )
+}
+
+/// `binding` as a binding of one of this driver's buffers, if it is one: an
+/// IREE subspan of a `RocketBuffer` resolves to that buffer, at the
+/// subspan's offset. `None` for any other driver's buffer, which a dispatch
+/// must stage (`command_buffer::stage_foreign_bindings`).
+///
+/// # Safety
+///
+/// `binding.buffer` must be a live HAL buffer.
+pub unsafe fn rocket_ref(
+    binding: crate::bindings::iree_hal_buffer_ref_t,
+) -> Option<crate::bindings::iree_hal_buffer_ref_t> {
+    if unsafe { is_rocket(binding.buffer) } {
+        return Some(binding);
+    }
+    let allocated = unsafe { crate::bindings::iree_hal_buffer_allocated_buffer(binding.buffer) };
+    if allocated == binding.buffer || !unsafe { is_rocket(allocated) } {
+        return None;
+    }
+    let byte_offset = unsafe { crate::bindings::iree_hal_buffer_byte_offset(binding.buffer) };
+    Some(crate::bindings::iree_hal_buffer_ref_t {
+        buffer: allocated,
+        offset: binding.offset + byte_offset,
+        ..binding
+    })
+}
+
+// `iree/hal/local/transient_buffer.h`, which the vendored headers do not
+// carry: the wrapper IREE's Vulkan HAL (among others) returns from
+// `queue_alloca`. Linked through `iree::hal::local::transient_buffer`
+// (CMakeLists.txt).
+unsafe extern "C" {
+    fn iree_hal_local_transient_buffer_isa(buffer: *const iree_hal_buffer_t) -> bool;
+    fn iree_hal_local_transient_buffer_backing_buffer(
+        buffer: *mut iree_hal_buffer_t,
+    ) -> *mut iree_hal_buffer_t;
+}
+
+/// The buffer and offset a host-side queue operation (a fill, update or
+/// copy, or a command buffer's recorded one) maps to reach `offset` in
+/// `buffer`.
+///
+/// Usually `buffer` itself. The exception is another driver's
+/// `queue_alloca` result, which is a transient wrapper: once its
+/// `queue_dealloca` has been *queued* -- which IREE does as soon as the
+/// program has recorded the buffer's last use, before that use has run --
+/// mapping the wrapper fails ("transient buffer has been queued for
+/// deallocation"). A device queue reads the wrapper's staged backing
+/// instead and relies on the semaphores for ordering, and so does this:
+/// every caller runs after its wait semaphores, and the dealloca waits on
+/// its signal ones. This is how the Vulkan HAL resolves its own wrappers
+/// (`iree_hal_vulkan_buffer_resolve_backing`).
+///
+/// # Safety
+///
+/// `buffer` must be a live HAL buffer, and the caller's wait semaphores must
+/// have been satisfied.
+pub unsafe fn host_view(
+    buffer: *mut iree_hal_buffer_t,
+    offset: iree_device_size_t,
+) -> Result<(*mut iree_hal_buffer_t, iree_device_size_t), iree_status_t> {
+    if unsafe { is_rocket(buffer) } {
+        return Ok((buffer, offset));
+    }
+    let allocated = unsafe { crate::bindings::iree_hal_buffer_allocated_buffer(buffer) };
+    if !unsafe { iree_hal_local_transient_buffer_isa(allocated) } {
+        return Ok((buffer, offset));
+    }
+    let backing = unsafe { iree_hal_local_transient_buffer_backing_buffer(allocated) };
+    if backing.is_null() {
+        return Err(pending_status());
+    }
+    let byte_offset = unsafe { crate::bindings::iree_hal_buffer_byte_offset(buffer) };
+    Ok((backing, offset + byte_offset))
+}
+
 /// Whether `buffer` is a pooled allocation whose storage has not arrived yet
 /// -- a `queue_alloca` against an exhausted pool that is still waiting for a
 /// reservation. Such a buffer has no address: nothing may record it into a
@@ -110,8 +207,12 @@ unsafe fn cast(buffer: *mut iree_hal_buffer_t) -> *mut RocketBuffer {
 ///
 /// # Safety
 ///
-/// `buffer` must be a valid, non-null pointer to a live `RocketBuffer`.
+/// `buffer` must be a valid, non-null pointer to a live HAL buffer. Another
+/// driver's buffer is never pending here.
 pub unsafe fn is_pending(buffer: *mut iree_hal_buffer_t) -> bool {
+    if !unsafe { is_rocket(buffer) } {
+        return false;
+    }
     match unsafe { &(*cast(buffer)).backing } {
         Backing::Pooled(pooled) => !pooled.is_committed(),
         _ => false,
@@ -128,9 +229,12 @@ fn pending_status() -> iree_status_t {
 ///
 /// # Safety
 ///
-/// `buffer` must be a valid, non-null pointer to a `RocketBuffer` created
-/// by this driver's allocator and still live.
+/// `buffer` must be a valid, non-null pointer to a live HAL buffer.
 pub unsafe fn is_deallocated(buffer: *mut iree_hal_buffer_t) -> bool {
+    if !unsafe { is_rocket(buffer) } {
+        // Another driver's buffer: its own queue enforces its dealloca.
+        return false;
+    }
     unsafe {
         (*cast(buffer))
             .deallocated
@@ -201,6 +305,9 @@ pub unsafe fn constant_sync_due(
     home: bool,
     handle: u32,
 ) -> Option<Option<u64>> {
+    if !unsafe { is_rocket(buffer) } {
+        return None;
+    }
     let rb = unsafe { &*cast(buffer) };
     if !home || rb.handle != handle || sync_constants_every_dispatch() {
         return None;

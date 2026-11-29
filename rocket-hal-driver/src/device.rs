@@ -438,6 +438,13 @@ pub(crate) unsafe fn signal_all(list: iree_hal_semaphore_list_t) -> iree_status_
 }
 
 pub(crate) unsafe fn fail_all(list: iree_hal_semaphore_list_t, failure: iree_status_t) {
+    // A failed semaphore keeps only the status code: whoever waits on it --
+    // `hal.fence.await`, another device's queue -- reports a bare
+    // `FAILED_PRECONDITION` with no file, line or message. The message is
+    // printed here, once, because nothing downstream of this can.
+    eprintln!("rocket: queue operation failed: {}", unsafe {
+        status::describe(failure)
+    });
     unsafe { crate::bindings::iree_hal_semaphore_list_fail(list, failure) }
 }
 
@@ -955,11 +962,10 @@ unsafe extern "C" fn query_semaphore_compatibility(
     device: *mut iree_hal_device_t,
     semaphore: *mut iree_hal_semaphore_t,
 ) -> iree_hal_semaphore_compatibility_t {
-    // We don't yet distinguish semaphores created by this device from
-    // ones created elsewhere (no cross-driver import support) -- assume
-    // full compatibility, matching every semaphore this driver could
-    // plausibly be handed today (it's the only HAL driver in the process
-    // in any realistic near-term usage).
+    // Every wait this driver does is a host wait through the semaphore's
+    // own vtable (`wait_all`, `iree_hal_semaphore_list_poll`), so another
+    // driver's semaphore -- the Vulkan one an NPU + GPU module waits on --
+    // works as well as ours, and full compatibility is the truth.
     iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_ALL
 }
 
@@ -1143,13 +1149,16 @@ unsafe extern "C" fn queue_fill(
             let st = if crate::buffer::is_deallocated(target_buffer) {
                 status::from_code(iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT)
             } else {
-                crate::bindings::iree_hal_buffer_map_fill(
-                    target_buffer,
-                    target_offset,
-                    length,
-                    pattern_buf.as_ptr() as *const std::ffi::c_void,
-                    pattern_length,
-                )
+                match crate::buffer::host_view(target_buffer, target_offset) {
+                    Ok((buffer, offset)) => crate::bindings::iree_hal_buffer_map_fill(
+                        buffer,
+                        offset,
+                        length,
+                        pattern_buf.as_ptr() as *const std::ffi::c_void,
+                        pattern_length,
+                    ),
+                    Err(st) => st,
+                }
             };
             crate::bindings::iree_hal_buffer_release(target_buffer);
             st
@@ -1186,12 +1195,15 @@ unsafe extern "C" fn queue_update(
             let st = if crate::buffer::is_deallocated(target_buffer) {
                 status::from_code(iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT)
             } else {
-                crate::bindings::iree_hal_buffer_map_write(
-                    target_buffer,
-                    target_offset,
-                    source.as_ptr() as *const std::ffi::c_void,
-                    length,
-                )
+                match crate::buffer::host_view(target_buffer, target_offset) {
+                    Ok((buffer, offset)) => crate::bindings::iree_hal_buffer_map_write(
+                        buffer,
+                        offset,
+                        source.as_ptr() as *const std::ffi::c_void,
+                        length,
+                    ),
+                    Err(st) => st,
+                }
             };
             crate::bindings::iree_hal_buffer_release(target_buffer);
             st
@@ -1227,13 +1239,17 @@ unsafe extern "C" fn queue_copy(
             {
                 status::from_code(iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT)
             } else {
-                crate::bindings::iree_hal_buffer_map_copy(
-                    source_buffer,
-                    source_offset,
-                    target_buffer,
-                    target_offset,
-                    length,
-                )
+                match (
+                    crate::buffer::host_view(source_buffer, source_offset),
+                    crate::buffer::host_view(target_buffer, target_offset),
+                ) {
+                    (Ok((source, source_at)), Ok((target, target_at))) => {
+                        crate::bindings::iree_hal_buffer_map_copy(
+                            source, source_at, target, target_at, length,
+                        )
+                    }
+                    (Err(st), _) | (_, Err(st)) => st,
+                }
             };
             crate::bindings::iree_hal_buffer_release(source_buffer);
             crate::bindings::iree_hal_buffer_release(target_buffer);

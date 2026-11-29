@@ -1,6 +1,6 @@
 # rocket-compiler's end goal: ONNX in, devices chosen, a deterministic vmfb out (2026-11-28)
 
-Status: **Phases 0, 1 and 2 done; Phase 3 done for QDQ models.**
+Status: **Phases 0, 1 and 2 done; Phase 3 done for QDQ models; Phase 4 NPU + GPU done.**
 - [Phase 0](#phase-0-results-2026-11-28): the same model compiled from any
   path, working directory or thread count gives the same bytes, the module
   carries a build record, and the audit names ONNX nodes.
@@ -26,8 +26,12 @@ Status: **Phases 0, 1 and 2 done; Phase 3 done for QDQ models.**
   MobileNetV2 with an fp16 head is bit-identical on the board to the same
   mixed QDQ model compiled by hand, and agrees with ONNX Runtime. Quantizing
   a float section (`int8` on a float model) waits for `rocket-quantize`.
+- [Phase 4, NPU + GPU](#phase-4-npu--gpu-results-2026-11-29): the Rocket HAL
+  stages the Vulkan buffers IREE hands it, so `--npu --gpu` modules run on
+  the board and match the NPU + CPU build. GPU + CPU sections are next.
 
-A CI job gates Phases 0-2 on every pull request. Phases 4-5 are plans. It
+A CI job gates Phases 0-2 on every pull request. Phase 4's GPU + CPU half
+and Phase 5 are plans. It
 builds on [quantize-in-compiler-design.md](quantize-in-compiler-design.md) (#133).
 
 The goal: a user runs
@@ -134,7 +138,7 @@ rocket-compiler compile <model.onnx | model.mlir>
   |---|---|
   | default | `--npu --cpu` |
   | `--no-offload` | `--cpu` |
-  | `--cpu-device-backend=vulkan` | `--npu --gpu` (refused until the runtime contract allows it) or `--gpu` (= `--no-offload --cpu-device-backend=vulkan --cpu-device-name=gpu_device --iree-flag=--iree-vulkan-target=valhall3`) |
+  | `--cpu-device-backend=vulkan` | `--npu --gpu` (= `--cpu-device-backend=vulkan --cpu-device-name=gpu_device --iree-flag=--iree-vulkan-target=valhall3`) or `--gpu` (= `--no-offload --cpu-device-backend=vulkan --cpu-device-name=gpu_device --iree-flag=--iree-vulkan-target=valhall3`) |
   | `--strict-offload` | `--strict` (wider) |
 
   The new form must produce the old form's **identical bytes**. That is the
@@ -320,7 +324,8 @@ crash. A row flips only when a board gate passes.
 | cpu, npu (alone) | works | nothing (npu alone fails at compile time for almost any model, which is the point of asking for it) |
 | gpu (alone) | works (spike §5-7, with our Vulkan non-coherent patch) | the patch upstream, or carried in the build |
 | gpu + cpu | **not measured** | a board gate. The CPU maps host-visible memory, so it probably works, but unverified |
-| npu + gpu (± cpu) | **crashes** | (1) the Rocket HAL type-checks bindings, so a foreign buffer is a status rather than a segfault (spike §8.5, cheap); (2) the Rocket HAL stages foreign bindings through a scratch BO in and out, a copy at every boundary (spike §6, this repository only). Alternative: Vulkan imports Rocket BOs as host allocations or dma-buf. That needs IREE compiler work, and whether an accel node can export dma-bufs is untested |
+| npu + gpu | **works** (Phase 4: the Rocket HAL stages foreign bindings, `tools/mixed_device_gate.py`) | a copy at every boundary, both ways. Run with the GPU as the lead device (`--device=vulkan://... --device=rocket`): Vulkan still refuses a Rocket buffer. Importing Rocket BOs into Vulkan would remove the copy, and needs IREE compiler work |
+| npu + gpu + cpu | **not measured** | the gpu + cpu row first: everything off the NPU goes to one device today |
 
 Boundaries are priced in the audit, by bytes per inference. Placing a
 section on the GPU is a deliberate choice the user makes with the numbers in
@@ -401,7 +406,8 @@ fp16 GPU sections remain.*
   running the same mixed QDQ model.
 
 **Phase 4: the GPU in mixed modules** (runtime work).
-- Binding type-check and foreign-binding staging in the Rocket HAL.
+- Binding type-check and foreign-binding staging in the Rocket HAL. **Done
+  2026-11-29; see [results](#phase-4-npu--gpu-results-2026-11-29).**
 - A gpu + cpu board gate.
 - Flip contract 3's rows only as each gate passes.
 
@@ -1050,6 +1056,95 @@ Left open:
 - The CI job can't exercise the rewrite check until a nightly carries it,
   and there is no small QDQ fixture yet. Add both together.
 - Removed Q/DQ nodes still appear in the audit table, as `(folded)`.
+
+## Phase 4, NPU + GPU results (2026-11-29)
+
+The Rocket HAL now takes another driver's buffers. Nothing changed in the
+compiler except contract 3: the compile half of an NPU + GPU module already
+worked (spike §6).
+
+What a mixed module hands the Rocket HAL, and what it does with each:
+
+- **A dispatch binding that is a Vulkan buffer.** Before, every binding was
+  cast to `RocketBuffer` unchecked, and the first foreign one segfaulted.
+  `buffer::is_rocket` compares the buffer's vtable with the driver's own,
+  and `buffer::rocket_ref` resolves an IREE subspan of a Rocket buffer to the
+  buffer it views. Anything else is staged by
+  `command_buffer::stage_foreign_bindings`, at record time:
+  - it allocates a `RocketBuffer` the binding's size from the device's
+    allocator, and records a copy into it ahead of the dispatch;
+  - the dispatch is recorded against that buffer instead;
+  - if the dispatch writes it (its compaction target, or an output BO of its
+    job), a copy back out is recorded after the dispatch.
+
+  Doing it as a substitution keeps the rest of the dispatch path unchanged.
+  Packing, staging onto other cores, chaining by DMA range and lazy
+  compaction all see an ordinary Rocket buffer. The copy back counts as a
+  dense read, so a staged output is always compacted.
+- **A fill, update or copy naming a Vulkan buffer**, on a command buffer or
+  as a queue operation. These were already done on the host, through IREE's
+  generic `iree_hal_buffer_map_*`. What broke them is IREE's transient
+  wrapper: Vulkan's `queue_alloca` returns one, and mapping it fails as soon
+  as its `queue_dealloca` has been *queued* ("transient buffer has been
+  queued for deallocation"). IREE queues that right after recording the
+  buffer's last use, before the use runs. `buffer::host_view` maps the
+  wrapper's staged backing instead, the way the Vulkan HAL resolves its own
+  wrappers, and relies on the semaphores for ordering.
+- **A DMA identity for a foreign buffer.** `dma_range` returns none, so a
+  fill or copy into a Vulkan buffer is never mistaken for a cube a later
+  dispatch could chain from. No dispatch names one directly any more.
+
+One diagnostic came out of the debugging. A failed semaphore keeps only the
+status code, so a failed Rocket queue operation reached `hal.fence.await` as
+a bare `FAILED_PRECONDITION`. `device::fail_all` now prints the full status
+first (`rocket: queue operation failed: ...`).
+
+The gate, on the board (`tools/mixed_device_gate.py --skip-timing`). Each case
+is a conv the NPU takes, followed by a softmax no Rocket matcher claims:
+
+| case | `mixed` vs `cpu` | `mixed` vs `npu` | `npu` vs `cpu` |
+|---|---|---|---|
+| `conv_softmax_32` (32x32x512, 3x3) | max\|err\| 3.1e-4, 0 mismatches | 1.3e-7 | 3.1e-4 |
+| `conv_softmax_56` (58x58x256, 3x3) | 2.1e-4 | 7.5e-8 | 2.2e-4 |
+
+`mixed` is the NPU conv plus the GPU softmax; the residual against `npu` is
+the GPU's softmax vs the CPU's. The gate now runs `mixed` as an ordinary arm
+and fails if it does not run.
+
+Rough, **unpinned** wall times, one process per run (the GPU devfreq could
+not be pinned without sudo, so the gate's timed half did not run). They
+include Vulkan device setup:
+
+| case | `npu` (+ CPU softmax) | `mixed` (+ GPU softmax) | `gpu` |
+|---|---|---|---|
+| `conv_softmax_32` | 63-73 ms | 169-177 ms | 803-811 ms |
+| `conv_softmax_56` | 49-53 ms | 152-163 ms | 732-750 ms |
+
+So mixed runs, and loses to NPU + CPU here, as spike §7 predicted: the
+softmax costs about 1 ms on either device, and the GPU adds its setup and a
+copy at each boundary.
+
+Also checked:
+- **No change without a foreign buffer.** The rocket HAL CTS has 0 failures,
+  the same skips as before, and is clean over `--gtest_repeat=50` on the
+  queue suite. Five NPU modules give byte-identical outputs on the new
+  runtime: the Phase 3 default, rule and mixed builds, MobileNetV2 f32 and
+  MobileNetV2 `ort_qdq_pc`.
+- **Contract 3:** `--npu --gpu` is allowed, and resolves to the flag form
+  the gate's `mixed` arm uses. `tools/check_device_forms.sh --gpu-row` checks
+  that the two build the same bytes; `--npu --gpu --cpu` and `--gpu --cpu`
+  stay refused.
+- **Device order.** With Rocket as the lead device, the Vulkan HAL refuses
+  the Rocket-allocated inputs (`buffer is not backed by the Vulkan HAL`).
+  That half is IREE's and is unchanged; run with the GPU first.
+
+Left open:
+- GPU + CPU sections and their board gate (the rest of Phase 4), then
+  NPU + GPU + CPU.
+- Importing Rocket BOs into Vulkan instead of copying (spike §6, option 2).
+- `queue_read`/`queue_write` against a transient wrapper go through
+  `iree_hal_file_*`, which does not resolve it. Nothing in a mixed module
+  issues one today.
 
 ## Decisions to make
 

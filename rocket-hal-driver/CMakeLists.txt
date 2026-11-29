@@ -96,6 +96,6 @@ set_target_properties(rocket_hal_driver_static PROPERTIES
   # makes CMake place iree::hal/iree::async after rocket_hal_driver_static
   # on every consumer's link line automatically, regardless of that
   # consumer's own DEPS order.
-  INTERFACE_LINK_LIBRARIES "iree::hal;iree::async;iree::async::util::proactor_pool"
+  INTERFACE_LINK_LIBRARIES "iree::hal;iree::hal::local::transient_buffer;iree::async;iree::async::util::proactor_pool"
 )
 add_dependencies(rocket_hal_driver_static rocket_hal_driver_cargo)

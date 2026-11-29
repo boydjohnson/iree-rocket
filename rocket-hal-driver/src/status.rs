@@ -29,6 +29,30 @@ pub fn code(status: iree_status_t) -> u32 {
     ((status as usize) & IREE_STATUS_CODE_MASK) as u32
 }
 
+/// `status` as text -- code, message and annotations -- without consuming it.
+///
+/// # Safety
+///
+/// `status` must be a live status: a bare code, or one IREE allocated and has
+/// not freed.
+pub unsafe fn describe(status: iree_status_t) -> String {
+    let mut buffer = vec![0u8; 4096];
+    let mut length: crate::bindings::iree_host_size_t = 0;
+    let written = unsafe {
+        crate::bindings::iree_status_format(
+            status,
+            buffer.len(),
+            buffer.as_mut_ptr() as *mut std::os::raw::c_char,
+            &mut length,
+        )
+    };
+    if !written {
+        return format!("status code {}", code(status));
+    }
+    buffer.truncate(length.min(buffer.len()));
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
 /// The status a panic caught at an FFI boundary is reported as.
 ///
 /// A scratch BO the dispatch path could not create panics with

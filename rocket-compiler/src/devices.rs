@@ -12,6 +12,7 @@
 //! | `--cpu` | `--no-offload` |
 //! | `--gpu` | `--no-offload --cpu-device-backend=vulkan --cpu-device-name=gpu_device --iree-flag=--iree-vulkan-target=valhall3` |
 //! | `--npu` | (none) the default pipeline, then a refusal naming every dispatch left for a CPU |
+//! | `--npu --gpu` | `--cpu-device-backend=vulkan --cpu-device-name=gpu_device --iree-flag=--iree-vulkan-target=valhall3` |
 //!
 //! The other sets are refused by contract 3, the runtime table below, which
 //! names what each one is missing. A row flips only when a board gate passes.
@@ -85,17 +86,18 @@ impl DeviceSet {
         let missing = match (self.npu, self.gpu, self.cpu) {
             (true, false, true) | (false, false, true) | (true, false, false) => return Ok(()),
             (false, true, false) => return Ok(()),
+            // Phase 4: the Rocket HAL stages the Vulkan buffers IREE hands it
+            // (tools/mixed_device_gate.py, both cases, on the board).
+            (true, true, false) => return Ok(()),
             (false, true, true) => {
                 "a GPU and the CPU in one module has no board gate yet. The CPU maps \
                  host-visible memory, so it probably works, but nothing has measured it \
                  (contract 3, 'gpu + cpu')"
             }
-            (true, true, _) => {
-                "the NPU and the GPU cannot share a module: IREE allocates a buffer that \
-                 crosses between them from one device's allocator, and the Rocket HAL \
-                 segfaults on a Vulkan buffer while Vulkan refuses a Rocket one \
-                 (vulkan-panvk-spike.md section 6). It needs the Rocket HAL to type-check \
-                 and stage foreign bindings (contract 3, 'npu + gpu')"
+            (true, true, true) => {
+                "three devices in one module have no board gate yet. Everything off the \
+                 NPU goes to one device; choosing between the GPU and the CPU needs the \
+                 'gpu + cpu' row first (contract 3)"
             }
             (false, false, false) => unreachable!("an empty set is the default set"),
         };
@@ -151,14 +153,10 @@ pub fn resolve(args: &CommonArgs) -> Result<Resolved, String> {
         })
     {
         common.no_offload = true;
-    } else if set
-        == (DeviceSet {
-            npu: false,
-            cpu: false,
-            gpu: true,
-        })
-    {
-        common.no_offload = true;
+    } else if set.gpu && !set.cpu {
+        // `--gpu`, and `--npu --gpu`: what the NPU does not take goes to the
+        // GPU, as it would go to the CPU in the default set.
+        common.no_offload = !set.npu;
         common.cpu_device_backend = "vulkan".to_string();
         if args.cpu_device_name == crate::spec::SPEC_CPU_DEVICE {
             common.cpu_device_name = GPU_DEVICE_NAME.to_string();
@@ -215,6 +213,7 @@ mod tests {
             set(false, false, true),
             set(false, true, false),
             set(true, false, false),
+            set(true, true, false),
         ] {
             allowed
                 .runtime_contract()
@@ -225,10 +224,8 @@ mod tests {
             err.contains("`--gpu --cpu`") && err.contains("board gate"),
             "{err}"
         );
-        for crashes in [set(true, true, false), set(true, true, true)] {
-            let err = crashes.runtime_contract().unwrap_err();
-            assert!(err.contains("segfaults"), "{err}");
-        }
+        let err = set(true, true, true).runtime_contract().unwrap_err();
+        assert!(err.contains("three devices"), "{err}");
     }
 
     fn parse(extra: &[&str]) -> CommonArgs {
@@ -270,6 +267,15 @@ mod tests {
                 "--cpu-device-backend=vulkan",
                 "--cpu-device-name=gpu_device",
                 "--iree-flag=--iree-opt-level=O2",
+                "--iree-flag=--iree-vulkan-target=valhall3",
+            ],
+        );
+        // The mixed-device gate's `mixed` arm.
+        same(
+            &["--npu", "--gpu"],
+            &[
+                "--cpu-device-backend=vulkan",
+                "--cpu-device-name=gpu_device",
                 "--iree-flag=--iree-vulkan-target=valhall3",
             ],
         );
