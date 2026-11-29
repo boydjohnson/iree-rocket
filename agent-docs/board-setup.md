@@ -69,8 +69,9 @@ ssh orangepi 'ls -l /dev/accel/accel0
   uname -r
   for c in 0 4 6; do printf "cpu%s:%s " $c \
     "$(cat /sys/devices/system/cpu/cpu$c/cpufreq/scaling_governor)"; done; echo
-  for i in 82 83 84; do printf "irq%s:%s " $i \
-    "$(cat /proc/irq/$i/smp_affinity_list 2>/dev/null)"; done; echo
+  for i in $(grep -E "\.npu$" /proc/interrupts | cut -d: -f1); do
+    printf "irq%s:%s " $i "$(cat /proc/irq/$i/smp_affinity_list 2>/dev/null)"
+  done; echo
   cat /sys/devices/platform/*.npu/power/runtime_status | tr "\n" " "; echo
   cat /sys/kernel/debug/clk/clk_npu/clk_rate 2>/dev/null
   grep . /sys/module/rocket/parameters/* 2>/dev/null'
@@ -89,7 +90,7 @@ What each line has to say:
 - **The governors read `performance`.** `ondemand` makes every host-side phase
   noisy; the governor has silently moved between sessions on these boards
   before, which is why the survey records it next to the numbers.
-- **The NPU IRQs are on a big core.** 82/83/84 on RK3588; pinning them to the
+- **The NPU IRQs are on a big core.** Three of them on RK3588 (the numbers move with the kernel build; read them from `/proc/interrupts` as above); pinning them to the
   A76 cluster is what the measured runs did.
 - **`runtime_status` reads `suspended` on every core.** `active` on an idle
   board means a job hung recently and the device is still sick -- the state

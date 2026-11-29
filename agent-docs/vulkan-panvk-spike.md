@@ -303,7 +303,12 @@ The audit's non-Rocket bucket also used to be labelled `cpu` unconditionally.
 It now reads the backend off the `hal.executable.variant` line, so a Mali
 dispatch is reported as `vulkan-spirv` rather than as a CPU one.
 
-### Why it does not run
+### Why it did not run
+
+*Historical: this explains the state on 2026-11-27. Since #165 and #169 the
+mixed module runs (see the Update note under the section 6 table), so read
+this and "What is actually missing" below as the record of why, not as open
+work.*
 
 IREE 3.14 does not insert a device-to-device transfer between two unrelated
 allocators. It allocates each cross-device buffer **once, from one device**,
@@ -386,6 +391,8 @@ latent crash the moment it is not. It should return
 cheap, and it turns this whole class of failure into a diagnostic.
 
 ### What is actually missing
+
+*Historical: option 1 below is what #165 built.*
 
 Not affinity wiring, and not compiler work: the compiler already emits a
 correct two-device program. The gap is in the runtime, and it is one of two

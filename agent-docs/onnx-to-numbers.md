@@ -110,8 +110,8 @@ tools/import_onnx.py vit-base-patch16-224.onnx --out-dir vit \
 ## 4. Compile both arms
 
 An NPU-vs-CPU comparison needs a CPU arm built by the *same* pipeline, so
-compile two modules from the one import. `--no-offload` neutralizes every
-matcher and leaves the passes, the device topology and the placement pin
+compile two modules from the one import. `--no-offload` (the same as `--cpu`)
+makes every matcher decline and leaves the passes, the device topology and the placement pin
 exactly as the offload arm sees them. A module from plain `iree-compile` is
 not a baseline: it is still NCHW, because the transform spec's own
 preprocessing is what makes a model NHWC, and IREE's CPU backend is **2.8x
@@ -143,6 +143,14 @@ and **hardware jobs** are standalone NPU jobs, since one tiled dispatch
 already runs several. A refusal names its class: `shape`, `semantics`,
 `hardware` (permanent) or `validation` (nobody has measured it yet). Add
 `--strict-offload` to fail the compile rather than fall back.
+
+To choose where a section runs rather than take the default, use the device
+flags (`--npu`, `--cpu`, `--gpu`) and `--place` rules, and `--strict` to fail
+on any node that fell back; see
+[developer-tools.md](developer-tools.md#device-sets---place-and---strict) and
+[device-placement-design.md](device-placement-design.md). To compile one model
+for several input shapes, import with a shape set or a `--dim NAME=LO:HI` range
+and see [runtime-shapes-design.md](runtime-shapes-design.md).
 
 Sanity check worth running once per model: `audit --input "$M.mlir"
 --no-offload` must report `0 dispatch site(s) -> rocket`.

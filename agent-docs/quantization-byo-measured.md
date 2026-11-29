@@ -11,6 +11,29 @@ the same fp32 model run through `tools/quantize_onnx_int8.py`?
 > against, and `ours` below means its output. The bring-your-own path
 > measured here is unchanged.
 
+> **Current state (2026-11-29).** This file is a chronological journal: the
+> first table and "What it shows" are the 2026-11-27 starting point and are
+> superseded by the follow-ups. Read the follow-ups, newest last.
+> - **Compiles fully int8 today:** every format ORT's `quantize_static`
+>   offers, QDQ or QOperator, per-tensor or per-channel (*Stock QOperator
+>   models*, #132; *QDQ conv rewrite* `rocket-fuse-qdq-conv`, #120).
+> - **Timings:** about 16-17 ms on ResNet50 (16.6x faster than its own CPU
+>   build) and 8.1-8.5 ms on MobileNetV2 (3.4x), all four stock variants,
+>   NPU outputs bit-identical between QDQ and QOperator (*Stock QOperator
+>   models*, Board). The first table's 239-250 ms / 79-82 ms are gone.
+> - **Path:** per-channel scales via the BS multiplier lane (#123) and shift
+>   lanes (#126), dead-channel fold (#124), QDQ weight fold (#122), int8
+>   classifier and global pool (#127, #128), opt-in `--quantize-classifier`
+>   for our QOperator tool (#129).
+> - **Still short:** per-tensor weight scales cost 1.9-2.2 points top-1 on
+>   ResNet50 and 5.2 on MobileNetV2 (per-channel about 0.5; *accuracy on real
+>   ImageNet*, #131), and the tool now defaults to per-channel.
+>   `--quantize-classifier` is lossy (top-5 overlap 4/5 and 3/5 against its
+>   own no-flag oracle). The linear int8 residual add for MobileNetV2 was
+>   still listed as left in the last section that mentions it (*per-channel
+>   BS shift lanes*). MobileNetV2 NPU timings show unexplained +2.5 ms
+>   stretches.
+
 ## Setup
 
 - Sources: torchvision MobileNetV2 and ResNet50, fp32, opset 17
@@ -41,6 +64,8 @@ the same fp32 model run through `tools/quantize_onnx_int8.py`?
 
 ## Results
 
+*Historical: measured 2026-11-27 before `rocket-fuse-qdq-conv` (#120), per-channel requant (#123, #126) and stock QOperator import (#132). Superseded by the timings in the "Current state" box and by [Stock QOperator models](#follow-up-stock-qoperator-models-2026-11-28). The `fp16` and `**no**` cells below are no longer true.*
+
 | model | variant | compiles | NPU sites / CPU sites | conv precision on NPU | NPU ms (p1/p2) | own `--no-offload` ms |
 |---|---|---|---|---|---|---|
 | MobileNetV2 | ours | yes | 54 / 91 | int8 | 50.6 / 47.7 | 50.3 / 51.7 |
@@ -60,6 +85,8 @@ quantized model. Synthetic calibration and a synthetic input mean that says
 nothing about accuracy.
 
 ## What it shows
+
+*Historical: items 1-3 describe the 2026-11-27 state. Item 1 (QOperator does not compile) is fixed by [Stock QOperator models](#follow-up-stock-qoperator-models-2026-11-28); items 2-3 (QDQ runs at fp16, per-channel changes nothing) are fixed by [`rocket-fuse-qdq-conv`](#follow-up-rocket-fuse-qdq-conv-2026-11-27) and [per-channel weight scales](#follow-up-per-channel-weight-scales-on-the-requantized-path-2026-11-27). Items 4-5 carry their own "since fixed" notes.*
 
 1. **Stock QOperator does not compile.** ORT's QOperator quantizer emits
    `com.microsoft` `QLinearAdd`, `QLinearGlobalAveragePool` and `QGemm` for
@@ -317,6 +344,8 @@ between the pad and the conv, so `rocket-fold-conv-pad` never saw the pad.
   the byte-lane fill, and `relink.py` is the relink recipe.
 
 ## Implications for scope
+
+*Historical: written 2026-11-27, before #120-#132. "Does not work today" and "the executable ABI is per-tensor" are both superseded: BYO QDQ and QOperator, per-tensor and per-channel, compile to int8 modules (see the "Current state" box at the top, and [Stock QOperator models](#follow-up-stock-qoperator-models-2026-11-28)). The QDQ-rewrite item is done (#120); per-channel scales are done (#123, #126).*
 
 - **"Bring your own pre-quantized ONNX" does not work today with either
   format ORT offers.** QOperator fails to build. QDQ builds, then runs
