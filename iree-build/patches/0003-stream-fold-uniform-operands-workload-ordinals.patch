@@ -1,0 +1,143 @@
+From: Rocket <noreply@iree-rocket>
+Subject: [Stream] FoldUniformOperands: keep workload ordinals pointing at
+ the workload they named
+
+deduplicateWorkloads renumbers the live workloads densely but left
+`newOrdinals[dead]` at its zero initializer, so an ordinal naming a
+duplicate of any workload but the first was rewritten to ordinal 0. It
+also left the export's `workgroup_count_from_slice` with its old,
+duplicated operand list, which the dense ordinals no longer index (the
+existing test checked for exactly that list; iree-org/iree discussion
+24813).
+
+A dispatch whose operands carry the same dynamic extents twice hits both:
+a QDQ BERT imported with a symbolic sequence length captures [L, H, H, L]
+for its attention-times-V batch_matmul. After this pass, one operand's H
+read L's ordinal (or L read H's), so the workgroup count was computed from
+the wrong extent: under-dispatch and wrong answers on the CPU at L >= 128,
+over-dispatch and an out-of-bounds read (SIGSEGV) at L = 384.
+
+Give a duplicate the new ordinal of the workload it duplicates, and drop
+the same positions from a slice op that lists the region's arguments in
+order, as Flow's ElideRedundantOperandsOfWorkgroupCountFromSliceOp does.
+
+--- a/compiler/src/iree/compiler/Dialect/Stream/Transforms/FoldUniformOperands.cpp
++++ b/compiler/src/iree/compiler/Dialect/Stream/Transforms/FoldUniformOperands.cpp
+@@ -337,7 +337,9 @@
+     }
+   });
+ 
+-  // Update the ordinals in the workload ordinal ops.
++  // Update the ordinals in the workload ordinal ops. Live workloads are
++  // renumbered densely; a duplicate takes the new ordinal of the workload it
++  // duplicates (`liveIdx` is always a live index, so it is numbered first).
+   unsigned ordinalCount = 0;
+   SmallVector<unsigned> newOrdinals(uniformDupeIndexMap.size());
+   for (auto [deadIdx, liveIdx] : llvm::enumerate(uniformDupeIndexMap)) {
+@@ -346,6 +348,11 @@
+     }
+     newOrdinals[deadIdx] = ordinalCount++;
+   }
++  for (auto [deadIdx, liveIdx] : llvm::enumerate(uniformDupeIndexMap)) {
++    if (deadIdx != liveIdx) {
++      newOrdinals[deadIdx] = newOrdinals[liveIdx];
++    }
++  }
+   funcOp->walk([&](IREE::TensorExt::DispatchWorkloadOrdinalOp ordinalOp) {
+     uint64_t ordinal = ordinalOp.getOrdinal().getZExtValue();
+     uint64_t newOrdinal = newOrdinals[ordinal];
+@@ -359,6 +366,18 @@
+ 
+   // Update the workgroup region arguments.
+   Block &entryBlock = exportOp.getWorkgroupCount().front();
++
++  // An ordinal is a position in `workgroup_count_from_slice`'s operands, not
++  // in the region's arguments. The ordinals were renumbered densely above, so
++  // a slice op that lists the region's arguments in order has to lose the
++  // same positions, or a renumbered ordinal reads a different workload.
++  SmallVector<IREE::TensorExt::DispatchWorkgroupCountFromSliceOp> sliceOps;
++  for (auto sliceOp :
++       entryBlock.getOps<IREE::TensorExt::DispatchWorkgroupCountFromSliceOp>()) {
++    if (llvm::equal(sliceOp->getOperands(), entryBlock.getArguments())) {
++      sliceOps.push_back(sliceOp);
++    }
++  }
+   auto argReplacementMap = llvm::to_vector(
+       llvm::seq(0u, entryBlock.getNumArguments())); // old -> new
+   llvm::BitVector deadArgMap(entryBlock.getNumArguments());
+@@ -371,6 +390,10 @@
+         entryBlock.getArgument(liveIdx));
+   }
+ 
++  for (auto sliceOp : sliceOps) {
++    sliceOp->eraseOperands(deadArgMap);
++  }
++
+   // Update each dispatch site to remove duplicates.
+   SmallVector<unsigned> deadOperands;
+   for (auto idx : deadOperandsMap.set_bits()) {
+--- a/compiler/src/iree/compiler/Dialect/Stream/Transforms/test/fold_uniform_operands.mlir
++++ b/compiler/src/iree/compiler/Dialect/Stream/Transforms/test/fold_uniform_operands.mlir
+@@ -134,7 +134,7 @@
+ stream.executable private @deduplicateWorkloadsEx {
+   // CHECK: stream.executable.export public @dispatch workgroups(%[[ARG0:.+]]: index, %[[ARG1:.+]]: index, %[[ARG2:.+]]: index)
+   stream.executable.export public @dispatch workgroups(%arg0: index, %arg1: index, %arg2 : index, %arg3 : index, %arg4 : index) -> (index, index, index) {
+-    // CHECK: iree_tensor_ext.dispatch.workgroup_count_from_slice(%[[ARG0]], %[[ARG0]], %[[ARG1]], %[[ARG0]], %[[ARG2]])
++    // CHECK: iree_tensor_ext.dispatch.workgroup_count_from_slice(%[[ARG0]], %[[ARG1]], %[[ARG2]])
+     %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice(%arg0, %arg1, %arg2, %arg3, %arg4)
+     stream.return %x, %y, %z : index, index, index
+   }
+@@ -195,5 +195,53 @@
+       rw %capture[%c0 for %c20] : !stream.resource<transient>{%c20}
+     }
+   } => !stream.timepoint
++  util.return
++}
++
++// -----
++
++// Tests that an ordinal naming a duplicate of a workload other than the first
++// takes that workload's new ordinal, and that the slice loses the same
++// positions. A batch_matmul with operands [H, L, L] and [H, L, 64] has its
++// workload captured twice, once per operand: [L, H, H, L].
++
++// CHECK-LABEL: @deduplicateWorkloadsNonzeroEx
++stream.executable private @deduplicateWorkloadsNonzeroEx {
++  // CHECK: stream.executable.export public @dispatch workgroups(%[[L:.+]]: index, %[[H:.+]]: index)
++  stream.executable.export public @dispatch workgroups(%arg0: index, %arg1: index, %arg2: index, %arg3: index) -> (index, index, index) {
++    // CHECK: iree_tensor_ext.dispatch.workgroup_count_from_slice(%[[L]], %[[H]])
++    %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice(%arg0, %arg1, %arg2, %arg3)
++    stream.return %x, %y, %z : index, index, index
++  }
++  builtin.module  {
++    util.func public @dispatch(%arg0: !stream.binding, %arg1: index, %arg2: index, %arg3: index, %arg4: index) {
++      // CHECK: iree_tensor_ext.dispatch.workload.ordinal %{{.+}}, 0 : index
++      %0 = iree_tensor_ext.dispatch.workload.ordinal %arg1, 0 : index
++      util.optimization_barrier %0 : index
++      // CHECK: iree_tensor_ext.dispatch.workload.ordinal %{{.+}}, 1 : index
++      %1 = iree_tensor_ext.dispatch.workload.ordinal %arg2, 1 : index
++      util.optimization_barrier %1 : index
++      // The duplicate of H stays H, not workload 0.
++      // CHECK: iree_tensor_ext.dispatch.workload.ordinal %{{.+}}, 1 : index
++      %2 = iree_tensor_ext.dispatch.workload.ordinal %arg3, 2 : index
++      util.optimization_barrier %2 : index
++      // CHECK: iree_tensor_ext.dispatch.workload.ordinal %{{.+}}, 0 : index
++      %3 = iree_tensor_ext.dispatch.workload.ordinal %arg4, 3 : index
++      util.optimization_barrier %3 : index
++      util.return
++    }
++  }
++}
++// CHECK: util.func public @deduplicateWorkloadsNonzero(%[[ARG0:.+]]: !hal.buffer_view, %[[ARG1:.+]]: index, %[[ARG2:.+]]: index)
++util.func public @deduplicateWorkloadsNonzero(%arg0: !hal.buffer_view, %arg1: index, %arg2: index) {
++  %c0 = arith.constant 0 : index
++  %c20 = arith.constant 20 : index
++  %alloc = stream.resource.alloc uninitialized : !stream.resource<transient>{%c20}
++  %result_timepoint = stream.cmd.execute with(%alloc as %capture: !stream.resource<transient>{%c20}) {
++    // CHECK: stream.cmd.dispatch @deduplicateWorkloadsNonzeroEx::@dispatch[%[[ARG1]], %[[ARG2]]]
++    stream.cmd.dispatch @deduplicateWorkloadsNonzeroEx::@dispatch[%arg1, %arg2, %arg2, %arg1](%arg1, %arg2, %arg2, %arg1 : index, index, index, index) {
++      rw %capture[%c0 for %c20] : !stream.resource<transient>{%c20}
++    }
++  } => !stream.timepoint
+   util.return
+ }

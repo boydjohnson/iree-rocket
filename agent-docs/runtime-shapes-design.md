@@ -833,18 +833,143 @@ Gates:
     0.9899. Cosine against f32: about 0.98 for all of them, and 0.981 for
     ORT-QDQ itself.
 
-Found, not fixed (both pre-existing, both reproduced with the old library):
+Found here, both pre-existing (they reproduced with the old library): the
+symbolic QDQ BERT was wrong on the CPU at lengths >= 128, and its NPU module
+segfaulted at 384. Both were one IREE bug, fixed by patch 0003; see the next
+section.
 
-- **The symbolic QDQ BERT is wrong on the CPU at lengths >= 128.** Cosine
-  against f32 is 0.98 at 64, 0.67 at 128 and 0.12 at 384.
-  - It reproduces on x86 with stock `iree-compile` and no Rocket spec, so
-    it is IREE's CPU path or the import, not the plugin.
-  - The f32 symbolic BERT is exact on the CPU at all three lengths (Phase
-    1), so it is specific to QDQ.
-  - The NPU arm is right at 64 and 128. That points at what it moves off
-    the CPU, the projections' dispatches; not yet bisected.
-- **The symbolic QDQ BERT NPU module segfaults at 384**, with the old
-  library and the new.
+### Two bugs in the symbolic QDQ BERT (2026-11-28)
+
+Both were found while bringing the QDQ BERT projections onto the int8 path
+(the section above), and both reproduced with the compiler library from
+before it:
+
+- The `--no-offload` build of the ranged import (`--dim
+  sequence_length=1:512`) was wrong at lengths >= 128. Cosine against f32
+  was 0.98 at 64, 0.67 at 128 and 0.12 at 384, while the f32 symbolic BERT
+  was exact.
+- The NPU build segfaulted at 384.
+
+Model: BERT-base, the symbolic-length export, through ORT `quantize_static`
+(QDQ, per-channel, S8S8, MatMul and Gemm only, calibrated on random ids at
+128).
+
+**One cause, in IREE: `--iree-stream-fold-uniform-operands` remaps workload
+ordinals wrongly.** It is not the import, not the `--dim` encoding (LO = 1
+here, so no offset), not codegen and not the plugin. It is fixed by
+`iree-build/patches/0003-stream-fold-uniform-operands-workload-ordinals.patch`.
+
+- `deduplicateWorkloads` (`Stream/Transforms/FoldUniformOperands.cpp`)
+  drops a workload that is the same SSA value at every dispatch site. It
+  renumbers the live workloads densely, but it leaves `newOrdinals[dead]`
+  at its zero initializer. So a `workload.ordinal` that names a duplicate
+  of any workload *but the first* becomes ordinal 0.
+- It also leaves the export's `workgroup_count_from_slice` with its old,
+  duplicated operand list. The new dense ordinals no longer index that list;
+  upstream's own test checks for the duplicated list. This is the half
+  reported in iree-org/iree discussion 24813 (August 2026). It is still on
+  upstream `main`.
+- **Who hits it:** a dispatch whose operands carry the same dynamic extents
+  twice. In this model that is attention times V, `batch_matmul` of
+  P `[H, L, L]` with V `[H, L, 64]`.
+  - H = 12 heads is dynamic, because ONNX reshapes to `[1, L, -1, 64]`.
+  - Flow captures the workload once per operand, as `[H, L, H, L]` on the
+    CPU arm and `[L, H, H, L]` on the NPU arm. After the pass, one operand's
+    extent reads the other's ordinal.
+  - The workgroup count is then computed from the wrong extent. The kernel
+    body still uses the right one.
+  - The f32 BERT fuses differently and never captures a duplicated extent.
+- **Bug 1, CPU: under-dispatch.**
+  - P's row extent L is tagged with H's ordinal, so the count is sized for
+    12 rows per head.
+  - At 128 (two 64-row tiles per head) that launches 12 of the 24
+    workgroups the kernel delinearizes over. Heads 0-5 are computed, and
+    heads 6-11 keep whatever the buffer held, here the V codes that
+    occupied it before.
+  - At 64 one tile per head is enough, which is why 64 looked fine.
+  - The 64-row tile is inferred; the 6-of-12 heads split was measured.
+- **Bug 2, NPU: over-dispatch.**
+  - The NPU spec's int8 V path reorders the captured extents, so there it
+    is P's *batch* extent H that is tagged with L's ordinal.
+  - At 384 the matmul launches workgroups for 384 batches and reads 32x past
+    the end of P.
+  - gdb plus a SIGSEGV hook on the board put both faulting PCs (4 worker
+    threads) inside `main_graph$async_dispatch_16_batch_matmul_DxDx64xD_f32`,
+    layer 0's attention times V. The PC was mapped through the stripped
+    ELF's export table, and the fault was a load into the guard page past
+    a 156 MB anonymous host buffer.
+  - At 64 and 128 the over-read stays in mapped memory. The extra
+    workgroups also store past their output there, so those lengths were
+    right by luck, not by construction.
+- **The Q/K/V quantize-transposes are mis-tagged the same way** (48
+  dispatches differ in the NPU module: 12 each of the transposes `DxDx64`
+  and `DxD`, attention times V, and a harmless `D` quantize).
+
+How it was found, for the next one:
+
+1. Slice the ONNX graph to layer 0 (`onnx.utils.Extractor` after
+   `infer_shapes`, graph renamed `main_graph`) and import it ranged and
+   static. The single-output slice reproduces: 0.896 at 128, against
+   0.99937 static.
+   - Adding intermediate outputs hides the bug, because it changes the
+     fusion and the captured workloads.
+2. Use `--iree-flow-trace-dispatch-tensors` on the ranged and static builds
+   at 128 and diff each dispatch's outputs.
+   - Everything up to and including the softmax codes is bit-identical.
+   - The fused attention-times-V output is wrong on heads 6-11 exactly,
+     even recomputed in numpy from the dispatch's own traced inputs.
+3. The dispatch alone (`batch_matmul` plus fused quantize, `util.assume`
+   bounds) is correct, so the kernel is not the problem. Its dumped source
+   shows `workload.ordinal %L, 0` where the Flow dump has ordinal 3 of
+   `[H, L, H, L]`. The Stream dump shows the workload deduplicated to
+   `[H, L]`.
+
+**Minimal repro:** the lit case the patch adds to
+`Stream/Transforms/test/fold_uniform_operands.mlir`. An export with workload
+`[L, H, H, L]` and ordinals 0-3, dispatched as `[%l, %h, %h, %l]`:
+
+- Before the fix, the pass writes ordinals `0, 1, 0, 0` and leaves the slice
+  as `(%arg0, %arg1, %arg1, %arg0)`.
+- After it, the ordinals are `0, 1, 1, 0` and the slice is `(%arg0, %arg1)`.
+
+The existing upstream case only duplicated workload 0, where the zero
+default happens to be right.
+
+Gates for the fix (relinked libIREECompiler with only this object changed;
+x86 runs use stock `iree-compile` flags and no spec, board runs the stock
+NPU and `--no-offload` arms):
+
+- **Lit:** `fold_uniform_operands.mlir` passes with the patch. The new case
+  fails without it, on the ordinal line and on the slice.
+- **Layer-0 slice, x86:** 0.99949, 0.99937 and 0.99967 against ORT-QDQ at
+  64, 128 and 384. Before the fix: 0.99949, 0.896 and 0.832. 128 now equals
+  the static build.
+- **Whole model, cosine against f32, on the same tokens.** ORT-QDQ's own
+  error is the floor; calibrated at 128, it degrades at 384.
+
+  | QDQ BERT, symbolic | 64 | 128 | 384 |
+  |---|---|---|---|
+  | ORT-QDQ itself | 0.987 | 0.986 | 0.961 |
+  | x86 CPU, fixed | 0.986 | 0.988 | 0.953 |
+  | board `--no-offload`, before (the finding session's tokens) | 0.98 | 0.67 | 0.12 |
+  | board `--no-offload`, fixed | 0.986 | 0.984 | 0.956 |
+  | board NPU, before | ok | ok | **SIGSEGV** |
+  | board NPU, fixed | 0.988 | 0.986 | 0.948 |
+
+  - Against ORT-QDQ every fixed build sits at 0.979-0.985.
+  - The x86 static-128 build scores the same as the symbolic one to four
+    digits.
+  - The fixed NPU module is deterministic at 384.
+  - The unfixed one still segfaults there with the same tokens (rc 139).
+
+Not done:
+
+- Upstreaming the patch. It belongs in iree-org/iree with the lit case, as
+  the fix for discussion 24813.
+- An end-to-end repro below BERT. A one-dispatch `batch_matmul` with both
+  operands tied to the same two extents does not hit it: Flow sees one SSA
+  value and deduplicates before Stream. The duplicate only appears when two
+  computations of one extent are CSE'd after outlining.
 
 ## Phases and gates
 
