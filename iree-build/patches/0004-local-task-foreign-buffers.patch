@@ -1,0 +1,58 @@
+diff --git a/runtime/src/iree/hal/drivers/local_task/block_command_buffer.c b/runtime/src/iree/hal/drivers/local_task/block_command_buffer.c
+index 21bc9a88d3..2b6d15b2eb 100644
+--- a/runtime/src/iree/hal/drivers/local_task/block_command_buffer.c
++++ b/runtime/src/iree/hal/drivers/local_task/block_command_buffer.c
+@@ -385,7 +385,14 @@ static void iree_hal_block_command_buffer_profile_append_dispatch(
+ // if the backing is already committed while the command buffer records.
+ static bool iree_hal_block_command_buffer_needs_late_binding(
+     iree_hal_buffer_t* buffer) {
+-  return iree_hal_local_transient_buffer_isa(buffer);
++  // A buffer that cannot be mapped persistently -- another driver's, such as
++  // a Vulkan buffer a multi-device program shares with this queue -- is bound
++  // late too, and mapped (scoped) only while the queue executes it. Mapping
++  // it now would fail, and a scoped map is also what gives a non-coherent
++  // buffer its invalidate and flush around each execution.
++  return iree_hal_local_transient_buffer_isa(buffer) ||
++         !iree_all_bits_set(iree_hal_buffer_allowed_usage(buffer),
++                            IREE_HAL_BUFFER_USAGE_MAPPING_PERSISTENT);
+ }
+ 
+ // Finds or appends a late direct binding for a transient buffer. Late slots are
+diff --git a/runtime/src/iree/hal/drivers/local_task/task_queue.c b/runtime/src/iree/hal/drivers/local_task/task_queue.c
+index 6c9a541231..7bd5130be8 100644
+--- a/runtime/src/iree/hal/drivers/local_task/task_queue.c
++++ b/runtime/src/iree/hal/drivers/local_task/task_queue.c
+@@ -1560,6 +1560,33 @@ static iree_status_t iree_hal_task_queue_resolve_binding_entry(
+     iree_hal_buffer_mapping_t* mapping,
+     iree_hal_cmd_binding_entry_t* out_entry) {
+   if (binding->buffer) {
++    // A transient another driver allocated (Vulkan's queue_alloca returns this
++    // wrapper too) is marked dealloca-queued as soon as that driver accepts
++    // its queue_dealloca, which a multi-device program issues right after
++    // recording the buffer's last use, before this queue executes the use.
++    // Mapping the wrapper then fails. Map its staged backing instead, as the
++    // Vulkan HAL resolves its own wrappers: the semaphores order the use
++    // before the decommit. local-task never marks its own transients this way,
++    // so they keep the path below.
++    iree_hal_buffer_t* allocated = iree_hal_buffer_allocated_buffer(binding->buffer);
++    if (iree_hal_local_transient_buffer_isa(allocated) &&
++        iree_hal_local_transient_buffer_is_dealloca_queued(allocated)) {
++      iree_hal_buffer_t* backing =
++          iree_hal_local_transient_buffer_backing_buffer(allocated);
++      if (backing) {
++        iree_device_size_t length = binding->length;
++        if (length == IREE_HAL_WHOLE_BUFFER) {
++          length = iree_hal_buffer_byte_length(binding->buffer) - binding->offset;
++        }
++        IREE_RETURN_IF_ERROR(iree_hal_buffer_map_range(
++            backing, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_ANY,
++            iree_hal_buffer_byte_offset(binding->buffer) + binding->offset,
++            length, mapping));
++        out_entry->base = mapping->contents.data;
++        out_entry->length = mapping->contents.data_length;
++        return iree_ok_status();
++      }
++    }
+     IREE_RETURN_IF_ERROR(iree_hal_buffer_map_range(
+         binding->buffer, IREE_HAL_MAPPING_MODE_SCOPED,
+         IREE_HAL_MEMORY_ACCESS_ANY, binding->offset, binding->length, mapping));
