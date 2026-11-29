@@ -47,7 +47,7 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 |---|---|---|---|---|
 | 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N is structural per job at 8192: an output-channel split, measured on an LM head's decode step first |
 | 2 | [P10](#p10-s3--iree-compiles-the-cpu-softmax-with-a-4-wide-vector-tile-a-16-wide-tile-is-bit-identical-and-139x-faster-and-nothing-in-this-stack-can-set-it) | S3 | CPU softmax 4-wide tile; 16-wide is bit-identical and 1.39x on the kernel | First CPU lowering hook (a tuning spec); must apply to both arms |
-| 3 | [P12](#p12-s3--rank-3-convolutions-conv1d-never-reach-a-matcher-and-the-placement-report-cannot-show-it) | S3 | Conv1d never reaches a matcher, and the placement report cannot see it | Lower rank-3 conv through the H=1 2-D path |
+| 3 | [P12](#p12-s3--rank-3-convolutions-conv1d-never-reach-a-matcher-and-the-placement-report-cannot-show-it) | S3 | Conv1d never reaches a matcher, and the placement report cannot see it | **Fixed on `claude/p12-conv1d-lowering-e85554`, not merged**: both Whisper stem convs on the NPU, exact; the report names every non-candidate contraction. Move to Closed on merge |
 | 4 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | Rewrite constant-index `Gather` to `Slice` at import |
 | 5 | [C18](#c18-s2--whisper-tiny-encoders-cpu-arm-is-less-accurate-than-its-npu-arm-against-the-f32-oracle-and-nobody-knows-why) | S2 | Whisper-tiny CPU arm is the *less* accurate one (0.76 vs 0.30) | Run the CPU arm at f32 and layer-diff against ORT |
 | 6 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
@@ -698,6 +698,112 @@ up to 10 and strides up to 5 will then meet the existing limit that planning
 above 3x3 has capture backing only at stride 1 (the same note SegFormer's
 7x7 stride-4 stem hit). Then teach the audit to name an unmatched contraction.
 
+### Fixed 2026-11-29 (branch `claude/p12-conv1d-lowering-e85554`, base `a36c394`)
+
+**The compiler half.** `rocket-expand-conv1d-to-conv2d`
+(`RocketExpandConv1dPass.cpp`, in the spec right before the patchify
+rewrite) writes a `linalg.conv_1d_nwc_wcf` as a `conv_2d_nhwc_hwcf` of unit
+height. A 1xK kernel has no matcher and no admission class (both describe
+square 1x1 and 3x3 only), so when the planner *and* the admission envelope
+accept the squared problem, the kernel is written KxK with the taps in the
+middle row and zero rows above and below, and the input padded to K rows.
+The products against zero weights add exact zeros, so it is the same
+convolution bit for bit; it costs K times the multiply-adds on the NPU. If
+the squared problem is refused, the 1xK form is kept, so a CPU never pays
+for a squared kernel, and the record gives the true reason. No limit moved:
+wav2vec2's 10-wide stride-5 layer stays 1x10 and is recorded as
+non-square, and a 1x2 stride-2 layer comes out in the form
+`rocket-patchify-conv-to-matmul` turns into a matmul. Off the NPU
+(`--no-offload`, a `--place` rule) the pass does nothing, so the CPU arm
+compiles as before.
+
+Three things it has to get exactly right, each found by a convolution that
+offloaded but not on the path it should have [verified]:
+
+- **The pad is several reshapes away.** The channels-last conversion and
+  the spec's unit-extent fold leave the ONNX pad as `collapse(expand(pad))`
+  on a rank-2 `[W, C]` tensor. Stacking a height-only pad on top of that
+  offloaded the convolution with the padded input materialized on the CPU
+  (`3x3002x80`). The pass walks the reshapes back to the pad and merges the
+  rows into it.
+- **The pad-1 templates match a spelling.** They read a rank-5
+  `1x1xHxWxC` pad and a collapse. A rank-4 pad of the same amounts is
+  marked by `rocket-fold-conv-pad` and claimed by nothing. The pass emits
+  the rank-5 form.
+- **The bias decides which loop claims it.** The main loop runs after
+  `rocket-annotate-original-placement` tags every convolution, so no DAG
+  template can match there. A pad-1 convolution is claimed in the first loop
+  by the pad-1 *bias* template, which exists only once `rocket-fuse-conv-relu6`
+  has lifted a `broadcast` or `transpose(broadcast)` bias onto the BS plane.
+  The pass rebuilds the bias as a rank-4 broadcast. Without it the plain 3x3
+  matcher claims the convolution and the pad is fused into a CPU dispatch.
+
+Whisper's two stems now run on `rocket_dynamic_pad1_executable{,_s2}` and
+read their unpadded `3000 x 1` rows; the CNA pads.
+
+**The report half.** `rocket-plan-candidates` now also records every
+contraction-shaped op that is not a candidate, as `rocket.plan_uncovered`
+with operand shapes, a reason and the location: a convolution of any rank
+under the convolution interface (a multiply in the body, which leaves pooling
+out), `batch_matmul`, and a contraction written as a `linalg.generic`. The
+audit prints them in their own section ("none" when there are none),
+`--report-json` gains `uncovered` and `summary.uncovered`, `--strict-offload`
+fails on each one no `--place` rule put on the CPU, and `model_survey.py`
+pools them into the reason histogram as `no_matcher` and adds a column.
+Whisper's NPU arm now names its 8 attention `batch_matmul`s; before the
+compiler half, its CPU arm names the two Conv1d's too. The byte gate below
+names BERT's 24 and BLIP's 72 attention `batch_matmul`s, which is C15's gap
+read off the record rather than an op census.
+
+**Whisper-tiny encoder fp16, orangepi** (7.3.6, NPU 600 MHz, governor
+`performance`, NPU IRQs on cpu6). `tools/model_survey.py`, 6 repetitions,
+cold sample discarded, one run per build, base lib = `a36c394` relinked
+[measured]:
+
+| build | NPU sites | CPU sites | candidates | not candidates | NPU 4xA76 ms | NPU 8c ms | CPU 4xA76 ms | CPU 8c ms | NPU max\|err\| vs f32 ORT |
+|---|---|---|---|---|---|---|---|---|---|
+| `a36c394` | 24 | 65 | 24 (24 accepted) | (not recorded) | 625 [623-633] | 658 [652-666] | 860 | 779 | 0.299, top-5 != |
+| this change | 26 | 65 | 26 (26 accepted) | 8 `batch_matmul` | 592 [587-605] | 625 [623-634] | 855 | 769 | **0.0956**, top-5 == |
+
+The CPU arm is unchanged, at max|err| 0.7618 in both builds. On the NPU
+arm the two `conv` CPU dispatches are gone, and the input transpose dispatch
+now writes f16 instead of f32. The CPU site count stays at 65 because the
+GELU after each convolution is now its own CPU dispatch instead of being
+fused into the convolution's. The NPU arm is about 33 ms (5%) faster. The
+CPU time of the two convolutions was not profiled, so this run does not say
+how the 33 ms splits. The error drop is a lead for C18.
+
+Gates:
+
+- Lit 86/86. New: `rocket_expand_conv1d.mlir` (the real reshaped-pad
+  form, stride 2, valid, pointwise, k10 s5 kept 1x10, 1x2 s2 to patchify,
+  dilated, the bias broadcast, `rocket.no_npu`), `rocket_conv1d_match.mlir`
+  (the whole spec on an ONNX-form Conv1d: the pad-1 executable claims it and
+  reads the unpadded 64 x 1 input), and three uncovered cases in
+  `rocket_plan_candidates.mlir`, with a sum pool and an elementwise square
+  that must not be listed.
+- `cargo test -p rocket-compiler` 140/140, 4 new.
+- Board, `tools/e2e_conv_regression.py`, three new cases at Whisper's exact
+  shapes in the ONNX form, each pinned to its pad-1 executable: ternary
+  `conv1d_whisper_stem` (80 -> 384, W 3000) and `conv1d_whisper_stem_s2`
+  (384 -> 384, stride 2), **max|error| 0 at atol = rtol = 0** (1,152,000
+  and 576,000 elements); `conv1d_whisper_stem_s2_normal`, realistic
+  magnitudes, max|error| 0.0019 under the fp16 tolerance.
+- Byte gate, base lib against new lib (each with its own spec and
+  `rocket-compiler`): the ten CNN builds (static and ranged int8 and fp16
+  ResNet50, MobileNetV2, the survey's fp16 exports), the symbolic BERT and
+  the static BLIP on the NPU arm, plus the `--no-offload` arms of ResNet50
+  fp16 and MobileNetV2 fp16. All 14 are the same size and differ in 126
+  bytes: the spec and library sha256 in the build-identity record, and the
+  container checksums. Their reports' candidates, placement, reconciliation
+  and layout are identical.
+
+**Still open.** Kernels above 3 (wav2vec2's 10/5 and its 3/2s at stride 2)
+need square-kernel admission at those strides, which is C9's territory and a
+measurement, not this rewrite. `depthwise_conv_1d_nwc_wc` (a Conformer's
+depthwise conv) is not lowered and is listed as a non-candidate. The 1x2
+stride-2 patchify path is lit-tested only, with no board run.
+
 ---
 
 ## P15 (S3) — symbolic BLIP at 384 is 65 ms (9%) slower than static: a constant-index `Gather` divides by a runtime N
@@ -748,6 +854,16 @@ correctly in f16 even at a row std of 50 [verified 2026-11-29, host CPU]. The
 C14 method still applies -- expose intermediates as ORT outputs, and read
 ORT's optimized graph (`SessionOptions.optimized_model_filepath`) for
 `InsertedPrecisionFreeCast_` nodes, which mark ops ORT silently ran in f32.
+
+**Lead (2026-11-29, P12) [measured].** Moving only the two stem
+convolutions from the CPU to the NPU took the NPU arm's error from 0.299 to
+**0.0956**, with top-5 now matching the oracle. The NPU computes those
+convolutions with f16 inputs. The CPU dispatch they replaced
+(`conv_3000x384x3x80_f32xf16xf32`) read an f32 input. So most of the NPU
+arm's old error came from the CPU-compiled stem convolutions, not from the
+fp16 NPU. The CPU arm still runs them, which makes them the first suspect
+for its 0.76: diff the first conv's output against ORT before the
+layer-wise diff.
 
 ---
 

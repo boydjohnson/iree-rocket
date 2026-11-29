@@ -4,6 +4,8 @@ iree_lit_test_suite(
   SRCS
     "rocket_annotate_placement.mlir"
     "rocket_conv_layout.mlir"
+    "rocket_expand_conv1d.mlir"
+    "rocket_conv1d_match.mlir"
     "rocket_expand_gemv_to_matmul.mlir"
     "rocket_fuse_int8_requant_epilogue.mlir"
     "rocket_fuse_qdq_conv.mlir"

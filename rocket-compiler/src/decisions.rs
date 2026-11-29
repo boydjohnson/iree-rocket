@@ -87,7 +87,7 @@ impl DecisionRecord {
     /// the audit reports it as placed rather than as declined by a matcher.
     /// `placed` maps node name -> the rule that placed it, for those nodes.
     pub fn mark_placed(&mut self, placed: &std::collections::HashMap<String, String>) {
-        for decision in &mut self.decisions {
+        for decision in self.decisions.iter_mut().chain(self.uncovered.iter_mut()) {
             if let Some(rule) = placed.get(&decision.location) {
                 decision.decision = "cpu".to_string();
                 decision.status = "placed".to_string();
@@ -104,26 +104,24 @@ impl DecisionRecord {
 #[derive(Clone, Debug, Default)]
 pub struct DecisionRecord {
     pub decisions: Vec<Decision>,
+    /// Contraction-shaped ops that were *not* candidates
+    /// (`rocket.plan_uncovered`): a convolution of a rank or form no matcher
+    /// reads, a `batch_matmul`, a contraction written as a `linalg.generic`.
+    /// Each is a [`Decision`] with `decision = "cpu"`, `status =
+    /// "no_matcher"`, an empty layout and precision, and the operand shapes
+    /// as its `shape`. Kept apart from `decisions` so the candidate counts
+    /// mean what they always have; ISSUES.md P12 is why it exists at all.
+    pub uncovered: Vec<Decision>,
 }
 
 impl DecisionRecord {
     /// Reads every `rocket.plan_decisions` attribute in `ir_text`.
     pub fn scan(ir_text: &str) -> Self {
         let aliases = location_aliases(ir_text);
-        let mut decisions = Vec::new();
-        for line in ir_text.lines() {
-            let Some(marker) = line.find(DECISIONS_ATTR) else {
-                continue;
-            };
-            let function = symbol_name(&line[..marker]).unwrap_or_default();
-            let Some(array) = balanced(&line[marker + DECISIONS_ATTR.len()..], '[', ']') else {
-                continue;
-            };
-            for entry in top_level_groups(array, '{', '}') {
-                decisions.push(parse_decision(&function, entry, &aliases));
-            }
+        DecisionRecord {
+            decisions: scan_attr(ir_text, DECISIONS_ATTR, &aliases),
+            uncovered: scan_attr(ir_text, UNCOVERED_ATTR, &aliases),
         }
-        DecisionRecord { decisions }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -165,14 +163,22 @@ impl DecisionRecord {
 
     /// Counts over the candidates of one function.
     pub fn of_function(&self, function: &str) -> DecisionRecord {
-        DecisionRecord {
-            decisions: self
-                .decisions
-                .iter()
+        let own = |list: &[Decision]| {
+            list.iter()
                 .filter(|d| d.function == function)
                 .cloned()
-                .collect(),
+                .collect()
+        };
+        DecisionRecord {
+            decisions: own(&self.decisions),
+            uncovered: own(&self.uncovered),
         }
+    }
+
+    /// The uncovered contractions no `--place` rule put on the CPU: work the
+    /// NPU was never offered.
+    pub fn unplaced_uncovered(&self) -> impl Iterator<Item = &Decision> {
+        self.uncovered.iter().filter(|d| d.limit != "placement")
     }
 
     /// The candidates the compiler does not expect on the NPU, which is what
@@ -183,6 +189,27 @@ impl DecisionRecord {
 }
 
 const DECISIONS_ATTR: &str = "rocket.plan_decisions = ";
+const UNCOVERED_ATTR: &str = "rocket.plan_uncovered = ";
+
+/// Every entry of every `attr` array in `ir_text`, tagged with the function
+/// whose header carries it.
+fn scan_attr(ir_text: &str, attr: &str, aliases: &BTreeMap<String, String>) -> Vec<Decision> {
+    let mut out = Vec::new();
+    for line in ir_text.lines() {
+        let Some(marker) = line.find(attr) else {
+            continue;
+        };
+        // The first `@` on the header line is the function's own symbol.
+        let function = symbol_name(&line[..marker]).unwrap_or_default();
+        let Some(array) = balanced(&line[marker + attr.len()..], '[', ']') else {
+            continue;
+        };
+        for entry in top_level_groups(array, '{', '}') {
+            out.push(parse_decision(&function, entry, aliases));
+        }
+    }
+    out
+}
 
 /// Collects `#loc12 = loc("f.mlir":3:4)` alias definitions, unformatted:
 /// alias name -> the text after ` = `. MLIR prints a location inline the
@@ -547,7 +574,11 @@ impl fmt::Display for Decision {
                 self.kind, self.location, self.status
             )?,
         }
-        writeln!(f, "      {} {}", self.layout, self.shape)?;
+        if self.layout.is_empty() {
+            writeln!(f, "      {}", self.shape)?;
+        } else {
+            writeln!(f, "      {} {}", self.layout, self.shape)?;
+        }
         let explanation = self.limit_explanation();
         if !explanation.is_empty() {
             writeln!(f, "      {explanation}")?;
@@ -590,6 +621,37 @@ mod tests {
         assert_eq!(first.columns, 1);
         assert_eq!(first.location, "mnv2.mlir:134:10");
         assert!(first.accepted());
+    }
+
+    /// The contractions that were not candidates are read from their own
+    /// array on the same header, and kept out of the candidate counts
+    /// (ISSUES.md P12).
+    #[test]
+    fn uncovered_contractions_are_read_apart_from_the_candidates() {
+        let ir = r#"
+#loc9 = loc("/inner/layers.0/self_attn/MatMul")
+  util.func public @main_graph$async(%arg0: !hal.buffer_view) -> !hal.buffer_view attributes {rocket.plan_decisions = [{columns = 12 : i64, decision = "tiled", detail = "cbuf 3/9, tiles 12, columns 12", jobs = 12 : i64, kind = "matmul", layout = "row_major", limit = "none", loc = loc("/inner/layers.0/self_attn/k_proj/MatMul"), precision = "fp16", shape = "1500x384 x 384x384", status = "ok"}], rocket.plan_uncovered = [{decision = "cpu", detail = "no matcher reads linalg.conv_1d_nwc_wcf; the convolution path takes 2-D NHWC and NCHW convolutions", kind = "conv_1d_nwc_wcf", limit = "semantics", loc = loc("/inner/conv1/Conv"), shape = "1x3002x80 x 3x80x384 -> 1x3000x384", status = "no_matcher"}, {decision = "cpu", detail = "no matcher reads linalg.batch_matmul", kind = "batch_matmul", limit = "semantics", loc = #loc9, shape = "6x1500x64 x 6x64x1500 -> 6x1500x1500", status = "no_matcher"}]} {
+    util.return %arg0 : !hal.buffer_view
+  }
+"#;
+        let record = DecisionRecord::scan(ir);
+        assert_eq!(record.decisions.len(), 1);
+        assert_eq!(record.accepted(), 1);
+        assert_eq!(record.uncovered.len(), 2);
+        let conv = &record.uncovered[0];
+        assert_eq!(conv.function, "main_graph$async");
+        assert_eq!(conv.kind, "conv_1d_nwc_wcf");
+        assert_eq!(conv.shape, "1x3002x80 x 3x80x384 -> 1x3000x384");
+        assert_eq!(conv.status, "no_matcher");
+        assert_eq!(conv.limit, "semantics");
+        assert_eq!(conv.location, "/inner/conv1/Conv");
+        assert!(!conv.accepted());
+        assert_eq!(
+            record.uncovered[1].location,
+            "/inner/layers.0/self_attn/MatMul"
+        );
+        assert_eq!(record.of_function("main_graph$async").uncovered.len(), 2);
+        assert_eq!(record.of_function("other").uncovered.len(), 0);
     }
 
     /// The `detail` string carries commas and the shape summary carries
