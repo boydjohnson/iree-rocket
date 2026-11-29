@@ -86,8 +86,9 @@ jobs:
 
       # Two inputs: an ONNX import that kept its node names (NameLocs), and a
       # lit test with no locations at all, which the parser fills with
-      # file positions. Both arms, since --no-offload compiles from a
-      # per-process temporary spec.
+      # file positions. Both arms: --no-offload marks the module
+      # `rocket.no_npu`, or, with a nightly library that predates it, compiles
+      # from a per-process temporary spec (spec::neutralize).
       - name: Compile twice, compare bytes
         run: |
           set -euo pipefail

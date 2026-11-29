@@ -63,6 +63,57 @@ pub fn validate_module_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// The string `RocketSections.h` compiles into a library that understands
+/// `rocket.no_npu`; see [`library_identity`].
+pub const NO_NPU_MARKER: &[u8] = b"rocket.no_npu";
+
+/// What the build record says about the library, and one capability the
+/// driver needs to know before choosing a spec.
+pub struct LibraryIdentity {
+    pub sha256: String,
+    /// The plugin reads `rocket.no_npu`, so `--cpu` needs no rewritten spec.
+    /// A library built before that does not, and gets the old
+    /// `spec::neutralize` rewrite instead. The nightly library a CI job
+    /// borrows can lag this repository by a day.
+    pub no_npu_marker: bool,
+}
+
+/// One pass over the library: its hash, and whether the plugin's
+/// `rocket.no_npu` string is in it.
+pub fn library_identity(path: &Path) -> Result<LibraryIdentity, String> {
+    let mut file =
+        fs::File::open(path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut carry: Vec<u8> = Vec::new();
+    let mut found = false;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        if !found {
+            // Search the previous chunk's tail plus this chunk, so a marker
+            // split across two reads is still seen.
+            carry.extend_from_slice(&buffer[..read]);
+            found = carry
+                .windows(NO_NPU_MARKER.len())
+                .any(|window| window == NO_NPU_MARKER);
+            let keep = NO_NPU_MARKER.len() - 1;
+            if carry.len() > keep {
+                carry.drain(..carry.len() - keep);
+            }
+        }
+    }
+    Ok(LibraryIdentity {
+        sha256: format!("sha256:{:x}", hasher.finalize()),
+        no_npu_marker: found,
+    })
+}
+
 /// `sha256:<hex>` of a string.
 pub fn sha256_text(text: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
@@ -327,6 +378,23 @@ mod tests {
         let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
         fs::write(&path, &bytes).unwrap();
         assert_eq!(sha256_file(&path).unwrap(), sha256_hex(&bytes));
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_library_scan_finds_a_marker_split_across_reads() {
+        let path =
+            std::env::temp_dir().join(format!("rocket-identity-marker-{}", std::process::id()));
+        // The marker straddles the 1 MiB read boundary.
+        let mut bytes = vec![0u8; (1 << 20) - 5];
+        bytes.extend_from_slice(NO_NPU_MARKER);
+        bytes.extend_from_slice(&[7u8; 100]);
+        fs::write(&path, &bytes).unwrap();
+        let identity = library_identity(&path).unwrap();
+        assert!(identity.no_npu_marker);
+        assert_eq!(identity.sha256, sha256_hex(&bytes));
+        fs::write(&path, vec![1u8; 3 << 20]).unwrap();
+        assert!(!library_identity(&path).unwrap().no_npu_marker);
         fs::remove_file(&path).unwrap();
     }
 

@@ -73,6 +73,7 @@
 #include <optional>
 #include <vector>
 
+#include "RocketSections.h"
 #include "iree/compiler/Dialect/LinalgExt/IR/LinalgExtOps.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
@@ -391,7 +392,8 @@ struct RocketFoldConstantDequantPass
   }
 
   void runOnOperation() final {
-    if (!offload) {
+    // `rocket.no_npu` (--cpu, --gpu) says the same as `offload = false`.
+    if (!offload || rocketNpuExcluded(getOperation())) {
       return;
     }
     SmallVector<DequantizeAffineOp> candidates;
