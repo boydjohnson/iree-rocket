@@ -385,7 +385,7 @@ fn plan_conv_checked(desc: &rocket_plan_conv_desc_t) -> Result<ConvPlan, Refusal
     Ok(ConvPlan::try_new(shape, kernels)?)
 }
 
-fn plan_matmul_checked(desc: &rocket_plan_matmul_desc_t) -> Result<ConvPlan, Refusal> {
+fn plan_matmul_checked(desc: &rocket_plan_matmul_desc_t) -> Result<fc::Plan, Refusal> {
     let precision = precision(desc.precision, &desc.quantization)?;
     let shape = fc::Shape::try_new(
         narrow(desc.m, "m")?,
@@ -398,7 +398,20 @@ fn plan_matmul_checked(desc: &rocket_plan_matmul_desc_t) -> Result<ConvPlan, Ref
         desc.activation_ceiling,
         precision,
     )?);
-    Ok(fc::Plan::try_new(shape)?.conv_plan().clone())
+    Ok(fc::Plan::try_new(shape)?)
+}
+
+/// [`summarize`] for a matmul. A transposed plan (`fc::Plan::transposed`,
+/// the width-1 lowering past the width-`M` notch ceiling) is planned at
+/// width 1 and height `M`, but writes the same `M`-pixel cube, so the
+/// extents reported are the matmul's own `M x 1`: the compiler compares
+/// them against the op, and the cube a consumer chains from is that one.
+fn summarize_matmul(plan: &fc::Plan) -> Result<rocket_plan_conv_plan_t, Refusal> {
+    let mut summary = summarize(plan.conv_plan())?;
+    if plan.transposed() {
+        std::mem::swap(&mut summary.output_width, &mut summary.output_height);
+    }
+    Ok(summary)
 }
 
 /// Copies `message` into the caller's buffer, truncated and NUL-terminated.
@@ -435,7 +448,7 @@ unsafe fn boundary<D>(
     message: *mut c_char,
     message_capacity: usize,
     struct_size_of: impl Fn(&D) -> u32,
-    plan: impl Fn(&D) -> Result<ConvPlan, Refusal>,
+    plan: impl Fn(&D) -> Result<rocket_plan_conv_plan_t, Refusal>,
 ) -> u32 {
     let outcome = catch_unwind(AssertUnwindSafe(
         || -> Result<rocket_plan_conv_plan_t, Refusal> {
@@ -459,8 +472,7 @@ unsafe fn boundary<D>(
                 }
             }
             let policy = policy_of(policy)?;
-            let planned = with_policy(policy, || plan(desc))?;
-            summarize(&planned)
+            with_policy(policy, || plan(desc))
         },
     ));
     match outcome {
@@ -559,7 +571,7 @@ pub unsafe extern "C" fn rocket_plan_conv(
             message,
             message_capacity,
             |d| d.struct_size,
-            plan_conv_checked,
+            |d| summarize(&plan_conv_checked(d)?),
         )
     }
 }
@@ -583,7 +595,7 @@ pub unsafe extern "C" fn rocket_plan_matmul(
             message,
             message_capacity,
             |d| d.struct_size,
-            plan_matmul_checked,
+            |d| summarize_matmul(&plan_matmul_checked(d)?),
         )
     }
 }
@@ -1735,6 +1747,38 @@ mod tests {
             call(&desc(64, 64, 4097)),
             ROCKET_PLAN_UNVALIDATED_CONFIGURATION
         );
+    }
+
+    #[test]
+    fn a_transposed_matmul_reports_its_own_extents() {
+        // ISSUES.md P11: M 16384 plans at width 1, but the compiler compares
+        // the planner's output extents against the op's M x 1.
+        let desc = rocket_plan_matmul_desc_t {
+            struct_size: size_of::<rocket_plan_matmul_desc_t>() as u32,
+            precision: 0,
+            m: 16384,
+            k: 32,
+            n: 128,
+            activation: 0,
+            activation_ceiling: 0.0,
+            quantization: rocket_plan_quantization_t::default(),
+        };
+        let mut plan = rocket_plan_conv_plan_t {
+            struct_size: size_of::<rocket_plan_conv_plan_t>() as u32,
+            ..Default::default()
+        };
+        let status = unsafe {
+            rocket_plan_matmul(&desc, std::ptr::null(), &mut plan, std::ptr::null_mut(), 0)
+        };
+        assert_eq!(status, ROCKET_PLAN_OK);
+        assert_eq!((plan.output_width, plan.output_height), (16384, 1));
+        let reference = fc::Plan::new(fc::Shape::new(16384, 32, 128, Precision::Fp16));
+        assert!(reference.transposed());
+        assert_eq!(
+            plan.tile_count as usize,
+            reference.conv_plan().tiles().len()
+        );
+        assert_eq!(plan.column_count, 1);
     }
 
     #[test]

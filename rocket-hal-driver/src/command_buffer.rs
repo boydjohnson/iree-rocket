@@ -4101,8 +4101,10 @@ unsafe fn dispatch_impl(
                     .unwrap_or_else(|| fc::Plan::new(*shape));
                 // The width-1 lowering reads the same input bytes -- M
                 // pixels in raster order -- as a column instead of a row, so
-                // a replica's input bands are bands of rows.
-                let input_geometry = if plan.row_major_output() {
+                // a replica's input bands are bands of rows. That is every
+                // row-major plan, and a cube plan whose M the width-M
+                // lowering cannot program (`fc::Plan::transposed`, P11).
+                let input_geometry = if plan.transposed() {
                     input_geometry.map(|geometry| BandGeometry {
                         width: geometry.height,
                         height: geometry.width,
@@ -4168,12 +4170,27 @@ unsafe fn dispatch_impl(
                         .tiles()
                         .iter()
                         .enumerate()
-                        .map(|(index, tile)| TileRect {
-                            index,
-                            row: tile.rows.out_first as usize,
-                            rows: tile.rows.out_rows as usize,
-                            column: tile.columns.out_first as usize,
-                            columns: tile.columns.out_cols as usize,
+                        .map(|(index, tile)| {
+                            if plan.transposed() && !plan.row_major_output() {
+                                // A transposed cube plan's rows are the
+                                // matmul's rows, which the cube compaction
+                                // addresses as columns of the width-M image.
+                                TileRect {
+                                    index,
+                                    row: 0,
+                                    rows: 1,
+                                    column: tile.rows.out_first as usize,
+                                    columns: tile.rows.out_rows as usize,
+                                }
+                            } else {
+                                TileRect {
+                                    index,
+                                    row: tile.rows.out_first as usize,
+                                    rows: tile.rows.out_rows as usize,
+                                    column: tile.columns.out_first as usize,
+                                    columns: tile.columns.out_cols as usize,
+                                }
+                            }
                         })
                         .collect()
                 };

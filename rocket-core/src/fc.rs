@@ -26,7 +26,7 @@
 
 use crate::{
     conv::{self, Activation, ConvPlan, Precision},
-    error::PlanError,
+    error::{PlanError, PlanErrorCode},
 };
 
 /// The 1x1 spatial kernel used by every captured FC program.
@@ -201,6 +201,7 @@ pub struct Plan {
     shape: Shape,
     conv: ConvPlan,
     row_major_output: bool,
+    transposed: bool,
 }
 
 impl Plan {
@@ -211,12 +212,52 @@ impl Plan {
     }
 
     /// [`Plan::new`], returning the planner's refusal instead of panicking.
+    ///
+    /// The width-`M` lowering first, as captured. Where its register program
+    /// cannot hold the row -- a column-tiled output line whose notch is past
+    /// `DPU_DATA_CUBE_NOTCH_ADDR`, which is where a matmul `M` near 10238
+    /// stops ([`conv::MAX_OUTPUT_NOTCH`]) -- the same convolution is planned
+    /// at width 1 and height `M` instead
+    /// ([`Shape::try_as_row_major_output_conv_shape`]), still writing the
+    /// NC1HWC2 cube. An NC1HWC2 cube of `M` pixels is the same bytes as a
+    /// row or as a column, so the input it packs, the output it writes and
+    /// everything that chains from it are unchanged; only the tiles become
+    /// bands of rows. Every shape the width-`M` lowering plans keeps its
+    /// plan, byte for byte. ISSUES.md P11.
     pub fn try_new(shape: Shape) -> Result<Plan, PlanError> {
-        Ok(Plan {
-            shape,
-            conv: ConvPlan::try_new(shape.try_as_conv_shape()?, KERNELS)?,
-            row_major_output: false,
-        })
+        let transposed = |shape: Shape| {
+            shape
+                .try_as_row_major_output_conv_shape()
+                .and_then(|conv| ConvPlan::try_new(conv, KERNELS))
+                .map(|conv| Plan {
+                    shape,
+                    conv,
+                    row_major_output: false,
+                    transposed: true,
+                })
+        };
+        // Past this no column partition can program the row -- every tile
+        // is at most `MAX_DATAIN_WIDTH` wide, so the notch is at least
+        // `M - MAX_DATAIN_WIDTH` -- and the width-M search would only spend
+        // its time refusing (a tenth of a millisecond at K 256, per record).
+        if shape.m > conv::MAX_OUTPUT_NOTCH + conv::MAX_DATAIN_WIDTH
+            && let Ok(plan) = transposed(shape)
+        {
+            return Ok(plan);
+        }
+        match ConvPlan::try_new(shape.try_as_conv_shape()?, KERNELS) {
+            Ok(conv) => Ok(Plan {
+                shape,
+                conv,
+                row_major_output: false,
+                transposed: false,
+            }),
+            // The width-M refusal is the one that explains the shape.
+            Err(error) if error.code() == PlanErrorCode::HardwareLimit => {
+                transposed(shape).map_err(|_| error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Plans the width-1 lowering whose tiles the HAL points straight at a
@@ -235,6 +276,7 @@ impl Plan {
             shape,
             conv,
             row_major_output: true,
+            transposed: true,
         })
     }
 
@@ -246,6 +288,14 @@ impl Plan {
     /// ([`Plan::try_new_row_major_output`]) rather than an NC1HWC2 cube.
     pub fn row_major_output(&self) -> bool {
         self.row_major_output
+    }
+
+    /// Whether the plan is the width-1, height-`M` lowering: true for every
+    /// [`Plan::row_major_output`] plan, and for a cube-output plan whose
+    /// `M` the width-`M` lowering could not program ([`Plan::try_new`]).
+    /// Its tiles are bands of rows, and a tile's rows are the matmul's rows.
+    pub fn transposed(&self) -> bool {
+        self.transposed
     }
 
     /// Exposes the underlying convolution plan for storage and scheduling
@@ -300,6 +350,126 @@ mod tests {
             296
         );
         assert_eq!(plan, Plan::new(plan.shape()));
+    }
+
+    /// The tiles of `plan` in matmul rows: `(first, count)` per tile.
+    fn matmul_rows(plan: &Plan) -> Vec<(u32, u32)> {
+        plan.conv_plan()
+            .tiles()
+            .iter()
+            .map(|tile| {
+                if plan.transposed() {
+                    (tile.rows.out_first, tile.rows.out_rows)
+                } else {
+                    (tile.columns.out_first, tile.columns.out_cols)
+                }
+            })
+            .collect()
+    }
+
+    /// Every matmul row covered exactly once, in order.
+    fn assert_covers(plan: &Plan, m: u32) {
+        let mut next = 0;
+        for (first, count) in matmul_rows(plan) {
+            assert_eq!(first, next, "tiles must cover the rows in order");
+            next += count;
+        }
+        assert_eq!(next, m);
+    }
+
+    #[test]
+    fn one_slab_rows_column_tile_at_the_datain_width_field() {
+        // ISSUES.md P11: at K <= 32 there is one slab, so the slab-base rule
+        // never bound the tile width, and 4096 x 32 planned as one
+        // 4096-wide tile that the 11-bit `CNA_DATA_SIZE0.datain_width`
+        // cannot hold.
+        for k in [16, 32] {
+            let plan =
+                Plan::try_new(Shape::try_new(4096, k, 32, Precision::Fp16).unwrap()).unwrap();
+            assert!(!plan.transposed());
+            assert!(
+                plan.conv_plan()
+                    .tiles()
+                    .iter()
+                    .all(|tile| tile.columns.in_cols <= conv::MAX_DATAIN_WIDTH)
+            );
+            assert_eq!(plan.conv_plan().output_column_widths().len(), 3);
+            assert_covers(&plan, 4096);
+        }
+        // Inside one tile nothing moves.
+        let plan = Plan::try_new(Shape::try_new(2047, 32, 32, Precision::Fp16).unwrap()).unwrap();
+        assert_eq!(plan.conv_plan().tiles().len(), 1);
+    }
+
+    #[test]
+    fn m_past_the_notch_ceiling_plans_transposed() {
+        // SegFormer-b0's stage-1 and decode-head matmuls, M = 128 x 128.
+        for (k, n) in [
+            (32, 32),
+            (32, 128),
+            (128, 32),
+            (32, 256),
+            (1024, 256),
+            (256, 150),
+        ] {
+            let shape = Shape::try_new(16384, k, n, Precision::Fp16).unwrap();
+            // The width-M lowering is refused as a register field, not a
+            // measurement: the shared-image notch is past 13 bits.
+            let wide = ConvPlan::try_new(shape.try_as_conv_shape().unwrap(), KERNELS)
+                .expect_err("width 16384 cannot be column-tiled");
+            assert_eq!(wide.code(), PlanErrorCode::HardwareLimit, "{wide}");
+            let plan = Plan::try_new(shape).unwrap();
+            assert!(plan.transposed() && !plan.row_major_output());
+            let conv = plan.conv_plan().shape();
+            assert_eq!((conv.width, conv.height), (1, 16384));
+            assert!(
+                plan.conv_plan()
+                    .tiles()
+                    .iter()
+                    .all(|tile| tile.columns.out_cols == 1)
+            );
+            assert_covers(&plan, 16384);
+            // The same cube: identical scratch, so packing, compaction and
+            // chaining see no difference.
+            assert_eq!(
+                conv.output_scratch_bytes(KERNELS),
+                shape
+                    .try_as_conv_shape()
+                    .unwrap()
+                    .output_scratch_bytes(KERNELS)
+            );
+        }
+    }
+
+    #[test]
+    fn shapes_the_width_m_lowering_plans_keep_their_plan() {
+        // The fallback only engages on a refusal, so every shape that
+        // planned before keeps its plan byte for byte.
+        for (m, k, n) in [
+            (197, 768, 768),
+            (4096, 64, 64),
+            (8192, 64, 64),
+            (577, 3072, 768),
+        ] {
+            let shape = Shape::try_new(m, k, n, Precision::Fp16).unwrap();
+            let plan = Plan::try_new(shape).unwrap();
+            assert!(!plan.transposed());
+            assert_eq!(
+                plan.conv_plan(),
+                &ConvPlan::try_new(shape.try_as_conv_shape().unwrap(), KERNELS).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn the_notch_ceiling_sits_where_the_fields_say() {
+        // Column tiles are at most 2047 wide, so a width-M output row stops
+        // being programmable once `M - narrowest tile` passes 8191.
+        let plans = |m| Plan::try_new(Shape::try_new(m, 32, 32, Precision::Fp16).unwrap()).unwrap();
+        assert!(!plans(10000).transposed());
+        assert!(plans(12000).transposed());
+        assert!(plans(65536).transposed());
+        assert_covers(&plans(65536), 65536);
     }
 
     #[test]

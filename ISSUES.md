@@ -45,7 +45,7 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
-| 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | `find_structural_limits` first (a limit is policy until it says otherwise), then a tiled-M/N plan |
+| 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N is structural per job at 8192: an output-channel split, measured on an LM head's decode step first |
 | 2 | [P10](#p10-s3--iree-compiles-the-cpu-softmax-with-a-4-wide-vector-tile-a-16-wide-tile-is-bit-identical-and-139x-faster-and-nothing-in-this-stack-can-set-it) | S3 | CPU softmax 4-wide tile; 16-wide is bit-identical and 1.39x on the kernel | First CPU lowering hook (a tuning spec); must apply to both arms |
 | 3 | [P12](#p12-s3--rank-3-convolutions-conv1d-never-reach-a-matcher-and-the-placement-report-cannot-show-it) | S3 | Conv1d never reaches a matcher, and the placement report cannot see it | **Fixed on `claude/p12-conv1d-lowering-e85554`, not merged**: both Whisper stem convs on the NPU, exact; the report names every non-candidate contraction. Move to Closed on merge |
 | 4 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | Rewrite constant-index `Gather` to `Slice` at import |
@@ -607,10 +607,66 @@ the pilot lists as one of three unisolated reasons its prefill is slower than
 Qwen3's (P13). Whether the head matters for an LLM's decode step has not been
 measured here.
 
-**Next step.** Run `find_structural_limits` on M and N past 4096; if they are
-policy, plan column and row tiles (COMPILER_ROADMAP section 5 already says the
-planner owns tiling), and measure SegFormer first, since its M is the cleaner
-case (one big matmul, no vocabulary-sized weights to pack).
+**Answered 2026-11-29: M is policy, N is structural per job.** `find_structural_limits`
+said both were policy: the planner planned `M` and `N` "ok" to 65536. That
+was the planner's answer, not the hardware's. Emitting the register programs
+(`iree-rocket-hal/examples/matmul_field_probe.rs`, where `Bits::new` asserts
+each field's width) overflowed four fields the planner never checked:
+
+| field | width | what overflowed it |
+|---|---|---|
+| `CNA_DATA_SIZE0.datain_width` | 11 bits | a one-entry tile (fp16 `K` <= 32, int8 `K` <= 64): the slab-base rule bounds tile width only at two or more entries, so 4096 x 32 planned as one 4096-wide tile. **A live bug inside today's ceiling**, reached by any `M` 2048..4096 matmul with small `K` whose output is chained (the cube writer); the row-major writer was already transposed |
+| `DPU_DATA_CUBE_NOTCH_ADDR` | 13 bits | a column-tiled output row: the notch is `full width - tile width`, so a width-M row stops near 10238 pixels |
+| `DPU_DATA_CUBE_CHANNEL` | 13 bits | `N` past 8192 in one job |
+| `CNA_WEIGHT_SIZE2.weight_kernels` | 14 bits | `N` past 16383 |
+
+All four are planner rules now (`rocket-core/src/conv.rs`: `MAX_DATAIN_WIDTH`,
+`MAX_OUTPUT_NOTCH`, `MAX_JOB_OUTPUT_CHANNELS`). Width-M plans that already
+encoded keep their plans byte for byte. A 7680-shape sweep diffed old against
+new and changed only widths 2048 and 4096 at one CBUF entry per pixel, every one of
+which used to overflow.
+
+- **M.** Past the notch ceiling, `fc::Plan::try_new` plans the transposed width-1, height-M
+  lowering and keeps writing the NC1HWC2 cube. That cube is the same bytes,
+  so packing, chaining and compaction are unchanged, and the tiles are bands
+  of rows. This is the tiled-M plan. It needed no new tile type, because the row-major
+  writer already used this geometry. Measured on orangepi:
+  - the HAL `onehot` read map is exact for `1 x M` at M 16384 (K 32 to 256),
+    32768 and 65536; for fp16 one-entry column tiles at 2048, 3000, 4096,
+    8192 and 10000 (notch 8000); and for int8 ones at 4096 (K 32, 64) and
+    8192 (K 64), against an exact 2047 control. These shapes run on the
+    int8 conv arm too, whose admission has no width bound;
+  - with the admission constant raised to 16384 in a scratch build, the compiled
+    differential (`tools/e2e_matmul_regression.py`) was bit-exact for `M`
+    16384 alone, and chained 16384 x 32 -> 128 -> 32 with fan-out on and off;
+  - SegFormer-b0 then offloaded 75 of 76 candidates (was 62) and its CPU
+    dispatch sites fell from 196 to 191, with argmax still equal to the f32 oracle.
+- **But SegFormer got slower:** 413 / 428 ms -> 483 / 496 ms on 4xA76 (two
+  alternated rounds, same runtime; the CPU arm is 611 ms both ways). All 13
+  matmuls have `K` or `N` = 32 (about 470 MMAC in total), and on the CPU they were fused with
+  their epilogues. On the NPU they cost about 72 ms per inference (NPU time about 29 ms).
+  So `MAX_ADMITTED_MATMUL_M` **stays 4096**, and its doc comment says why.
+  The default build leaves SegFormer exactly as it was: 62 / 196 sites, and a vmfb that
+  differs only in the embedded library hash. Raising the constant is one line,
+  for a model whose rows past 4096 are compute-heavy (an LLM prefill past
+  4096 tokens), and that model has to be measured.
+- **Found on the way: planning a tall image was quadratic.** `Tile::split_greedy_to_capacity` scanned
+  every remaining row per tile: 1.3 ms to plan M 16384 on the host, paid at
+  every command-buffer record. It now starts the scan at the tallest tile that can fit
+  (`max_input_rows / stride`), which gives the same plans (the sweep above) in
+  under a microsecond. Tall plans inside today's ceiling get the same speedup
+  (M 4096 row-major: 68 us -> 0.4 us).
+- **N** is structural for one job at 8192. The LM heads (BLIP 30524,
+  SmolLM2 49152, Qwen3 151936) need an output-channel split: N in column
+  tiles, each with its own weight, bias and output-surface offset, which the planner does
+  not do. `find_structural_limits` now says `HardwareLimit` for them rather than
+  "ok". N from 4097 to 8192 is policy, but no surveyed model sits in that range.
+
+**Next step.** For N: an output-channel split in `ConvPlan` (weights offset by
+`c0 * K`, output by surface group, bias by channel), gated with the read map,
+then measured on Qwen3's decode step. At M = 1 the LM head is about 155 M
+MAC of weight streaming, the case the NPU is most likely to win. For M: nothing,
+until a model with compute-heavy matmuls past 4096 rows is surveyed.
 
 ---
 

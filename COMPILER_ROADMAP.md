@@ -504,6 +504,16 @@ plans every shape steps 1 and 2 were written for:
 | matmul `M` to 65536 | ok, 737 tiles -- `ConvPlan` *already* splits `M` |
 | conv `Cin` / matmul `K` | ok to 8192; refuses at 16384 |
 
+**Correction 2026-11-29 (ISSUES.md P11): the first three rows were the
+planner's answer, and the register program disagreed.** Emitting the
+programs overflowed `DPU_DATA_CUBE_CHANNEL` (13 bits) past `Cout`/`N` 8192,
+and for `M` it overflowed `datain_width` at one CBUF entry and the output notch past about 10238.
+Those are planner refusals now. `M` plans to 65536 again through a
+transposed width-1 lowering, but `N` past 8192 is a real wall for one job,
+so step 2 below (output-channel splits) is needed for an LLM's `lm_head`.
+`iree-rocket-hal/examples/matmul_field_probe.rs` is the check to run
+before reading a planner "ok" as headroom.
+
 Not one refusal in that sweep is structural; even the `Cin` 16384 one is a
 CBUF *grant* message, not a register field. Every limit that kept these
 shapes on the CPU was an `admission.rs` ceiling -- `UnvalidatedConfiguration`,

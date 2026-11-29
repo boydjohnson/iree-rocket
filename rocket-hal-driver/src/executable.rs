@@ -1351,8 +1351,15 @@ impl MatmulExecutable {
                 "matmul",
             )?;
         }
-        let conv = shape.try_as_conv_shape().map_err(plan_refusal)?;
-        validate_conv_shape(&conv, fc::KERNELS).map_err(plan_refusal)?;
+        // Validated through the FC planner, not as the width-M convolution:
+        // past the width-M lowering's notch ceiling the FC plan is the
+        // transposed width-1 one (`fc::Plan::try_new`, ISSUES.md P11), and
+        // the width-M convolution alone would refuse an M the dispatch runs.
+        shape.try_as_conv_shape().map_err(plan_refusal)?;
+        match std::panic::catch_unwind(|| fc::Plan::try_new(shape).map(|_| ())) {
+            Ok(planned) => planned.map_err(plan_refusal)?,
+            Err(_) => return Err("matmul planner panicked instead of refusing"),
+        }
         Ok(shape)
     }
 }
