@@ -424,6 +424,7 @@ dependencies = [
  "clap",
  "libloading",
  "rocket-plan-ffi",
+ "serde_json",
  "sha2",
 ]
 
