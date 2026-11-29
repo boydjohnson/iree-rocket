@@ -529,8 +529,8 @@ fn resolve_placement(
     if common.strict_offload && !sections::placed_off_npu(graph, &resolution).is_empty() {
         return Err(
             "--strict-offload fails any convolution or matmul left on the CPU, and \
-                    --place puts some there on purpose; the two are contradictory until \
-                    --strict replaces --strict-offload (device-placement-design.md, Phase 2)"
+                    --place puts some there on purpose; use --strict, which holds every node \
+                    to its rule's device and every other node to the NPU"
                 .into(),
         );
     }
@@ -804,9 +804,10 @@ fn assert_nothing_offloaded(report: &report::PlacementReport) -> Result<(), Box<
 /// Whether this invocation has to stop at `executable-targets` to look at
 /// the module before finishing the compile.
 fn needs_placement_pass(common: &cli::CommonArgs) -> bool {
-    // `--place` reads the decision record for the planner's reason when a
-    // node placed on the NPU did not get there.
+    // `--place` and `--strict` read the decision record for the planner's
+    // reason when a node that should be on the NPU did not get there.
     !common.place.is_empty()
+        || common.strict
         || common.no_offload
         || common.strict_offload
         || common.strict_layout
@@ -843,11 +844,20 @@ fn deliver_audit(
 fn placed_dispatches(invocation: &Invocation) -> Result<Vec<sections::Dispatch>, Box<dyn Error>> {
     // `rocket.sections` has done its job once every matcher has run; take it
     // off so it rides no further.
-    Ok(invocation.edit_module(|api, module| {
+    let dispatches = invocation.edit_module(|api, module| {
         sections::remove_sections(api, module);
         sections::remove_no_npu(api, module);
         sections::read_dispatches(api, module)
-    })?)
+    })?;
+    if env::var_os("ROCKET_DEBUG_DISPATCHES").is_some() {
+        for d in &dispatches {
+            eprintln!(
+                "DISPATCH {} {} {:?} body={:?}",
+                d.device, d.entry_point, d.nodes, d.body_nodes
+            );
+        }
+    }
+    Ok(dispatches)
 }
 
 /// `--npu` alone: every dispatch the pin put on the CPU is one the set has
@@ -898,6 +908,40 @@ fn apply_placement(
         identity::set_module_identity(api, module, &common.module_name, &record);
     })?;
     Ok(())
+}
+
+/// `--strict`: every node on its first-choice device (`sections::strict_failure`).
+/// It reads node names, so a module without them is a failure of its own
+/// rather than a silent pass.
+fn strict_failure(
+    common: &cli::CommonArgs,
+    graph: &placement::Graph,
+    resolution: Option<&placement::Resolution>,
+    dispatches: &[sections::Dispatch],
+    outcome: &sections::Outcome,
+    npu_in_set: bool,
+    record: &decisions::DecisionRecord,
+) -> Option<String> {
+    if !common.strict {
+        return None;
+    }
+    if npu_in_set && graph.nodes.iter().all(|node| node.name.is_empty()) {
+        return Some(
+            "--strict checks every ONNX node, and this module carries no node names: import \
+             it with tools/import_onnx.py, which keeps them (--strict-offload checks \
+             convolution and matmul candidates without names)"
+                .to_string(),
+        );
+    }
+    sections::strict_failure(
+        graph,
+        resolution,
+        dispatches,
+        outcome,
+        &common.rocket_device_name,
+        npu_in_set,
+        record,
+    )
 }
 
 /// `--strict-offload` and `--no-offload` ask for opposite things; letting
@@ -972,8 +1016,8 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     )?;
     let dispatches = placed_dispatches(&invocation)?;
     refuse_unplaced(&dispatches, &resolved)?;
+    let outcome = sections::outcome(&graph, &dispatches, &common.rocket_device_name, "cpu");
     if let Some(resolution) = &rules {
-        let outcome = sections::outcome(&graph, &dispatches, &common.rocket_device_name, "cpu");
         sections::check(
             &graph,
             resolution,
@@ -983,6 +1027,17 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
             &record,
         )?;
         eprint!("{}", outcome.render_boundaries());
+    }
+    if let Some(failure) = strict_failure(
+        common,
+        &graph,
+        rules.as_ref(),
+        &dispatches,
+        &outcome,
+        resolved.set.npu,
+        &record,
+    ) {
+        return Err(failure.into());
     }
     // After every record that reports a location has been read (decisions at
     // preprocessing, layout at flow), and before codegen copies locations
@@ -1083,6 +1138,15 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
             &record,
         )
     });
+    let strict = strict_failure(
+        common,
+        &graph,
+        rules.as_ref(),
+        &dispatches,
+        &outcome,
+        resolved.set.npu,
+        &record,
+    );
     let mut audit = audit::PlacementAudit::new(record, layout, placement);
     if let Some(resolution) = &rules {
         print!("{}", resolution.render(&graph, Some(&outcome)));
@@ -1093,6 +1157,9 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     refuse_unplaced(&dispatches, &resolved)?;
     if let Some(Err(problems)) = checked {
         return Err(problems.into());
+    }
+    if let Some(failure) = strict {
+        return Err(failure.into());
     }
     deliver_audit(common, &audit)?;
     Ok(())
@@ -1110,6 +1177,7 @@ mod tests {
             cpu: false,
             gpu: false,
             place: Vec::new(),
+            strict: false,
             transform_spec: None,
             no_offload: false,
             elementwise: false,

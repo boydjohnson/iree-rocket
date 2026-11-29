@@ -125,6 +125,11 @@ pub struct Dispatch {
     pub entry_point: String,
     /// The ONNX node names in its location.
     pub nodes: Vec<String>,
+    /// The ONNX node names in its outlined body's op locations, for a
+    /// dispatch IREE formed (a Rocket one has no body to read). IREE names a
+    /// dispatch after its root op alone, so an op it fused in -- a residual
+    /// add feeding the next convolution's relayout, say -- shows up only here.
+    pub body_nodes: Vec<String>,
     /// File positions in its location, for an input without names.
     pub positions: Vec<String>,
 }
@@ -147,6 +152,26 @@ pub fn read_dispatches(api: &MlirApi, module: MlirOperation) -> Vec<Dispatch> {
     struct Walk<'a> {
         api: &'a MlirApi,
         found: Vec<Dispatch>,
+        /// Outlined function name -> the node names in its body.
+        bodies: std::collections::HashMap<String, Vec<String>>,
+    }
+
+    struct Body<'a> {
+        api: &'a MlirApi,
+        names: Vec<String>,
+        positions: Vec<String>,
+    }
+
+    unsafe extern "C" fn body_callback(op: MlirOperation, user_data: *mut c_void) -> u32 {
+        let body = unsafe { &mut *user_data.cast::<Body<'_>>() };
+        let api = body.api;
+        collect_location(
+            api,
+            unsafe { (api.mlirOperationGetLocation)(op) },
+            &mut body.names,
+            &mut body.positions,
+        );
+        crate::compiler::mlir::WALK_ADVANCE
     }
 
     unsafe extern "C" fn callback(op: MlirOperation, user_data: *mut c_void) -> u32 {
@@ -154,6 +179,42 @@ pub fn read_dispatches(api: &MlirApi, module: MlirOperation) -> Vec<Dispatch> {
         let api = walk.api;
         let name =
             unsafe { (api.mlirIdentifierStr)((api.mlirOperationGetName)(op)).to_owned_string() };
+        if name == "func.func" {
+            // `flow.executable { builtin.module { func.func @export } }`
+            let module = unsafe { (api.mlirOperationGetParentOperation)(op) };
+            let executable = if module.is_null() {
+                module
+            } else {
+                unsafe { (api.mlirOperationGetParentOperation)(module) }
+            };
+            let in_executable = !executable.is_null()
+                && unsafe {
+                    (api.mlirIdentifierStr)((api.mlirOperationGetName)(executable))
+                        .to_owned_string()
+                } == "flow.executable";
+            if in_executable {
+                let sym = unsafe {
+                    (api.mlirOperationGetAttributeByName)(op, MlirStringRef::new("sym_name"))
+                };
+                if !sym.is_null() && unsafe { (api.mlirAttributeIsAString)(sym) } {
+                    let sym = unsafe { (api.mlirStringAttrGetValue)(sym).to_owned_string() };
+                    let mut body = Body {
+                        api,
+                        names: Vec::new(),
+                        positions: Vec::new(),
+                    };
+                    unsafe {
+                        (api.mlirOperationWalk)(
+                            op,
+                            body_callback,
+                            (&mut body as *mut Body<'_>).cast(),
+                            crate::compiler::mlir::WALK_PRE_ORDER,
+                        )
+                    };
+                    walk.bodies.insert(sym, body.names);
+                }
+            }
+        }
         if name == "flow.dispatch" {
             let affinity = unsafe {
                 (api.mlirOperationGetAttributeByName)(op, MlirStringRef::new("stream.affinity"))
@@ -180,6 +241,7 @@ pub fn read_dispatches(api: &MlirApi, module: MlirOperation) -> Vec<Dispatch> {
                     device,
                     entry_point,
                     nodes: Vec::new(),
+                    body_nodes: Vec::new(),
                     positions: Vec::new(),
                 };
                 collect_location(
@@ -197,6 +259,7 @@ pub fn read_dispatches(api: &MlirApi, module: MlirOperation) -> Vec<Dispatch> {
     let mut walk = Walk {
         api,
         found: Vec::new(),
+        bodies: std::collections::HashMap::new(),
     };
     unsafe {
         (api.mlirOperationWalk)(
@@ -206,7 +269,17 @@ pub fn read_dispatches(api: &MlirApi, module: MlirOperation) -> Vec<Dispatch> {
             crate::compiler::mlir::WALK_PRE_ORDER,
         )
     };
-    walk.found
+    let mut found = walk.found;
+    for dispatch in &mut found {
+        let export = dispatch
+            .entry_point
+            .trim_start_matches('@')
+            .trim_matches('"');
+        if let Some(names) = walk.bodies.get(export) {
+            dispatch.body_nodes = names.clone();
+        }
+    }
+    found
 }
 
 pub(crate) fn print_attribute(api: &MlirApi, attr: MlirAttribute) -> String {
@@ -354,6 +427,7 @@ pub fn outcome(
             &mut other
         };
         set.extend(dispatch.nodes.iter().cloned());
+        set.extend(dispatch.body_nodes.iter().cloned());
     }
     let own: Vec<RanOn> = graph
         .nodes
@@ -549,10 +623,10 @@ pub fn check(
         if resolution.rules[*r].device != Device::Npu || on_npu.contains(node.name.as_str()) {
             continue;
         }
-        let Some(fallback) = dispatches
-            .iter()
-            .find(|d| d.device != rocket_device && d.nodes.contains(&node.name))
-        else {
+        let Some(fallback) = dispatches.iter().find(|d| {
+            d.device != rocket_device
+                && (d.nodes.contains(&node.name) || d.body_nodes.contains(&node.name))
+        }) else {
             continue;
         };
         let reason = decisions
@@ -608,6 +682,73 @@ pub fn check(
     }
 }
 
+/// `--strict`: every node no rule places must run on the NPU, when the NPU
+/// is in the set. Rule-placed nodes are [`check`]'s. Returns the failure
+/// message, or `None` when every node held.
+pub fn strict_failure(
+    graph: &Graph,
+    resolution: Option<&Resolution>,
+    dispatches: &[Dispatch],
+    outcome: &Outcome,
+    rocket_device: &str,
+    npu_in_set: bool,
+    decisions: &crate::decisions::DecisionRecord,
+) -> Option<String> {
+    if !npu_in_set {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut by_op: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, node) in graph.nodes.iter().enumerate() {
+        if resolution.is_some_and(|r| r.placed_by[i].is_some())
+            || SHAPE_ONLY.contains(&node.op_type.as_str())
+        {
+            continue;
+        }
+        let ran = outcome.ran_on[i];
+        if ran.device != RanOn::Fallback {
+            continue;
+        }
+        let where_ = if ran.folded {
+            if ran.guessed {
+                "has no dispatch of its own; its consumer runs on the CPU".to_string()
+            } else {
+                "has no dispatch of its own and was folded into one on the CPU".to_string()
+            }
+        } else {
+            let entry = dispatches
+                .iter()
+                .find(|d| {
+                    d.device != rocket_device
+                        && (d.nodes.contains(&node.name) || d.body_nodes.contains(&node.name))
+                })
+                .map(|d| d.entry_point.as_str())
+                .unwrap_or("?");
+            format!("runs on the CPU in {entry}")
+        };
+        let reason = decisions
+            .decisions
+            .iter()
+            .find(|d| d.location == node.name && !d.accepted())
+            .map(|d| format!(": the planner refused it [{}]: {}", d.status, d.detail))
+            .unwrap_or_default();
+        lines.push(format!("{} ({}) {where_}{reason}", node.name, node.op_type));
+        *by_op.entry(node.op_type.as_str()).or_default() += 1;
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let summary: Vec<String> = by_op.iter().map(|(op, n)| format!("{op} x{n}")).collect();
+    Some(format!(
+        "--strict: {} node(s) fell back to the CPU instead of running on the NPU ({}). Place \
+         the ones meant for the CPU with a rule, e.g. --place 'cpu op: {}':\n  {}",
+        lines.len(),
+        summary.join(", "),
+        by_op.keys().copied().collect::<Vec<_>>().join(" "),
+        lines.join("\n  ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,6 +785,7 @@ mod tests {
             device: device.to_string(),
             entry_point: entry.to_string(),
             nodes: nodes.iter().map(|n| n.to_string()).collect(),
+            body_nodes: vec![],
             positions: vec![],
         }
     }
@@ -761,6 +903,56 @@ mod tests {
         assert!(
             err.contains("@d0_fused computes nodes placed on different devices"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn strict_names_every_unplaced_node_that_fell_back() {
+        let g = graph();
+        let o = outcome(&g, &split(), "rocket_device", "cpu");
+        let text = strict_failure(
+            &g,
+            None,
+            &split(),
+            &o,
+            "rocket_device",
+            true,
+            &DecisionRecord::default(),
+        )
+        .expect("two nodes fell back");
+        assert!(text.starts_with("--strict: 2 node(s) fell back"), "{text}");
+        assert!(text.contains("(Conv x1, Softmax x1)"), "{text}");
+        assert!(
+            text.contains("/b/Conv (Conv) runs on the CPU in @d0_conv"),
+            "{text}"
+        );
+        assert!(!text.contains("/a/Relu"), "{text}");
+        // A rule that puts them on the CPU makes them first choice there.
+        let r = resolution(&["cpu nodes: /b/Conv /head/Softmax"]);
+        assert_eq!(
+            strict_failure(
+                &g,
+                Some(&r),
+                &split(),
+                &o,
+                "rocket_device",
+                true,
+                &DecisionRecord::default()
+            ),
+            None
+        );
+        // Without the NPU in the set, the CPU is everyone's first choice.
+        assert_eq!(
+            strict_failure(
+                &g,
+                None,
+                &split(),
+                &o,
+                "rocket_device",
+                false,
+                &DecisionRecord::default()
+            ),
+            None
         );
     }
 
