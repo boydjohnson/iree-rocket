@@ -656,7 +656,7 @@ known ways a shape in range still misbehaves.
   absorbed silent hangs and is invalid.
 
 Two hazards that used to be listed here are fixed, and are recorded in
-ISSUES.md's **Resolved** section rather than repeated: the int8 offload hanging
+the **Resolved** section of [agent-docs/issues-resolved.md](agent-docs/issues-resolved.md) rather than repeated: the int8 offload hanging
 after ~2 consecutive inferences in one process, and an int8 dispatch hanging a
 following fp16 depthwise dispatch in the same command buffer. Both were the same
 cause -- `brdma_data_use` left set on the int32-accumulator path -- fixed

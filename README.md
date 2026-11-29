@@ -236,8 +236,9 @@ rather than within a tolerance. Job-by-job detail is in
 ## Documents
 
 [`LIMITS.md`](LIMITS.md) is what the stack is *measured* to do and which layer
-enforces each bound. [`ISSUES.md`](ISSUES.md) is every open defect with the
-measurements behind it. [`ROADMAP.md`](ROADMAP.md) is which operations the
+enforces each bound. [`ISSUES.md`](ISSUES.md) is every open defect, ranked, with
+the measurements behind it; closed ones are indexed there and kept in
+[`agent-docs/issues-resolved.md`](agent-docs/issues-resolved.md). [`ROADMAP.md`](ROADMAP.md) is which operations the
 hardware could reach and in what order; [`COMPILER_ROADMAP.md`](COMPILER_ROADMAP.md)
 is the compiler-side plan, with [`DYNAMIC_SHAPES.md`](DYNAMIC_SHAPES.md) and
 [`SOFTMAX.md`](SOFTMAX.md) as single-topic notes.
