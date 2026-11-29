@@ -6,6 +6,8 @@
 #   --no-offload == --cpu
 #   --no-offload --cpu-device-backend=vulkan --cpu-device-name=gpu_device
 #     --iree-flag=--iree-vulkan-target=valhall3 == --gpu       (with --gpu-row)
+#   --cpu-device-backend=vulkan --cpu-device-name=gpu_device
+#     --iree-flag=--iree-vulkan-target=valhall3 == --npu --gpu (with --gpu-row)
 #
 # and `--npu` alone must refuse, naming at least one leftover dispatch.
 #
@@ -68,6 +70,10 @@ if [ $gpu_row -eq 1 ]; then
     --iree-flag=--iree-vulkan-target=valhall3
   build gpu --gpu
   row "spike GPU arm == --gpu" gpu-old gpu
+  build mixed-old --cpu-device-backend=vulkan --cpu-device-name=gpu_device \
+    --iree-flag=--iree-vulkan-target=valhall3
+  build mixed --npu --gpu
+  row "mixed-device gate's mixed arm == --npu --gpu" mixed-old mixed
 fi
 
 if "$compiler" compile --input "$input" --output "$work/npu.vmfb" "${extra[@]}" --npu \
@@ -82,7 +88,7 @@ else
   status=1
 fi
 
-for refused in "--gpu --cpu" "--npu --gpu"; do
+for refused in "--gpu --cpu" "--npu --gpu --cpu"; do
   # shellcheck disable=SC2086 # the device flags are meant to split
   if "$compiler" compile --input "$input" --output "$work/refused.vmfb" "${extra[@]}" $refused \
     >"$work/refused.log" 2>&1; then
