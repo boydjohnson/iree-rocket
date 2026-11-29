@@ -33,6 +33,15 @@
 #     in one 92 MB buffer) asks the first device for 57 x 92 MB = 5.3 GB;
 #     the rocket allocator's per-file IOVA window is 4 GB.
 #
+#   0003-stream-fold-uniform-operands-workload-ordinals.patch
+#     --iree-stream-fold-uniform-operands rewrote an ordinal naming a
+#     duplicated workload to ordinal 0, and left the count region's slice
+#     op with positions the new ordinals no longer index. A dispatch that
+#     captures one dynamic extent twice then sizes its workgroup count from
+#     a different extent: the symbolic QDQ BERT was wrong on the CPU at
+#     L >= 128 and segfaulted on the NPU at 384.
+#     agent-docs/runtime-shapes-design.md, "Two bugs in the symbolic QDQ BERT".
+#
 #   third_party/llvm-project/0001-linalg-push-unpack-through-pad-dynamic-dims.patch
 #     MLIR's PushDownUnPackThroughPadOp builds a static tensor.empty for a
 #     pad with a dynamic extent, so every model imported with symbolic
