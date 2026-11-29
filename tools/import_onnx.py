@@ -38,7 +38,9 @@ dims select each body. `rocket-compiler compile` turns that into one
 `INVALID_ARGUMENT` naming the set when nothing matches. A list element may be
 a range, `--dim height=224,128:256`, which makes that specialization the
 symbolic body for any extent in it (agent-docs/runtime-shapes-design.md,
-Phase 4).
+Phase 4). The first body that matches wins, so a shape an earlier range
+already holds (`--dim height=128:256,224`) would never be called: that is
+refused before any import runs. List the narrower shape first.
 
 **Build the oracle before importing, not after.** Without a reference from the
 model's own runtime, a difference measured later cannot be attributed to the
@@ -659,7 +661,33 @@ def shape_set_plan(dims: list[str]):
     tags = [s["tag"] for s in shapes]
     if len(set(tags)) != len(tags):
         raise SystemExit(f"error: the shape set names one shape twice: {', '.join(tags)}")
+    # The dispatcher takes the first body that matches, so a shape whose every
+    # extent an earlier shape's range already holds is never called. That is
+    # `rocket-compiler`'s check too (shapeset.rs, `covers`), but here it
+    # fails before a single import runs rather than after all of them.
+    for j, later in enumerate(shapes):
+        for earlier in shapes[:j]:
+            if all(value_within(later["values"][n], earlier["values"][n]) for n in varying):
+                described = lambda shape: " ".join(f"{n}={dim_text(shape['values'][n])}" for n in varying)
+                raise SystemExit(
+                    f"error: the shape set's {later['tag']} ({described(later)}) can never be "
+                    f"called: {earlier['tag']} ({described(earlier)}) comes first and takes "
+                    "every shape it would; list the narrower shape first"
+                )
     return varying, shapes
+
+
+def value_within(inner, outer) -> bool:
+    """Whether every extent `inner` admits, `outer` admits too."""
+
+    def bounds(value):
+        if isinstance(value, int):
+            return value, value
+        lo, hi = value
+        return lo, float("inf") if hi is None else hi
+
+    (ilo, ihi), (olo, ohi) = bounds(inner), bounds(outer)
+    return olo <= ilo and ihi <= ohi
 
 
 def module_parts(text: str, path) -> dict:
