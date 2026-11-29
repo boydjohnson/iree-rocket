@@ -161,6 +161,20 @@ struct CaseSuccess {
     data_banks: u32,
     weight_banks: u32,
     tiles: usize,
+    /// Largest difference that still passed. Zero is bit-exact; int8 passes
+    /// at one (a rounding tie), so the `ok` line names any nonzero value
+    /// rather than letting "within tolerance" read as "exact".
+    max_abs_difference: f32,
+}
+
+impl CaseSuccess {
+    fn tolerance_note(&self) -> String {
+        if self.max_abs_difference == 0.0 {
+            String::new()
+        } else {
+            format!(" max|diff|={}", self.max_abs_difference)
+        }
+    }
 }
 
 struct CaseExecution {
@@ -711,6 +725,7 @@ fn execute_case(file: &std::fs::File, fixture: &Conv2dFixture) -> Result<CaseRep
             data_banks: execution.plan.data_banks(),
             weight_banks: execution.plan.weight_banks(),
             tiles: execution.plan.tiles().len(),
+            max_abs_difference: report.max_abs_difference,
         }),
     })
 }
@@ -1881,12 +1896,13 @@ fn run_hardware_case_matrix(title: &str, cases: Vec<Conv2dCase>) {
                 match report.verdict {
                     Ok(success) => {
                         println!(
-                            "[{}/{}] ok   {label} banks={}/{} tiles={}{}",
+                            "[{}/{}] ok   {label} banks={}/{} tiles={}{}{}",
                             index + 1,
                             total_cases,
                             success.data_banks,
                             success.weight_banks,
                             success.tiles,
+                            success.tolerance_note(),
                             dispatch::note(dispatch),
                         );
                         continue;
@@ -3262,6 +3278,102 @@ fn int8_requant_cin2048_cases() -> Vec<Conv2dCase> {
     cases
 }
 
+/// One requantized int8 1x1 case per `(width, height, cin, cout, stride)`
+/// and pattern, in that order.
+fn int8_requant_1x1_cases(
+    shapes: &[(u32, u32, u32, u32, u32)],
+    patterns: &[OraclePattern],
+) -> Vec<Conv2dCase> {
+    let mut cases = Vec::new();
+    for &(width, height, cin, cout, stride) in shapes {
+        for &pattern in patterns {
+            cases.push(Conv2dCase {
+                width,
+                height,
+                cin,
+                cout,
+                kernel: [1, 1],
+                stride,
+                padding: [0, 0],
+                precision: OraclePrecision::Int8,
+                pattern,
+            });
+        }
+    }
+    cases
+}
+
+/// Requantized int8 1x1 above the `Cin` 2048 ceiling, at the square extents
+/// the 2048 gate used: 7x7 `Cin` 2560 (bracketing the step) and 3072 ->
+/// `Cout` 512, and 14x14 `Cin` 3072 at stride 2, because the admission
+/// entry covers both strides.
+fn int8_requant_cin3072_cases() -> Vec<Conv2dCase> {
+    int8_requant_1x1_cases(
+        &[
+            (7, 7, 2560, 512, 1),
+            (7, 7, 3072, 512, 1),
+            (14, 14, 3072, 512, 2),
+        ],
+        &[
+            OraclePattern::Counting,
+            OraclePattern::SelectorsAffine { phase: 5 },
+        ],
+    )
+}
+
+/// Requantized int8 1x1 above the `Cout` 2048 ceiling, square extents:
+/// 7x7 `Cin` 512 -> 2560 and 3072, and 14x14 `Cin` 1024 -> 3072 at stride 2
+/// (ResNet50's downsample shape, one rung wider).
+fn int8_requant_cout3072_cases() -> Vec<Conv2dCase> {
+    int8_requant_1x1_cases(
+        &[
+            (7, 7, 512, 2560, 1),
+            (7, 7, 512, 3072, 1),
+            (14, 14, 1024, 3072, 2),
+        ],
+        &[
+            OraclePattern::Counting,
+            OraclePattern::SelectorsAffine { phase: 4 },
+        ],
+    )
+}
+
+/// QDQ BERT-base's FFN projections exactly as `FuseQdqMatmul` hands them
+/// over: an `[1, 1, M, K]` image, so a height-one line `M` pixels wide, and
+/// a 1x1 filter, `768 -> 3072` and `3072 -> 768`, at `M` 128 (the measured
+/// sequence) and 384 (a wide line: three times the CBUF slab pitch).
+///
+/// Three patterns, because on a height-one image they prove different
+/// things. `Counting` covers every input lane; `SelectorsAffine` moves the
+/// answer on a permuted channel; but its input is `x*7 + ...` modulo 7, so
+/// at `y = 0` every pixel of a channel carries the same value and a pixel
+/// shift is invisible to it. `OneHotNeutral80` is the read map: each output
+/// channel copies one input channel and the input encodes its own NHWC
+/// linear index, so a wrong value says where the read came from. The first
+/// case is that read map at `768 -> 768`, the shape BERT's other 48
+/// projections already run, as the control for the pattern itself.
+fn int8_requant_bert_ffn_cases() -> Vec<Conv2dCase> {
+    let one_hot = OraclePattern::OneHotNeutral80 {
+        phase: 0,
+        signed_input: false,
+    };
+    let mut cases = int8_requant_1x1_cases(&[(128, 1, 768, 768, 1)], &[one_hot]);
+    cases.extend(int8_requant_1x1_cases(
+        &[
+            (128, 1, 768, 3072, 1),
+            (128, 1, 3072, 768, 1),
+            (384, 1, 768, 3072, 1),
+            (384, 1, 3072, 768, 1),
+        ],
+        &[
+            OraclePattern::Counting,
+            OraclePattern::SelectorsAffine { phase: 3 },
+            one_hot,
+        ],
+    ));
+    cases
+}
+
 /// MobileNetV2's 3x3 stride-2 image stem with the CNA doing its pad 1:
 /// 224x224 `Cin` 3 -> 32 at padding 1, the dense (ARGB) feature path, which
 /// is the one C17's over-fetch lives on. Every padded case measured before
@@ -3571,6 +3683,45 @@ fn int8_requant_cin2048_matches_oracle() {
     let cases = int8_requant_cin2048_cases();
     assert_eq!(cases.len(), 4);
     run_hardware_case_matrix("requantized int8 Cin 2048 (ResNet50 layer4)", cases);
+}
+
+#[test]
+#[ignore = "needs /dev/accel/accel0 -- requantized int8 1x1 at Cin 2560/3072, square extents"]
+fn int8_requant_cin3072_matches_oracle() {
+    let cases = int8_requant_cin3072_cases();
+    assert_eq!(cases.len(), 6);
+    run_hardware_case_matrix("requantized int8 Cin 3072", cases);
+}
+
+#[test]
+#[ignore = "needs /dev/accel/accel0 -- requantized int8 1x1 at Cout 2560/3072, square extents"]
+fn int8_requant_cout3072_matches_oracle() {
+    let cases = int8_requant_cout3072_cases();
+    assert_eq!(cases.len(), 6);
+    run_hardware_case_matrix("requantized int8 Cout 3072", cases);
+}
+
+#[test]
+#[ignore = "needs /dev/accel/accel0 -- requantized int8 1x1, QDQ BERT's FFN projections"]
+fn int8_requant_bert_ffn_matches_oracle() {
+    let cases = int8_requant_bert_ffn_cases();
+    assert_eq!(cases.len(), 13);
+    run_hardware_case_matrix("requantized int8 BERT FFN (M x 1, 768 <-> 3072)", cases);
+}
+
+#[test]
+fn int8_requant_3072_cases_are_planable_and_gap_free() {
+    let mut cases = int8_requant_cin3072_cases();
+    cases.extend(int8_requant_cout3072_cases());
+    cases.extend(int8_requant_bert_ffn_cases());
+    for case in &cases {
+        let plan = ConvPlan::new(
+            case.shape().parity_padded_shape(case.kernel).unwrap(),
+            case.kernel,
+        );
+        println!("{}: {} tile(s)", case.label(), plan.tiles().len());
+    }
+    assert_planable_and_gap_free(cases);
 }
 
 #[test]
@@ -4779,12 +4930,13 @@ fn cartesian_conv2d_oracle_sweep_matches_oracle() {
                 match report.verdict {
                     Ok(success) => {
                         println!(
-                            "[{}/{}] ok   {label} banks={}/{} tiles={}{}",
+                            "[{}/{}] ok   {label} banks={}/{} tiles={}{}{}",
                             index + 1,
                             total_cases,
                             success.data_banks,
                             success.weight_banks,
                             success.tiles,
+                            success.tolerance_note(),
                             dispatch::note(dispatch),
                         );
                         *passed_by_kind
