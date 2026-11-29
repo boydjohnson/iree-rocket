@@ -446,3 +446,43 @@ util.func public @fill_is_not_a_candidate(%init: tensor<4x4xf32>) -> tensor<4x4x
   %0 = linalg.fill ins(%zero : f32) outs(%init : tensor<4x4xf32>) -> tensor<4x4xf32>
   util.return %0 : tensor<4x4xf32>
 }
+
+// A ViT-style token count: `h * w + 1` patches, an `affine.apply` of a
+// product of two symbols, each bounded at import (BLIP's vision tower at
+// `--dim height=224:448`, a 14..28 patch grid). The linear analysis cannot
+// bound a product; the interval fallback in RocketValueBounds.cpp can, from
+// each factor's own range: 14 * 14 + 1 = 197 to 28 * 28 + 1 = 785.
+// REMARK: remark: rocket-plan: deferred [dynamic] matmul ?[197..785]x768 x 768x768
+// CHECK-LABEL: util.func public @bounded_token_count_matmul_is_admitted
+// CHECK-SAME: decision = "deferred"
+// CHECK-SAME: shape = "?[197..785]x768 x 768x768"
+util.func public @bounded_token_count_matmul_is_admitted(
+    %x: tensor<?x768xf16>, %w: tensor<768x768xf16>, %gh: index, %gw: index) -> tensor<?x768xf32> {
+  %zero = arith.constant 0.000000e+00 : f32
+  %ghb = util.assume.int %gh<umin = 14, umax = 28> : index
+  %gwb = util.assume.int %gw<umin = 14, umax = 28> : index
+  %tokens = affine.apply affine_map<()[s0, s1] -> (s0 * s1 + 1)>()[%ghb, %gwb]
+  %xt = flow.tensor.tie_shape %x : tensor<?x768xf16>{%tokens}
+  %e = tensor.empty(%tokens) : tensor<?x768xf32>
+  %f = linalg.fill ins(%zero : f32) outs(%e : tensor<?x768xf32>) -> tensor<?x768xf32>
+  %0 = linalg.matmul ins(%xt, %w : tensor<?x768xf16>, tensor<768x768xf16>)
+      outs(%f : tensor<?x768xf32>) -> tensor<?x768xf32>
+  util.return %0 : tensor<?x768xf32>
+}
+
+// The same product with one factor unbounded has no bound either way.
+// REMARK: remark: rocket-plan: cpu [dynamic] matmul ?x768 x 768x768
+// CHECK-LABEL: util.func public @half_bounded_token_count_matmul_is_cpu
+// CHECK-SAME: decision = "cpu"
+util.func public @half_bounded_token_count_matmul_is_cpu(
+    %x: tensor<?x768xf16>, %w: tensor<768x768xf16>, %gh: index, %gw: index) -> tensor<?x768xf32> {
+  %zero = arith.constant 0.000000e+00 : f32
+  %ghb = util.assume.int %gh<umin = 14, umax = 28> : index
+  %tokens = affine.apply affine_map<()[s0, s1] -> (s0 * s1 + 1)>()[%ghb, %gw]
+  %xt = flow.tensor.tie_shape %x : tensor<?x768xf16>{%tokens}
+  %e = tensor.empty(%tokens) : tensor<?x768xf32>
+  %f = linalg.fill ins(%zero : f32) outs(%e : tensor<?x768xf32>) -> tensor<?x768xf32>
+  %0 = linalg.matmul ins(%xt, %w : tensor<?x768xf16>, tensor<768x768xf16>)
+      outs(%f : tensor<?x768xf32>) -> tensor<?x768xf32>
+  util.return %0 : tensor<?x768xf32>
+}

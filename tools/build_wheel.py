@@ -60,7 +60,15 @@ SPEC_SRC = REPO / "rocket-compiler-plugin" / "target" / "Rocket" / SPEC_NAME
 
 # rocket-import-onnx and what it loads by name or path: import_onnx.py imports
 # qoperator_expand and runs import_onnx_named.py beside itself.
-TOOLS = ("import_onnx.py", "import_onnx_named.py", "qoperator_expand.py")
+# rocket-quantize-prepare is quantize_prepare.py, which imports
+# imagenet_preprocess for --torchvision-weights.
+TOOLS = (
+    "import_onnx.py",
+    "import_onnx_named.py",
+    "qoperator_expand.py",
+    "quantize_prepare.py",
+    "imagenet_preprocess.py",
+)
 
 # What a manylinux wheel may leave to the system (PEP 599's list, the part
 # these binaries could plausibly need), plus the library this wheel carries.

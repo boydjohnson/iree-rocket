@@ -11,6 +11,10 @@
 #    rocket-import-onnx with the pinned iree-base-compiler, compiled with
 #    --strict-offload. That proves the importer's MLIR parses in the bundled
 #    compiler and the convolution still reaches the NPU.
+# 3. The int8 path on the same model: rocket-quantize-prepare, the import,
+#    `rocket-compiler calibrate` with the wheel's own onnxruntime (no
+#    --onnxruntime-lib: the launcher finds it), and compile --quantize-ranges
+#    --strict-offload.
 #
 # SMOKE_PYTHON picks the interpreter (default 3.12); uv fetches one it
 # does not have.
@@ -83,4 +87,19 @@ logged import.log rocket-import-onnx tiny.onnx --out-dir out --dim batch=1
 logged tiny.log rocket-compiler compile --input out/tiny.mlir --output tiny.vmfb \
   --llvmcpu-target-triple aarch64-linux-gnu --strict-offload
 test -s tiny.vmfb
+
+echo "== int8: prepare, calibrate, compile --quantize-ranges"
+logged prepare.log rocket-quantize-prepare --input tiny.onnx --output q/tiny.prepared.onnx \
+  --synthetic-calibration 8 --calibration-out q/calib
+logged qimport.log rocket-import-onnx q/tiny.prepared.onnx --out-dir q --skip-oracle
+logged calibrate.log rocket-compiler calibrate --input q/tiny.prepared.mlir \
+  --onnx q/tiny.prepared.onnx --calibration-inputs q/calib --output q/tiny.ranges.json
+grep -q '"intra_op_threads": 1' q/tiny.ranges.json \
+  || { echo "smoke: calibrate wrote no ranges file" >&2; exit 1; }
+logged int8.log rocket-compiler compile --input q/tiny.prepared.mlir \
+  --quantize-ranges q/tiny.ranges.json --output q/tiny.int8.vmfb \
+  --llvmcpu-target-triple aarch64-linux-gnu --strict-offload
+grep -q 'rocket-quantize: .* 1 convolution(s) quantized' int8.log \
+  || { cat int8.log; echo "smoke: the conv was not quantized" >&2; exit 1; }
+test -s q/tiny.int8.vmfb
 echo "smoke: ok"

@@ -39,9 +39,10 @@ dependencies = [
     # against the iree-src submodule when it can.
     "iree-base-compiler==3.14.0",
     # rocket-import-onnx pins dims and expands QOperator nodes with onnx, and
-    # builds its reference outputs with onnxruntime. Calibration
-    # (`rocket-compiler calibrate`, planned) will load this wheel's
-    # libonnxruntime.so as well.
+    # builds its reference outputs with onnxruntime. rocket-quantize-prepare
+    # runs onnxruntime's quant_pre_process, and `rocket-compiler calibrate`
+    # loads this onnxruntime's libonnxruntime.so (the launcher sets
+    # $ORT_DYLIB_PATH).
     "onnx>=1.17",
     "onnxruntime>=1.20",
     "numpy>=1.26",
@@ -54,6 +55,7 @@ Homepage = "https://github.com/boydjohnson/iree-rocket"
 rocket-compiler = "rocket_compiler._launch:rocket_compiler"
 rocket-import-onnx = "rocket_compiler._launch:import_onnx"
 rocket-qoperator-expand = "rocket_compiler._launch:qoperator_expand"
+rocket-quantize-prepare = "rocket_compiler._launch:quantize_prepare"
 
 [tool.hatch.version]
 # Written by tools/build_wheel.py.

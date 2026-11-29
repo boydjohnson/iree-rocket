@@ -331,20 +331,28 @@ unhoisted ResNet50-224 in 286 ms against 178.
 
 `--quantize-ranges ranges.json` quantizes a float ONNX import inside the
 compiler (`rocket-quantize`, at input conversion, so `--no-offload` compiles
-the same quantized model). It writes the same QDQ form as
-`tools/quantize_onnx_int8.py --per-channel`.
+the same quantized model). This is how to quantize a model:
+[onnx-to-numbers.md step 9](onnx-to-numbers.md#9-int8-quantize-inside-the-compiler)
+has the recipe.
 
-- `--quantize-residual-skip`, `--quantize-classifier` and
-  `--quantize-exclude NODE` choose what it quantizes, as the script's flags
-  of the same names do.
-- The ranges come from the script's `--quantize-taps` / `--ranges-output`
-  for now (Phase 0). A fingerprint ties each ranges file to one import and
-  one set of options.
+- `tools/quantize_prepare.py` pins the batch, runs `quant_pre_process` and
+  writes the calibration inputs as `.npy`; import its output as usual.
+- `rocket-compiler calibrate` writes `ranges.json` from onnxruntime's own
+  kernels, loaded from `libonnxruntime.so` (`--onnxruntime-lib` or
+  `$ORT_DYLIB_PATH`). It runs one intra-op thread by default, so the file
+  does not depend on the core count.
+- `--quantize-residual-skip`, `--quantize-classifier`, `--quantize-exclude
+  NODE` and `--quantize-per-tensor` choose what it quantizes. Pass the same
+  first three to `calibrate`: a fingerprint ties each ranges file to one
+  import and one set of options.
 - The audit lists every tap with its scale and zero point.
 
+`tools/quantize_onnx_int8.py` is frozen as the reference. The pass writes
+the same QDQ form as its `--per-channel` output (and its `--no-per-channel`
+QLinearConvs under `--quantize-per-tensor`). From the same ranges it is the
+same model op for op, and the board outputs are bit-identical.
 [quantize-in-compiler-design.md](quantize-in-compiler-design.md) has the
-recipe and the gates: bit-identical to the Python-quantized models on the
-board.
+gates.
 
 ### Placement pinning
 

@@ -44,6 +44,12 @@ Description: IREE model compiler with the Rockchip RK3588 NPU (Rocket) target
  Compiling does not need the NPU, so the package is useful on a desktop
  that cross-compiles models for the board. Modules run on the IREE runtime
  of the same version: iree-rocket-tools, or libiree-rocket-runtime314.
+ .
+ For int8, the compiler quantizes a float model itself ("compile
+ --quantize-ranges"). The "calibrate" subcommand that writes the ranges
+ loads libonnxruntime.so at run time, from --onnxruntime-lib or
+ ORT_DYLIB_PATH, for example the copy in onnxruntime's pip wheel. Nothing
+ else loads it, so the package does not depend on it.
 
 # The package name carries the SONAME, which follows IREE's version
 # (rocket-runtime/CMakeLists.txt): libiree_rocket_runtime.so.314 for IREE

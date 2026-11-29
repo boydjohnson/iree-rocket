@@ -28,7 +28,10 @@ Stages (each skips work whose output already exists):
               with the weights' own torchvision transform
     quantize  build each variant's .onnx from the fp32 model
     ort       run every .onnx in onnxruntime on eval.f32 -> logits
-    compile   import + rocket-compiler compile, NPU and --no-offload arms
+    compile   import + rocket-compiler compile, NPU and --no-offload arms;
+              for the `rc_*` variants, import the prepared model,
+              `rocket-compiler calibrate` it and compile with
+              --quantize-ranges (the documented int8 path)
     board     eval_classifier on the board for every compiled arm -> logits
     score     the table: accuracy, paired deltas with 95% intervals,
               agreement between arms
@@ -97,6 +100,22 @@ VARIANTS: dict[str, dict] = {
     },
     "ort_qdq": {"kind": "ort", "per_channel": False},
     "ort_qdq_pc": {"kind": "ort", "per_channel": True},
+    # The documented path (agent-docs/quantize-in-compiler-design.md, Phase
+    # 2): tools/quantize_prepare.py, then `rocket-compiler calibrate` at its
+    # default thread count and `compile --quantize-ranges`. The same recipe
+    # as the `ours_*` variant named in "reference", calibrated by
+    # onnxruntime's C API instead of from Python. There is no quantized
+    # .onnx, so no ORT arm; score compares them with the reference's NPU arm.
+    "rc_cls": {"kind": "compiler", "options": ["classifier"], "per_tensor": True, "reference": "ours_cls"},
+    "rc_skip_cls": {
+        "kind": "compiler", "options": ["residual-skip", "classifier"], "per_tensor": True,
+        "reference": "ours_skip_cls",
+    },
+    "rc_cls_pc": {"kind": "compiler", "options": ["classifier"], "per_tensor": False, "reference": "ours_cls_pc"},
+    "rc_skip_cls_pc": {
+        "kind": "compiler", "options": ["residual-skip", "classifier"], "per_tensor": False,
+        "reference": "ours_skip_cls_pc",
+    },
 }
 
 MODELS: dict[str, dict] = {
@@ -105,13 +124,19 @@ MODELS: dict[str, dict] = {
         # torchvision's published acc@1 / acc@5 for these weights (all 50000).
         "published": (80.858, 95.434),
         "onnx": MAIN / "survey/quant-byo-2026-11-27/resnet50.f32.onnx",
-        "variants": ["f32", "ours", "ours_skip_cls", "ours_pc", "ours_skip_cls_pc", "ort_qdq", "ort_qdq_pc"],
+        "variants": [
+            "f32", "ours", "ours_skip_cls", "ours_pc", "ours_skip_cls_pc", "ort_qdq", "ort_qdq_pc",
+            "rc_skip_cls", "rc_skip_cls_pc",
+        ],
     },
     "mobilenet_v2": {
         "weights": "MobileNet_V2_Weights.DEFAULT",
         "published": (72.154, 90.822),
         "onnx": MAIN / "survey/quant-byo-2026-11-27/mobilenet_v2.f32.onnx",
-        "variants": ["f32", "ours", "ours_cls", "ours_pc", "ours_cls_pc", "ort_qdq", "ort_qdq_pc"],
+        "variants": [
+            "f32", "ours", "ours_cls", "ours_pc", "ours_cls_pc", "ort_qdq", "ort_qdq_pc",
+            "rc_cls", "rc_cls_pc",
+        ],
     },
 }
 
@@ -270,7 +295,28 @@ def stage_prepare(args: argparse.Namespace) -> None:
 
 
 def onnx_path(work: Path, model: str, variant: str) -> Path:
+    if VARIANTS[variant]["kind"] == "compiler":
+        # Every compiler variant quantizes the one prepared float model.
+        return work / model / f"{model}.prepared.onnx"
     return work / model / f"{model}.{variant}.onnx"
+
+
+def calib_dir(work: Path) -> Path:
+    """calib.npy as one .npy per image, for `rocket-compiler calibrate`."""
+    return work / "calib"
+
+
+def ranges_path(work: Path, model: str, variant: str) -> Path:
+    # The tap list depends on the options, not on per-tensor vs per-channel,
+    # so variants that differ only there share one file.
+    options = "_".join(o.replace("-", "_") for o in VARIANTS[variant]["options"]) or "none"
+    return work / model / f"{model}.{options}.ranges.json"
+
+
+def quantize_flags(variant: str) -> list[str]:
+    spec = VARIANTS[variant]
+    flags = [f"--quantize-{o}" for o in spec["options"]]
+    return flags + (["--quantize-per-tensor"] if spec["per_tensor"] else [])
 
 
 def quantize_ort(source: Path, out: Path, calib: np.ndarray, per_channel: bool) -> None:
@@ -304,6 +350,11 @@ def stage_quantize(args: argparse.Namespace) -> None:
     work: Path = args.work
     calib_path = work / "calib.npy"
     calib = np.load(calib_path)
+    wanted = {v for m in args.models for v in variants_for(args, m)}
+    if any(VARIANTS[v]["kind"] == "compiler" for v in wanted) and not calib_dir(work).exists():
+        from quantize_prepare import write_samples
+
+        write_samples(calib, [1, *IMAGE_SHAPE], calib_dir(work))
     for model in args.models:
         spec = MODELS[model]
         (work / model).mkdir(parents=True, exist_ok=True)
@@ -314,7 +365,11 @@ def stage_quantize(args: argparse.Namespace) -> None:
                 continue
             kind = VARIANTS[variant]["kind"]
             print(f"== {model} {variant} ({kind})", flush=True)
-            if kind == "source":
+            if kind == "compiler":
+                from quantize_prepare import prepare
+
+                prepare(spec["onnx"], out)
+            elif kind == "source":
                 onnx.save(pin_batch(onnx.load(spec["onnx"])), out)
             elif kind == "ort":
                 quantize_ort(spec["onnx"], out, calib, VARIANTS[variant]["per_channel"])
@@ -357,6 +412,8 @@ def stage_ort(args: argparse.Namespace) -> None:
     count = len(images) if args.count is None else min(args.count, len(images))
     for model in args.models:
         for variant in variants_for(args, model):
+            if VARIANTS[variant]["kind"] == "compiler":
+                continue  # no quantized .onnx to run
             out = logits_path(work, model, variant, "ort")
             if out.exists() and out.stat().st_size == count * CLASSES * 4:
                 print(f"  {out.name} present, skipping")
@@ -398,6 +455,12 @@ def stage_compile(args: argparse.Namespace) -> None:
                         "--out-dir", str(source.parent), "--skip-oracle",
                     ]
                 )
+            quantize: list[str] = []
+            if VARIANTS[variant]["kind"] == "compiler":
+                ranges = ranges_path(work, model, variant)
+                if not ranges.exists():
+                    calibrate(args, mlir, source, ranges, VARIANTS[variant]["options"])
+                quantize = ["--quantize-ranges", str(ranges), *quantize_flags(variant)]
             for arm, flags in ARMS.items():
                 vmfb = vmfb_path(work, model, variant, arm)
                 if vmfb.exists():
@@ -411,7 +474,7 @@ def stage_compile(args: argparse.Namespace) -> None:
                     "--input", str(mlir), "--output", str(vmfb),
                     "--llvmcpu-target-triple", "aarch64-linux-gnu",
                     "--report-json", str(vmfb.with_suffix(".report.json")),
-                    *flags, *args.compiler_flag,
+                    *quantize, *flags, *args.compiler_flag,
                 ]
                 print(f"  $ {survey.command_text(command)}", flush=True)
                 with log.open("w") as handle:
@@ -419,6 +482,26 @@ def stage_compile(args: argparse.Namespace) -> None:
                 if code != 0:
                     vmfb.unlink(missing_ok=True)
                     print(f"  FAILED ({code}), see {log}", flush=True)
+
+
+def calibrate(args: argparse.Namespace, mlir: Path, prepared: Path, out: Path, options: list[str]) -> None:
+    """`rocket-compiler calibrate` at its default (1-thread) setting."""
+    from quantize_prepare import onnxruntime_library
+
+    lib = args.onnxruntime_lib or onnxruntime_library()
+    if lib is None:
+        raise SystemExit("no libonnxruntime.so: pass --onnxruntime-lib")
+    command = [
+        str(args.rocket_compiler), "calibrate",
+        "--iree-compiler-lib", str(args.compiler_lib),
+        "--onnxruntime-lib", str(lib),
+        "--input", str(mlir), "--onnx", str(prepared),
+        "--calibration-inputs", str(calib_dir(args.work)),
+        "--output", str(out),
+        *(f"--quantize-{o}" for o in options),
+    ]
+    print(f"  $ {survey.command_text(command)}", flush=True)
+    subprocess.run(command, check=True)
 
 
 # --------------------------------------------------------------------------
@@ -524,8 +607,8 @@ def stage_score(args: argparse.Namespace) -> None:
 
         lines.append(f"\n## {model} (torchvision publishes "
                      f"{spec['published'][0]:.2f} / {spec['published'][1]:.2f} on all 50000)\n")
-        lines.append("| arm | N | top-1 | top-5 | vs f32.ort (pp, 95%) | vs own .ort (pp, 95%) | top-1 agree w/ own .ort | agree w/ own .cpu (N) |")
-        lines.append("|---|---|---|---|---|---|---|---|")
+        lines.append("| arm | N | top-1 | top-5 | vs f32.ort (pp, 95%) | vs own .ort (pp, 95%) | top-1 agree w/ own .ort | agree w/ own .cpu (N) | vs reference (pp, 95%; agree; logits equal) |")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
         rows = {}
         for key in arms:
             variant, arm = key.rsplit(".", 1)
@@ -553,6 +636,18 @@ def stage_score(args: argparse.Namespace) -> None:
                 _, _, _, _, agree, m = pair(cpu, key)
                 row["agree_cpu"] = {"n": m, "agree": agree}
                 cells.append(f"{agree:.2f}% ({m})")
+            else:
+                cells.append("")
+            ref = f"{VARIANTS[variant].get('reference')}.{arm}"
+            if ref in right:
+                d, h, lost, gained, agree, m = pair(ref, key)
+                same = int(np.sum(np.all(
+                    arms[ref][:m].view(np.uint32) == arms[key][:m].view(np.uint32), axis=1)))
+                row["vs_reference"] = {
+                    "reference": ref, "n": m, "pp": d, "ci95": h, "lost": lost, "gained": gained,
+                    "agree": agree, "logits_equal": same,
+                }
+                cells.append(f"{ref}: {d:+.2f} ± {h:.2f} (-{lost}/+{gained}); {agree:.2f}%; {same}/{m}")
             else:
                 cells.append("")
             times = logits_path(work, model, variant, arm).with_name(f"{model}.{variant}.{arm}.times.u64")
@@ -592,6 +687,9 @@ def main() -> None:
     parser.add_argument("--compiler-lib", type=Path, default=MAIN / "iree-build/build/lib/libIREECompiler.so")
     parser.add_argument("--transform-spec", type=Path,
                         default=ROOT / "rocket-compiler-plugin/target/Rocket/rocket_conv2d_transform_spec.mlir")
+    parser.add_argument("--onnxruntime-lib", type=Path,
+                        help="libonnxruntime.so for the rc_* variants' calibrate "
+                        "(default: this Python's onnxruntime)")
     parser.add_argument("--compiler-flag", action="append", default=[],
                         help="extra rocket-compiler flag, e.g. "
                         "--iree-flag=--iree-llvmcpu-embedded-linker-path=...; repeatable")

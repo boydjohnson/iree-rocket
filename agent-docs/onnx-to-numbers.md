@@ -22,7 +22,8 @@ procedure are at the end.
 
 `tools/export_onnx.py` additionally needs `torch` and `torchvision` (and
 `transformers` for the BERT and BLIP entries); skip that step by bringing your
-own `.onnx`.
+own `.onnx`. The int8 path (step 9) uses the same Python's `onnxruntime`, and
+`Pillow` and `torchvision` to preprocess calibration images.
 
 ## 1. Fetch the nightly artifacts
 
@@ -285,6 +286,96 @@ got faster, while the histogram says which compiler lever is worth building
 next and roughly what it is worth -- `shape` and `semantics` close with
 compiler work, `validation` needs a board measurement, `hardware` never
 closes.
+
+## 9. int8: quantize inside the compiler
+
+The steps above compile a float model; the NPU runs it at fp16. To run it at
+int8, quantize it inside the compiler from calibrated ranges. One Python step
+stays, because it is tensor I/O rather than quantization: pinning the batch,
+running onnxruntime's `quant_pre_process`, and writing the calibration inputs
+as `.npy`. Then `rocket-compiler calibrate` runs the model through
+onnxruntime's own C library to get every range, and `compile
+--quantize-ranges` quantizes the import with them. For ResNet50, with the
+flags the [accuracy gate](accuracy-gate-imagenet.md) recommends:
+
+```sh
+C=iree-compile-x86_64/bin/rocket-compiler
+tools/quantize_prepare.py --input models/resnet50.f32.onnx --output r50/resnet50.prepared.onnx \
+    --calibration-dir calib-images/ --torchvision-weights ResNet50_Weights.DEFAULT \
+    --calibration-out r50/calib
+tools/import_onnx.py r50/resnet50.prepared.onnx --out-dir r50
+export ORT_DYLIB_PATH=$(tools/quantize_prepare.py --print-onnxruntime-lib)
+"$C" calibrate --input r50/resnet50.prepared.mlir --onnx r50/resnet50.prepared.onnx \
+    --calibration-inputs r50/calib --output r50/resnet50.ranges.json \
+    --quantize-residual-skip --quantize-classifier
+M=r50/resnet50.prepared
+"$C" compile --input "$M.mlir" --output "$M.int8.npu.vmfb" \
+    --quantize-ranges r50/resnet50.ranges.json --quantize-residual-skip --quantize-classifier \
+    --llvmcpu-target-triple aarch64-linux-gnu
+"$C" compile --input "$M.mlir" --output "$M.int8.cpu.vmfb" --no-offload \
+    --quantize-ranges r50/resnet50.ranges.json --quantize-residual-skip --quantize-classifier \
+    --llvmcpu-target-triple aarch64-linux-gnu
+```
+
+The two modules run and time as in steps 5 and 6. The input is still f32
+(`1x3x224x224xf32`); the quantization is inside the module. The oracle is
+the float model's, so compare argmax and judge the error against the
+logits' spread: int8 moves logits by tenths, not thousandths.
+
+- **The calibration images** are any few hundred from the training
+  distribution that are not in your evaluation set. The accuracy gate uses
+  500. `--torchvision-weights` preprocesses them with the weights' own eval
+  transform (`tools/imagenet_preprocess.py`), which is what an
+  `export_onnx.py` model expects. For any other preprocessing, write the
+  `.npy` files yourself: one float32 sample per file, of the model's input
+  shape, read in name order. `--calibration-npy` splits an already
+  preprocessed `[N, ...]` array, and `--synthetic-calibration N` makes random
+  inputs for bring-up only: such a model runs, but its accuracy is
+  meaningless.
+- **`calibrate` and `compile` take the same `--quantize-*` options.** The
+  ranges file holds one range per tap, and which tensors are taps depends on
+  `--quantize-residual-skip`, `--quantize-classifier` and
+  `--quantize-exclude`. The file carries a fingerprint of the tap list, and
+  a compile with different options, or of a different import, is refused.
+  `--also-output OPTIONS=PATH` writes the file for another option set from
+  the same run. `--quantize-per-tensor` changes no tap, so one file serves
+  both weight modes.
+- **Which options.** Per-channel weights are the default. For MobileNetV2
+  pass only `--quantize-classifier`, the configuration the accuracy gate
+  measured. Both options are lossy model changes that cost nothing
+  measurable on ImageNet, and together they halve ResNet50's latency.
+  `--quantize-per-tensor` costs 2 points of top-1 on ResNet50 and 5 on
+  MobileNetV2. The numbers are in
+  [accuracy-gate-imagenet.md](accuracy-gate-imagenet.md).
+- **The ranges are deterministic.** `calibrate` runs onnxruntime on one
+  intra-op thread by default, because its conv kernels split their reductions
+  by thread count, and the ranges move by a few ulp with it. One thread
+  gives the same file on any machine with the same onnxruntime build and CPU
+  features. The file records the onnxruntime version, the CPU and the thread
+  count.
+- **onnxruntime is needed by `calibrate` only.** `compile` never loads it, and
+  the board never needs it. Any `libonnxruntime.so` from 1.23 on works;
+  `--onnxruntime-lib` or `$ORT_DYLIB_PATH` names it, and the line above finds
+  the one in this Python's `onnxruntime` wheel.
+- **Limits.** `calibrate` takes single-input models, and every tapped tensor
+  must be f32. It quantizes Conv (with its Relu or Clip(0, 6) folded), max pooling,
+  residual adds and a classifier Gemm, and no MatMul, so a transformer's
+  matmuls stay float. No model over 2 GB (external data) has been run, and
+  `calibrate` has only run on x86_64.
+- **Bring your own quantized model.** A model that onnxruntime's own
+  `quantize_static` already quantized skips all of this: import and compile
+  it like a float model. `import_onnx.py` rewrites the QOperator form to QDQ
+  on the way in (`tools/qoperator_expand.py`), and QDQ comes in as it is
+  ([quantization-byo-measured.md](quantization-byo-measured.md)). This is
+  also the int8 route for transformers today (a QDQ BERT runs its matmuls at
+  int8).
+
+`tools/quantize_onnx_int8.py`, the Python quantizer this replaces, is frozen
+as the reference the compiler's quantizer is gated against
+([quantize-in-compiler-design.md](quantize-in-compiler-design.md)). Its
+ranges come from onnxruntime's default thread count (one per physical
+core), so they depend on the machine that ran it;
+`calibrate --intra-op-threads 0` reproduces them on that machine.
 
 ## Measured results
 
