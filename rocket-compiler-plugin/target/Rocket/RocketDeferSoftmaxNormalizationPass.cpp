@@ -62,6 +62,16 @@
 // Runs before `rocket-expand-gemv-to-matmul` and so before
 // `rocket-unbatch-matmul`, which then splits the rewritten matmul like any
 // other.
+//
+// Symbolic extents (agent-docs/runtime-shapes-design.md, "BLIP at a symbolic
+// resolution"): the key and query counts may be symbolic. The rewrite needs a
+// static head dimension D and a key count N that is provably longer -- the
+// lower end of `rocketExtentRange` -- and sizes every tensor it builds from
+// the values it replaces. The single-use checks skip shape queries, and the
+// pass retires them (RocketShapeQueries.h), so the replaced chain dies.
+
+#include "RocketPlanQuery.h"
+#include "RocketShapeQueries.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -238,7 +248,7 @@ static Value matchNanGuard(Value value) {
   auto select = value.getDefiningOp<linalg::GenericOp>();
   if (!select || !select.hasPureTensorSemantics() ||
       select.getNumDpsInputs() != 3 || select.getNumDpsInits() != 1 ||
-      !allParallel(select) || !select->hasOneUse()) {
+      !allParallel(select) || !rocket_shape::hasOneDataUse(select->getResult(0))) {
     return {};
   }
   auto selectOp = dyn_cast_or_null<arith::SelectOp>(singleBodyOp(select));
@@ -258,7 +268,7 @@ static Value matchNanGuard(Value value) {
   auto compare = select.getDpsInputs()[0].getDefiningOp<linalg::GenericOp>();
   if (!compare || !compare.hasPureTensorSemantics() ||
       compare.getNumDpsInits() != 1 || !allParallel(compare) ||
-      !compare->hasOneUse() ||
+      !rocket_shape::hasOneDataUse(compare->getResult(0)) ||
       !llvm::all_of(compare.getDpsInputs(),
                     [&](Value v) { return v == guarded; }) ||
       !llvm::all_of(compare.getIndexingMapsArray(),
@@ -279,7 +289,8 @@ static Value matchNanGuard(Value value) {
     }
   }
   for (Operation *user : guarded.getUsers()) {
-    if (user != compare.getOperation() && user != select.getOperation()) {
+    if (user != compare.getOperation() && user != select.getOperation() &&
+        !rocket_shape::isShapeQuery(user, guarded)) {
       return {};
     }
   }
@@ -299,13 +310,15 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
     Value init = matmul.getDpsInits()[0];
     auto lhsType = dyn_cast<RankedTensorType>(lhs.getType());
     auto initType = dyn_cast<RankedTensorType>(init.getType());
-    if (!lhsType || !initType || !lhsType.hasStaticShape() ||
-        !initType.hasStaticShape()) {
-      return rewriter.notifyMatchFailure(matmul, "dynamic extents");
+    if (!lhsType || !initType || initType.isDynamicDim(2)) {
+      return rewriter.notifyMatchFailure(matmul, "unranked, or a symbolic "
+                                                 "head dimension");
     }
     // Pays only when the row being normalised is longer than the output row
-    // the divide moves to: N keys against D head channels.
-    if (lhsType.getDimSize(2) <= initType.getDimSize(2)) {
+    // the divide moves to: N keys against D head channels. A symbolic N
+    // must be longer at its shortest.
+    std::optional<RocketExtentRange> keys = rocketExtentRange(lhs, 2);
+    if (!keys || keys->lo <= initType.getDimSize(2)) {
       return rewriter.notifyMatchFailure(matmul, "contraction not longer "
                                                  "than the output row");
     }
@@ -315,7 +328,7 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
     Value narrowed = lhs;
     SmallVector<ReassociationIndices> groups;
     if (collapse) {
-      if (!collapse->hasOneUse()) {
+      if (!rocket_shape::hasOneDataUse(collapse.getResult())) {
         return rewriter.notifyMatchFailure(matmul, "collapse has other uses");
       }
       narrowed = collapse.getSrc();
@@ -332,7 +345,7 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
     bool narrowing = false;
     auto truncGeneric = narrowed.getDefiningOp<linalg::GenericOp>();
     if (Value wide = matchUnary<arith::TruncFOp>(truncGeneric)) {
-      if (!truncGeneric->hasOneUse()) {
+      if (!rocket_shape::hasOneDataUse(truncGeneric->getResult(0))) {
         return rewriter.notifyMatchFailure(matmul, "truncf has other uses");
       }
       probabilities = wide;
@@ -363,7 +376,8 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
     auto quotient = matchRowBinary<arith::DivFOp>(divGeneric);
     // Guarded, the divide's result has the guard's two readers, which
     // matchNanGuard already proved are its only ones.
-    if (!quotient || (!guarded && !divGeneric->hasOneUse())) {
+    if (!quotient ||
+        (!guarded && !rocket_shape::hasOneDataUse(divGeneric->getResult(0)))) {
       return rewriter.notifyMatchFailure(matmul, "no single-use row divide");
     }
     auto [numerator, divisor] = *quotient;
@@ -410,11 +424,21 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
       return rewriter.notifyMatchFailure(matmul, "unexpected divisor rank");
     }
     for (unsigned g = 0; g < 2; ++g) {
+      // Static extents must multiply out; a symbolic one is the same value
+      // on both sides by construction (the divisor broadcasts along the
+      // rows the matmul contracts), so only its presence must agree.
       int64_t extent = 1;
+      bool dynamic = false;
       for (int64_t d : divisorGroups[g]) {
-        extent *= divisorType.getDimSize(d);
+        if (divisorType.isDynamicDim(d)) {
+          dynamic = true;
+        } else {
+          extent *= divisorType.getDimSize(d);
+        }
       }
-      if (extent != initType.getDimSize(g)) {
+      bool agrees = dynamic ? initType.isDynamicDim(g) && extent == 1
+                            : extent == initType.getDimSize(g);
+      if (!agrees) {
         return rewriter.notifyMatchFailure(matmul, "divisor does not collapse "
                                                    "to [batch, row]");
       }
@@ -430,8 +454,8 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
     Value newLhs = numerator;
     if (narrowing) {
       auto eNarrowType = RankedTensorType::get(pType.getShape(), narrowType);
-      Value eEmpty = tensor::EmptyOp::create(rewriter, loc, pType.getShape(),
-                                             narrowType);
+      Value eEmpty = tensor::EmptyOp::create(
+          rewriter, loc, tensor::getMixedSizes(rewriter, loc, numerator), narrowType);
       AffineMap identity = rewriter.getMultiDimIdentityMap(rank);
       SmallVector<utils::IteratorType> parallel(rank,
                                                 utils::IteratorType::parallel);
@@ -462,7 +486,8 @@ struct DeferSoftmaxNormalization : OpRewritePattern<linalg::BatchMatmulOp> {
         rewriter, loc, TypeRange{initType}, ValueRange{newLhs, rhs},
         ValueRange{init});
     Value outEmpty = tensor::EmptyOp::create(
-        rewriter, loc, initType.getShape(), initType.getElementType());
+        rewriter, loc, tensor::getMixedSizes(rewriter, loc, init),
+        initType.getElementType());
     AffineMap id3 = rewriter.getMultiDimIdentityMap(3);
     AffineMap row3 = AffineMap::get(
         3, 0, {getAffineDimExpr(0, context), getAffineDimExpr(1, context)},
@@ -515,6 +540,9 @@ struct RocketDeferSoftmaxNormalizationPass
     MLIRContext *context = &getContext();
     RewritePatternSet patterns(context);
     patterns.add<DeferSoftmaxNormalization>(context);
+    // Retire the shape queries the rewrite skips, so the chain it replaced
+    // dies (RocketShapeQueries.h). None with static extents.
+    rocket_shape::populateShapeQueryResolutionPatterns(patterns);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       return signalPassFailure();
     }
