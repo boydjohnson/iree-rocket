@@ -89,6 +89,17 @@ def blip_captioning_recipe(checkpoint: str, resolution: int, tokens: int):
     useless correctness signal -- CLIP's `logits_per_image` taught this
     repository that once already, at 1x1. The `tokens x vocab` logit block is
     wide enough that an argmax over it means something.
+
+    **Interpolated position embeddings when the resolution is symbolic.** The
+    vision tower adds a learned table of `1 + (resolution / 16) ** 2`
+    positions, and by default slices it to the token count. That runs at a
+    smaller image with the wrong positions and fails at a larger one. With
+    `interpolate_pos_encoding` the table is resized bicubically to the actual
+    patch grid -- transformers always takes that path while tracing, so the
+    graph carries the resize at every size, an identity at the trained
+    resolution. `export` turns it on when it makes a `pixel_values` axis
+    symbolic (agent-docs/runtime-shapes-design.md); a static export is the
+    same graph as before.
     """
 
     def build(dtype):
@@ -103,10 +114,14 @@ def blip_captioning_recipe(checkpoint: str, resolution: int, tokens: int):
             def __init__(self, inner):
                 super().__init__()
                 self.inner = inner
+                # Set by `export` for a symbolic resolution.
+                self.interpolate_pos_encoding = False
 
             def forward(self, pixel_values, input_ids):
                 return self.inner(
-                    pixel_values=pixel_values, input_ids=input_ids
+                    pixel_values=pixel_values,
+                    input_ids=input_ids,
+                    interpolate_pos_encoding=self.interpolate_pos_encoding,
                 ).logits
 
         # Token ids are int64 whatever the activations are; only the pixels
@@ -283,6 +298,12 @@ def export(
 
     dtype = torch.float16 if precision == "fp16" else torch.float32
     model, example, input_names, output_names = REGISTRY[name](dtype)
+
+    # A model whose position embeddings are a fixed table (BLIP's vision
+    # tower) has to interpolate them to run at a symbolic resolution.
+    if dynamic_axes and "pixel_values" in dynamic_axes and hasattr(model, "interpolate_pos_encoding"):
+        model.interpolate_pos_encoding = True
+        print("    pixel_values is symbolic: interpolating the position embeddings")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{name}.dyn" if dynamic_axes else name
