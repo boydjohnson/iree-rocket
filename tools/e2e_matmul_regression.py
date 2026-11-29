@@ -197,6 +197,48 @@ func.func @matmul_k_n_4096(%lhs: tensor<8x4096xf32>, %rhs: tensor<4096x4096xf32>
   return %0 : tensor<8x4096xf32>
 }
 
+// Past one job's 4096 output channels (ISSUES.md P11): the planner splits N
+// into output-channel slices of at most 4096, one job each, whose
+// coefficients, BS entries and output surfaces start at the slice's channel.
+// These are the LM heads that needed it. N 4097 is the narrowest split (two
+// jobs, 2080 + 2017). BLIP's head is 16 x 768 x 30524: eight slices on the
+// cube writer, since 30524 fp16 channels is not a whole number of atoms.
+func.func @matmul_n_4097(%lhs: tensor<8x64xf32>, %rhs: tensor<64x4097xf32>, %init: tensor<8x4097xf32>) -> tensor<8x4097xf32> {
+  %0 = linalg.matmul
+      ins(%lhs, %rhs : tensor<8x64xf32>, tensor<64x4097xf32>)
+      outs(%init : tensor<8x4097xf32>) -> tensor<8x4097xf32>
+  return %0 : tensor<8x4097xf32>
+}
+
+func.func @matmul_lm_head_blip(%lhs: tensor<16x768xf32>, %rhs: tensor<768x30524xf32>, %init: tensor<16x30524xf32>) -> tensor<16x30524xf32> {
+  %0 = linalg.matmul
+      ins(%lhs, %rhs : tensor<16x768xf32>, tensor<768x30524xf32>)
+      outs(%init : tensor<16x30524xf32>) -> tensor<16x30524xf32>
+  return %0 : tensor<16x30524xf32>
+}
+
+// SmolLM2-360M's head at a 128-token prefill: 49152 fp16 channels is a
+// 6144-atom row, inside the 13-bit notch, so it takes the row-major writer --
+// two row tiles times twelve slices, each slice starting `first * 2` bytes into
+// every row with the whole row's notch.
+func.func @matmul_lm_head_smollm2(%lhs: tensor<128x960xf32>, %rhs: tensor<960x49152xf32>, %init: tensor<128x49152xf32>) -> tensor<128x49152xf32> {
+  %0 = linalg.matmul
+      ins(%lhs, %rhs : tensor<128x960xf32>, tensor<960x49152xf32>)
+      outs(%init : tensor<128x49152xf32>) -> tensor<128x49152xf32>
+  return %0 : tensor<128x49152xf32>
+}
+
+// Qwen3's vocabulary at a decode step's M = 1: 38 slices of 4000 and 3936
+// channels on the cube writer (a 151936-channel row is past the row-major
+// notch). K is 256 rather than Qwen3's 1024 to keep the fixture at 155 MB;
+// the HAL read map ran the real K.
+func.func @matmul_lm_head_qwen3(%lhs: tensor<1x256xf32>, %rhs: tensor<256x151936xf32>, %init: tensor<1x151936xf32>) -> tensor<1x151936xf32> {
+  %0 = linalg.matmul
+      ins(%lhs, %rhs : tensor<1x256xf32>, tensor<256x151936xf32>)
+      outs(%init : tensor<1x151936xf32>) -> tensor<1x151936xf32>
+  return %0 : tensor<1x151936xf32>
+}
+
 // linalg.matvec: A[m,k] * y[k] -> z[m]. No matcher of its own --
 // rocket-expand-gemv-to-matmul raises it into a matmul with N = 1 -- so what
 // this gates is the raising, and specifically that the vector operand became
@@ -398,6 +440,19 @@ def write_compiled_fixture(work_dir: Path) -> None:
     np.save(work_dir / "ceil4096_rhs.npy", ternary(rng, 4096, 4096))
     np.save(work_dir / "ceil4096_init.npy", zeros(8, 4096))
 
+    np.save(work_dir / "n4097_lhs.npy", ternary(rng, 8, 64))
+    np.save(work_dir / "n4097_rhs.npy", ternary(rng, 64, 4097))
+    np.save(work_dir / "n4097_init.npy", zeros(8, 4097))
+    np.save(work_dir / "blip_head_lhs.npy", ternary(rng, 16, 768))
+    np.save(work_dir / "blip_head_rhs.npy", ternary(rng, 768, 30524))
+    np.save(work_dir / "blip_head_init.npy", zeros(16, 30524))
+    np.save(work_dir / "smollm2_head_lhs.npy", ternary(rng, 128, 960))
+    np.save(work_dir / "smollm2_head_rhs.npy", ternary(rng, 960, 49152))
+    np.save(work_dir / "smollm2_head_init.npy", zeros(128, 49152))
+    np.save(work_dir / "qwen3_head_lhs.npy", ternary(rng, 1, 256))
+    np.save(work_dir / "qwen3_head_rhs.npy", ternary(rng, 256, 151936))
+    np.save(work_dir / "qwen3_head_init.npy", zeros(1, 151936))
+
     np.save(work_dir / "matvec_a.npy", ternary(rng, 197, 768))
     np.save(work_dir / "matvec_y.npy", ternary(rng, 768))
     np.save(work_dir / "matvec_init.npy", zeros(197))
@@ -446,6 +501,10 @@ EXPECTED_FUNCTIONS = (
     "matmul_m_4096",
     "chained_m_4096_k32",
     "matmul_k_n_4096",
+    "matmul_n_4097",
+    "matmul_lm_head_blip",
+    "matmul_lm_head_smollm2",
+    "matmul_lm_head_qwen3",
     "matvec",
     "vecmat",
     "mixed_matmul_then_matmul",
@@ -767,6 +826,35 @@ def build_cases(atol: float, rtol: float) -> list[Case]:
             "matmul_k_n_4096",
             ("ceil4096_lhs.npy", "ceil4096_rhs.npy", "ceil4096_init.npy"),
             ("matmul_k_n_4096_out.npy",),
+            0.0,
+            0.0,
+        ),
+        # LM heads past one job's output channels: split into channel slices.
+        Case(
+            "matmul_n_4097",
+            ("n4097_lhs.npy", "n4097_rhs.npy", "n4097_init.npy"),
+            ("matmul_n_4097_out.npy",),
+            0.0,
+            0.0,
+        ),
+        Case(
+            "matmul_lm_head_blip",
+            ("blip_head_lhs.npy", "blip_head_rhs.npy", "blip_head_init.npy"),
+            ("matmul_lm_head_blip_out.npy",),
+            0.0,
+            0.0,
+        ),
+        Case(
+            "matmul_lm_head_smollm2",
+            ("smollm2_head_lhs.npy", "smollm2_head_rhs.npy", "smollm2_head_init.npy"),
+            ("matmul_lm_head_smollm2_out.npy",),
+            0.0,
+            0.0,
+        ),
+        Case(
+            "matmul_lm_head_qwen3",
+            ("qwen3_head_lhs.npy", "qwen3_head_rhs.npy", "qwen3_head_init.npy"),
+            ("matmul_lm_head_qwen3_out.npy",),
             0.0,
             0.0,
         ),

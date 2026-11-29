@@ -678,10 +678,31 @@ pub const MAX_OUTPUT_NOTCH: u32 = 0x1fff;
 /// Most output channels one job can program: `DPU_DATA_CUBE_CHANNEL`
 /// carries the padded count minus one in 13 bits. Past it -- an LLM's
 /// vocabulary-wide `lm_head`, `N` 30524 to 151936 -- a convolution or matmul
-/// needs an output-channel split into several jobs, which the planner does
-/// not do (ISSUES.md P11). `CNA_WEIGHT_SIZE2.weight_kernels` (14 bits) is
-/// the next field out and never binds first.
+/// is split into several jobs over disjoint output-channel ranges
+/// ([`ChannelSlice`], [`Shape::output_channel_slices`]; ISSUES.md P11).
+/// `CNA_WEIGHT_SIZE2.weight_kernels` (14 bits) is the next field out and
+/// never binds first.
 pub const MAX_JOB_OUTPUT_CHANNELS: u32 = 0x2000;
+
+/// Most output channels a [`Shape`] may carry at a precision that splits
+/// them across jobs ([`Precision::splits_output_channels`]). Not a register
+/// field: every job is bounded by [`Shape::job_output_channel_limit`]. This
+/// only keeps the job count (64 at the 4096-channel limit) and every
+/// whole-tensor byte count in range; Qwen3's 151936-entry vocabulary is the
+/// widest head surveyed.
+pub const MAX_SPLIT_OUTPUT_CHANNELS: u32 = 1 << 18;
+
+/// Every [`ChannelSlice`] but the last starts and ends on a multiple of this
+/// many output channels, so each slice's operands are byte ranges of the
+/// whole tensor's: a 16-kernel fp16 or 32-kernel int8 coefficient block
+/// ([`crate::weights::WEIGHT_ATOMIC_BYTES`]), an 8-channel BS block, a
+/// 16-byte output atom (8 fp16 or 16 int8 channels) and the planner's
+/// output-channel granule (16 or 32) all divide it.
+pub const OUTPUT_CHANNEL_SLICE_ALIGN: u32 = 32;
+
+/// Bytes one fp16 output channel occupies in the BS bias stream: BRDMA reads
+/// the bias as a 32-bit float (`rocket_fp16_bias_storage_size` in the HAL).
+const FP16_BIAS_BYTES_PER_CHANNEL: u32 = 4;
 
 /// Largest logical value encodable by the 10-bit
 /// `CNA_CONV_CON2.feature_grains` field.
@@ -908,6 +929,18 @@ impl Precision {
     /// uses, and not the integer path's `size_e = 7` / 8x.
     pub fn writes_fp32_result(&self) -> bool {
         matches!(self, Precision::Tf32 | Precision::Fp16Accumulator)
+    }
+
+    /// Whether the planner splits this precision's output channels across
+    /// jobs ([`Shape::output_channel_slices`]) once they pass one job's
+    /// limit, rather than refusing the shape.
+    ///
+    /// fp16 and requantized int8: the two rungs whose coefficient blocks,
+    /// BS stream and output atoms [`ConvPlan::channel_slice_offsets`] was
+    /// written for and that the slice gates ran on. The int8 accumulator's
+    /// staged output tiles and the other rungs' layouts are not sliced.
+    pub fn splits_output_channels(&self) -> bool {
+        matches!(self, Precision::Fp16 | Precision::Int8(_))
     }
 
     /// Channels one 16-byte feature atom carries.
@@ -1498,13 +1531,19 @@ impl Shape {
              has no capture backing at this precision",
             precision.max_in_channels()
         );
-        refuse_unless!(
-            (1..=precision.max_out_channels()).contains(&out_channels)
-                || policy::unbacked_channels_allowed(),
-            PlanErrorCode::UnvalidatedConfiguration,
-            "output channels must be 1..={}; beyond that the capture corpus \
-             does not reach and the measurement has not been made",
+        // Past one job's measured ceiling a splitting precision plans
+        // several jobs, each inside it ([`Shape::output_channel_slices`]),
+        // so the whole shape may be wider than any one job.
+        let out_ceiling = if precision.splits_output_channels() {
+            MAX_SPLIT_OUTPUT_CHANNELS
+        } else {
             precision.max_out_channels()
+        };
+        refuse_unless!(
+            (1..=out_ceiling).contains(&out_channels) || policy::unbacked_channels_allowed(),
+            PlanErrorCode::UnvalidatedConfiguration,
+            "output channels must be 1..={out_ceiling}; beyond that the capture corpus \
+             does not reach and the measurement has not been made"
         );
         if precision == Precision::Int4 {
             // A partial int4 feature atom has no measurement behind it, and
@@ -1951,6 +1990,93 @@ impl Shape {
     pub fn padded_out_channels(&self) -> u32 {
         let granule = self.out_channel_granule();
         self.out_channels.next_multiple_of(granule).max(granule)
+    }
+
+    /// Most output channels one job of this shape's plan carries.
+    ///
+    /// The precision's measured ceiling ([`Precision::max_out_channels`],
+    /// 4096 for fp16 and int8), so a split head is a run of jobs each inside
+    /// an already-gated class -- the "decomposition as an alternative to
+    /// measurement" of COMPILER_ROADMAP.md section 5. With the unbacked
+    /// channel policy it is the register field itself,
+    /// [`MAX_JOB_OUTPUT_CHANNELS`], so a probe that planned one job to 8192
+    /// still does.
+    pub fn job_output_channel_limit(&self) -> u32 {
+        if policy::unbacked_channels_allowed() {
+            MAX_JOB_OUTPUT_CHANNELS
+        } else {
+            self.precision
+                .max_out_channels()
+                .min(MAX_JOB_OUTPUT_CHANNELS)
+        }
+    }
+
+    /// The output-channel ranges this shape's jobs cover, in order: one
+    /// range of every channel while they fit one job
+    /// ([`Shape::job_output_channel_limit`]), otherwise the fewest that do,
+    /// balanced and aligned to [`OUTPUT_CHANNEL_SLICE_ALIGN`]. Every slice
+    /// but the last has the same width, so a plan has at most two job
+    /// shapes.
+    ///
+    /// Refuses a shape past one job whose precision is not split
+    /// ([`Precision::splits_output_channels`]), or a depthwise one, whose
+    /// input channels follow its output channels.
+    pub fn output_channel_slices(&self) -> Result<Vec<ChannelSlice>, PlanError> {
+        let limit = self.job_output_channel_limit();
+        if self.out_channels <= limit && self.padded_out_channels() <= MAX_JOB_OUTPUT_CHANNELS {
+            return Ok(vec![ChannelSlice {
+                first: 0,
+                count: self.out_channels,
+            }]);
+        }
+        refuse_unless!(
+            self.precision.splits_output_channels() && !self.depthwise,
+            PlanErrorCode::HardwareLimit,
+            "{} output channels ({} programmed) in one job: DPU_DATA_CUBE_CHANNEL holds \
+             {MAX_JOB_OUTPUT_CHANNELS}, and the planner splits output channels only for \
+             dense fp16 and requantized int8, not {:?}{}",
+            self.out_channels,
+            self.padded_out_channels(),
+            self.precision,
+            if self.depthwise { " depthwise" } else { "" }
+        );
+        debug_assert!(limit.is_multiple_of(OUTPUT_CHANNEL_SLICE_ALIGN));
+        let jobs = self.out_channels.div_ceil(limit);
+        // At most `limit`: `limit` is itself a multiple of the alignment.
+        let width = self
+            .out_channels
+            .div_ceil(jobs)
+            .next_multiple_of(OUTPUT_CHANNEL_SLICE_ALIGN);
+        let slices: Vec<ChannelSlice> = (0..jobs)
+            .map(|job| job * width)
+            .take_while(|&first| first < self.out_channels)
+            .map(|first| ChannelSlice {
+                first,
+                count: width.min(self.out_channels - first),
+            })
+            .collect();
+        debug_assert_eq!(
+            slices.iter().map(|slice| slice.count).sum::<u32>(),
+            self.out_channels
+        );
+        Ok(slices)
+    }
+
+    fn whole_channel_slice(&self) -> ChannelSlice {
+        ChannelSlice {
+            first: 0,
+            count: self.out_channels,
+        }
+    }
+
+    /// The shape one job over `slice` plans and emits: this shape with
+    /// `slice.count` output channels. Input, kernel, precision and epilogue
+    /// are the whole shape's.
+    pub fn output_channel_slice(&self, slice: ChannelSlice) -> Shape {
+        Shape {
+            out_channels: slice.count,
+            ..*self
+        }
     }
 
     /// Output blocks per pixel the DPU commits, the quantity the output
@@ -3442,6 +3568,47 @@ pub struct ConvPlan {
     weight_banks: u32,
     output_column_widths: Vec<u32>,
     tiles: Vec<Tile2D>,
+    /// The output-channel range each run of [`ConvPlan::tiles`] covers; one
+    /// slice of every channel unless the shape is past one job's limit
+    /// ([`Shape::output_channel_slices`]).
+    channel_slices: Vec<ChannelSlice>,
+}
+
+/// One job's output-channel range, `[first, first + count)` of the whole
+/// shape's ([`Shape::output_channel_slices`]).
+///
+/// A split plan runs every spatial tile once per slice. Each job is the
+/// plan of [`Shape::output_channel_slice`] -- the same input, `count`
+/// kernels -- with its coefficient, BS and output addresses moved to the
+/// slice's channels ([`ConvPlan::channel_slice_offsets`]). The DPU output
+/// surface stride is spatial, so a slice writes its surfaces straight into
+/// the whole tensor's cube.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelSlice {
+    pub first: u32,
+    pub count: u32,
+}
+
+/// Byte offsets, from each operand's base, of one [`ChannelSlice`]'s
+/// coefficients, BS entries and NC1HWC2 output surfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelSliceOffsets {
+    /// Into the packed coefficient stream: whole output blocks, so the
+    /// slice's bytes are exactly the packing of its own kernels.
+    pub weights: u32,
+    /// Into the BS stream: four bytes a channel at fp16, whole 8-channel
+    /// BS blocks at int8.
+    pub bias: u32,
+    /// Into the shared-image output cube: whole surfaces.
+    pub output: u32,
+}
+
+/// One standalone hardware job of a [`ConvPlan`]: spatial tile `tile` of
+/// [`ConvPlan::tiles`] over output channels `slice`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub slice: ChannelSlice,
+    pub tile: usize,
 }
 
 /// Logical destination and private-scratch range for one independently
@@ -3494,6 +3661,10 @@ impl ConvPlan {
         let kernel = shape.try_kernel_programming(kernels)?;
         shape.check_extents_against(kernel)?;
         shape.try_weight_bytes(kernels)?;
+        let slices = shape.output_channel_slices()?;
+        if slices.len() > 1 {
+            return ConvPlan::plan_channel_slices(shape, kernels, slices, None);
+        }
         if kernel.height != kernel.width {
             return ConvPlan::new_with_cbuf_partition(
                 shape,
@@ -3592,7 +3763,78 @@ impl ConvPlan {
         let kernel = shape.try_kernel_programming(kernels)?;
         shape.check_extents_against(kernel)?;
         shape.try_weight_bytes(kernels)?;
+        let slices = shape.output_channel_slices()?;
+        if slices.len() > 1 {
+            return ConvPlan::plan_channel_slices(
+                shape,
+                kernels,
+                slices,
+                Some((data_banks, weight_banks)),
+            );
+        }
         ConvPlan::new_with_cbuf_partition(shape, kernels, (data_banks, weight_banks))
+    }
+
+    /// Plans a shape past one job's output channels as one job per
+    /// [`ChannelSlice`] (ISSUES.md P11).
+    ///
+    /// Each slice is planned exactly as a standalone shape of its width
+    /// would be -- under `partition` if one was given, otherwise by
+    /// [`ConvPlan::try_new`] -- so every job is a plan the unsplit planner
+    /// already makes. The slices then share one CBUF split and one spatial
+    /// tile grid, which is what lets every consumer treat a split plan as
+    /// [`ConvPlan::tiles`] repeated per slice. Slices are balanced, so the
+    /// at most two widths almost always plan alike; where the narrower
+    /// one's own plan differs, it is re-planned under the wider one's CBUF
+    /// split (fewer kernels in the same banks), and refused if its tiles
+    /// still differ.
+    fn plan_channel_slices(
+        shape: Shape,
+        kernels: Kernels,
+        slices: Vec<ChannelSlice>,
+        partition: Option<(u32, u32)>,
+    ) -> Result<ConvPlan, PlanError> {
+        let plan_slice = |slice: ChannelSlice, partition: Option<(u32, u32)>| {
+            let job = shape.output_channel_slice(slice);
+            match partition {
+                None => ConvPlan::try_new(job, kernels),
+                Some((data_banks, weight_banks)) => {
+                    ConvPlan::try_with_cbuf_banks(job, kernels, data_banks, weight_banks)
+                }
+            }
+        };
+        let same_grid = |a: &ConvPlan, b: &ConvPlan| {
+            (a.data_banks, a.weight_banks) == (b.data_banks, b.weight_banks)
+                && a.output_column_widths == b.output_column_widths
+                && a.tiles == b.tiles
+        };
+        let first = plan_slice(slices[0], partition)?;
+        for &slice in &slices[1..] {
+            if slice.count == slices[0].count {
+                continue;
+            }
+            let own = plan_slice(slice, partition)?;
+            if same_grid(&own, &first) {
+                continue;
+            }
+            let shared = plan_slice(slice, Some((first.data_banks, first.weight_banks)))?;
+            refuse_unless!(
+                same_grid(&shared, &first),
+                PlanErrorCode::CapacityExceeded,
+                "output-channel slices of {} and {} channels need different tile grids \
+                 under the {}/{} CBUF split",
+                slices[0].count,
+                slice.count,
+                first.data_banks,
+                first.weight_banks
+            );
+        }
+        debug_assert_eq!(first.channel_slices.len(), 1);
+        Ok(ConvPlan {
+            shape,
+            channel_slices: slices,
+            ..first
+        })
     }
 
     fn new_with_cbuf_partition(
@@ -3604,7 +3846,8 @@ impl ConvPlan {
             shape.padded_out_channels() <= MAX_JOB_OUTPUT_CHANNELS,
             PlanErrorCode::HardwareLimit,
             "{} output channels ({} programmed) in one job: DPU_DATA_CUBE_CHANNEL holds \
-             {MAX_JOB_OUTPUT_CHANNELS}, and the planner has no output-channel split",
+             {MAX_JOB_OUTPUT_CHANNELS}; a wider shape is planned as channel slices \
+             (Shape::output_channel_slices)",
             shape.out_channels,
             shape.padded_out_channels()
         );
@@ -3659,6 +3902,7 @@ impl ConvPlan {
                 weight_banks,
                 output_column_widths: full_width,
                 tiles,
+                channel_slices: vec![shape.whole_channel_slice()],
             });
         }
 
@@ -3698,6 +3942,7 @@ impl ConvPlan {
                 weight_banks,
                 output_column_widths,
                 tiles,
+                channel_slices: vec![shape.whole_channel_slice()],
             });
         }
 
@@ -3712,6 +3957,7 @@ impl ConvPlan {
                     weight_banks,
                     output_column_widths,
                     tiles,
+                    channel_slices: vec![shape.whole_channel_slice()],
                 });
             }
         }
@@ -3747,6 +3993,72 @@ impl ConvPlan {
 
     pub fn tiles(&self) -> &[Tile2D] {
         &self.tiles
+    }
+
+    /// The output-channel ranges this plan's jobs cover: one of every
+    /// channel unless the shape is past one job's limit.
+    pub fn channel_slices(&self) -> &[ChannelSlice] {
+        &self.channel_slices
+    }
+
+    /// Whether this plan splits its output channels over several jobs.
+    pub fn splits_output_channels(&self) -> bool {
+        self.channel_slices.len() > 1
+    }
+
+    /// The shape a job over `slice` emits: [`Shape::output_channel_slice`].
+    /// The whole shape for an unsplit plan.
+    pub fn job_shape(&self, slice: ChannelSlice) -> Shape {
+        self.shape.output_channel_slice(slice)
+    }
+
+    /// Every standalone hardware job, slice by slice and every tile within
+    /// a slice. An unsplit plan's jobs are its tiles, in order.
+    pub fn jobs(&self) -> impl Iterator<Item = Job> + '_ {
+        self.channel_slices
+            .iter()
+            .flat_map(|&slice| (0..self.tiles.len()).map(move |tile| Job { slice, tile }))
+    }
+
+    /// [`ConvPlan::jobs`]' length.
+    pub fn job_count(&self) -> usize {
+        self.channel_slices.len() * self.tiles.len()
+    }
+
+    /// Where `slice`'s operands start inside the whole tensor's: added to a
+    /// job's tile offsets, these are what turn [`ConvPlan::job_shape`]'s
+    /// program into one over channels `slice.first..` of the full tensors.
+    /// Zero for the first slice, so an unsplit plan's programs are
+    /// unchanged.
+    ///
+    /// - coefficients: `kh * kw * weight_channels` elements per kernel,
+    ///   because a coefficient block (16 fp16 or 32 int8 kernels) is
+    ///   outermost in the packed stream (`rocket_core::weights`);
+    /// - BS: four bytes a channel at fp16, one BS block per eight channels
+    ///   at int8 ([`bs_buffer_bytes`], [`bs_shift_buffer_bytes`]);
+    /// - output: whole NC1HWC2 surfaces of the shared image, each
+    ///   `full_out_width * out_height` atoms -- the surface stride every
+    ///   job's program carries.
+    pub fn channel_slice_offsets(&self, slice: ChannelSlice) -> ChannelSliceOffsets {
+        let shape = self.shape;
+        let first = slice.first;
+        debug_assert!(first == 0 || first.is_multiple_of(OUTPUT_CHANNEL_SLICE_ALIGN));
+        let [kh, kw] = self.kernels;
+        let weights = (kh * kw) as u32 * shape.precision.bytes_for(shape.weight_channels() * first);
+        let bias = match shape.precision.quantization() {
+            Some(_) if shape.per_channel_shift() => bs_shift_buffer_bytes(first) as u32,
+            Some(_) => bs_buffer_bytes(first) as u32,
+            None => first * FP16_BIAS_BYTES_PER_CHANNEL,
+        };
+        let channels_per_output_atom = FEATURE_ATOM_BYTES / shape.precision.output_element_bytes();
+        let surface_bytes = shape.output_width(self.kernels)
+            * shape.output_height(self.kernels)
+            * FEATURE_ATOM_BYTES;
+        ChannelSliceOffsets {
+            weights,
+            bias,
+            output: first / channels_per_output_atom * surface_bytes,
+        }
     }
 
     /// Bytes past the input tensor's base that this plan's feature DMA
@@ -4486,25 +4798,189 @@ mod tests {
         assert_eq!(narrow.max_tile_input_width(), 2000);
     }
 
-    #[test]
-    fn output_channels_past_one_jobs_field_are_a_hardware_limit() {
+    fn unbacked<R>(f: impl FnOnce() -> R) -> R {
         crate::policy::with_policy(
             crate::policy::PlanningPolicy {
                 allow_unbacked_channels: true,
                 allow_large_kernel_probing: false,
             },
-            || {
-                let at = |cout| {
-                    let shape =
-                        Shape::try_with_precision(16, 1, 1, 768, cout, Precision::Fp16).unwrap();
-                    ConvPlan::try_new(shape, [1, 1])
-                };
-                assert!(at(MAX_JOB_OUTPUT_CHANNELS).is_ok());
-                let error = at(MAX_JOB_OUTPUT_CHANNELS + 8).expect_err("past 13 bits");
-                assert_eq!(error.code(), PlanErrorCode::HardwareLimit, "{error}");
-                assert_eq!(at(151936).unwrap_err().code(), PlanErrorCode::HardwareLimit);
-            },
+            f,
+        )
+    }
+
+    #[test]
+    fn output_channels_past_one_jobs_field_split_into_jobs() {
+        // Under the unbacked policy one job reaches the 13-bit field itself,
+        // so a plan that used to be one 8192-channel job still is; past it
+        // the shape splits rather than refusing (ISSUES.md P11).
+        unbacked(|| {
+            let at = |cout| {
+                let shape =
+                    Shape::try_with_precision(16, 1, 1, 768, cout, Precision::Fp16).unwrap();
+                ConvPlan::try_new(shape, [1, 1]).unwrap()
+            };
+            assert_eq!(at(MAX_JOB_OUTPUT_CHANNELS).channel_slices().len(), 1);
+            let past = at(MAX_JOB_OUTPUT_CHANNELS + 8);
+            assert_eq!(past.channel_slices().len(), 2);
+            assert!(
+                past.channel_slices()
+                    .iter()
+                    .all(|slice| slice.count <= MAX_JOB_OUTPUT_CHANNELS)
+            );
+            assert_eq!(at(151936).channel_slices().len(), 19);
+        });
+        // A rung that does not split keeps the field as a hardware limit.
+        unbacked(|| {
+            let shape = Shape::try_with_precision(
+                16,
+                1,
+                1,
+                768,
+                MAX_JOB_OUTPUT_CHANNELS + 8,
+                Precision::Bf16,
+            )
+            .unwrap();
+            let error = ConvPlan::try_new(shape, [1, 1]).expect_err("bf16 is not split");
+            assert_eq!(error.code(), PlanErrorCode::HardwareLimit, "{error}");
+        });
+    }
+
+    /// Asserts `slices` cover `0..out_channels` in order, every one but the
+    /// last aligned and all within `limit`.
+    fn assert_slices_cover(slices: &[ChannelSlice], out_channels: u32, limit: u32) {
+        let mut next = 0;
+        for (index, slice) in slices.iter().enumerate() {
+            assert_eq!(slice.first, next, "{slices:?}");
+            assert!(slice.count > 0 && slice.count <= limit, "{slices:?}");
+            if index + 1 < slices.len() {
+                assert!(
+                    slice.count.is_multiple_of(OUTPUT_CHANNEL_SLICE_ALIGN),
+                    "{slices:?}"
+                );
+            }
+            next += slice.count;
+        }
+        assert_eq!(next, out_channels);
+        // Balanced: at most two widths, the last the narrower.
+        assert!(slices.iter().all(|slice| slice.count <= slices[0].count));
+        assert!(
+            slices[..slices.len() - 1]
+                .iter()
+                .all(|s| s.count == slices[0].count)
         );
+    }
+
+    #[test]
+    fn lm_heads_split_into_balanced_jobs_inside_the_measured_ceiling() {
+        // BLIP, SmolLM2 and Qwen3's vocabularies, as the 1x1 a matmul lowers
+        // to, at fp16 and requantized int8.
+        let quantized = Precision::Int8(Quantization {
+            input_zero_point: 0,
+            output_zero_point: 0,
+            weight_zero_point: 0,
+            input_scale: 1.0,
+            weights_scale: 1.0,
+            multiplier: Multiplier::from_ratio(1.0 / 64.0),
+            per_channel_shift: false,
+        });
+        for precision in [Precision::Fp16, quantized] {
+            for (n, jobs) in [(30524, 8), (49152, 12), (151936, 38), (4097, 2), (8192, 2)] {
+                let shape = Shape::try_with_precision(1, 1, 1, 768, n, precision).unwrap();
+                let limit = shape.job_output_channel_limit();
+                assert_eq!(limit, 4096);
+                let plan = ConvPlan::try_new(shape, [1, 1]).unwrap();
+                assert_eq!(plan.channel_slices().len(), jobs, "N {n}");
+                assert_slices_cover(plan.channel_slices(), n, limit);
+                assert_eq!(plan.job_count(), jobs * plan.tiles().len());
+                // Every job is the plan its slice's own shape gets.
+                for slice in plan.channel_slices() {
+                    let own = ConvPlan::try_new(plan.job_shape(*slice), [1, 1]).unwrap();
+                    assert_eq!(own.tiles(), plan.tiles());
+                    assert_eq!(
+                        (own.data_banks(), own.weight_banks()),
+                        (plan.data_banks(), plan.weight_banks())
+                    );
+                }
+                // The whole shape keeps the whole tensor's sizes.
+                assert_eq!(plan.shape(), shape);
+            }
+            // At the ceiling nothing splits, and the plan is unchanged.
+            let at = Shape::try_with_precision(1, 1, 1, 768, 4096, precision).unwrap();
+            let plan = ConvPlan::try_new(at, [1, 1]).unwrap();
+            assert!(!plan.splits_output_channels());
+            assert_eq!(plan.jobs().count(), plan.tiles().len());
+        }
+    }
+
+    #[test]
+    fn channel_slice_offsets_are_byte_ranges_of_the_whole_tensors() {
+        let shape = Shape::try_with_precision(12, 3, 1, 40, 10000, Precision::Fp16).unwrap();
+        let plan = ConvPlan::try_new(shape, [3, 3]).unwrap();
+        let slices = plan.channel_slices().to_vec();
+        assert_eq!(slices.len(), 3);
+        assert_eq!(
+            plan.channel_slice_offsets(slices[0]),
+            ChannelSliceOffsets {
+                weights: 0,
+                bias: 0,
+                output: 0
+            }
+        );
+        // The offset of each slice is the size of everything before it, and
+        // the last slice ends where the whole tensor does.
+        let mut weights = 0;
+        let mut output = 0;
+        for slice in &slices {
+            let offsets = plan.channel_slice_offsets(*slice);
+            assert_eq!(offsets.weights, weights);
+            assert_eq!(offsets.output, output);
+            assert_eq!(offsets.bias, slice.first * 4);
+            let job = plan.job_shape(*slice);
+            weights += job.weight_bytes([3, 3]);
+            output += job.output_scratch_bytes([3, 3]) as u32;
+        }
+        assert_eq!(weights, shape.weight_bytes([3, 3]));
+        assert_eq!(output as usize, shape.output_scratch_bytes([3, 3]));
+
+        let int8 = |per_channel_shift| {
+            Precision::Int8(Quantization {
+                input_zero_point: 0,
+                output_zero_point: 0,
+                weight_zero_point: 0,
+                input_scale: 1.0,
+                weights_scale: 1.0,
+                multiplier: Multiplier::from_ratio(1.0 / 64.0),
+                per_channel_shift,
+            })
+        };
+        for per_channel_shift in [false, true] {
+            let shape =
+                Shape::try_with_precision(7, 1, 1, 64, 9001, int8(per_channel_shift)).unwrap();
+            let plan = ConvPlan::try_new(shape, [1, 1]).unwrap();
+            let mut bias = 0;
+            let mut output = 0;
+            for slice in plan.channel_slices() {
+                let offsets = plan.channel_slice_offsets(*slice);
+                assert_eq!(offsets.bias as usize, bias);
+                assert_eq!(offsets.output as usize, output);
+                let job = plan.job_shape(*slice);
+                bias += job.bs_buffer_bytes();
+                output += job.output_scratch_bytes([1, 1]);
+            }
+            assert_eq!(bias, shape.bs_buffer_bytes());
+            assert_eq!(output, shape.output_scratch_bytes([1, 1]));
+        }
+    }
+
+    #[test]
+    fn rungs_without_a_split_still_refuse_past_one_job() {
+        unbacked(|| {
+            let depthwise = Shape::try_with_precision(4, 4, 1, 9000, 9000, Precision::Fp16)
+                .unwrap()
+                .with_depthwise();
+            let error = ConvPlan::try_new(depthwise, [3, 3]).expect_err("depthwise is not split");
+            assert_eq!(error.code(), PlanErrorCode::HardwareLimit, "{error}");
+        });
     }
 
     #[test]
@@ -4622,14 +5098,30 @@ mod tests {
             "{error}"
         );
         assert_eq!(format!("{error}"), error.message());
+        // fp16 splits a wider `Cout` into jobs, so only the split ceiling
+        // refuses it; a rung that does not split keeps its measured one.
+        assert!(
+            Shape::try_with_precision(8, 8, 1, 3, MAX_OUTPUT_CHANNELS + 1, Precision::Fp16).is_ok()
+        );
         assert_eq!(
             code_of(Shape::try_with_precision(
                 8,
                 8,
                 1,
                 3,
-                MAX_OUTPUT_CHANNELS + 1,
+                MAX_SPLIT_OUTPUT_CHANNELS + 1,
                 Precision::Fp16
+            )),
+            PlanErrorCode::UnvalidatedConfiguration
+        );
+        assert_eq!(
+            code_of(Shape::try_with_precision(
+                8,
+                8,
+                1,
+                3,
+                Precision::Bf16.max_out_channels() + 1,
+                Precision::Bf16
             )),
             PlanErrorCode::UnvalidatedConfiguration
         );

@@ -1084,6 +1084,65 @@ mod tests {
     use super::*;
     use crate::conv::{self, Multiplier, Precision, Quantization};
 
+    #[test]
+    fn a_channel_slice_packs_to_its_byte_range_of_the_whole_filter() {
+        // ISSUES.md P11: a split plan's job reads its kernels at
+        // `ConvPlan::channel_slice_offsets(..).weights` of the whole packed
+        // stream, so packing a slice's own dense columns must give exactly
+        // those bytes -- at fp16 and int8 (affine and symmetric), 1x1 and
+        // 3x3, an input-channel count with a partial 32-channel group, and
+        // an N whose last slice ends mid-block.
+        for (precision, kernels, cin, cout) in [
+            (Precision::Fp16, [1, 1], 40, 8292),
+            (Precision::Fp16, [3, 3], 24, 8203),
+            (int8(), [1, 1], 72, 9001),
+            (conv_int8_symmetric(), [1, 1], 40, 4100),
+        ] {
+            let shape = conv::Shape::try_with_precision(4, 1, 1, cin, cout, precision).unwrap();
+            let plan = conv::ConvPlan::try_new(shape, kernels).unwrap();
+            assert!(plan.channel_slices().len() > 1);
+            let whole = WeightPlan::for_conv(shape, kernels);
+            let dense: Vec<u8> = (0..whole.dense_bytes().unwrap())
+                .map(|index| (index * 131 % 251) as u8)
+                .collect();
+            let mut packed = vec![0u8; whole.packed_bytes().unwrap()];
+            whole.pack(&dense, &mut packed).unwrap();
+            let element = whole.element_bytes().unwrap();
+            let taps = kernels[0] * kernels[1] * cin as usize;
+            let mut end = 0;
+            for slice in plan.channel_slices() {
+                let job = WeightPlan::for_conv(plan.job_shape(*slice), kernels);
+                let (first, count) = (slice.first as usize, slice.count as usize);
+                // The slice's own HWCF columns.
+                let mut columns = Vec::with_capacity(taps * count * element);
+                for tap in 0..taps {
+                    let row = (tap * cout as usize + first) * element;
+                    columns.extend_from_slice(&dense[row..row + count * element]);
+                }
+                let mut own = vec![0u8; job.packed_bytes().unwrap()];
+                job.pack(&columns, &mut own).unwrap();
+                let offset = plan.channel_slice_offsets(*slice).weights as usize;
+                assert_eq!(offset, end, "{precision:?} {slice:?}");
+                assert!(
+                    packed[offset..offset + own.len()] == own[..],
+                    "{precision:?} {kernels:?} {slice:?}: slice packing differs"
+                );
+                end = offset + own.len();
+            }
+            assert_eq!(end, packed.len());
+        }
+    }
+
+    fn conv_int8_symmetric() -> Precision {
+        match int8() {
+            Precision::Int8(q) => Precision::Int8(Quantization {
+                weight_zero_point: 0,
+                ..q
+            }),
+            _ => unreachable!(),
+        }
+    }
+
     fn int8() -> Precision {
         Precision::Int8(Quantization {
             input_zero_point: 0,

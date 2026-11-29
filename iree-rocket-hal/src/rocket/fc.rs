@@ -36,7 +36,7 @@ use crate::rocket::{
         cna::{CnaConvCon1, CnaDmaCon1, CnaDmaCon2, CnaFeatureDataAddr},
         dpu::{DpuDataCubeNotchAddr, DpuDstBaseAddr, DpuDstSurfStride, DpuSurfaceAdd},
     },
-    conv::{Buffers, ConvPlan, PlanError},
+    conv::{Buffers, ConvPlan, Job, PlanError},
 };
 
 // The shape mapping itself lives in `rocket-core` (COMPILER_ROADMAP.md
@@ -119,22 +119,31 @@ impl Plan {
         self.row_major_output
     }
 
-    /// Points tile `tile`'s already-relocated program at its rows of a
-    /// row-major `[M, N]` output starting at `output`: the destination base
-    /// moves to the tile's first row, and the surface stride, notch and
-    /// surface add become the row-major writer's.
+    /// Points job `job`'s already-relocated program (the `job`th of
+    /// [`Plan::programs`]) at its rows of a row-major `[M, N]` output
+    /// starting at `output`: the destination base moves to the tile's first
+    /// row, and the surface stride, notch and surface add become the
+    /// row-major writer's.
+    ///
+    /// A job over output channels `first..` of a split plan starts `first`
+    /// elements into each row, and its notch is still the whole row's: at
+    /// width 1 the line pitch `1 + notch` atoms is the row pitch, whatever
+    /// share of the row one job's surfaces fill. The 13-bit notch is what
+    /// caps a row-major `N` at 65536 fp16 ([`Shape::supports_row_major_output`]).
     ///
     /// Panics on a plan that is not [`Plan::row_major_output`], or when the
     /// program does not carry exactly one of each register.
-    pub fn place_row_major_output(&self, program: &mut [RegCmd], tile: usize, output: u32) {
+    pub fn place_row_major_output(&self, program: &mut [RegCmd], job: usize, output: u32) {
         assert!(
             self.row_major_output,
             "place_row_major_output needs a plan from Plan::try_new_row_major_output"
         );
-        let row_bytes = self.shape.n * self.shape.precision.element_bytes();
+        let job = self.job(job);
+        let element_bytes = self.shape.precision.element_bytes();
+        let row_bytes = self.shape.n * element_bytes;
         let notch = row_bytes / FEATURE_ATOM_BYTES - 1;
-        let first_row = self.conv.tiles()[tile].rows.out_first;
-        let base = output + first_row * row_bytes;
+        let first_row = self.conv.tiles()[job.tile].rows.out_first;
+        let base = output + first_row * row_bytes + job.slice.first * element_bytes;
         assert_eq!(
             base % FEATURE_ATOM_BYTES,
             0,
@@ -186,13 +195,13 @@ impl Plan {
     ///
     /// Panics on a plan that is not [`Plan::row_major_output`] or a shape
     /// without [`Shape::supports_row_major_input`].
-    pub fn place_row_major_input(&self, program: &mut [RegCmd], tile: usize, input: u32) {
+    pub fn place_row_major_input(&self, program: &mut [RegCmd], job: usize, input: u32) {
         assert!(
             self.row_major_output && self.shape.supports_row_major_input(),
             "place_row_major_input needs a row-major plan whose K is whole atoms"
         );
         let row_bytes = self.shape.k * self.shape.precision.element_bytes();
-        let first_row = self.conv.tiles()[tile].rows.in_first;
+        let first_row = self.conv.tiles()[self.job(job).tile].rows.in_first;
         let base = input + first_row * row_bytes;
         assert_eq!(
             base % FEATURE_ATOM_BYTES,
@@ -241,9 +250,23 @@ impl Plan {
         &self.conv
     }
 
-    /// Emits relocatable programs, one per planned standalone job.
+    /// Emits relocatable programs, one per planned standalone job
+    /// ([`Plan::jobs`]).
     pub fn programs(&self) -> Vec<Vec<RegCmd>> {
         self.conv.programs()
+    }
+
+    /// The standalone jobs [`Plan::programs`] emits, in order: every tile
+    /// once per output-channel slice (`rocket_core::conv::ConvPlan::jobs`).
+    pub fn jobs(&self) -> Vec<Job> {
+        self.conv.jobs().collect()
+    }
+
+    fn job(&self, job: usize) -> Job {
+        self.conv
+            .jobs()
+            .nth(job)
+            .unwrap_or_else(|| panic!("job {job} is past the plan's {}", self.conv.job_count()))
     }
 
     /// Emits programs with their four DMA buffer addresses bound.
@@ -432,6 +455,111 @@ mod tests {
             assert_eq!(value_of::<CnaDmaCon2>(&program), 0);
         }
         assert_eq!(rows_seen, 128);
+    }
+
+    #[test]
+    fn lm_head_jobs_are_their_slices_standalone_programs_moved_to_their_channels() {
+        // ISSUES.md P11: BLIP's, SmolLM2's and Qwen3's heads past one job's
+        // 4096 channels. Each job must be the program its slice would get as
+        // a matmul of its own, with only the coefficient, BS and output
+        // offsets moved -- so it is a configuration the unsplit gates cover.
+        use crate::rocket::builders::{
+            cna::CnaDcompAddr0, dpu::DpuDataCubeChannel, dpu_rdma::DpuRdmaBsBaseAddr,
+        };
+        for (m, k, n) in [
+            (16, 768, 30524),
+            (1, 960, 49152),
+            (1, 1024, 151936),
+            (128, 1024, 151936),
+        ] {
+            let shape = Shape::new(m, k, n, Precision::Fp16);
+            let plan = Plan::try_new(shape).unwrap();
+            let core = plan.conv_plan();
+            assert!(core.splits_output_channels());
+            let programs = plan.programs();
+            assert_eq!(programs.len(), core.job_count());
+            for (program, job) in programs.iter().zip(plan.jobs()) {
+                let own =
+                    Plan::try_new(Shape::new(m, k, job.slice.count, Precision::Fp16)).unwrap();
+                assert_eq!(own.conv_plan().tiles(), core.tiles());
+                let reference = &own.programs()[job.tile];
+                let offsets = core.channel_slice_offsets(job.slice);
+                assert_eq!(
+                    value_of::<CnaDcompAddr0>(program),
+                    value_of::<CnaDcompAddr0>(reference) + offsets.weights
+                );
+                assert_eq!(
+                    value_of::<DpuRdmaBsBaseAddr>(program),
+                    value_of::<DpuRdmaBsBaseAddr>(reference) + offsets.bias
+                );
+                assert_eq!(
+                    value_of::<DpuDstBaseAddr>(program),
+                    value_of::<DpuDstBaseAddr>(reference) + offsets.output
+                );
+                // One job's channels, inside the 13-bit field.
+                assert_eq!(
+                    value_of::<DpuDataCubeChannel>(program),
+                    value_of::<DpuDataCubeChannel>(reference)
+                );
+                assert!(job.slice.count <= 4096);
+                // The output surface stride is the whole tensor's own: a
+                // slice writes straight into the M-pixel cube.
+                assert_eq!(
+                    value_of::<DpuDstSurfStride>(program),
+                    value_of::<DpuDstSurfStride>(reference)
+                );
+                let moved = program
+                    .iter()
+                    .zip(reference)
+                    .filter(|(a, b)| a.0 != b.0)
+                    .count();
+                assert!(
+                    moved <= 3,
+                    "only the three slice addresses move, not {moved}"
+                );
+            }
+            // The weight and output offsets walk the whole tensors.
+            let last = *core.channel_slices().last().unwrap();
+            let job = core.job_shape(last);
+            assert_eq!(
+                core.channel_slice_offsets(last).weights + job.weight_bytes(KERNELS),
+                shape.as_conv_shape().weight_bytes(KERNELS)
+            );
+        }
+    }
+
+    #[test]
+    fn row_major_slices_start_inside_the_row_and_keep_its_pitch() {
+        // SmolLM2's head at M 128: 49152 fp16 channels is a 6144-atom row,
+        // inside the 13-bit notch, so it takes the row-major writer.
+        let shape = Shape::new(128, 960, 49152, Precision::Fp16);
+        let plan = Plan::try_new_row_major_output(shape).unwrap();
+        assert!(plan.conv_plan().splits_output_channels());
+        let output = 0x4000_0000;
+        let buffers = Buffers {
+            input: 0x1000_0000,
+            weights: 0x2000_0000,
+            bias: 0x3000_0000,
+            output,
+        };
+        let jobs = plan.jobs();
+        for (index, mut program) in plan.programs_with_buffers(buffers).into_iter().enumerate() {
+            plan.place_row_major_output(&mut program, index, output);
+            let job = jobs[index];
+            let first_row = plan.conv_plan().tiles()[job.tile].rows.out_first;
+            assert_eq!(
+                value_of::<DpuDstBaseAddr>(&program),
+                output + first_row * 49152 * 2 + job.slice.first * 2
+            );
+            assert_eq!(
+                value_of::<DpuDataCubeNotchAddr>(&program),
+                (6143 << 16) | 6143
+            );
+        }
+        // Qwen3's 151936-channel row is past the notch: no row-major plan.
+        assert!(
+            Plan::try_new_row_major_output(Shape::new(1, 1024, 151936, Precision::Fp16)).is_none()
+        );
     }
 
     fn value_of<R: RegisterMeta>(program: &[RegCmd]) -> u32 {

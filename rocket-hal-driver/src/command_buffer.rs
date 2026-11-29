@@ -3354,6 +3354,9 @@ unsafe fn dispatch_impl(
                         ConvPlan::new(slice_programmed_shape.unwrap_or(programmed_shape), kernels)
                     }
                 };
+                // `validate_conv_shape` refuses a convolution past one job's
+                // output channels: only the matmul arm runs channel slices.
+                assert!(!plan.splits_output_channels());
                 let tiles = plan.tiles().len();
                 // A residual epilogue's EW task must run after every tile
                 // and reads the whole cube, so its dispatch stays on one
@@ -4113,18 +4116,29 @@ unsafe fn dispatch_impl(
                 } else {
                     input_geometry
                 };
-                let tiles = plan.conv_plan().tiles().len();
-                let contexts = cb.fanout_contexts(tiles);
-                let tile_context = tile_contexts(tiles, contexts.len());
-                let tile_bands: Vec<InputBand> = plan
-                    .conv_plan()
-                    .tiles()
+                // One program per job: every tile once per output-channel
+                // slice of a head past one job's channels (P11). A split
+                // plan stays on the home context: a replica would copy the
+                // whole coefficient stream (311 MB for Qwen3's head) to
+                // run its share of the slices, and its compaction would
+                // need channel ranges the tile rects do not carry.
+                let jobs = plan.jobs();
+                let contexts = if plan.conv_plan().splits_output_channels() {
+                    cb.fanout_contexts(1)
+                } else {
+                    cb.fanout_contexts(jobs.len())
+                };
+                let tile_context = tile_contexts(jobs.len(), contexts.len());
+                let tile_bands: Vec<InputBand> = jobs
                     .iter()
-                    .map(|tile| InputBand {
-                        row: tile.rows.in_first as usize,
-                        rows: tile.rows.in_rows as usize,
-                        column: tile.columns.in_first as usize,
-                        columns: tile.columns.in_cols as usize,
+                    .map(|job| {
+                        let tile = &plan.conv_plan().tiles()[job.tile];
+                        InputBand {
+                            row: tile.rows.in_first as usize,
+                            rows: tile.rows.in_rows as usize,
+                            column: tile.columns.in_first as usize,
+                            columns: tile.columns.in_cols as usize,
+                        }
                     })
                     .collect();
                 let replicas = unsafe {
@@ -4148,17 +4162,17 @@ unsafe fn dispatch_impl(
                     .programs()
                     .into_iter()
                     .enumerate()
-                    .map(|(tile, mut program)| {
-                        let buffers = match tile_context[tile] {
+                    .map(|(job, mut program)| {
+                        let buffers = match tile_context[job] {
                             0 => bufs,
                             index => replicas[index - 1].buffers(),
                         };
                         relocate(&mut program, buffers);
                         if plan.row_major_output() {
-                            plan.place_row_major_output(&mut program, tile, buffers.output);
+                            plan.place_row_major_output(&mut program, job, buffers.output);
                         }
                         if row_major_input {
-                            plan.place_row_major_input(&mut program, tile, buffers.input);
+                            plan.place_row_major_input(&mut program, job, buffers.input);
                         }
                         program
                     })
@@ -4166,6 +4180,8 @@ unsafe fn dispatch_impl(
                 let tile_rects = if replicas.is_empty() {
                     Vec::new()
                 } else {
+                    // Fanned out, so not split: jobs are tiles.
+                    debug_assert!(!plan.conv_plan().splits_output_channels());
                     plan.conv_plan()
                         .tiles()
                         .iter()

@@ -87,4 +87,15 @@ fn main() {
         probe("smollm2 lm_head", 128, 960, 49152);
         probe("qwen3 lm_head", 128, 1024, 151936);
     });
+    // The default policy: one job stops at the measured 4096 channels, and
+    // a wider N is split into jobs of at most that (ISSUES.md P11).
+    println!("-- default policy (4096-channel jobs)");
+    for n in [4097, 8192, 16384, 30524, 49152, 65536, 151936] {
+        probe("N, M 1 K 1024", 1, 1024, n);
+    }
+    probe("blip lm_head", 16, 768, 30524);
+    probe("smollm2 lm_head", 128, 960, 49152);
+    probe("smollm2 decode", 1, 960, 49152);
+    probe("qwen3 lm_head", 128, 1024, 151936);
+    probe("qwen3 decode", 1, 1024, 151936);
 }

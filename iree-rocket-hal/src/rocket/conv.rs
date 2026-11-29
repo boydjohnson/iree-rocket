@@ -363,25 +363,39 @@ impl ConvPlan {
         &self.0
     }
 
-    /// Emits one relocatable register program per planned tile.
+    /// Emits one relocatable register program per planned job
+    /// ([`rocket_core::conv::ConvPlan::jobs`]): one per tile, and per tile
+    /// and output-channel slice for a plan split past one job's channels.
     ///
     /// The programs still carry tile offsets rather than addresses; use
-    /// [`ConvPlan::programs_with_buffers`] to get submission-ready ones.
+    /// [`ConvPlan::programs_with_buffers`] to get submission-ready ones. A
+    /// sliced job's offsets already include its slice's coefficient, BS and
+    /// output-surface offsets ([`rocket_core::conv::ConvPlan::channel_slice_offsets`]),
+    /// so relocating it against the whole tensors' buffers is all it needs.
     pub fn programs(&self) -> Vec<Vec<RegCmd>> {
-        self.tiles()
-            .iter()
-            .map(|tile| {
-                conv_2d_tile_program(
-                    self.shape(),
-                    self.kernels(),
-                    tile,
-                    feature_grains_planned(self.shape(), self.kernels(), &tile.rows),
-                    self.data_banks(),
-                    self.weight_banks(),
-                    OutputPlacement::SharedImage,
-                )
-            })
-            .collect()
+        self.jobs().map(|job| self.job_program(job)).collect()
+    }
+
+    /// The relocatable program of one job, [`ConvPlan::programs`]' element.
+    pub fn job_program(&self, job: Job) -> Vec<RegCmd> {
+        let tile = &self.tiles()[job.tile];
+        let shape = self.job_shape(job.slice);
+        let mut program = conv_2d_tile_program(
+            shape,
+            self.kernels(),
+            tile,
+            feature_grains_planned(shape, self.kernels(), &tile.rows),
+            self.data_banks(),
+            self.weight_banks(),
+            OutputPlacement::SharedImage,
+        );
+        if job.slice.first != 0 {
+            let offsets = self.channel_slice_offsets(job.slice);
+            add_to_address::<CnaDcompAddr0>(&mut program, offsets.weights);
+            add_to_address::<DpuRdmaBsBaseAddr>(&mut program, offsets.bias);
+            add_to_address::<DpuDstBaseAddr>(&mut program, offsets.output);
+        }
+        program
     }
 
     /// Emits one submission-ready register program per planned tile, bound to
@@ -431,6 +445,9 @@ impl ConvPlan {
     /// which is how one dispatch's tiles can be spread over several NPU
     /// contexts without planning the dispatch once per context.
     pub fn staged_accumulator_programs(&self) -> StagedAccumulatorOutput {
+        // The int8 accumulator never splits its output channels
+        // (`Precision::splits_output_channels`).
+        assert!(!self.splits_output_channels());
         let layout = self
             .accumulator_output_layout()
             .unwrap_or_else(|error| panic!("{error}"));
@@ -814,6 +831,27 @@ fn relocate_one<R: RegisterMeta>(commands: &mut [RegCmd], address: u32, keep_til
         0
     };
     commands[matches[0]] = RegCmd::new(R::DOMAIN, R::OFFSET, address + tile_offset);
+}
+
+/// Adds `delta` to the offset one address register of an unrelocated
+/// program carries: how a sliced job moves its operands to its channels.
+fn add_to_address<R: RegisterMeta>(commands: &mut [RegCmd], delta: u32) {
+    let mut matches = commands
+        .iter_mut()
+        .filter(|command| decode_identity(command) == (R::DOMAIN, R::OFFSET));
+    let command = matches.next().expect("program writes the address register");
+    assert!(
+        matches.next().is_none(),
+        "program writes the address register once"
+    );
+    let offset = (command.0 >> 16) as u32;
+    *command = RegCmd::new(
+        R::DOMAIN,
+        R::OFFSET,
+        offset
+            .checked_add(delta)
+            .expect("sliced job offset overflows u32"),
+    );
 }
 
 /// Binds a program's four address registers to real memory, in place.
@@ -4378,7 +4416,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "output channels must be")]
     fn rejects_output_channels_beyond_the_validated_range() {
-        let _ = Shape::with_out_channels(32, 32, 1, 3, MAX_OUTPUT_CHANNELS + 1);
+        // fp16 splits a wider `Cout` into jobs (ISSUES.md P11), so the
+        // constructor's ceiling is the split one.
+        let _ = Shape::with_out_channels(32, 32, 1, 3, MAX_SPLIT_OUTPUT_CHANNELS + 1);
     }
 
     /// Depthwise stopped sharing the dense ceiling on 2026-09-06.

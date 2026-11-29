@@ -523,6 +523,18 @@ pub fn admit_conv(admission: &ConvAdmission) -> Result<(), PlanError> {
 /// measure that model.
 pub const MAX_ADMITTED_MATMUL_M: u64 = 4096;
 
+/// Widest matmul `N` the compiler offloads.
+///
+/// Past the 4096-channel dense ceiling a matmul plans as output-channel
+/// slices of at most 4096 each (`conv::Shape::output_channel_slices`,
+/// ISSUES.md P11), so every job sits inside the measured class and only
+/// the slice offsets are new. Those were gated on orangepi 2026-11-29 at
+/// atol = rtol = 0: the HAL `onehot` read map to `N` 262144, and compiled
+/// matmuls at the LM heads' own `N` (BLIP 30524, SmolLM2 49152, Qwen3
+/// 151936). This is the split's own ceiling,
+/// [`conv::MAX_SPLIT_OUTPUT_CHANNELS`]; `K` keeps the dense one.
+pub const MAX_ADMITTED_MATMUL_N: u64 = conv::MAX_SPLIT_OUTPUT_CHANNELS as u64;
+
 /// Accepts `admission` if the compiler has evidence for the matmul's class.
 pub fn admit_matmul(admission: &MatmulAdmission) -> Result<(), PlanError> {
     let MatmulAdmission { precision, m, k, n } = *admission;
@@ -564,9 +576,10 @@ pub fn admit_matmul(admission: &MatmulAdmission) -> Result<(), PlanError> {
             conv::MAX_INPUT_CHANNELS
         ));
     }
-    if n > u64::from(conv::MAX_OUTPUT_CHANNELS) {
+    if n > MAX_ADMITTED_MATMUL_N {
         return refuse(format!(
-            "N {n} is past the fp16 output-channel ceiling of {}",
+            "N {n} is past the matmul output-channel ceiling of {MAX_ADMITTED_MATMUL_N} \
+             (one job holds {}; wider heads split into jobs)",
             conv::MAX_OUTPUT_CHANNELS
         ));
     }
@@ -810,7 +823,15 @@ mod tests {
         assert!(matmul(4097, 64, 64).is_err());
         assert!(matmul(16384, 32, 256).is_err());
         assert!(matmul(64, 4097, 64).is_err());
-        assert!(matmul(64, 64, 4097).is_err());
+        // N past one job splits into jobs (P11): every LM head surveyed is
+        // admitted, to the split's own ceiling.
+        assert!(matmul(64, 64, 4097).is_ok());
+        for n in [30524, 49152, 151936] {
+            assert!(matmul(1, 1024, n).is_ok(), "N {n}");
+            assert!(matmul(128, 1024, n).is_ok(), "N {n}");
+        }
+        assert!(matmul(1, 64, MAX_ADMITTED_MATMUL_N).is_ok());
+        assert!(matmul(1, 64, MAX_ADMITTED_MATMUL_N + 1).is_err());
         assert_eq!(
             matmul(0, 64, 64).expect_err("zero M").code(),
             PlanErrorCode::InvalidShape
