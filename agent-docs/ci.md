@@ -49,7 +49,9 @@ nightly's job.
   by the last rule that matches it, report where each one ran, and reject a
   rule that matches nothing. A further row moves a node
   (`cpu nodes: /proj/*`) and checks that the conv runs on the CPU and the
-  build is reproducible. It needs the nightly's plugin to have
+  build is reproducible. A last step, `--strict names every node that fell
+  back`, compiles the fixture with `--strict` and requires the failure to name
+  `/head/Softmax` and `/pool/GlobalAveragePool` as running on the CPU. It needs the nightly's plugin to have
   `transform.rocket.match.npu_section` (PR #149), and every nightly since
   2026-11-29 does. `--cpu` likewise needs `rocket.no_npu` (PR #151), and the
   driver refuses an older library.

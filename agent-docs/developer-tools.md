@@ -113,6 +113,14 @@ cargo run -p rocket-compiler -- compile --input model.mlir --output model.vmfb
 cargo run -p rocket-compiler -- audit --input model.mlir
 ```
 
+### Prebuilt compiler (pip wheel, .deb, nightly)
+
+The same compiler ships three other ways: a pip wheel (`pip install
+rocket-compiler`, with `rocket-import-onnx`, `rocket-quantize-prepare` and the
+`calibrate` subcommand; see [pip/README.md](../pip/README.md)), a `.deb`
+built from the same IREE build, and the nightly artifacts below. All of them
+are built by [ci.md](ci.md).
+
 ### Prebuilt compiler (nightly)
 
 The `Nightly artifacts` workflow ships `rocket-compiler` ready to run, in the
@@ -353,6 +361,33 @@ same model op for op, and the board outputs are bit-identical.
 [quantize-in-compiler-design.md](quantize-in-compiler-design.md) has the
 gates.
 
+### Device sets, `--place` and `--strict`
+
+The device set is exactly the `--npu`/`--cpu`/`--gpu` flags given, and a
+module never references a device outside it. With none, it is `--npu --cpu`,
+the default compile. `--cpu` is the same as `--no-offload`; `--gpu` puts
+everything on the Mali through Vulkan (it needs a compiler built with
+`vulkan-spirv`); `--npu` alone compiles only if the NPU claims every dispatch,
+and otherwise fails naming each ONNX node left over, which makes it the way to
+ask "what does not run on the NPU?". `--npu --gpu`, `--gpu --cpu` and
+`--npu --gpu --cpu` put GPU sections on the Mali (run them with the GPU as the
+lead device). The contract table of which sets one module can hold is in
+[device-placement-design.md](device-placement-design.md), "Contract 3".
+
+`--place 'DEVICE [NUMERICS] SELECTOR'` (repeatable, or a file of rules; the
+last matching rule wins) moves nodes between devices and picks their numerics.
+SELECTOR is `nodes: GLOB...` over ONNX node names, `op: TYPE...` over op types,
+or `between: START -> END` over tensor names. NUMERICS is `fp16`, `int8` or
+`f32`: on a QDQ model a float rule runs the section in float, and `int8` on a
+float section quantizes it through `rocket-quantize` from the ranges
+`calibrate` wrote. A rule is a hard constraint: the compile fails, naming the
+node, if it did not hold. `--strict` fails the compile unless every node ran
+on its first-choice device (the one a rule names, or the NPU), listing each
+that fell back; a node meant for the CPU then needs a rule that says so.
+`--place` and `--strict` read ONNX node names, so they need a module imported
+with `tools/import_onnx.py`, which keeps them. `audit` prints the rule behind
+every node and the tensors that cross between devices, with their sizes.
+
 ### Placement pinning
 
 The Rocket backend has no code generator. `serializeExecutable` only knows how
@@ -485,7 +520,11 @@ tools/import_onnx.py model.onnx --out-dir vit \
     --dim batch_size=1 --dim num_channels=3 --dim height=224 --dim width=224
 ```
 
-Pin the symbolic dimensions before importing. `iree-import-onnx` will happily
+Pin the symbolic dimensions before importing. (`import_onnx.py` also takes a
+range, `--dim NAME=LO:HI`, and a comma list, `--dim NAME=V1,V2,...`, that makes
+a *shape set*: one static specialization per value behind one entry point. See
+[runtime-shapes-design.md](runtime-shapes-design.md). A symbolic *batch* still
+offloads nothing; the pinning below is what a plain `--dim NAME=V` does.) `iree-import-onnx` will happily
 import a model whose batch is a symbolic `dim_param`, but the Rocket ABI fixes
 batch at one and every matcher in the transform spec requires it, so a
 dynamic-batch model compiles cleanly and offloads **nothing**. Clear each

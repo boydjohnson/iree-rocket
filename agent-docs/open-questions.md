@@ -8,11 +8,20 @@ iree-rocket compiler (`rocket-compiler-plugin`, `rocket-compiler`,
 section collects questions about measurement method.
 
 Written against `main` at `b46c625` (2026-09-10); section 3.1, 4.9 and 5.1
-reconciled against `2fe6ded` (2026-11-25). Each question names where it came
+reconciled against `2fe6ded` (2026-11-25), and swept again on 2026-11-29 at
+`main` `ca02955`. Each question names where it came
 from in brackets, so it can be checked against its source rather than taken
 on trust. A question here is *open*: if one of these is answered, move the
 answer into ISSUES.md, LIMITS.md or the relevant roadmap and delete the
 question, rather than annotating it here.
+
+**The 2026-11-29 sweep** removed 1.1.1.1, 1.4.2, 2.1 and all of 4.6
+(4.6.1 to 4.6.4, the whole of the old section 4.6:
+[runtime-shapes-design.md](runtime-shapes-design.md) answered them, and what
+is left of them sits in 1.6.2 and 3.3.1). It rewrote 1.1.1, 4.2.2, 4.2.6 and
+4.7.2 down to what survives, and added data or cross-links to 1.3.4, 1.6.2,
+3.2.1, 3.2.2, 3.3.1, 4.2.1 and 4.9.1. The other questions were not re-checked. Numbers are
+not reused: a gap in a list is a removed question.
 
 **The 2026-11-25 pass checked the questions whose premises had moved, not all
 72.** What it found: one question answered in code (4.9.2), two resting on a
@@ -39,17 +48,12 @@ layer they touch.
 ### 1.1 Completion and drain
 
 1.1.1 What hardware signal actually reports that the DPU has drained a
-depthwise write-back? The 1 ms depthwise-to-dense dwell exists because the
-output fence appears to signal before the write-back finishes, and it costs
-about 23% of the fp16 depthwise arm's wall. [`device.rs`
-`DEPTHWISE_TO_DENSE_QUIESCENCE`, ISSUES P7]
+depthwise write-back? The 1 ms depthwise-to-dense dwell was kept because the
+output fence appeared to signal before the write-back finished. It is opt-in
+now (`ROCKET_QUIESCE_DEPTHWISE=1`, off since 2026-11-24: no failure in 60000
+depthwise -> dense transitions without it), so what is open is the original
+report, not a cost. [`device.rs` `depthwise_quiesce_enabled`, ISSUES P7]
 
-- 1.1.1.1 Is the dwell still needed at all? Answered 2026-11-24: no
-  transition the driver makes shows the hazard -- 60000 depthwise -> dense
-  transitions without it, including in-job ones the kernel starts
-  microseconds after the depthwise retires, plus 500 bit-identical ConvNeXt
-  inferences. It is opt-in now (`ROCKET_QUIESCE_DEPTHWISE=1`). [`device.rs`
-  `depthwise_quiesce_enabled`, ISSUES Resolved]
 - 1.1.1.2 Can anyone reproduce the original failure (a dense job after a
   depthwise one writing only its first 16 channels) often enough to quote a
   rate to test a fix against? [`device.rs`]
@@ -107,7 +111,9 @@ not? [ISSUES P4]
 dense shapes above `Cin` 384, and does the "sawtooth reset rule" the spec
 comment asks for exist? (The comment was written when
 `MAX_INT8_INPUT_CHANNELS` was 512; it is 4096 now.)
-[`rocket_conv2d_transform_spec.mlir` ~line 6500]
+[`rocket_conv2d_transform_spec.mlir` ~line 8778, "Raising past 512 needs
+that split's sawtooth reset rule"; `MAX_INPUT_CHANNELS`' doc comment in
+`rocket-core/src/conv.rs` records the vendor-corpus agreement since]
 
 1.3.5 Why does BERT's MLP down-projection (`K` = 3072) take 9.87 ms on the
 hardware against 2.99 ms for the up-projection (`N` = 3072) at identical
@@ -122,14 +128,6 @@ stride 1, hang past a measured width (3x3: 34 columns; 5x5: 20)? The vendor
 corpus has direct 129-wide 3x3 captures, and this repo's register *set*
 matches `rocket-userspace`'s `gen_pool_fp16`, so some other value differs.
 [LIMITS "Pooling", `pooling-and-matmul-plan.md` "Still open"]
-
-1.4.2 ~~What is the correct pad-fill identity for min pooling at any
-precision, and for max pooling at int8?~~ **Answered 2026-11-24: none is
-needed.** The PPU's max and min ignore `PPU_PADDING_VALUE` at both
-precisions and clamp the window to the image (`*_pad_fill_probe` in
-`pooling_oracle_hw.rs`; `avg_pad_fill_control_probe` shows the field live
-for the average in the same windows). A pad as wide as the kernel hangs the
-job instead. [ISSUES Resolved, `pooling.rs` `pad_fill_value`]
 
 1.4.3 Is pooling at stride above 2 correct? Nothing above 2 has been measured
 at any method. [LIMITS "Pooling"]
@@ -175,7 +173,10 @@ still unmeasured. [LIMITS "Kernel, stride, spatial and padding limits"]
 
 1.6.2 Is there any hardware path to dilation, a depthwise channel multiplier
 above one, or a batch dimension? Today the builder has none, depthwise fixes
-`Cout == Cin`, and the wire format has no batch. [LIMITS, DYNAMIC_SHAPES DS2]
+`Cout == Cin`, and the wire format has no batch. A symbolic batch was ruled
+out of scope for the runtime-shapes work (a batch is served by calling the
+N=1 module N times), so whether it is worth a wire field is only asked here.
+[LIMITS, DYNAMIC_SHAPES DS2, runtime-shapes-design.md "Phases and gates"]
 
 1.6.3 What does a full-iteration integer *output* writer for int16 look like?
 int16 is explicitly waiting on one before anything should depend on it.
@@ -193,15 +194,6 @@ integer contiguous chains. [ISSUES C4, `regcmd-task-model.md` in the notes]
 ---
 
 ## 2. `accel/rocket` kernel driver (mainline)
-
-2.1 What made multi-task jobs fail on v7.1: that kernel's IRQ-mediated
-task transition, or an incomplete per-task regcmd, which produces the
-identical symptom in the notes? On 7.3.5 they are exact: 58/58 multi-tile
-cases as single jobs, up to 64 tasks, and every conv matrix in one-job mode
-(ISSUES C4, 2026-11-23), and `rocket-hal-driver` now submits a dispatch's
-tiles as one job per file, bit-identical on five models. The v7.1 kernel is
-gone from the board, so this matters only if an older kernel has to be
-supported. [ISSUES Resolved C4]
 
 2.2 Would upstream accept per-core scheduling entities with a core hint in
 `drm_rocket_submit.reserved`? That is the "30-line kernel patch" that would
@@ -307,11 +299,16 @@ cost? [COMPILER_ROADMAP 4]
 
 3.2.1 Does tile fan-out across contexts still pay at 600 MHz? MULTICORE
 found it pays only above about 1 ms of hardware time per dispatch. The clock
-raise shrinks exactly that term. [MULTICORE §12, ISSUES M2]
+raise shrinks exactly that term. The one 600 MHz measurement is a
+non-lever: QDQ BERT at `ROCKET_NPU_CORES=3` ran +9 ms (99.2 against 90.1 ms,
+bit-identical), because every dispatch there is serial (`stage` +16 ms,
+`wait.npu` -2.6 ms, jobs overlap 4%). The ViT-shaped fan-out numbers behind
+the current advice are still the 200 MHz ones (5.1.1). [MULTICORE §12, ISSUES M2, qdq-bert-profile.md "Ranked levers"]
 
 3.2.2 Should `ROCKET_NPU_CORES` be chosen per model, or per dispatch from
 its hardware time, instead of as a process-wide setting? The current advice
-is "1 by default, 3 for ViT-shaped models". [MULTICORE §12]
+is "1 by default, 3 for ViT-shaped models", and QDQ BERT (+9 ms at 3, see
+3.2.1) is a model where it is wrong. [MULTICORE §12, qdq-bert-profile.md]
 
 3.2.3 Who owns a packed tensor when there are N contexts? Fan-out and
 compile-time packed IREE buffers are in tension, and the second form of
@@ -326,7 +323,13 @@ single-fd cube chaining? The two are mutually exclusive. [ISSUES P1]
 3.3.1 What should an out-of-envelope dispatch do at runtime? Today it is a
 hard `INVALID_ARGUMENT`, so a model's input data can fail an inference that
 compiled cleanly. The options are a hard error, a runtime CPU fallback, or
-carrying the envelope in compile-time assumptions. [DYNAMIC_SHAPES DS3]
+carrying the envelope in compile-time assumptions. The last has landed for a
+ranged dimension (`--dim NAME=LO:HI`: admission checks both corners, so an
+op that cannot fit at `HI` stays on the CPU), which leaves the hard error as
+a backstop. What is still open is an input *outside* its declared range: it
+fails `INVALID_ARGUMENT` at the dispatch, since a violated `util.assume.int`
+is a broken promise to the compiler, not a checked guard.
+[DYNAMIC_SHAPES DS3, runtime-shapes-design.md "Phase 1" and "Phase 2 results"]
 
 3.3.2 Should semaphore failure propagate through
 `iree_async_semaphore_fail()`? `async_on_fail` is a no-op TODO.
@@ -378,22 +381,32 @@ cost policy is not. The report has a `cost` class that nothing produces.
 4.2.1 What should happen to the operations that are too big for any single
 dispatch: VGG's classifier (`K` = 25088), Qwen3's LM head (`N` = 151936) and
 other classifiers past the caps? Is decomposition into already-gated slices
-worth its per-dispatch cost? [ISSUES Suggested order 3, COMPILER_ROADMAP 5]
+worth its per-dispatch cost? The M and N cases (Qwen3's LM head, SmolLM2's,
+SegFormer's 13 matmuls) are ISSUES P11, which asks first whether the 4096
+ceilings are structural. [ISSUES P11, Suggested order 3, COMPILER_ROADMAP 5]
 
-4.2.2 Should the pooling matchers accept f16? VGG19's torchvision export
-pools in f16, so its five pools stay on the CPU and break the chain between
-blocks. [ISSUES P2 step 5]
+4.2.2 Does VGG19's 2x2 stride-2 max pool offload at f16? The f16 pooling
+matchers now cover the NCHW average pool (#49) and one max-pool form, the
+stride-2 pad-1 NHWC pool of ResNet's stem (`@match_pooling_nhwc_max_s2_pad1_f16`,
+#173). VGG19's torchvision export pools in f16, and the other
+f16 max-pool forms (`@match_pooling_nhwc_max`, `_s2`, and the NCHW pair) still
+ask for f32, so its five pools are probably still on the CPU, breaking the
+chain between blocks. Unverified: no VGG19 build has been audited since #173.
+[ISSUES Resolved P2 step 5, `rocket_conv2d_transform_spec.mlir`]
 
 4.2.5 Why are the stride-3 and stride-4 dense fp16 matchers written but not
 in `foreach_match`, and why does depthwise NHWC fp16 have no strided matcher
 when NCHW does? [LIMITS "What a compiled model actually offloads", ROADMAP
 ledger]
 
-4.2.6 When should int8 matmul, int8 average pooling, pooling padding beyond
-the pad-1 max pool, unequal pooling strides, average pooling at stride 2, and
-the runtime input zero point be lowered? Each is already plumbed below the
-compiler. (int8 max pooling and pad-1 max pooling are lowered: #67, #69,
-#73.) [ROADMAP "Expressible and decoded, but not lowered"]
+4.2.6 When should `MatmulDef` at int8, int8 average pooling on the PPU,
+pooling padding beyond the pad-1 max pool, unequal pooling strides, average
+pooling at stride 2, and the runtime input zero point be lowered? Each is
+already plumbed below the compiler. (int8 max pooling and pad-1 max pooling
+are lowered: #67, #69, #73. QDQ int8 matmuls do reach the NPU, but as
+requantized 1x1 convolutions, #148, not as `MatmulDef`; the QDQ global
+average pool is an integer *CPU* dispatch by design, #128.) [ROADMAP
+"Expressible and decoded, but not lowered"]
 
 4.2.7 Should the compiler handle the N-K matmul form, so that transpose
 propagation stops costing the classifier its offload? [ISSUES P8 "The
@@ -450,22 +463,6 @@ CBUF grant at `Cin` 16384 is the only structural wall left.
 4.5.2 If CPU-side accumulation is the first implementation, does the mixed
 plan ever beat leaving the op on the CPU? [COMPILER_ROADMAP 5]
 
-### 4.6 Dynamic shapes
-
-4.6.1 Where should a symbolic channel count's bound come from (a frontend
-`util.assume.int`, an explicit compile-time bound, or something else), so
-that the admission query has a range to check? [DYNAMIC_SHAPES DS1]
-
-4.6.2 For the pooling and element-wise matchers, which still use
-`dim_bounds`, should `flow.tensor.tie_shape` get a `ValueBoundsOpInterface`
-external model, upstream or in the plugin? [DYNAMIC_SHAPES DS1]
-
-4.6.3 Is a symbolic batch worth a wire field and a `conv::Shape` axis, or is
-a per-batch dispatch loop (or folding N into H) enough? [DYNAMIC_SHAPES DS2]
-
-4.6.4 How should `rocket-compiler audit` report "did this shape offload"
-when the answer depends on runtime extents? [DYNAMIC_SHAPES DS5]
-
 ### 4.7 Attention and transformers
 
 4.7.1 Is there a batched descriptor, or a fused `Q K^T` → `attn V` pair, that
@@ -473,12 +470,16 @@ would make attention worth offloading? Unbatching is correct and 1.16x
 (ViT-B) to 1.41x (BERT-384) slower, and the CPU spends little on attention.
 [ISSUES C15]
 
-4.7.2 On BERT, 48% of the wall is `outside` (layernorm, GELU, softmax,
-transposes). Which of these have a credible NPU path? Softmax has been built
-on the NPU and measured: it loses to four CPU threads by 2.25-6.2x at every
-shape that fits ([SOFTMAX.md](../SOFTMAX.md) §13), so the question is now
-about the other three. [ISSUES C15, ROADMAP "What this roadmap does not
-propose", SOFTMAX §13]
+4.7.2 On BERT, which of the ops outside the matmuls (layernorm, GELU,
+softmax, transposes) have a credible NPU path? Softmax has been built on the
+NPU and measured: it loses to four CPU threads by 2.25-6.2x at every shape
+that fits ([SOFTMAX.md](../SOFTMAX.md) §13), and stays on the CPU. QDQ GELU
+is now an int8 per-channel lookup table, but a *CPU* one (#164, BERT 89.8 ->
+81 ms); the NPU form, GELU in the FFN-up epilogue on the DPU LUT, is
+qdq-bert-profile.md's lever 2b, with its int8 requant-path behaviour
+uncharacterized. For layernorm and the transposes the question is unchanged.
+[ISSUES C15, ROADMAP "What this roadmap does not propose", SOFTMAX §13,
+qdq-bert-profile.md "Ranked levers"]
 
 4.7.3 Would the tall `1 x M` matmul geometry be faster than this repo's
 height-1/width-`M` mapping for `M` above 32? Both are exact, and the tall
@@ -498,7 +499,9 @@ for every model, given that it was the better arm on ViT? [ISSUES C14]
 4.9.1 Should the dense ceilings rise to 8192 at fp16 `k=1`, and `M` to 8192?
 Both were measured clean at fp16 and stop at 4096 only because that is the
 widest extent measured at every rung. Should ceilings be per rung instead of
-precision-independent? [LIMITS, COMPILER_ROADMAP 5]
+precision-independent? ISSUES P11 is the same ceiling seen from the models
+that hit it (SegFormer, every LLM head). [LIMITS, COMPILER_ROADMAP 5,
+ISSUES P11]
 
 *(4.9.2, whether requantized int8 dense `Cin` should stay at 1344, was
 answered and removed 2026-11-29: it went to 2048 on 2026-11-24 for

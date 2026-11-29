@@ -6,7 +6,7 @@ stayed on the CPU, not the speedup ratio, so the pick was by op diversity.
 This is the pilot: it says which of the longer list in each family is worth the
 bring-up cost.
 
-Built at main `ef75796` from the nightly artifacts of run 46295465148 (compiler
+Built at main `ef75796` (main has moved on since; nothing here was re-run) from the nightly artifacts of run 46295465148 (compiler
 `iree-compile-x86_64`, runtime `iree-runtime-aarch64`), run on orangepi (7.3.6,
 patched rocket.ko, NPU 600 MHz, governor `performance`, NPU IRQs on cpu6). Every
 arm's argmax equals the f32 ONNX Runtime oracle's, and there were no NPU
@@ -53,6 +53,10 @@ Op kinds by site (NPU / CPU):
 
 ## Findings
 
+Findings 1, 2 and 3 and the Whisper CPU-arm error are tracked as open issues
+in [ISSUES.md](../ISSUES.md): P12 (Conv1d), P11 (the M and N ceilings), P13
+(SmolLM2 against Qwen3) and C18 (Whisper's CPU arm).
+
 1. **Whisper's two `Conv1d`s are not candidates at all.** The report counts 24
    candidates, which is exactly the 4 layers x 6 projections; the stem convs
    (`onnx.Conv` over rank-3, lowered to `linalg.conv_1d_nwc_wcf` as
@@ -96,6 +100,9 @@ Op kinds by site (NPU / CPU):
    (`bert_encoder_recipe` documents it).
 
 ## Not done
+
+Open: P11, P12, P13 and C18 in [ISSUES.md](../ISSUES.md) carry the next steps
+for the items below that are about the stack rather than about the survey.
 
 - No Whisper decoder (cross-attention), no decode step for SmolLM2, no Llama-3.2-1B
   (gated, and a 1B fp16 export is past the 2 GB protobuf limit this exporter
