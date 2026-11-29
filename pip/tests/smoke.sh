@@ -12,6 +12,9 @@
 #    --strict-offload. That proves the importer's MLIR parses in the bundled
 #    compiler and the convolution still reaches the NPU.
 #
+# SMOKE_PYTHON picks the interpreter (default 3.12); uv fetches one it
+# does not have.
+#
 # Needs uv and network access to the package index. Run from the
 # repository root (it reads rocket-compiler-plugin/test/).
 set -euo pipefail
@@ -21,7 +24,7 @@ ROOT="$(pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
-uv venv --quiet --python 3.12 "${WORK}/venv"
+uv venv --quiet --python "${SMOKE_PYTHON:-3.12}" "${WORK}/venv"
 uv pip install --quiet --python "${WORK}/venv/bin/python" "${WHEEL}"
 uv pip list --python "${WORK}/venv/bin/python" \
   | grep -E '^(rocket-compiler|iree-base-compiler|onnx|onnxruntime|numpy) '

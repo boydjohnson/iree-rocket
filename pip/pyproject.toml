@@ -20,6 +20,11 @@ license = "Apache-2.0 WITH LLVM-exception"
 # Copied from the repository root by tools/build_wheel.py. IREE, LLVM and
 # torch-mlir, bundled in libIREECompiler.so, are under the same license.
 license-files = ["LICENSE", "LLVM-exception.txt"]
+# The wheel itself is py3-none: nothing in it is an extension module, so the
+# range comes from the dependencies. iree-base-compiler 3.14.0 ships cp310,
+# cp311 and a cp312-abi3 wheel that covers 3.12 and later. onnxruntime
+# dropped 3.10 after 1.23.2, which the resolver picks there. The nightly
+# smoke-tests both ends (iree-build.yml); widen or raise this with them.
 requires-python = ">=3.10"
 classifiers = [
     "Operating System :: POSIX :: Linux",

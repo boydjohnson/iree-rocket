@@ -508,9 +508,21 @@ jobs:
       # empty-environment compile that must use the packaged spec, and an
       # ONNX model imported with the pinned importer and compiled with
       # --strict-offload (pip/tests/smoke.sh).
+      #
+      # Once per end of the supported range (requires-python in
+      # pip/pyproject.toml), plus the default 3.12 in between. The ends
+      # resolve different dependency versions (3.10 gets onnxruntime 1.23),
+      # so they are where an import or a tool breaks first. uv fetches each
+      # interpreter. About 30 s apiece.
       - name: Smoke-test the rocket-compiler wheel
         if: inputs.target == 'compiler-host'
-        run: pip/tests/smoke.sh dist-wheel/*.whl
+        run: |
+          set -euo pipefail
+          for python in 3.10 3.12 3.14; do
+            echo "::group::Python ${python}"
+            SMOKE_PYTHON="${python}" pip/tests/smoke.sh dist-wheel/*.whl
+            echo "::endgroup::"
+          done
 
       # compression-level 0: a wheel is already a zip, and it keeps its own
       # file modes, so the upload's zip round-trip loses nothing.
