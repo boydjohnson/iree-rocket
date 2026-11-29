@@ -67,24 +67,37 @@ pub fn validate_module_name(name: &str) -> Result<(), String> {
 /// `rocket.no_npu`; see [`library_identity`].
 pub const NO_NPU_MARKER: &[u8] = b"rocket.no_npu";
 
-/// What the build record says about the library, and one capability the
-/// driver needs to know before choosing a spec.
+/// The name of the flag patch 0005 adds to IREE
+/// (`iree-build/patches/0005-dispatch-creation-data-tiling-integer-batch-filters.patch`).
+/// A library without it cannot restrict data tiling to int8 attention
+/// matmuls, so the driver leaves data tiling off; see [`library_identity`]
+/// and `cpu_target`.
+pub const INT8_DATA_TILING_MARKER: &[u8] =
+    b"iree-dispatch-creation-experimental-data-tiling-batch-only";
+
+/// What the build record says about the library, and the capabilities the
+/// driver needs to know before choosing a spec and its flags.
 pub struct LibraryIdentity {
     pub sha256: String,
     /// The plugin reads `rocket.no_npu`. A library built before 2026-11-28
     /// (PR #151) does not, and `--cpu` refuses it rather than offload.
     pub no_npu_marker: bool,
+    /// IREE carries patch 0005's data-tiling filters, which
+    /// `--int8-data-tiling` needs.
+    pub int8_data_tiling: bool,
 }
 
-/// One pass over the library: its hash, and whether the plugin's
-/// `rocket.no_npu` string is in it.
+/// One pass over the library: its hash, and which of the capability
+/// strings ([`NO_NPU_MARKER`], [`INT8_DATA_TILING_MARKER`]) are in it.
 pub fn library_identity(path: &Path) -> Result<LibraryIdentity, String> {
     let mut file =
         fs::File::open(path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
+    let markers = [NO_NPU_MARKER, INT8_DATA_TILING_MARKER];
+    let longest = markers.iter().map(|marker| marker.len()).max().unwrap_or(1);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut carry: Vec<u8> = Vec::new();
-    let mut found = false;
+    let mut found = [false; 2];
     loop {
         let read = file
             .read(&mut buffer)
@@ -93,14 +106,14 @@ pub fn library_identity(path: &Path) -> Result<LibraryIdentity, String> {
             break;
         }
         hasher.update(&buffer[..read]);
-        if !found {
+        if found.iter().any(|seen| !seen) {
             // Search the previous chunk's tail plus this chunk, so a marker
             // split across two reads is still seen.
             carry.extend_from_slice(&buffer[..read]);
-            found = carry
-                .windows(NO_NPU_MARKER.len())
-                .any(|window| window == NO_NPU_MARKER);
-            let keep = NO_NPU_MARKER.len() - 1;
+            for (seen, marker) in found.iter_mut().zip(markers) {
+                *seen = *seen || carry.windows(marker.len()).any(|window| window == marker);
+            }
+            let keep = longest - 1;
             if carry.len() > keep {
                 carry.drain(..carry.len() - keep);
             }
@@ -108,7 +121,8 @@ pub fn library_identity(path: &Path) -> Result<LibraryIdentity, String> {
     }
     Ok(LibraryIdentity {
         sha256: format!("sha256:{:x}", hasher.finalize()),
-        no_npu_marker: found,
+        no_npu_marker: found[0],
+        int8_data_tiling: found[1],
     })
 }
 
@@ -390,9 +404,18 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         let identity = library_identity(&path).unwrap();
         assert!(identity.no_npu_marker);
+        assert!(!identity.int8_data_tiling);
         assert_eq!(identity.sha256, sha256_hex(&bytes));
         fs::write(&path, vec![1u8; 3 << 20]).unwrap();
         assert!(!library_identity(&path).unwrap().no_npu_marker);
+        // The longer marker straddles the boundary too.
+        let mut bytes = vec![0u8; (1 << 20) - 20];
+        bytes.extend_from_slice(INT8_DATA_TILING_MARKER);
+        bytes.extend_from_slice(&[7u8; 100]);
+        fs::write(&path, &bytes).unwrap();
+        let identity = library_identity(&path).unwrap();
+        assert!(identity.int8_data_tiling);
+        assert!(!identity.no_npu_marker);
         fs::remove_file(&path).unwrap();
     }
 

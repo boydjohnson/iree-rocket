@@ -3,6 +3,7 @@ mod bindings;
 mod calibrate;
 mod cli;
 mod compiler;
+mod cpu_target;
 mod decisions;
 mod devices;
 mod identity;
@@ -404,6 +405,17 @@ fn compile_flags(common: &cli::CommonArgs, transform_spec: &Path) -> Vec<String>
                 common.llvmcpu_target_triple
             ));
         }
+        if let Some(features) = cpu_target::resolved_features(
+            &common.llvmcpu_target_cpu_features,
+            &common.llvmcpu_target_triple,
+        ) {
+            flags.push(format!("--iree-llvmcpu-target-cpu-features={features}"));
+        }
+        flags.extend(
+            common
+                .int8_data_tiling
+                .iree_flags(&common.llvmcpu_target_triple),
+        );
     }
     // Validated in `check_quantize_flags` before anything reads them.
     flags.extend(quantize::plugin_flags(&common.quantize).unwrap_or_default());
@@ -535,16 +547,23 @@ fn build_record(
     record.push("driver_passes", driver_passes(common));
     // Only a `local` device builds llvm-cpu executables; for any other
     // backend the triple and CPU describe nothing in the module.
-    let (triple, cpu) = if common.cpu_device_backend == "local" {
+    let (triple, cpu, features, data_tiling) = if common.cpu_device_backend == "local" {
+        let triple = &common.llvmcpu_target_triple;
         (
-            common.llvmcpu_target_triple.clone(),
+            triple.clone(),
             common.llvmcpu_target_cpu.clone(),
+            cpu_target::resolved_features(&common.llvmcpu_target_cpu_features, triple)
+                .unwrap_or_else(|| "none".to_string()),
+            common.int8_data_tiling.resolve(triple).as_str().to_string(),
         )
     } else {
-        ("none".to_string(), "none".to_string())
+        let none = || "none".to_string();
+        (none(), none(), none(), none())
     };
     record.push("llvmcpu_target_triple", triple);
     record.push("llvmcpu_target_cpu", cpu);
+    record.push("llvmcpu_target_cpu_features", features);
+    record.push("int8_data_tiling", data_tiling);
     // The calibration ranges `--quantize-ranges` quantized the model with
     // (quantize-in-compiler-design.md); the flag itself is recorded without
     // its path.
@@ -1180,13 +1199,18 @@ fn check_offload_flags(common: &cli::CommonArgs) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
-    let resolved = devices::resolve(&args.common)?;
-    let common = &resolved.common;
-    check_offload_flags(common)?;
-    check_quantize_flags(common)?;
-    identity::validate_module_name(&common.module_name)?;
-    let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
+    let mut resolved = devices::resolve(&args.common)?;
+    check_offload_flags(&resolved.common)?;
+    check_quantize_flags(&resolved.common)?;
+    identity::validate_module_name(&resolved.common.module_name)?;
+    let lib_path = resolve_lib_path(resolved.common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
+    resolved.common.int8_data_tiling = cpu_target::check_library(
+        resolved.common.int8_data_tiling,
+        &resolved.common.llvmcpu_target_triple,
+        lib_identity.int8_data_tiling,
+    )?;
+    let common = &resolved.common;
     let transform_spec = resolve_transform_spec(common, lib_identity.no_npu_marker)?;
     announce_no_npu(common, &lib_identity, transform_spec.path());
     check_spec_device_names(common, transform_spec.path())?;
@@ -1288,13 +1312,18 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
-    let resolved = devices::resolve(&args.common)?;
-    let common = &resolved.common;
-    check_offload_flags(common)?;
-    check_quantize_flags(common)?;
-    identity::validate_module_name(&common.module_name)?;
-    let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
+    let mut resolved = devices::resolve(&args.common)?;
+    check_offload_flags(&resolved.common)?;
+    check_quantize_flags(&resolved.common)?;
+    identity::validate_module_name(&resolved.common.module_name)?;
+    let lib_path = resolve_lib_path(resolved.common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
+    resolved.common.int8_data_tiling = cpu_target::check_library(
+        resolved.common.int8_data_tiling,
+        &resolved.common.llvmcpu_target_triple,
+        lib_identity.int8_data_tiling,
+    )?;
+    let common = &resolved.common;
     let transform_spec = resolve_transform_spec(common, lib_identity.no_npu_marker)?;
     announce_no_npu(common, &lib_identity, transform_spec.path());
     check_spec_device_names(common, transform_spec.path())?;
@@ -1412,6 +1441,8 @@ mod tests {
             cpu_device_name: cpu.to_string(),
             cpu_device_backend: "local".to_string(),
             llvmcpu_target_cpu: "generic".to_string(),
+            llvmcpu_target_cpu_features: cpu_target::AUTO_FEATURES.to_string(),
+            int8_data_tiling: cpu_target::Int8DataTiling::Auto,
             llvmcpu_target_triple: triple.to_string(),
             module_name: identity::DEFAULT_MODULE_NAME.to_string(),
             iree_flags: Vec::new(),
@@ -1578,6 +1609,56 @@ mod tests {
                 .any(|f| f.starts_with("--iree-llvmcpu-target-triple")),
             "{flags:?}"
         );
+    }
+
+    /// The board build gets `+dotprod` and the int8 attention data tiling
+    /// (qdq-bert-profile.md, "Lever 1, measured"); a host build gets
+    /// neither, and either can be turned off.
+    #[test]
+    fn the_board_build_data_tiles_int8_attention_with_dotprod() {
+        let spec = PathBuf::from("spec.mlir");
+        let has = |flags: &[String], prefix: &str| flags.iter().any(|f| f.starts_with(prefix));
+        let board = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
+        let flags = compile_flags(&board, &spec);
+        assert!(
+            flags.contains(&"--iree-llvmcpu-target-cpu-features=+dotprod".to_string()),
+            "{flags:?}"
+        );
+        for flag in [
+            "--iree-dispatch-creation-data-tiling=true",
+            "--iree-dispatch-creation-experimental-data-tiling-integer-only=true",
+            "--iree-dispatch-creation-experimental-data-tiling-batch-only=true",
+        ] {
+            assert!(flags.contains(&flag.to_string()), "{flag} not in {flags:?}");
+        }
+
+        let host = common_args("rocket_device", "cpu_device", cli::HOST_TARGET_TRIPLE);
+        let flags = compile_flags(&host, &spec);
+        assert!(
+            !has(&flags, "--iree-llvmcpu-target-cpu-features"),
+            "{flags:?}"
+        );
+        assert!(!has(&flags, "--iree-dispatch-creation"), "{flags:?}");
+
+        let mut off = board.clone();
+        off.llvmcpu_target_cpu_features = String::new();
+        off.int8_data_tiling = cpu_target::Int8DataTiling::Off;
+        let flags = compile_flags(&off, &spec);
+        assert!(
+            !has(&flags, "--iree-llvmcpu-target-cpu-features"),
+            "{flags:?}"
+        );
+        assert!(!has(&flags, "--iree-dispatch-creation"), "{flags:?}");
+
+        // Nothing llvm-cpu for a Vulkan CPU-side device.
+        let mut vulkan = board;
+        vulkan.cpu_device_backend = "vulkan".to_string();
+        let flags = compile_flags(&vulkan, &spec);
+        assert!(
+            !has(&flags, "--iree-llvmcpu-target-cpu-features"),
+            "{flags:?}"
+        );
+        assert!(!has(&flags, "--iree-dispatch-creation"), "{flags:?}");
     }
 
     /// A path in the record would put the path back into the module's bytes.

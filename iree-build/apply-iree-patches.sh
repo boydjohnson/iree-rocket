@@ -55,6 +55,17 @@
 #     only while the queue executes, rather than failing at record time.
 #     agent-docs/device-placement-design.md, Phase 4, GPU + CPU.
 #
+#   0005-dispatch-creation-data-tiling-integer-batch-filters.patch
+#     Data tiling annotates every supported contraction or none. Two flags
+#     narrow it to integer contractions and to ones with a batch dimension,
+#     which rocket-compiler's `--int8-data-tiling attention` (its aarch64
+#     default) passes: QDQ BERT's int8 attention matmuls then run on the
+#     mmt4d sdot ukernel (77.8 -> 64.6 ms), while the float and weight-bearing
+#     matmuls that fail to compile when data-tiled (a dynamic-shape f32
+#     batch_matmul; ResNet50 int8's --no-offload 1x1 convolutions, over the
+#     stack limit) are left alone. Inert unless the flags are passed.
+#     agent-docs/qdq-bert-profile.md, "Lever 1, measured".
+#
 #   third_party/llvm-project/0001-linalg-push-unpack-through-pad-dynamic-dims.patch
 #     MLIR's PushDownUnPackThroughPadOp builds a static tensor.empty for a
 #     pad with a dynamic extent, so every model imported with symbolic

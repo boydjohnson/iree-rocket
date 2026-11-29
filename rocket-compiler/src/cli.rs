@@ -211,8 +211,31 @@ pub struct CommonArgs {
     #[arg(long, default_value = "local")]
     pub cpu_device_backend: String,
 
+    /// LLVM CPU name for the CPU half (`--iree-llvmcpu-target-cpu`).
+    /// `generic` is the board default: `cortex-a76` changes every model's
+    /// CPU code and measured no faster on any model in
+    /// agent-docs/qdq-bert-profile.md, "Lever 1, measured".
     #[arg(long, default_value = "generic")]
     pub llvmcpu_target_cpu: String,
+
+    /// LLVM features added to the CPU's own (`--iree-llvmcpu-target-cpu-features`).
+    /// `auto`, the default, is `+dotprod` on an aarch64 triple and nothing on
+    /// any other; an empty value adds nothing. The RK3588's A76 and A55 cores
+    /// both have `+dotprod`, and it is what lets `--int8-data-tiling` pick
+    /// the `sdot` tile. Recorded in the build record.
+    #[arg(long, default_value = crate::cpu_target::AUTO_FEATURES)]
+    pub llvmcpu_target_cpu_features: String,
+
+    /// Which CPU matmuls IREE data-tiles onto its `mmt4d` ukernel. `auto`,
+    /// the default, is `attention` on an aarch64 triple and `off` otherwise.
+    /// `attention` is the integer matmuls with a batch dimension (QDQ BERT's
+    /// `Q·Kᵀ` and `P·V`: 77.8 -> 64.6 ms, bit-identical); `all` adds the
+    /// weight-bearing integer matmuls, which a `--no-offload` QDQ BERT runs
+    /// 9.5x faster but ResNet50 int8's `--no-offload` arm fails to compile;
+    /// `off` is IREE's default. Needs IREE patch 0005 in the library.
+    /// Recorded in the build record.
+    #[arg(long, value_enum, default_value_t = crate::cpu_target::Int8DataTiling::Auto)]
+    pub int8_data_tiling: crate::cpu_target::Int8DataTiling,
 
     /// Fail the compile if any convolution or matmul candidate did not reach
     /// the NPU, instead of letting it fall back to the CPU.

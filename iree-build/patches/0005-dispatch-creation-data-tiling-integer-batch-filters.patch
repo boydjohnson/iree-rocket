@@ -1,0 +1,154 @@
+From: Rocket <noreply@iree-rocket>
+Subject: [DispatchCreation] AnnotateDataTilingHints: integer-only and
+ batch-only filters
+
+Data tiling annotates every supported contraction in a function or none.
+On an aarch64 target with +dotprod, the int8 batch matmuls of a QDQ
+transformer's attention (Q.K^T, P.V) gain 3.9x from the mmt4d ukernel,
+but turning data tiling on for the whole module also encodes float and
+weight-bearing matmuls, and two of those fail to compile today:
+
+- a dynamic-shape f32 batch_matmul whose transposed operand fuses its
+  set_encoding (affine.delinearize_index with a non-positive static basis,
+  then "operand #0 does not dominate this use");
+- int8 1x1 convolutions lowered to matmuls whose f32 residual is stored
+  both encoded and plain, which allocates a 100928-byte tile on the stack
+  (over the 32768-byte limit).
+
+Add two experimental flags that narrow which contractions get the hint:
+--iree-dispatch-creation-experimental-data-tiling-integer-only keeps the
+ones whose operands and results are all integers, and
+--iree-dispatch-creation-experimental-data-tiling-batch-only keeps the
+ones with a batch dimension. Both default to off, so nothing changes
+unless they are passed.
+
+--- a/compiler/src/iree/compiler/DispatchCreation/AnnotateDataTilingHints.cpp
++++ b/compiler/src/iree/compiler/DispatchCreation/AnnotateDataTilingHints.cpp
+@@ -14,6 +14,7 @@
+ #include "llvm/Support/CommandLine.h"
+ #include "mlir/Dialect/Linalg/IR/Linalg.h"
+ #include "mlir/Dialect/Linalg/Utils/Utils.h"
++#include "mlir/IR/TypeUtilities.h"
+ #include "mlir/Interfaces/FunctionInterfaces.h"
+ #include "mlir/Support/LLVM.h"
+ #include "mlir/Support/WalkResult.h"
+@@ -26,6 +27,21 @@
+ #define GEN_PASS_DEF_ANNOTATEDATATILINGHINTSPASS
+ #include "iree/compiler/DispatchCreation/Passes.h.inc"
+ 
++static llvm::cl::opt<bool> clDataTilingIntegerOnly(
++    "iree-dispatch-creation-experimental-data-tiling-integer-only",
++    llvm::cl::desc(
++        "Annotate only contractions whose operands and results all have "
++        "integer element types (e.g. i8 x i8 -> i32) for data tiling, and "
++        "leave floating-point ones on the default path."),
++    llvm::cl::init(false));
++
++static llvm::cl::opt<bool> clDataTilingBatchOnly(
++    "iree-dispatch-creation-experimental-data-tiling-batch-only",
++    llvm::cl::desc(
++        "Annotate only contractions with a batch dimension (batch_matmul "
++        "and matmul-like generics with one batch loop) for data tiling."),
++    llvm::cl::init(false));
++
+ namespace {
+ struct AnnotateDataTilingHintsPass final
+     : impl::AnnotateDataTilingHintsPassBase<AnnotateDataTilingHintsPass> {
+@@ -76,6 +92,16 @@
+   return true;
+ }
+ 
++/// Returns true iff every operand and result of `op` has an integer element
++/// type.
++static bool hasOnlyIntegerElementTypes(Operation *op) {
++  auto isInteger = [](Type type) {
++    return isa<IntegerType>(getElementTypeOrSelf(type));
++  };
++  return llvm::all_of(op->getOperandTypes(), isInteger) &&
++         llvm::all_of(op->getResultTypes(), isInteger);
++}
++
+ /// Common pre-conditions for data tiling. Return true if:
+ ///   1) linalgOp has pure tensor semantics.
+ ///   2) linalgOp does not have a preset compilation info.
+@@ -135,6 +161,9 @@
+   if ((cDims->n.empty() && cDims->m.empty()) || cDims->k.empty()) {
+     return false;
+   }
++  if (clDataTilingBatchOnly && cDims->batch.empty()) {
++    return false;
++  }
+   if (!hasMatmulLikeBody(linalgOp)) {
+     return false;
+   }
+@@ -214,6 +243,12 @@
+       return WalkResult::interrupt();
+     }
+     auto linalgOp = dyn_cast<linalg::LinalgOp>(op);
++    bool isCandidateKind =
++        linalgOp || isa<IREE::LinalgExt::GroupMatmulOp>(op);
++    if (isCandidateKind && clDataTilingIntegerOnly &&
++        !hasOnlyIntegerElementTypes(op)) {
++      return WalkResult::advance();
++    }
+     if (enableMatmul && isa<IREE::LinalgExt::GroupMatmulOp>(op)) {
+       candidates.push_back(op);
+       return WalkResult::advance();
+--- a/compiler/src/iree/compiler/DispatchCreation/test/annotate_data_tiling_hints.mlir
++++ b/compiler/src/iree/compiler/DispatchCreation/test/annotate_data_tiling_hints.mlir
+@@ -1,6 +1,8 @@
+ // RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-annotate-data-tiling-hints))" --split-input-file %s | FileCheck %s --check-prefixes=CHECK-DEFAULT,CHECK
+ // RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-annotate-data-tiling-hints{data-tiling-op-types=matmul,scaled_matmul,convolution}))" --split-input-file %s | FileCheck %s --check-prefixes=CHECK-ALL,CHECK
+ // RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-annotate-data-tiling-hints{data-tiling-op-types=convolution}))" --split-input-file %s | FileCheck %s --check-prefixes=CHECK-CONV-ONLY
++// RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-annotate-data-tiling-hints))" --iree-dispatch-creation-experimental-data-tiling-integer-only --split-input-file %s | FileCheck %s --check-prefixes=CHECK-INT-ONLY
++// RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-annotate-data-tiling-hints))" --iree-dispatch-creation-experimental-data-tiling-integer-only --iree-dispatch-creation-experimental-data-tiling-batch-only --split-input-file %s | FileCheck %s --check-prefixes=CHECK-INT-BATCH
+ 
+ util.func public @matmul(%arg0 : tensor<?x?xf32>, %arg1 : tensor<?x?xf32>, %arg2 : tensor<?x?xf32>) -> tensor<?x?xf32> {
+   %0 = linalg.matmul
+@@ -91,3 +93,46 @@
+ // CHECK:         linalg.conv_2d_nhwc_hwcf
+ // CHECK-DEFAULT-NOT:  iree.opt.data_tiling
+ // CHECK-ALL-SAME:     iree.opt.data_tiling
++
++// -----
++
++// With --iree-dispatch-creation-experimental-data-tiling-integer-only, an
++// i8 x i8 -> i32 contraction is annotated and a floating-point one is not.
++util.func public @integer_and_float_matmuls(%a : tensor<?x?xi8>, %b : tensor<?x?xi8>, %c : tensor<?x?xi32>, %x : tensor<?x?xf32>, %y : tensor<?x?xf32>, %z : tensor<?x?xf32>) -> (tensor<?x?xi32>, tensor<?x?xf32>) {
++  %0 = linalg.matmul
++         ins(%a, %b : tensor<?x?xi8>, tensor<?x?xi8>)
++         outs(%c : tensor<?x?xi32>) -> tensor<?x?xi32>
++  %1 = linalg.matmul
++         ins(%x, %y : tensor<?x?xf32>, tensor<?x?xf32>)
++         outs(%z : tensor<?x?xf32>) -> tensor<?x?xf32>
++  util.return %0, %1 : tensor<?x?xi32>, tensor<?x?xf32>
++}
++// CHECK-INT-ONLY-LABEL: @integer_and_float_matmuls(
++// CHECK-INT-ONLY:         linalg.matmul {iree.opt.data_tiling} ins({{.*}}tensor<?x?xi8>
++// CHECK-INT-ONLY:         linalg.matmul ins({{.*}}tensor<?x?xf32>
++// CHECK-LABEL: @integer_and_float_matmuls(
++// CHECK:         linalg.matmul {iree.opt.data_tiling} ins({{.*}}tensor<?x?xi8>
++// CHECK:         linalg.matmul {iree.opt.data_tiling} ins({{.*}}tensor<?x?xf32>
++
++// -----
++
++// With --iree-dispatch-creation-experimental-data-tiling-batch-only as well,
++// only the integer contraction that has a batch dimension is annotated.
++util.func public @integer_batch_and_plain_matmuls(%a : tensor<?x?x?xi8>, %b : tensor<?x?x?xi8>, %c : tensor<?x?x?xi32>, %x : tensor<?x?xi8>, %y : tensor<?x?xi8>, %z : tensor<?x?xi32>) -> (tensor<?x?x?xi32>, tensor<?x?xi32>) {
++  %0 = linalg.batch_matmul
++         ins(%a, %b : tensor<?x?x?xi8>, tensor<?x?x?xi8>)
++         outs(%c : tensor<?x?x?xi32>) -> tensor<?x?x?xi32>
++  %1 = linalg.matmul
++         ins(%x, %y : tensor<?x?xi8>, tensor<?x?xi8>)
++         outs(%z : tensor<?x?xi32>) -> tensor<?x?xi32>
++  util.return %0, %1 : tensor<?x?x?xi32>, tensor<?x?xi32>
++}
++// CHECK-LABEL: @integer_batch_and_plain_matmuls(
++// CHECK:         linalg.batch_matmul {iree.opt.data_tiling}
++// CHECK:         linalg.matmul {iree.opt.data_tiling}
++// CHECK-INT-ONLY-LABEL: @integer_batch_and_plain_matmuls(
++// CHECK-INT-ONLY:         linalg.batch_matmul {iree.opt.data_tiling}
++// CHECK-INT-ONLY:         linalg.matmul {iree.opt.data_tiling}
++// CHECK-INT-BATCH-LABEL: @integer_batch_and_plain_matmuls(
++// CHECK-INT-BATCH:         linalg.batch_matmul {iree.opt.data_tiling}
++// CHECK-INT-BATCH:         linalg.matmul ins(
