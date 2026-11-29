@@ -131,6 +131,12 @@ pub struct Dispatch {
     pub body_nodes: Vec<String>,
     /// File positions in its location, for an input without names.
     pub positions: Vec<String>,
+    /// The function it is in (`main_graph$async`, or a shape-set body's
+    /// `main_graph$160x192$async`); empty outside any named function (an
+    /// initializer's). A shape set's bodies can share an executable that
+    /// IREE folded to one copy, so this, not the export's name, says which
+    /// body a dispatch belongs to.
+    pub function: String,
 }
 
 impl Dispatch {
@@ -242,6 +248,7 @@ pub fn read_dispatches(api: &MlirApi, module: MlirOperation) -> Vec<Dispatch> {
                     nodes: Vec::new(),
                     body_nodes: Vec::new(),
                     positions: Vec::new(),
+                    function: enclosing_function(api, op),
                 };
                 collect_location(
                     api,
@@ -279,6 +286,28 @@ pub fn read_dispatches(api: &MlirApi, module: MlirOperation) -> Vec<Dispatch> {
         }
     }
     found
+}
+
+/// The `sym_name` of the nearest enclosing `util.func` or `func.func`, or
+/// empty.
+fn enclosing_function(api: &MlirApi, op: MlirOperation) -> String {
+    let mut parent = unsafe { (api.mlirOperationGetParentOperation)(op) };
+    while !parent.is_null() {
+        let kind = unsafe {
+            (api.mlirIdentifierStr)((api.mlirOperationGetName)(parent)).to_owned_string()
+        };
+        if kind == "util.func" || kind == "func.func" {
+            let sym = unsafe {
+                (api.mlirOperationGetAttributeByName)(parent, MlirStringRef::new("sym_name"))
+            };
+            if !sym.is_null() && unsafe { (api.mlirAttributeIsAString)(sym) } {
+                return unsafe { (api.mlirStringAttrGetValue)(sym).to_owned_string() };
+            }
+            return String::new();
+        }
+        parent = unsafe { (api.mlirOperationGetParentOperation)(parent) };
+    }
+    String::new()
 }
 
 pub(crate) fn print_attribute(api: &MlirApi, attr: MlirAttribute) -> String {
@@ -394,13 +423,75 @@ impl Effective {
     }
 }
 
-/// What placement did, node by node, and the tensors that cross devices.
+/// What placement did, node by node, and the tensors that cross devices:
+/// for the whole module, or for one body of a shape set.
 #[derive(Clone, Debug)]
 pub struct Outcome {
     pub ran_on: Vec<Effective>,
     /// Name of the fallback device (`cpu`, or `gpu` for `--gpu`).
     pub fallback: String,
     pub boundaries: Vec<Boundary>,
+    /// The shape-set body this is for (`main_graph$160x192`); `None` for a
+    /// module with one graph.
+    pub body: Option<String>,
+    /// The dispatches it was read from: the body's own, plus those outside
+    /// every body (an initializer's).
+    pub dispatches: Vec<Dispatch>,
+}
+
+impl Outcome {
+    /// Whether a function belongs to this outcome's body: the body itself or
+    /// its `$async` form, which is where the bodies' code lives once the
+    /// shape set is installed. Every function, for a module with one graph.
+    pub fn owns_function(&self, function: &str) -> bool {
+        match &self.body {
+            None => true,
+            Some(body) => in_body(function, body),
+        }
+    }
+
+    /// `in @main_graph$160x192: `, or nothing for a module with one graph:
+    /// what a message about this outcome starts with.
+    pub fn prefix(&self) -> String {
+        self.body
+            .as_ref()
+            .map(|b| format!("in @{b}: "))
+            .unwrap_or_default()
+    }
+}
+
+fn in_body(function: &str, body: &str) -> bool {
+    function
+        .strip_prefix(body)
+        .is_some_and(|rest| rest.is_empty() || rest == "$async")
+}
+
+/// One [`Outcome`] per graph: the module's, or each shape-set body's from
+/// that body's dispatches (and the ones outside every body).
+pub fn outcomes(
+    graphs: &crate::placement::Graphs,
+    dispatches: &[Dispatch],
+    rocket_device: &str,
+    fallback: &str,
+) -> Vec<Outcome> {
+    if graphs.bodies.is_empty() {
+        return vec![outcome(&graphs.graph, dispatches, rocket_device, fallback)];
+    }
+    let shared = |d: &Dispatch| !graphs.bodies.iter().any(|(b, _)| in_body(&d.function, b));
+    graphs
+        .bodies
+        .iter()
+        .map(|(body, graph)| {
+            let own: Vec<Dispatch> = dispatches
+                .iter()
+                .filter(|d| in_body(&d.function, body) || shared(d))
+                .cloned()
+                .collect();
+            let mut outcome = outcome(graph, &own, rocket_device, fallback);
+            outcome.body = Some(body.clone());
+            outcome
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -528,6 +619,8 @@ pub fn outcome(
         ran_on,
         fallback: fallback.to_string(),
         boundaries,
+        body: None,
+        dispatches: dispatches.to_vec(),
     }
 }
 
@@ -536,9 +629,13 @@ impl Outcome {
         let total: u64 = self.boundaries.iter().filter_map(|b| b.bytes).sum();
         let unknown = self.boundaries.iter().filter(|b| b.bytes.is_none()).count();
         let mut out = format!(
-            "Device boundaries ({} tensor(s) cross between the NPU and the {}, {} byte(s) per \
+            "Device boundaries{} ({} tensor(s) cross between the NPU and the {}, {} byte(s) per \
              inference{}; a folded node counts on its producers' device, or its consumer's \
              when they disagree):\n",
+            self.body
+                .as_ref()
+                .map(|b| format!(" in @{b}"))
+                .unwrap_or_default(),
             self.boundaries.len(),
             self.fallback,
             total,
@@ -563,15 +660,44 @@ impl Outcome {
     }
 }
 
-/// The checks after the pin. Every problem, not just the first.
+/// The checks after the pin, on each outcome: the module's, or every
+/// shape-set body's, each message naming its body. Every problem, not just
+/// the first.
 pub fn check(
     graph: &Graph,
     resolution: &Resolution,
-    dispatches: &[Dispatch],
-    outcome: &Outcome,
+    outcomes: &[Outcome],
     rocket_device: &str,
     decisions: &crate::decisions::DecisionRecord,
 ) -> Result<(), String> {
+    let mut problems = Vec::new();
+    for outcome in outcomes {
+        let prefix = outcome.prefix();
+        problems.extend(
+            check_outcome(graph, resolution, outcome, rocket_device, decisions)
+                .into_iter()
+                .map(|p| format!("{prefix}{p}")),
+        );
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "--place: {} placement(s) did not hold:\n  {}",
+            problems.len(),
+            problems.join("\n  ")
+        ))
+    }
+}
+
+fn check_outcome(
+    graph: &Graph,
+    resolution: &Resolution,
+    outcome: &Outcome,
+    rocket_device: &str,
+    decisions: &crate::decisions::DecisionRecord,
+) -> Vec<String> {
+    let dispatches = &outcome.dispatches;
     let mut rule_of: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for (node, rule) in graph.nodes.iter().zip(&resolution.placed_by) {
         if let Some(r) = rule {
@@ -631,7 +757,9 @@ pub fn check(
         let reason = decisions
             .decisions
             .iter()
-            .find(|d| d.location == node.name && !d.accepted())
+            .find(|d| {
+                d.location == node.name && !d.accepted() && outcome.owns_function(&d.function)
+            })
             .map(|d| format!("the planner refused it [{}]: {}", d.status, d.detail))
             .unwrap_or_else(|| "no Rocket matcher claimed it".to_string());
         problems.push(format!(
@@ -670,25 +798,17 @@ pub fn check(
             ));
         }
     }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "--place: {} placement(s) did not hold:\n  {}",
-            problems.len(),
-            problems.join("\n  ")
-        ))
-    }
+    problems
 }
 
 /// `--strict`: every node no rule places must run on the NPU, when the NPU
-/// is in the set. Rule-placed nodes are [`check`]'s. Returns the failure
+/// is in the set, in every outcome (each shape-set body is judged on its
+/// own, and named). Rule-placed nodes are [`check`]'s. Returns the failure
 /// message, or `None` when every node held.
 pub fn strict_failure(
     graph: &Graph,
     resolution: Option<&Resolution>,
-    dispatches: &[Dispatch],
-    outcome: &Outcome,
+    outcomes: &[Outcome],
     rocket_device: &str,
     npu_in_set: bool,
     decisions: &crate::decisions::DecisionRecord,
@@ -696,6 +816,21 @@ pub fn strict_failure(
     if !npu_in_set {
         return None;
     }
+    let failures: Vec<String> = outcomes
+        .iter()
+        .filter_map(|o| strict_outcome(graph, resolution, o, rocket_device, decisions))
+        .collect();
+    (!failures.is_empty()).then(|| failures.join("\n"))
+}
+
+fn strict_outcome(
+    graph: &Graph,
+    resolution: Option<&Resolution>,
+    outcome: &Outcome,
+    rocket_device: &str,
+    decisions: &crate::decisions::DecisionRecord,
+) -> Option<String> {
+    let dispatches = &outcome.dispatches;
     let mut lines = Vec::new();
     let mut by_op: BTreeMap<&str, usize> = BTreeMap::new();
     for (i, node) in graph.nodes.iter().enumerate() {
@@ -728,7 +863,9 @@ pub fn strict_failure(
         let reason = decisions
             .decisions
             .iter()
-            .find(|d| d.location == node.name && !d.accepted())
+            .find(|d| {
+                d.location == node.name && !d.accepted() && outcome.owns_function(&d.function)
+            })
             .map(|d| format!(": the planner refused it [{}]: {}", d.status, d.detail))
             .unwrap_or_default();
         lines.push(format!("{} ({}) {where_}{reason}", node.name, node.op_type));
@@ -739,8 +876,9 @@ pub fn strict_failure(
     }
     let summary: Vec<String> = by_op.iter().map(|(op, n)| format!("{op} x{n}")).collect();
     Some(format!(
-        "--strict: {} node(s) fell back to the CPU instead of running on the NPU ({}). Place \
+        "--strict: {}{} node(s) fell back to the CPU instead of running on the NPU ({}). Place \
          the ones meant for the CPU with a rule, e.g. --place 'cpu op: {}':\n  {}",
+        outcome.prefix(),
         lines.len(),
         summary.join(", "),
         by_op.keys().copied().collect::<Vec<_>>().join(" "),
@@ -786,6 +924,7 @@ mod tests {
             nodes: nodes.iter().map(|n| n.to_string()).collect(),
             body_nodes: vec![],
             positions: vec![],
+            function: "main_graph$async".to_string(),
         }
     }
 
@@ -837,8 +976,7 @@ mod tests {
         check(
             &g,
             &r,
-            &split(),
-            &o,
+            std::slice::from_ref(&o),
             "rocket_device",
             &DecisionRecord::default(),
         )
@@ -853,8 +991,7 @@ mod tests {
         let err = check(
             &g,
             &r,
-            &split(),
-            &o,
+            std::slice::from_ref(&o),
             "rocket_device",
             &DecisionRecord::default(),
         )
@@ -871,8 +1008,7 @@ mod tests {
         let err = check(
             &g,
             &r,
-            &split(),
-            &o,
+            std::slice::from_ref(&o),
             "rocket_device",
             &DecisionRecord::default(),
         )
@@ -893,8 +1029,7 @@ mod tests {
         let err = check(
             &g,
             &r,
-            &fused,
-            &o,
+            std::slice::from_ref(&o),
             "rocket_device",
             &DecisionRecord::default(),
         )
@@ -912,8 +1047,7 @@ mod tests {
         let text = strict_failure(
             &g,
             None,
-            &split(),
-            &o,
+            std::slice::from_ref(&o),
             "rocket_device",
             true,
             &DecisionRecord::default(),
@@ -932,8 +1066,7 @@ mod tests {
             strict_failure(
                 &g,
                 Some(&r),
-                &split(),
-                &o,
+                std::slice::from_ref(&o),
                 "rocket_device",
                 true,
                 &DecisionRecord::default()
@@ -945,8 +1078,7 @@ mod tests {
             strict_failure(
                 &g,
                 None,
-                &split(),
-                &o,
+                std::slice::from_ref(&o),
                 "rocket_device",
                 false,
                 &DecisionRecord::default()
@@ -963,13 +1095,207 @@ mod tests {
         let err = check(
             &g,
             &r,
-            &split(),
-            &o,
+            std::slice::from_ref(&o),
             "rocket_device",
             &DecisionRecord::default(),
         )
         .unwrap_err();
         assert!(err.contains("/a/Relu was placed on the cpu"), "{err}");
         assert!(err.contains("folded into one on the npu"), "{err}");
+    }
+
+    /// A two-body shape set: the same graph at two shapes, the second's
+    /// tensors smaller. In @main_graph$224x224 the NPU runs /a/Conv and
+    /// /b/Conv; in @main_graph$160x192 it runs /a/Conv alone, and /b/Conv
+    /// falls back. Every dispatch of the second body calls an executable
+    /// named after the first, which is what IREE does when it folds two
+    /// identical executables, so only the enclosing function tells them apart.
+    fn shape_set() -> (crate::placement::Graphs, Vec<Dispatch>) {
+        let big = graph();
+        let mut small = graph();
+        for node in &mut small.nodes {
+            node.result_types = vec!["!torch.vtensor<[1,8,2,2],f16>".to_string()];
+        }
+        let graphs = crate::placement::Graphs {
+            graph: big.clone(),
+            bodies: vec![
+                ("main_graph$224x224".to_string(), big),
+                ("main_graph$160x192".to_string(), small),
+            ],
+        };
+        let in_fn = |function: &str, d: Dispatch| Dispatch {
+            function: function.to_string(),
+            ..d
+        };
+        let dispatches = vec![
+            in_fn("", dispatch("cpu_device", "@init_transpose", &[])),
+            in_fn(
+                "main_graph$224x224$async",
+                dispatch("rocket_device", "@rocket_conv_a", &["/a/Conv"]),
+            ),
+            in_fn(
+                "main_graph$224x224$async",
+                dispatch("rocket_device", "@rocket_conv_b", &["/b/Conv"]),
+            ),
+            in_fn(
+                "main_graph$224x224$async",
+                dispatch(
+                    "cpu_device",
+                    "@main_graph$224x224$async_dispatch_1",
+                    &["/head/Softmax"],
+                ),
+            ),
+            in_fn(
+                "main_graph$160x192$async",
+                dispatch("rocket_device", "@rocket_conv_a", &["/a/Conv"]),
+            ),
+            in_fn(
+                "main_graph$160x192$async",
+                dispatch(
+                    "cpu_device",
+                    "@main_graph$160x192$async_dispatch_0",
+                    &["/b/Conv"],
+                ),
+            ),
+            in_fn(
+                "main_graph$160x192$async",
+                dispatch(
+                    "cpu_device",
+                    "@main_graph$224x224$async_dispatch_1",
+                    &["/head/Softmax"],
+                ),
+            ),
+        ];
+        (graphs, dispatches)
+    }
+
+    #[test]
+    fn a_shape_set_gets_one_outcome_per_body_from_its_own_dispatches() {
+        let (graphs, dispatches) = shape_set();
+        let outcomes = outcomes(&graphs, &dispatches, "rocket_device", "cpu");
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].body.as_deref(), Some("main_graph$224x224"));
+        assert_eq!(outcomes[1].body.as_deref(), Some("main_graph$160x192"));
+        // Its own three, plus the initializer's, which belongs to no body.
+        assert_eq!(outcomes[0].dispatches.len(), 4);
+        assert_eq!(outcomes[1].dispatches.len(), 4);
+        let labels = |o: &Outcome| o.ran_on.iter().map(|r| r.label("cpu")).collect::<Vec<_>>();
+        assert_eq!(labels(&outcomes[0]), ["npu", "npu (folded)", "npu", "cpu"]);
+        assert_eq!(labels(&outcomes[1]), ["npu", "npu (folded)", "cpu", "cpu"]);
+        // Each body's boundaries are sized by its own types.
+        assert_eq!(outcomes[0].boundaries.len(), 1);
+        assert_eq!(outcomes[0].boundaries[0].tensor, "/b/Conv_output_0");
+        assert_eq!(outcomes[0].boundaries[0].bytes, Some(256));
+        assert_eq!(outcomes[1].boundaries[0].tensor, "/a/Relu_output_0");
+        assert_eq!(outcomes[1].boundaries[0].bytes, Some(64));
+        let text = outcomes[1].render_boundaries();
+        assert!(
+            text.starts_with("Device boundaries in @main_graph$160x192 (1 tensor(s)"),
+            "{text}"
+        );
+        // A module with one graph keeps every dispatch and names no body.
+        let one = crate::placement::Graphs {
+            graph: graph(),
+            bodies: vec![],
+        };
+        let single = outcomes_of(&one, &split());
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].body, None);
+        assert!(
+            single[0]
+                .render_boundaries()
+                .starts_with("Device boundaries (1 tensor(s)")
+        );
+    }
+
+    fn outcomes_of(graphs: &crate::placement::Graphs, dispatches: &[Dispatch]) -> Vec<Outcome> {
+        outcomes(graphs, dispatches, "rocket_device", "cpu")
+    }
+
+    #[test]
+    fn a_shape_set_placement_is_checked_per_body_and_names_the_body() {
+        let (graphs, dispatches) = shape_set();
+        let outcomes = outcomes_of(&graphs, &dispatches);
+        let g = &graphs.graph;
+        // Held in the first body, broken in the second.
+        let r = resolution(&["npu nodes: /b/Conv"]);
+        let mut decisions = DecisionRecord::default();
+        for function in ["main_graph$224x224$async", "main_graph$160x192$async"] {
+            decisions.decisions.push(crate::decisions::Decision {
+                function: function.to_string(),
+                location: "/b/Conv".to_string(),
+                decision: if function.contains("224") {
+                    "direct"
+                } else {
+                    "cpu"
+                }
+                .to_string(),
+                status: if function.contains("224") {
+                    "ok"
+                } else {
+                    "unvalidated_configuration"
+                }
+                .to_string(),
+                detail: if function.contains("224") {
+                    ""
+                } else {
+                    "too narrow"
+                }
+                .to_string(),
+                ..Default::default()
+            });
+        }
+        let err = check(g, &r, &outcomes, "rocket_device", &decisions).unwrap_err();
+        assert!(
+            err.starts_with("--place: 1 placement(s) did not hold"),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "in @main_graph$160x192: /b/Conv was placed on the NPU by `npu nodes: /b/Conv (t:1)`, \
+                 but it runs on the cpu_device in @main_graph$160x192$async_dispatch_0: the \
+                 planner refused it [unvalidated_configuration]: too narrow"
+            ),
+            "{err}"
+        );
+        // A CPU rule on /b/Conv breaks in the first body only, where the NPU
+        // claimed it.
+        let r = resolution(&["cpu nodes: /b/Conv"]);
+        let err = check(g, &r, &outcomes, "rocket_device", &decisions).unwrap_err();
+        assert!(
+            err.contains("in @main_graph$224x224: /b/Conv was placed on the cpu"),
+            "{err}"
+        );
+        assert!(!err.contains("@main_graph$160x192:"), "{err}");
+
+        let text = strict_failure(g, None, &outcomes, "rocket_device", true, &decisions)
+            .expect("both bodies fall back somewhere");
+        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("--strict")).collect();
+        assert_eq!(lines.len(), 2, "one verdict per body that failed:\n{text}");
+        assert!(
+            lines[0].starts_with("--strict: in @main_graph$224x224: 1 node(s) fell back"),
+            "{text}"
+        );
+        assert!(
+            lines[1].starts_with("--strict: in @main_graph$160x192: 2 node(s) fell back"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "/b/Conv (Conv) runs on the CPU in @main_graph$160x192$async_dispatch_0: the \
+                 planner refused it [unvalidated_configuration]"
+            ),
+            "{text}"
+        );
+        // A rule for the softmax clears the first body; the second still has
+        // /b/Conv on the CPU, and only it is named.
+        let r = resolution(&["cpu nodes: /head/Softmax"]);
+        let held = strict_failure(g, Some(&r), &outcomes, "rocket_device", true, &decisions)
+            .expect("/b/Conv still falls back in the second body");
+        assert!(
+            held.starts_with("--strict: in @main_graph$160x192: 1 node(s)"),
+            "{held}"
+        );
+        assert!(!held.contains("@main_graph$224x224"), "{held}");
     }
 }

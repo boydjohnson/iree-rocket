@@ -253,7 +253,7 @@ cosine of the CPU arm (0.9878).
 | # | lever | est. ms | basis | cost / risk |
 |---|---|---|---|---|
 | 1 | Attention matmuls on IREE's data-tiled int8 ukernel (`+dotprod`) | **-11 to -13** | 3.9x standalone [measured] on 18.4 ms | Find why data tiling does not fire in this module [hypothesis: the multi-device module, or the generalized form the batch-matmul fold leaves]; ship `cortex-a76` or `+dotprod` |
-| 2 | GELU as an int8 lookup table (CPU) | **-9 to -10** | LUT dispatch 0.195 vs 1.04 ms per call [measured] | A pass that turns a one-i8-input elementwise chain into a table. A per-tensor table needs the FFN-up bias folded into the NPU requant (one rounding fewer, so the cosine gate applies). A per-channel table (768 KiB per layer, 9 MiB per model) needs nothing else and matches today's f32 math. |
+| 2 | GELU as an int8 lookup table (CPU) | -9 to -10 | LUT dispatch 0.195 vs 1.04 ms per call [measured] | **Done, per-channel table: -8.9 ms measured** (see "Lever 2, measured" below) |
 | 2b | ...or GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18 | 12.5 + FFN-up `compact` 3.2 + FFN-down `pack.input` 3.0 + 12 crossings [projection] | The int8 requant-path LUT is uncharacterized [hypothesis]. Needs the bias fold and int8 NPU->NPU chaining. |
 | 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | Port `try_new_row_major_output` and the dense input to int8 atoms. Needs `padded_out_channels == N`, which holds for 768 and 3072. |
 | 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | **Done: -3.3 to -4.2 ms measured, bit-identical** (see "Lever 3a, measured" below) |
@@ -383,3 +383,89 @@ main-exact lib. There are two:
 
 Each was timed with `iree-benchmark-module --device=local-task` at
 `--task_topology_cpu_ids=4` and `4,5,6,7`, inputs splat.
+
+## Lever 2, measured (2026-11-28)
+
+**The change.** A new pass, `rocket-tabulate-int8-elementwise`
+(`RocketTabulateInt8ElementwisePass.cpp`), runs last in the transform spec,
+after every Rocket match.
+
+What it matches: an op with an i8 result, plus the elementwise ops it reads
+back to a single i8 tensor. Those ops are:
+- `linalg` elementwise ops;
+- `iree_linalg_ext.quantize_affine` and `dequantize_affine`, read through
+  their own decomposition.
+
+Their other inputs must be scalars or constant tensors. The chain must
+contain a transcendental `math` op.
+
+What it does:
+- It compiles the chain's bodies into a small straight-line program.
+- It evaluates that program for every (channel, code) pair. The channels are
+  whatever loops the non-splat constants are indexed by.
+- It replaces the root with one gather from a flat `[channels x 256]` i8
+  table.
+
+The row comes in as a per-channel `i32` offset operand read through a
+broadcast map. A first version used `linalg.index` instead, and IREE
+collapsed `128x3072` into one loop and recovered the channel with a `remsi`
+by 3072 per element. That version gained only 5.7 ms.
+
+**Where it fires.**
+- QDQ BERT: all 12 GELUs, in both arms. They become one shared
+  `elementwise_128x3072_i8xi32xi8` executable whose table is a binding.
+  The module grows 9.2 MB (12 x 768 KiB).
+- ResNet50 int8, MobileNetV2 int8 and ResNet50 fp16 (`survey/boardset`):
+  nothing. Their modules are byte-identical apart from the 69 bytes of the
+  spec hash.
+
+**Exactness.** The table holds the chain's own arithmetic, one IEEE f32 op at
+a time. The exception is `math.erf`, which is `std::erf` here and IREE's
+polynomial at run time.
+
+Checked against IREE's own CPU result for every code on every channel:
+
+| test | mismatches | where run |
+|---|---|---|
+| test chain, 64 random biases | 0 of 16384 | x86 and aarch64 |
+| BERT layer 0's real bias and quantization parameters, 3072 channels | 1 of 786432, off by one code | x86 |
+
+That one entry is enough to move whole-model outputs: max 0.34 against the
+untabulated build, through the requantizations that follow, in both arms and
+on both targets. Against ORT on the same tokens accuracy is the same or
+slightly better [measured]:
+
+| arm | cos vs ORT-QDQ | max abs diff vs ORT-QDQ | cos vs f32 |
+|---|---|---|---|
+| NPU, before | 0.9879 | 0.639 | 0.9792 |
+| NPU, table | **0.9882** | **0.509** | **0.9800** |
+| `--no-offload`, before | 0.9899 | 0.413 | 0.9810 |
+| `--no-offload`, table | **0.9899** | **0.360** | **0.9814** |
+
+**Timings** (orangepi, 600 MHz, cpu 4-7, main's runtime). Medians of 10,
+interleaved, same compiler library, main's spec vs this spec:
+
+| arm | before | table |
+|---|---|---|
+| QDQ BERT 128, NPU | 90.4, 89.5, 89.8, 89.8 ms | **80.5, 81.2 ms** (first version: 84.6, 84.0) |
+| ...with #160's runtime (board at 53-56 C) | 87.7, 87.5 ms | **80.3, 78.8 ms** |
+
+In-model wall time per inference, from `perf` and the wall-time tool:
+
+| | wall ms | CPU-ms |
+|---|---|---|
+| GELU dispatch, before | 12.47 | 40.5 |
+| GELU dispatch, table | **4.05** | 11.75 |
+
+That is 0.34 ms per call, against 0.195 ms for the 256-entry microbenchmark.
+The difference is the 768 KiB table per layer, which no longer sits in L1.
+
+**The `--no-offload` arm.** There the GELU is fused into the FFN-up matmul's
+epilogue, so the table lands inside that dispatch. Its cycles fall 3.3%,
+normalized by the unchanged `128x768x768` matmul in the same `perf` run:
+959.8 -> 927.9 against 692.7 / 694.4 CPU-ms. That is about -1% of the arm.
+
+Wall time on the shared board could not resolve it. Before: 683-699 ms;
+after: 674-699 ms. The other session's runs contaminated two further pairs
+(752 and 983 ms).
+
