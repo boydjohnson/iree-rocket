@@ -107,13 +107,18 @@ pub struct CommonArgs {
     #[arg(long = "place", value_name = "RULE|FILE")]
     pub place: Vec<String>,
 
-    /// Build the like-for-like CPU-only baseline: same pipeline, same device
-    /// topology, same placement pin, but every matcher in the loop is
-    /// rewritten so none of them can claim anything and nothing reaches the
-    /// NPU. The convolution and matmul matchers are defeated through their
-    /// `transform.rocket.match.admitted` line, the pooling and element-wise
-    /// ones through their `dim_bounds`; a matcher carrying neither is a
-    /// build failure rather than a silently offloading baseline.
+    /// Build the like-for-like CPU-only baseline; the same as `--cpu`. Same
+    /// pipeline, same spec, same device topology, same placement pin, but the
+    /// module carries `rocket.no_npu`: every matcher declines (through
+    /// `transform.rocket.match.admitted` or `transform.rocket.match.npu_section`,
+    /// which `cargo test` checks every matcher calls), the offload-only
+    /// rewrites stand down, and nothing reaches the NPU. A module that still
+    /// has a Rocket executable is refused rather than written.
+    ///
+    /// A `libIREECompiler.so` built before `rocket.no_npu` existed gets the
+    /// old mechanism instead, a rewritten copy of the spec
+    /// (`spec::neutralize`); the CI job that borrows the last nightly's
+    /// library relies on that until the nightly catches up.
     ///
     /// This is the only correct CPU arm for an NPU-vs-CPU comparison. A module
     /// built with plain `iree-compile` never runs the spec's channels-last

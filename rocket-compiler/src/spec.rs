@@ -414,6 +414,51 @@ fn symbol_after_last_at(text: &str) -> Option<&str> {
     (end > 0).then(|| &name[..end])
 }
 
+/// The two predicates that read placement (`RocketSections.h`): every
+/// matcher in a `foreach_match` list must call one, or a `--cpu` build and a
+/// `--place` rule cannot keep its ops off the NPU.
+const PLACEMENT_CHECKS: &[&str] = &[ADMITTED_OP, "transform.rocket.match.npu_section"];
+
+/// Every matcher in the spec's `foreach_match` lists that calls neither
+/// placement predicate. Empty is the requirement; see the shipped-spec test.
+pub fn matchers_without_placement_check(spec: &str) -> Vec<String> {
+    foreach_match_matchers(spec)
+        .into_iter()
+        .filter(|name| {
+            !sequence_lines(spec, name)
+                .iter()
+                .any(|line| PLACEMENT_CHECKS.iter().any(|check| line.contains(check)))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The non-comment lines of `@name`'s `transform.named_sequence` body,
+/// delimited as [`sequence_is_defeatable`] delimits it.
+fn sequence_lines<'a>(spec: &'a str, name: &str) -> Vec<&'a str> {
+    const DECL: &str = "transform.named_sequence @";
+    let mut search = 0usize;
+    while let Some(offset) = spec[search..].find(DECL) {
+        let start = search + offset + DECL.len();
+        let end = spec[start..]
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
+            .map(|i| start + i)
+            .unwrap_or(spec.len());
+        if &spec[start..end] == name {
+            let body_end = spec[end..]
+                .find(DECL)
+                .map(|i| end + i)
+                .unwrap_or(spec.len());
+            return spec[end..body_end]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect();
+        }
+        search = start;
+    }
+    Vec::new()
+}
+
 /// Whether `@name`'s `transform.named_sequence` body contains something
 /// [`neutralize`] can rewrite into a refusal.
 ///
@@ -824,6 +869,56 @@ transform.named_sequence @match_conv(%r: !transform.any_op) -> !transform.any_op
             );
         }
         neutralize(&enabled.text).expect("the enabled spec must still yield a no-offload spec");
+    }
+
+    /// `--cpu` and `--place` keep an op off the NPU only through a matcher
+    /// predicate that reads placement. A matcher without one would still
+    /// claim, and `--cpu` would quietly offload (the run-time guard,
+    /// `assert_nothing_offloaded`, would catch it, but only on a model that
+    /// reaches that matcher). This was `spec::neutralize`'s own refusal; it
+    /// is checked here on every variant of the shipped spec.
+    #[test]
+    fn every_matcher_in_the_shipped_spec_checks_placement() {
+        let spec = std::fs::read_to_string(crate::default_transform_spec_path())
+            .expect("the shipped spec");
+        assert!(
+            foreach_match_matchers(&spec).len() > 100,
+            "the loop lists were not read"
+        );
+        assert_eq!(
+            matchers_without_placement_check(&spec),
+            Vec::<String>::new()
+        );
+        let elementwise = enable_elementwise(&spec).unwrap().text;
+        assert_eq!(
+            matchers_without_placement_check(&elementwise),
+            Vec::<String>::new()
+        );
+        let batch = enable_batch_matmul(&elementwise).unwrap().text;
+        assert_eq!(
+            matchers_without_placement_check(&batch),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_matcher_without_a_placement_check_is_named() {
+        let spec = r#"
+    transform.foreach_match in %f @match_a -> @act, @match_b -> @act : (!transform.any_op) -> !transform.any_op
+  transform.named_sequence @match_a(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
+    transform.rocket.match.admitted %root : !transform.any_op
+    transform.yield %root : !transform.any_op
+  }
+  transform.named_sequence @match_b(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
+    // transform.rocket.match.npu_section %root : !transform.any_op
+    transform.rocket.match.dim_bounds %v[0], umin = 1, umax = 8 : !transform.any_value
+    transform.yield %root : !transform.any_op
+  }
+"#;
+        assert_eq!(
+            matchers_without_placement_check(spec),
+            vec!["match_b".to_string()]
+        );
     }
 
     #[test]

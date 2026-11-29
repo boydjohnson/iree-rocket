@@ -177,10 +177,16 @@ impl Drop for SpecFile {
 /// asked. The derived spec goes to a file because IREE takes it by filename
 /// (`--iree-preprocessing-transform-spec-filename`); it is removed when the
 /// returned handle drops.
-fn resolve_transform_spec(common: &cli::CommonArgs) -> Result<SpecFile, Box<dyn Error>> {
+fn resolve_transform_spec(
+    common: &cli::CommonArgs,
+    no_npu_marker: bool,
+) -> Result<SpecFile, Box<dyn Error>> {
     let source = transform_spec_path(common);
     let renames = device_renames(common);
-    if !common.no_offload && !common.elementwise && !common.batch_matmul && renames.is_empty() {
+    // With a library that reads `rocket.no_npu`, `--cpu` is a module
+    // attribute (`mark_no_npu`), not a rewrite of the spec.
+    let neutralize = common.no_offload && !no_npu_marker;
+    if !neutralize && !common.elementwise && !common.batch_matmul && renames.is_empty() {
         return Ok(SpecFile {
             path: source,
             temporary: false,
@@ -243,13 +249,14 @@ fn resolve_transform_spec(common: &cli::CommonArgs) -> Result<SpecFile, Box<dyn 
     } else {
         "elementwise"
     };
-    if common.no_offload {
+    if neutralize {
         suffix = "no-offload";
         let neutralized = spec::neutralize(&text)?;
         // Said out loud because a baseline that silently stopped being a
         // baseline is the failure this mode exists to prevent (ISSUES.md M4).
         eprintln!(
-            "--no-offload: {} matchers defeated, {} dim_bounds rewritten in {}",
+            "--no-offload: this libIREECompiler.so predates rocket.no_npu, so the spec is \
+             rewritten instead: {} matchers defeated, {} dim_bounds rewritten in {}",
             neutralized.matchers,
             neutralized.rewritten,
             source.display()
@@ -267,6 +274,58 @@ fn resolve_transform_spec(common: &cli::CommonArgs) -> Result<SpecFile, Box<dyn 
         path,
         temporary: true,
     })
+}
+
+/// `--cpu` (through `rocket.no_npu`) and `--place` keep ops off the NPU only
+/// through matchers that read placement, and a spec given with
+/// `--transform-spec` may have one that does not.
+///
+/// For `--cpu` that is an error before compiling: a "CPU-only" module that
+/// quietly offloads is the failure the baseline exists to prevent (this was
+/// `spec::neutralize`'s refusal; `cargo test` holds the shipped spec to it).
+/// For `--place` it is a warning: the check after the pin
+/// (`sections::check`) is what decides, node by node, and a spec that
+/// predates `npu_section` (the nightly a CI job borrows) still holds every
+/// rule whose nodes no unchecked matcher would claim.
+fn check_spec_reads_placement(
+    common: &cli::CommonArgs,
+    transform_spec: &Path,
+    no_npu: bool,
+) -> Result<(), Box<dyn Error>> {
+    if !no_npu && common.place.is_empty() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(transform_spec).map_err(|err| {
+        format!(
+            "failed to read transform spec {}: {err}",
+            transform_spec.display()
+        )
+    })?;
+    let unchecked = spec::matchers_without_placement_check(&text);
+    if unchecked.is_empty() {
+        return Ok(());
+    }
+    let names = unchecked
+        .iter()
+        .map(|name| format!("@{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message = format!(
+        "transform spec {} has {} matcher(s) that read no placement: {names}. They call \
+         neither `transform.rocket.match.admitted` nor `transform.rocket.match.npu_section`, \
+         so they can claim an op whatever its placement",
+        transform_spec.display(),
+        unchecked.len()
+    );
+    if no_npu {
+        return Err(format!(
+            "{message}, and --cpu would quietly offload. Add `transform.rocket.match.npu_section \
+             %root : !transform.any_op` to each."
+        )
+        .into());
+    }
+    eprintln!("warning: {message}; a --place rule they break fails after placement, by node.");
+    Ok(())
 }
 
 /// The device-global renames this invocation's `--*-device-name` flags ask
@@ -370,7 +429,7 @@ fn driver_passes(common: &cli::CommonArgs) -> String {
 fn build_record(
     common: &cli::CommonArgs,
     library: &Library,
-    lib_path: &Path,
+    lib_identity: &identity::LibraryIdentity,
     transform_spec: &Path,
     flags: &[String],
 ) -> Result<identity::BuildRecord, Box<dyn Error>> {
@@ -393,7 +452,7 @@ fn build_record(
             } else {
                 revision.as_str()
             },
-            identity::sha256_file(lib_path)?,
+            lib_identity.sha256,
         ),
     );
     // The constant this driver was built against. The library checks its own
@@ -437,12 +496,22 @@ fn parse_with_identity(
     source: &Source,
     common: &cli::CommonArgs,
     record: &identity::BuildRecord,
+    no_npu: bool,
 ) -> Result<placement::Graph, Box<dyn Error>> {
     invocation.parse_source(source)?;
     let graph = invocation.edit_module(|api, module| {
         identity::set_module_identity(api, module, &common.module_name, record);
+        if no_npu {
+            sections::mark_no_npu(api, module);
+        }
         placement::read_graph(api, module)
     })?;
+    if no_npu {
+        eprintln!(
+            "--cpu: the NPU is not in the device set; the module carries rocket.no_npu, so every \
+             matcher declines and the offload-only rewrites stand down"
+        );
+    }
     Ok(graph)
 }
 
@@ -776,6 +845,7 @@ fn placed_dispatches(invocation: &Invocation) -> Result<Vec<sections::Dispatch>,
     // off so it rides no further.
     Ok(invocation.edit_module(|api, module| {
         sections::remove_sections(api, module);
+        sections::remove_no_npu(api, module);
         sections::read_dispatches(api, module)
     })?)
 }
@@ -849,19 +919,37 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     check_offload_flags(common)?;
     identity::validate_module_name(&common.module_name)?;
     let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
-    let transform_spec = resolve_transform_spec(common)?;
+    let lib_identity = identity::library_identity(&lib_path)?;
+    let transform_spec = resolve_transform_spec(common, lib_identity.no_npu_marker)?;
     check_spec_device_names(common, transform_spec.path())?;
+    check_spec_reads_placement(
+        common,
+        transform_spec.path(),
+        common.no_offload && lib_identity.no_npu_marker,
+    )?;
     let library = unsafe { Library::load(&lib_path) }?;
 
     let flags = compile_flags(common, transform_spec.path());
-    let record = build_record(common, &library, &lib_path, transform_spec.path(), &flags)?;
+    let record = build_record(
+        common,
+        &library,
+        &lib_identity,
+        transform_spec.path(),
+        &flags,
+    )?;
     library.setup_global_cl(&flags);
     let session = Session::create(&library);
 
     let source = Source::open_file(&session, &common.input)?;
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
-    let graph = parse_with_identity(&invocation, &source, common, &record)?;
+    let graph = parse_with_identity(
+        &invocation,
+        &source,
+        common,
+        &record,
+        common.no_offload && lib_identity.no_npu_marker,
+    )?;
     let rules = resolve_placement(common, &graph, resolved.set)?;
     if let Some(resolution) = &rules {
         apply_placement(&invocation, common, &graph, resolution)?;
@@ -931,12 +1019,24 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     check_offload_flags(common)?;
     identity::validate_module_name(&common.module_name)?;
     let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
-    let transform_spec = resolve_transform_spec(common)?;
+    let lib_identity = identity::library_identity(&lib_path)?;
+    let transform_spec = resolve_transform_spec(common, lib_identity.no_npu_marker)?;
     check_spec_device_names(common, transform_spec.path())?;
+    check_spec_reads_placement(
+        common,
+        transform_spec.path(),
+        common.no_offload && lib_identity.no_npu_marker,
+    )?;
     let library = unsafe { Library::load(&lib_path) }?;
 
     let flags = compile_flags(common, transform_spec.path());
-    let record = build_record(common, &library, &lib_path, transform_spec.path(), &flags)?;
+    let record = build_record(
+        common,
+        &library,
+        &lib_identity,
+        transform_spec.path(),
+        &flags,
+    )?;
     library.setup_global_cl(&flags);
     let session = Session::create(&library);
 
@@ -946,7 +1046,13 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     // Same name and record as `compile`, so `--emit-ir` shows the executables
     // a compile would build; the audit keeps file locations, since it prints
     // them and writes no module.
-    let graph = parse_with_identity(&invocation, &source, common, &record)?;
+    let graph = parse_with_identity(
+        &invocation,
+        &source,
+        common,
+        &record,
+        common.no_offload && lib_identity.no_npu_marker,
+    )?;
     let rules = resolve_placement(common, &graph, resolved.set)?;
     if let Some(resolution) = &rules {
         apply_placement(&invocation, common, &graph, resolution)?;

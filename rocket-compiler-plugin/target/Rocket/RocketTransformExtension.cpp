@@ -20,10 +20,10 @@
 
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/IR/BuiltinAttributes.h"
-#include "mlir/IR/Location.h"
 #include "mlir/IR/DialectRegistry.h"
 
 #include "RocketPlanQuery.h"
+#include "RocketSections.h"
 #include "rocket_plan.h"
 
 using namespace mlir;
@@ -58,55 +58,6 @@ std::optional<uint32_t> precisionFromAttr(StringRef spelling) {
   return std::nullopt;
 }
 
-/// `rocket-compiler --place` writes this on the top-level module: ONNX node
-/// name -> the device a placement rule chose for it (`npu`, `cpu`, `gpu`).
-/// agent-docs/device-placement-design.md, Phase 2.
-constexpr StringLiteral kRocketSectionsAttrName = "rocket.sections";
-
-void collectNodeNames(Location loc, SmallVectorImpl<StringRef> &names) {
-  if (auto name = dyn_cast<NameLoc>(loc)) {
-    names.push_back(name.getName().getValue());
-  } else if (auto fused = dyn_cast<FusedLoc>(loc)) {
-    for (Location member : fused.getLocations()) {
-      collectNodeNames(member, names);
-    }
-  } else if (auto callSite = dyn_cast<CallSiteLoc>(loc)) {
-    // A spec rewrite inlined from a template: the matched op is the caller.
-    collectNodeNames(callSite.getCallee(), names);
-    collectNodeNames(callSite.getCaller(), names);
-  }
-}
-
-/// Why a placement rule keeps `op` off the NPU, if one does: some node its
-/// location names was placed on another device. Rules travel by location
-/// because the rewrites inside the spec rebuild ops and keep their locations,
-/// not their attributes. Without the attribute (no `--place`) nothing is
-/// refused, which keeps every existing build byte-identical.
-std::optional<std::string> sectionRefusal(Operation *op) {
-  if (!op) {
-    return std::nullopt;
-  }
-  Operation *top = op;
-  while (Operation *parent = top->getParentOp()) {
-    top = parent;
-  }
-  auto sections = top->getAttrOfType<DictionaryAttr>(kRocketSectionsAttrName);
-  if (!sections) {
-    return std::nullopt;
-  }
-  SmallVector<StringRef> names;
-  collectNodeNames(op->getLoc(), names);
-  for (StringRef name : names) {
-    auto device = dyn_cast_or_null<StringAttr>(sections.get(name));
-    if (device && device.getValue() != "npu") {
-      return ("ONNX node '" + name + "' is placed on the " + device.getValue() +
-              " by --place")
-          .str();
-    }
-  }
-  return std::nullopt;
-}
-
 } // namespace
 
 DiagnosedSilenceableFailure rocket_transform::MatchAdmittedOp::matchOperation(
@@ -118,7 +69,7 @@ DiagnosedSilenceableFailure rocket_transform::MatchAdmittedOp::matchOperation(
     // whole pipeline around the loop.
     return emitSilenceableError() << "offload is disabled for this build";
   }
-  if (std::optional<std::string> placed = sectionRefusal(current)) {
+  if (std::optional<std::string> placed = rocketSectionRefusal(current)) {
     return emitSilenceableError() << *placed;
   }
   if (auto refused =
@@ -185,7 +136,7 @@ void rocket_transform::MatchAdmittedOp::getEffects(
 DiagnosedSilenceableFailure rocket_transform::MatchNpuSectionOp::matchOperation(
     Operation *current, transform::TransformResults &results,
     transform::TransformState &state) {
-  if (std::optional<std::string> placed = sectionRefusal(current)) {
+  if (std::optional<std::string> placed = rocketSectionRefusal(current)) {
     return emitSilenceableError() << *placed;
   }
   return DiagnosedSilenceableFailure::success();

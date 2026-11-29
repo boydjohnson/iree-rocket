@@ -40,6 +40,7 @@
 // false in `rocket-compiler --no-offload`'s spec, so the CPU baseline keeps
 // the true grouped convolution.
 
+#include "RocketSections.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -281,7 +282,8 @@ struct RocketBlockDiagonalGroupedConvPass
   }
 
   void runOnOperation() final {
-    if (!offload) {
+    // `rocket.no_npu` (--cpu, --gpu) says the same as `offload = false`.
+    if (!offload || rocketNpuExcluded(getOperation())) {
       return;
     }
     MLIRContext *context = &getContext();

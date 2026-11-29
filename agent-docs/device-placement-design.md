@@ -14,9 +14,13 @@ Status: **Phases 0 and 1 done.**
   between the NPU and the CPU. A rule that does not hold fails the compile,
   by node. mnv2 int8 with block 3 on the CPU is bit-identical on the board
   to the same split built by hand from three submodels.
+- [Phase 2, step C](#phase-2-step-c-results-2026-11-28): `--cpu` (and
+  `--no-offload`, `--gpu`) builds with the shipped spec and a `rocket.no_npu`
+  module attribute instead of a rewritten spec; `spec::neutralize` remains
+  only as the fallback for a library that predates it.
 
-A CI job gates them on every pull request. Phase 2 step C and Phases 3-5
-are plans. It
+A CI job gates them on every pull request. `--strict` and Phases 3-5 are
+plans. It
 builds on [quantize-in-compiler-design.md](quantize-in-compiler-design.md) (#133).
 
 The goal: a user runs
@@ -807,7 +811,85 @@ Left open:
   `npu_section`. Its rules are ones that hold with either plugin, and lit is
   what covers moving a node. Once a nightly has the predicate, add a
   `compile --place` row.
-- `--strict` (every node on its first-choice device) and step C remain.
+- `--strict` (every node on its first-choice device) remains; step C is
+  [below](#phase-2-step-c-results-2026-11-28).
+
+## Phase 2, step C results (2026-11-28)
+
+What changed:
+
+- **`--cpu` is a module attribute, not a rewritten spec.** The driver puts
+  `rocket.no_npu` on the module right after parsing, and takes it off after
+  the pin, alongside `rocket.sections`. `RocketSections.h` is the one reading
+  of both, shared by three places:
+  - the two matcher predicates (`admitted`, `npu_section`) decline every op;
+  - `rocket-block-diagonal-grouped-conv` and `rocket-fold-constant-dequant`,
+    the offload-only rewrites, stand down as for `offload = false`. That is
+    the other half of what `neutralize` did, and the one that made the CPU
+    arm 35% slower when it was missed (qdq-weight-fold, PR #122).
+
+  The spec is no longer copied to a temporary file for `--no-offload`, `--cpu`
+  or `--gpu`.
+- **The spec is checked up front.** The driver checks the spec it is about
+  to use, including one given with `--transform-spec`, and names every
+  matcher that calls neither predicate.
+  - Under `--cpu` (through `rocket.no_npu`) that is an error, the refusal
+    `neutralize` made, now on the real path.
+  - Under `--place` it is a warning, because the check after the pin decides
+    node by node. A spec that predates `npu_section`, like the nightly's,
+    still holds every rule whose nodes no unchecked matcher claims. The
+    first CI run of this PR caught that: an error there refused the CI job's
+    rules, which hold.
+- **`neutralize`'s own safety check is now a test.** It refused to build a
+  baseline from a spec with a matcher that carried no predicate it could
+  defeat. Now `cargo test`, which runs in CI where lit does not, requires
+  every matcher in every `foreach_match` list to call `admitted` or
+  `npu_section`. It checks the shipped spec and its `--elementwise` and
+  `--batch-matmul` variants. `assert_nothing_offloaded` (refuse a `--cpu`
+  module with a Rocket executable) stays as the run-time guard.
+- **Not yet retired: `spec::neutralize` stays as a fallback** for a
+  `libIREECompiler.so` that predates `rocket.no_npu`. The CI determinism job
+  borrows the last nightly's library, which is a day behind any PR, so
+  deleting it now would turn that job's `--no-offload` rows red until the
+  next nightly. The driver tells the two apart in the pass that already
+  hashes the library for the build record: the plugin's `rocket.no_npu`
+  string is in it, or it is not. It says which path it took. Deleting the
+  fallback, the `no_offload` attribute on `admitted` and `spec.rs`'s rewrite
+  code is a follow-up for once a nightly carries this.
+
+Gates:
+
+All on named imports, with a scratch library relinked from this tree.
+
+- **`--cpu` through `rocket.no_npu` against `spec::neutralize`** (this
+  branch's library, against one without the marker, which takes the
+  fallback):
+
+  | model | bytecode, source map, every executable and weight segment | build record | CPU sites |
+  |---|---|---|---|
+  | mnv2 fp16 | identical | library and spec hashes differ | 90, unchanged |
+  | mnv2 int8 | identical | library and spec hashes differ | 64, unchanged |
+  | ResNet50 fp16 | identical | library and spec hashes differ | 92, unchanged |
+
+  The spec hash differs because `--cpu` now records the shipped spec, not
+  the neutralized copy; that is the point.
+- **The fallback is today's baseline exactly:** this driver on a library
+  without the marker against main's driver's `--no-offload` gives
+  byte-identical modules on all three.
+- **`--cpu` = `--no-offload`**, byte-identical on all three.
+- **Default builds (NPU + CPU)** differ from main's only in the library hash.
+- **Lit 65/65**, with `rocket_no_npu.mlir` new. Under `rocket.no_npu`:
+  - the classifier matmul stays `linalg.matmul`;
+  - the stem max pool goes unclaimed;
+  - `rocket-block-diagonal-grouped-conv` leaves a grouped conv alone, even
+    with its `offload` option on.
+- **`cargo test -p rocket-compiler`: 91** (88 before). The new tests:
+  - every matcher checks placement, on three variants of the shipped spec;
+  - a matcher without a check is named;
+  - the library scan finds the marker across a read boundary.
+- **CI scripts:** `check_determinism.sh` and `check_device_forms.sh` pass
+  against the nightly package, which takes the fallback, and against this
+  branch's library, which takes `rocket.no_npu`.
 
 ## Decisions to make
 
