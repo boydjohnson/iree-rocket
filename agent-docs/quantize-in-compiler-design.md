@@ -2,7 +2,7 @@
 
 Status: **Phase 0 done (2026-11-29, [results](#phase-0-results-2026-11-29));
 Phase 1 done (2026-11-29, [results](#phase-1-results-2026-11-29)); Phase 2
-not started.** This note covers moving the work
+done (2026-11-29, [results](#phase-2-results-2026-11-29)).** This note covers moving the work
 `tools/quantize_onnx_int8.py` does today into rocket-compiler. The
 calibration run would use ONNX Runtime's C library, loaded at runtime; the
 scale math and the choice of what to quantize would be a compiler pass. It
@@ -824,6 +824,163 @@ the file then quantizes every body.
 `--quantize-ranges`. `quantize_onnx_int8.py` stays, frozen, as the
 reference phases 0 and 1 compare against. Delete its workarounds only once
 nothing calls them.
+
+### Phase 2 results (2026-11-29)
+
+`rocket-compiler calibrate` plus `compile --quantize-ranges` is now the
+documented way to quantize, with one copy-pasteable recipe
+([onnx-to-numbers.md step 9](onnx-to-numbers.md#9-int8-quantize-inside-the-compiler)).
+Run verbatim from a clean shell, the recipe rebuilds Phase 1's gate module
+byte for byte. On the board, the new default's accuracy is within the 95%
+interval of the published numbers. `quantize_onnx_int8.py` is frozen, and
+none of its workarounds could be deleted: every one is still on the path of
+a reference something gates against.
+
+**What landed:**
+
+- **`tools/quantize_prepare.py`**, the one Python step that stays. It pins
+  the batch and runs `quant_pre_process`, the same two calls the script makes
+  (`pin_batch` is copied, so the frozen script stays self-contained). Its
+  output is byte-identical to the script's `--keep-prepared`. It writes the
+  calibration inputs as one `.npy` per sample from three sources: images
+  through `--torchvision-weights` (`imagenet_preprocess.py`, shared with the
+  accuracy gate), an already-preprocessed array (`--calibration-npy`), or
+  `--synthetic-calibration`. `--print-onnxruntime-lib` names the
+  `libonnxruntime.so` in that Python's onnxruntime wheel.
+- **Docs.** The recipe and the known limits are in
+  [onnx-to-numbers.md step 9](onnx-to-numbers.md#9-int8-quantize-inside-the-compiler).
+  There are pointers to it in the README, `developer-tools.md`,
+  `pip/README.md`, the `.deb`'s description, the BYO record and the
+  accuracy gate, and `calibrate`'s and `--quantize-ranges`' help text names
+  it. The BYO path (`qoperator_expand.py` at import) is unchanged and still
+  documented.
+- **The pip wheel** gains `rocket-quantize-prepare`. When `$ORT_DYLIB_PATH`
+  is unset, its `rocket-compiler` launcher sets it to the wheel environment's
+  onnxruntime (found with `importlib.util.find_spec`, without importing it),
+  so `calibrate` needs no flag. `pip/tests/smoke.sh` has an int8 stage:
+  prepare, import, `calibrate`, then `compile --quantize-ranges
+  --strict-offload`. It passed on a wheel built from the latest nightly
+  tarball (a2997af, which predates `calibrate`) with this branch's
+  `rocket-compiler` swapped in. That run took onnxruntime 1.32.0 from the
+  index, newer than any version Phase 1 ran.
+- **The accuracy gate** has `rc_*` variants (`tools/accuracy_gate/`): the
+  prepared model, `calibrate` at its default, and `compile
+  --quantize-ranges`, scored against the matching `ours_*` variant's NPU
+  arm. They have no ORT arm, since no quantized `.onnx` exists.
+- **The script is frozen**: its docstring (and so its `--help`) opens with
+  "FROZEN REFERENCE", `--help` ends with the replacement, and each run says
+  so on stderr. Its output is unchanged: `ours_cls_pc` for MobileNetV2 has
+  the accuracy gate file's md5.
+
+**Gate: the recipe, verbatim.** The recipe was run under `env -i` on
+MobileNetV2 `ours_cls_pc` (`--quantize-classifier`), with the accuracy
+gate's `calib.npy` passed as `--calibration-npy`. Every intermediate matches:
+
+| step | output | equal to |
+|---|---|---|
+| `quantize_prepare.py` | `mobilenet_v2.prepared.onnx` | Phase 0's prepared ONNX (the script's `--keep-prepared`), md5 |
+| `import_onnx.py` | `mobilenet_v2.prepared.mlir` | Phase 0's import, md5, with or without the oracle |
+| `calibrate` (1 thread) | `mobilenet_v2.ranges.json` | Phase 1's default-thread ranges file, md5 |
+| `compile --quantize-ranges` | `mobilenet_v2.int8.vmfb` | Phase 1's `ours_cls_pc` 1-thread NPU module, **byte for byte** |
+
+- The module is identical only with Phase 1's compiler held fixed: its
+  scratch `libIREECompiler` and the transform spec at `8c0534d`, both of
+  which the build record hashes. The run added only what a source build
+  needs and the nightly tarball does not: `IREE_COMPILER_LIB` and the
+  embedded linker path, which Phase 1's compile also passed.
+- With `main`'s spec (`5f109e2`, #173, the fp16 max pool) the module
+  differs only in the spec's hash and the two zip CRC32s over it. #173
+  doesn't touch this model.
+- ResNet50 through the accuracy gate's `rc_*` path: its ranges file is
+  byte-identical to Phase 1's 1-thread file as well.
+
+**Gate: accuracy with the new default.** On 10000 ImageNet validation
+images, NPU arm, orangepi at 600 MHz, cpu4-7. The runtime was Phase 1's
+board build, whose sources are unchanged since. The compiler was a scratch
+`libIREECompiler` relinked from `main` @ `5c295e7` (lit 82/82 on it).
+"Python model" is the accuracy table's `ours_*` NPU arm, the published
+number.
+
+| model | variant | weights | top-1, new path | top-1, Python model | new vs Python (pp, 95%; lost/gained) | top-1 agreement | vs fp32 ORT (pp, 95%) |
+|---|---|---|---|---|---|---|---|
+| ResNet50 | `rc_skip_cls_pc` (recommended) | per-channel | **80.86** | 80.92 | -0.06 ± 0.19 (-49/+43) | 98.54% | -0.41 ± 0.34 |
+| ResNet50 | `rc_skip_cls` | per-tensor | 79.28 | 79.27 | +0.01 ± 0.12 (-18/+19) | 99.48% | -1.99 ± 0.48 |
+| MobileNetV2 | `rc_cls_pc` (recommended) | per-channel | **71.79** | 71.89 | -0.10 ± 0.15 (-36/+26) | 98.79% | -0.24 ± 0.32 |
+| MobileNetV2 | `rc_cls` | per-tensor | 66.77 | 66.87 | -0.10 ± 0.10 (-19/+9) | 99.46% | -5.26 ± 0.65 |
+
+- Every interval contains zero. MobileNetV2 per-tensor is the closest call:
+  -0.10 with a half-width of 0.1035, so its interval just reaches it.
+- **The two per-channel rows reproduce Phase 1's 1-thread logits bit for
+  bit on all 10000 images.** That is the same measurement on a module from
+  this recipe, `main`'s compiler and `main`'s spec. So Phase 1's accuracy
+  result carries over to the documented path unchanged. The per-tensor rows
+  are new.
+- Against the Python model, 0, 0, 817 and 4387 of 10000 images have
+  bit-identical logits (the order of the table), and max |Δ logit| is 0.82,
+  0.36, 0.33 and 0.20. That is a few-ulp change in most ranges, propagated.
+- The per-image medians were 19.8, 18.8, 9.8 and 8.9 ms. They come from the
+  same runner as the accuracy table's, but with a newer compiler and
+  runtime, and are no timing claim.
+- Board thermals: 53.6 °C peak (NPU arms only; no `--no-offload` arm was
+  run).
+
+**The thread-count consequence.** The new default calibrates on one
+onnxruntime thread, and the script calibrated on one per physical core (16
+on laplace). So the ranges behind the published `ours_*` rows and the ones
+the documented path writes differ by a few ulp in most taps (Phase 1,
+difference 1). The rows above are that difference measured end to end.
+`--intra-op-threads 0` on the same machine still reproduces the published
+logits bit for bit (Phase 1). The table keeps the Python rows as the
+reference and adds the new path's rows beside them.
+
+**The script: who still calls it, and what stayed.** No function in
+`quantize_onnx_int8.py` is dead. Each one is reached from its own `main()`,
+and that path is the reference for:
+
+| caller | uses | why it stays |
+|---|---|---|
+| `tools/accuracy_gate/accuracy_gate.py` `quantize` | runs the script for every `ours_*` variant; imports `pin_batch`, `ArrayCalibrationReader` for `ort_qdq*` | the published accuracy rows are its output |
+| Phase 0 gate (this note's recipe) | `--keep-prepared`, `--prepare-only`, `--calibration-cache`, `--quantize-taps`, `--ranges-output` | the bit-exact comparison of the pass against ORT's quantizer |
+| Phase 1 gate | the Python ranges, compared with `calibrate --intra-op-threads 0` | the bit-exact comparison of the calibration |
+| `qoperator_expand.py` | nothing: the script imports *it* (`expand_contrib_qlinear_ops`) | the BYO import path, which stays |
+| survey harness, CI, nightly | nothing | (see below) |
+
+The workarounds the "Why bother" list names (`respell_per_channel_convs`,
+`per_tensor_qlinear_matmuls`, `expand_contrib_qlinear_ops`,
+`asymmetric_pad_convs`, `unfoldable_activations`), and the rest of its
+rewrites, all shape the reference model those gates compare against.
+Removing any one changes the reference. On the compiler side, the pass's
+fidelity quirk for the bias next to a shared MaxPool (Phase 0 difference 2)
+stays for the same reason. The reference is frozen, not retired, and the
+quirk is inert on ResNet50. The script's default of excluding asymmetric-pad
+convs is also left as it is (Phase 0 follow-up, "For Phase 2"): changing it
+would move the reference, and the pass's behaviour is already the
+documented one.
+
+**Survey harness, CI, nightly: nothing to switch.** `tools/model_survey.py`
+exports, imports and compiles float models, and its only int8 models are
+ones a user brings. The workflows (`ci.yml`, `nightly.yml`,
+`iree-build.yml`) never run the script; the wheel's smoke test now runs
+the new path. The board set's int8 modules were built by hand in September
+with the script and synthetic calibration. No harness rebuilds them, so
+their numbers stay as recorded.
+
+**Tests.** `cargo test -p rocket-compiler` 130/130, lit 82/82 (relinked
+`main` lib), `cargo fmt --check` clean, `pip/tests/smoke.sh` ok as above.
+
+**Still open after Phase 2**, stated in the docs rather than fixed:
+
+- Single-input models only, and f32 taps only.
+- No external-data (>2 GB) model has been run.
+- Conv, max pool, residual add and the classifier Gemm only. There is no
+  MatMul rule, so transformers keep their matmuls float. Their int8 route is
+  a model onnxruntime already quantized (BYO).
+- `calibrate` has run only on x86_64.
+- `quant_pre_process` still runs in Python (the risks section's open
+  question).
+- `rocket-compiler/src/numerics.rs` still tells a user to quantize an
+  `int8` placement rule's section "with tools/quantize_onnx_int8.py". It is
+  left for the per-section quantization work that owns that file.
 
 ## Risks and open questions
 

@@ -1,6 +1,18 @@
 #!/usr/bin/env python3
 """Statically quantize an fp32 ONNX model into the int8 form Rocket can offload.
 
+FROZEN REFERENCE (2026-11-29). To quantize a model, use the compiler:
+`tools/quantize_prepare.py`, then `rocket-compiler calibrate` and
+`rocket-compiler compile --quantize-ranges` (agent-docs/onnx-to-numbers.md,
+"int8"). This script stays, unchanged, as the reference the compiler's
+quantizer is gated against: the ImageNet accuracy table's `ours_*` models
+(agent-docs/accuracy-gate-imagenet.md) and the bit-exact Phase 0 and Phase 1
+gates (agent-docs/quantize-in-compiler-design.md) are its output. Do not add
+features or change its numbers; a change here moves the reference. Its
+calibration runs at onnxruntime's default thread count, one per physical
+core, so its ranges belong to the machine that ran it; `rocket-compiler
+calibrate --intra-op-threads 0` reproduces them on that machine.
+
 Run with a Python that has onnxruntime, e.g.
 
     ~/.local/share/pipx/venvs/optimum-onnx/bin/python tools/quantize_onnx_int8.py ...
@@ -774,7 +786,12 @@ def write_ranges(taps_path: Path, prepared: Path, tensors_data_path: Path, out: 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Frozen reference: quantize with tools/quantize_prepare.py, "
+        "`rocket-compiler calibrate` and `compile --quantize-ranges` instead.",
+    )
     parser.add_argument("--input", type=Path, required=True, help="fp32 .onnx model")
     parser.add_argument("--output", type=Path, required=True, help="quantized .onnx path")
 
@@ -918,6 +935,12 @@ def main() -> None:
     if args.prepare_only and not args.keep_prepared:
         parser.error("--prepare-only needs --keep-prepared")
 
+    print(
+        "quantize_onnx_int8.py is the frozen reference; to quantize a model, use "
+        "tools/quantize_prepare.py + `rocket-compiler calibrate` + "
+        "`compile --quantize-ranges` (agent-docs/onnx-to-numbers.md)",
+        file=sys.stderr,
+    )
     work = args.output.parent / f".{args.output.stem}.pinned.onnx"
     prepared = args.output.parent / f".{args.output.stem}.prepared.onnx"
 

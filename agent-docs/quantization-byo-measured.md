@@ -4,6 +4,13 @@ The question: if a user quantizes a model themselves with stock ONNX Runtime
 settings and hands it to `rocket-compiler`, what do they get, compared with
 the same fp32 model run through `tools/quantize_onnx_int8.py`?
 
+> Since 2026-11-29 our own int8 models are quantized inside the compiler
+> (`rocket-compiler calibrate` and `compile --quantize-ranges`;
+> [onnx-to-numbers.md step 9](onnx-to-numbers.md#9-int8-quantize-inside-the-compiler)).
+> `quantize_onnx_int8.py` is frozen as the reference that path is gated
+> against, and `ours` below means its output. The bring-your-own path
+> measured here is unchanged.
+
 ## Setup
 
 - Sources: torchvision MobileNetV2 and ResNet50, fp32, opset 17
