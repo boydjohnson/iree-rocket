@@ -1373,9 +1373,9 @@ up to the torch level, and the dispatcher went into `rocket-compiler`.
   - an empty range;
   - **a body an earlier one shadows** (first match wins, so a range listed
     before a static shape inside it would make that shape dead code);
-  - bodies whose calling conventions differ;
-  - `--place` or `--strict`. Placement reads one graph, and a shape set has
-    every ONNX node once per body.
+  - bodies whose calling conventions differ.
+- **`--place` and `--strict`** were refused here at first. They work on a
+  set since the follow-up below.
 
 ### Gates (`main` @ `3178396` + this change, same lib and board setup as the gate)
 
@@ -1400,8 +1400,8 @@ up to the torch level, and the dispatcher went into `rocket-compiler`.
   - The audit reports 108 candidates, 142 Rocket sites and 132 hardware jobs
     (72 + 60), and names each CPU site by its body
     (`main_graph$160x192$async_dispatch_1_reduction_2048x30_i8xi32`).
-  - It does not yet say which body each *candidate* belongs to: both bodies
-    carry the same ONNX locations.
+  - It did not yet say which body each *candidate* belongs to: both bodies
+    carry the same ONNX locations. It does since the follow-up below.
 - **Board, correctness:**
   - `main_graph` on the fp16 and int8 sets is bit-exact against the
     standalone static build at 224x224 and at 160x192.
@@ -1434,12 +1434,71 @@ iree-run-module --module=r50.vmfb --device=rocket --device=local-task --task_top
   --function=main_graph --input=1x3x160x192xf32=@r50/model.shapes/160x192/model.pixel_values.bin
 ```
 
+### `--place` and `--strict` on a set (2026-11-28)
+
+A set's module holds every ONNX node once per body, all under the same
+names. Placement used to walk every `torch.operator` in the module, so it
+was refused for a set. Now it reads one graph per body and applies one
+resolution to all of them.
+
+- **One graph per body** (`placement::read_graphs`).
+  - Each body's graph is read from its own `func.func @main_graph$<tag>`.
+  - The bodies must agree node for node: the same names, op types, edges and
+    inputs (`same_nodes`). Only the types may differ.
+  - Rules resolve against the first body. Since node `i` is the same node in
+    every body, one resolution serves them all.
+  - `rocket.sections` is keyed by node name, so it reaches every body with no
+    change. Measured: `cpu nodes: /fc/*` moves `/fc/Gemm` off the NPU in
+    both bodies. The set goes from 142 Rocket + 6 CPU sites to 140 + 8; one
+    static build goes from 71 + 3 to 70 + 4.
+- **Each body is judged on its own** (`sections::outcomes`).
+  - Each `flow.dispatch` records its enclosing function at the pin. The
+    export's name is not enough: IREE folds identical executables, so a
+    body can call an executable named after another body.
+  - Each body's outcome uses its own dispatches, plus any outside every
+    body (an initializer's), and its own graph. So boundary bytes follow
+    that body's types: 610,304 B at 224 against 376,832 B at 160x192.
+  - `check` and `--strict` run once per body and prefix each finding with
+    the body, e.g. `--strict: in @main_graph$160x192: 1 node(s) fell back
+    ...`. A planner refusal is looked up only in that body's decisions.
+- **The audit, per body.**
+  - Each candidate already carried the `util.func` it was recorded on at
+    preprocessing (`main_graph$224x224$async`). With more than one function,
+    the decision list is grouped under one header line per function with
+    that function's counts: `@main_graph$160x192$async: 54 candidate(s), 47
+    direct, 6 tiled, 1 cpu, ...`. The overall total stays.
+  - `--strict-offload` findings name the function.
+  - The node table prints `runs on X` once when every body agrees, and
+    `runs on npu in @a, cpu in @b` when they do not.
+  - In `--report-json`, a set's `ran_on` is an object from body to device,
+    and each boundary carries its `body`.
+- **Gates** (`main` @ `9e83b3b`, a main-exact lib, QDQ int8 ResNet50 at 224
+  + 160x192):
+  - **No change without a set.** A static build is byte-identical to `main`'s
+    `rocket-compiler`: plain, with `--place 'cpu nodes: /fc/*'`, and with
+    `--strict` plus rules. Its `audit --place` stdout and JSON are identical
+    too. The shape set without flags is byte-identical as well.
+  - **The set compiles** with `--place 'cpu nodes: /fc/*'`. It also compiles
+    with `--strict` plus four `cpu nodes:` rules that place 11 nodes: the
+    classifier and the Q/DQ glue at the input and the head. Before those rules, `--strict` names the
+    same 9 nodes in each body that it names on the static build, then
+    `fc.bias_DequantizeLinear` once the FC moves.
+  - **Board** (`orangepi`): each body of both placed sets is bit-exact
+    against the standalone static build with the same rules, at 224x224 and
+    at 160x192.
+  - Unit tests 101/101. They cover a two-body graph whose second body's
+    dispatches call the first body's executable, per-body boundary bytes,
+    per-body `check` and `--strict` messages, `same_nodes`, the per-body
+    node table and JSON, and the grouped audit.
+
 ### Not done
 
-- **`--place` / `--strict` with a set.** They need placement to read one
-  body's graph and to check each body's dispatches against it. Refused
-  until then.
-- **Per-body candidates in the audit.**
+- **Per-body rules.** A rule applies to every body. A selector that picks
+  one body (`nodes@160x192: ...`) has not been needed, and the resolution
+  is built so a body can never disagree with the others about which node
+  is which.
+- **Layout edges per body.** `rocket.layout_decisions` rows already carry
+  their function in the JSON, but the text table does not group them.
 - **Checking for shadowing at import time.** Today `rocket-compiler`
   refuses a shadowed body, but only after every import has run. Import time
   would be the cheaper place.
@@ -1625,9 +1684,8 @@ results above.**
 - Gates met: each specialization bit-exact against its standalone build on
   the board, at its latency; static single-shape builds byte-identical to
   before.
-- Left:
-  - `--place` and `--strict` with a shape set;
-  - the audit attributing each candidate to its body.
+- `--place` and `--strict` on a set, and the audit's candidates per body:
+  done 2026-11-28 (above).
 
 **Out of scope: symbolic batch (DS2).** It is a wire-format and
 `conv::Shape` change, `N == 1` still covers every model here, and a batch is

@@ -596,15 +596,16 @@ fn recorded_write_extent(
 ///
 /// # Safety
 ///
-/// `buffer` must be a live `RocketBuffer`, which every direct binding
-/// recorded on this command buffer is (`stage_direct` casts the same way at
-/// the same point).
+/// `buffer` must be null or a live HAL buffer. Another driver's buffer has
+/// no DMA address and so no range: no dispatch reads or writes one directly
+/// (`stage_foreign_bindings` puts a `RocketBuffer` in its place), so only a
+/// fill, update or copy can name one, and none of those is a cube to chain.
 unsafe fn dma_range(
     buffer: *mut iree_hal_buffer_t,
     offset: iree_device_size_t,
     length: usize,
 ) -> Option<(u64, u64)> {
-    if buffer.is_null() {
+    if !unsafe { crate::buffer::is_rocket(buffer) } {
         return None;
     }
     let base = unsafe { &*(buffer as *const RocketBuffer) }.dma_address as u64 + offset as u64;
@@ -1478,6 +1479,9 @@ pub struct RocketCommandBuffer {
     /// The other contexts, in the order a multi-tile dispatch takes them
     /// for its replicas (`device::WorkerPool::siblings`).
     siblings: Vec<Arc<crate::pool::NpuContext>>,
+    /// The device's allocator, retained: where `stage_foreign_bindings`
+    /// allocates the `RocketBuffer` a foreign binding is staged through.
+    device_allocator: *mut crate::bindings::iree_hal_allocator_t,
 }
 
 impl RocketCommandBuffer {
@@ -1588,10 +1592,12 @@ pub unsafe fn apply_ops_until_dispatch(
                 pattern,
                 pattern_length,
             } => {
+                let (buffer, offset) =
+                    unsafe { crate::buffer::host_view(target.buffer, target.offset) }?;
                 let st = unsafe {
                     crate::bindings::iree_hal_buffer_map_fill(
-                        target.buffer,
-                        target.offset,
+                        buffer,
+                        offset,
                         target.length,
                         pattern.as_ptr() as *const std::ffi::c_void,
                         *pattern_length as iree_host_size_t,
@@ -1602,10 +1608,12 @@ pub unsafe fn apply_ops_until_dispatch(
                 }
             }
             RecordedOp::Update { target, source } => {
+                let (buffer, offset) =
+                    unsafe { crate::buffer::host_view(target.buffer, target.offset) }?;
                 let st = unsafe {
                     crate::bindings::iree_hal_buffer_map_write(
-                        target.buffer,
-                        target.offset,
+                        buffer,
+                        offset,
                         source.as_ptr() as *const std::ffi::c_void,
                         source.len() as iree_device_size_t,
                     )
@@ -1615,12 +1623,16 @@ pub unsafe fn apply_ops_until_dispatch(
                 }
             }
             RecordedOp::Copy { source, target } => {
+                let (source_buffer, source_offset) =
+                    unsafe { crate::buffer::host_view(source.buffer, source.offset) }?;
+                let (target_buffer, target_offset) =
+                    unsafe { crate::buffer::host_view(target.buffer, target.offset) }?;
                 let st = unsafe {
                     crate::bindings::iree_hal_buffer_map_copy(
-                        source.buffer,
-                        source.offset,
-                        target.buffer,
-                        target.offset,
+                        source_buffer,
+                        source_offset,
+                        target_buffer,
+                        target_offset,
                         target.length,
                     )
                 };
@@ -2075,7 +2087,9 @@ pub unsafe fn create(
         context,
         fd,
         siblings,
+        device_allocator,
     });
+    unsafe { crate::bindings::iree_hal_allocator_retain(device_allocator) };
     let cb_ptr = Box::into_raw(cb);
     unsafe {
         crate::bindings::iree_hal_command_buffer_initialize(
@@ -2126,6 +2140,7 @@ unsafe extern "C" fn destroy(command_buffer: *mut iree_hal_command_buffer_t) {
                 }
             }
         }
+        crate::bindings::iree_hal_allocator_release(cb.device_allocator);
         drop(cb);
     }
 }
@@ -2278,12 +2293,13 @@ unsafe fn apply_cache_maintenance(
     } else {
         crate::bindings::iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_READ
     };
+    let (buffer, offset) = unsafe { crate::buffer::host_view(target.buffer, target.offset) }?;
     let st = unsafe {
         crate::bindings::iree_hal_buffer_map_range(
-            target.buffer,
+            buffer,
             crate::bindings::iree_hal_mapping_mode_bits_t_IREE_HAL_MAPPING_MODE_SCOPED,
             access as _,
-            target.offset,
+            offset,
             target.length,
             &mut mapping,
         )
@@ -2395,6 +2411,183 @@ unsafe extern "C" fn copy_buffer(
     status::ok()
 }
 
+/// A dispatch's bindings with every foreign buffer replaced by one of this
+/// driver's -- see [`stage_foreign_bindings`].
+struct StagedBindings {
+    refs: Vec<iree_hal_buffer_ref_t>,
+    /// `(foreign binding, the RocketBuffer binding standing in for it)`.
+    foreign: Vec<(iree_hal_buffer_ref_t, iree_hal_buffer_ref_t)>,
+    /// How many ops `cb.ops` held before the copies in were recorded.
+    ops_before: usize,
+}
+
+/// Puts a `RocketBuffer` in place of every binding that is another driver's
+/// buffer, and records the copy into it ahead of the dispatch.
+///
+/// A module placed on the NPU and the GPU hands this driver Vulkan buffers:
+/// IREE allocates a buffer the two devices share once, from one of them, and
+/// `iree-run-module` allocates the module's inputs and outputs from its lead
+/// device (agent-docs/vulkan-panvk-spike.md, section 6). The hardware needs a
+/// DMA address, which only a GEM object has, and `DRM_ROCKET_CREATE_BO`
+/// cannot wrap someone else's memory, so the bytes are copied: in here,
+/// through the generic `iree_hal_buffer_map_copy` that `apply_ops` runs for
+/// any recorded copy, and back out in [`finish_foreign_bindings`].
+///
+/// Doing it at record time, as a substitution, is what keeps the rest of
+/// this file unchanged: everything downstream -- `stage_direct`, the
+/// packing, chaining by DMA range, compaction -- sees an ordinary
+/// `RocketBuffer`. A subspan of one of this driver's own buffers is not
+/// foreign; it resolves to the buffer it views (`buffer::rocket_ref`).
+///
+/// # Safety
+///
+/// `command_buffer` must be a live `RocketCommandBuffer` and every non-null
+/// binding a live HAL buffer.
+unsafe fn stage_foreign_bindings(
+    command_buffer: *mut iree_hal_command_buffer_t,
+    bindings: iree_hal_buffer_ref_list_t,
+) -> Result<StagedBindings, iree_status_t> {
+    let cb = unsafe { &mut *cast(command_buffer) };
+    let given = if bindings.count == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(bindings.values, bindings.count) }
+    };
+    let mut staged = StagedBindings {
+        refs: Vec::with_capacity(given.len()),
+        foreign: Vec::new(),
+        ops_before: cb.ops.len(),
+    };
+    for &binding in given {
+        // A null buffer is an indirect binding, which `dispatch_impl`
+        // refuses with its own status.
+        if binding.buffer.is_null() {
+            staged.refs.push(binding);
+            continue;
+        }
+        if let Some(own) = unsafe { crate::buffer::rocket_ref(binding) } {
+            staged.refs.push(own);
+            continue;
+        }
+        let mut foreign = binding;
+        if foreign.length == iree_device_size_t::MAX {
+            // IREE_HAL_WHOLE_BUFFER.
+            let length = unsafe { crate::bindings::iree_hal_buffer_byte_length(binding.buffer) };
+            foreign.length = length.saturating_sub(binding.offset);
+        }
+        let params = crate::bindings::iree_hal_buffer_params_t {
+            usage: crate::bindings::iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DEFAULT
+                | crate::bindings::iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING,
+            access: crate::bindings::iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_ALL as _,
+            type_: crate::bindings::iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL
+                | crate::bindings::iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_HOST_VISIBLE,
+            ..unsafe { std::mem::zeroed() }
+        };
+        let mut scratch: *mut iree_hal_buffer_t = std::ptr::null_mut();
+        let st = unsafe {
+            crate::bindings::iree_hal_allocator_allocate_buffer(
+                cb.device_allocator,
+                params,
+                foreign.length.max(1),
+                &mut scratch,
+            )
+        };
+        if !st.is_null() {
+            unsafe { unwind_foreign_bindings(cb, staged) };
+            return Err(st);
+        }
+        let stand_in = iree_hal_buffer_ref_t {
+            buffer: scratch,
+            offset: 0,
+            ..foreign
+        };
+        // The copy in holds its own references, as `copy_buffer` does; the
+        // dispatch's `retain_direct_bindings` takes one more on the stand-in.
+        // `finish_foreign_bindings` drops the allocation's own.
+        unsafe {
+            crate::bindings::iree_hal_buffer_retain(foreign.buffer);
+            crate::bindings::iree_hal_buffer_retain(scratch);
+        }
+        cb.ops.push(RecordedOp::Copy {
+            source: foreign,
+            target: stand_in,
+        });
+        staged.refs.push(stand_in);
+        staged.foreign.push((foreign, stand_in));
+    }
+    Ok(staged)
+}
+
+/// After the dispatch [`stage_foreign_bindings`] staged was recorded (or
+/// refused): records the copy back out of every stand-in the dispatch
+/// writes, and drops the stand-ins' allocation references. A refused
+/// dispatch takes its copies in with it.
+///
+/// What a dispatch writes is what its compaction writes
+/// (`recorded_write_extent`); a stand-in its job names as an output BO is
+/// copied back too. The copy back reads the stand-in's dense bytes, so it
+/// counts as a dense read, and the dispatch's compaction is never elided.
+///
+/// # Safety
+///
+/// As [`stage_foreign_bindings`], with the `staged` it returned.
+unsafe fn finish_foreign_bindings(
+    command_buffer: *mut iree_hal_command_buffer_t,
+    staged: StagedBindings,
+    recorded: bool,
+) {
+    if staged.foreign.is_empty() {
+        return;
+    }
+    let cb = unsafe { &mut *cast(command_buffer) };
+    if !recorded {
+        unsafe { unwind_foreign_bindings(cb, staged) };
+        return;
+    }
+    let (written, out_handles): (Option<*mut iree_hal_buffer_t>, Vec<u32>) = match cb.ops.last() {
+        Some(op @ RecordedOp::Dispatch { out_bo_handles, .. }) => {
+            (recorded_write_target(op), out_bo_handles.clone())
+        }
+        _ => (None, Vec::new()),
+    };
+    for &(foreign, stand_in) in &staged.foreign {
+        let handle = unsafe { &*(stand_in.buffer as *const RocketBuffer) }.handle;
+        if written == Some(stand_in.buffer) || out_handles.contains(&handle) {
+            unsafe {
+                crate::bindings::iree_hal_buffer_retain(stand_in.buffer);
+                crate::bindings::iree_hal_buffer_retain(foreign.buffer);
+                note_dense_read(cb, &stand_in);
+            }
+            cb.ops.push(RecordedOp::Copy {
+                source: stand_in,
+                target: foreign,
+            });
+        }
+        unsafe { crate::bindings::iree_hal_buffer_release(stand_in.buffer) };
+    }
+}
+
+/// Removes the copies in `stage_foreign_bindings` recorded and releases
+/// everything they and the stand-ins held.
+///
+/// # Safety
+///
+/// As [`finish_foreign_bindings`]; nothing may have been recorded after the
+/// copies in except a dispatch that was refused, which records nothing.
+unsafe fn unwind_foreign_bindings(cb: &mut RocketCommandBuffer, staged: StagedBindings) {
+    for op in cb.ops.drain(staged.ops_before..) {
+        if let RecordedOp::Copy { source, target } = op {
+            unsafe {
+                crate::bindings::iree_hal_buffer_release(source.buffer);
+                crate::bindings::iree_hal_buffer_release(target.buffer);
+            }
+        }
+    }
+    for (_, stand_in) in staged.foreign {
+        unsafe { crate::bindings::iree_hal_buffer_release(stand_in.buffer) };
+    }
+}
+
 status_stub!(collective(
     command_buffer: *mut iree_hal_command_buffer_t,
     channel: *mut iree_hal_channel_t,
@@ -2428,7 +2621,15 @@ unsafe extern "C" fn dispatch(
     // panic deep inside; `status::catch` keeps it from aborting at this
     // `extern "C"` frame.
     let status = status::catch(|| unsafe {
-        dispatch_impl(
+        let staged = match stage_foreign_bindings(command_buffer, bindings) {
+            Ok(staged) => staged,
+            Err(status) => return status,
+        };
+        let bindings = iree_hal_buffer_ref_list_t {
+            count: staged.refs.len(),
+            values: staged.refs.as_ptr(),
+        };
+        let status = dispatch_impl(
             command_buffer,
             executable,
             function,
@@ -2436,7 +2637,9 @@ unsafe extern "C" fn dispatch(
             constants,
             bindings,
             flags,
-        )
+        );
+        finish_foreign_bindings(command_buffer, staged, status.is_null());
+        status
     });
     if timer.is_some() {
         let cb = unsafe { &*cast(command_buffer) };

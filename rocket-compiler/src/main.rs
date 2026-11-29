@@ -6,6 +6,7 @@ mod decisions;
 mod devices;
 mod identity;
 mod layout;
+mod numerics;
 mod placement;
 mod report;
 mod sections;
@@ -501,24 +502,28 @@ fn build_record(
 
 /// Parses the input, gives the module its fixed name and build record before
 /// any pass can read the file-derived name, and reads the ONNX graph off it
-/// while it is still one torch op per node (`placement::read_graph`, which
-/// also takes the importer's tensor-name attribute off the module).
+/// while it is still one torch op per node (`placement::read_graphs`, which
+/// also takes the importer's tensor-name attribute off the module). A shape
+/// set's graph is read once per body, from that body's function.
 fn parse_with_identity(
     invocation: &Invocation,
     source: &Source,
     common: &cli::CommonArgs,
     record: &identity::BuildRecord,
     no_npu: bool,
-) -> Result<placement::Graph, Box<dyn Error>> {
+) -> Result<placement::Graphs, Box<dyn Error>> {
     invocation.parse_source(source)?;
-    let graph = invocation.edit_module(|api, module| {
+    let graphs = invocation.edit_module(|api, module| {
         identity::set_module_identity(api, module, &common.module_name, record);
         if no_npu {
             sections::mark_no_npu(api, module);
         }
-        placement::read_graph(api, module)
-    })?;
-    Ok(graph)
+        let bodies: Vec<String> = shapeset::read(api, module)?
+            .map(|set| set.bodies.into_iter().map(|b| b.function).collect())
+            .unwrap_or_default();
+        placement::read_graphs(api, module, &bodies)
+    })??;
+    Ok(graphs)
 }
 
 /// Phase 4 shape sets (`shapeset`): a module `tools/import_onnx.py` wrote
@@ -533,15 +538,6 @@ fn install_shape_set(
     let Some(set) = invocation.edit_module(shapeset::read)?? else {
         return Ok(None);
     };
-    if !common.place.is_empty() || common.strict {
-        return Err(format!(
-            "--place and --strict do not take a shape set yet: this module holds {} \
-             specializations, so every ONNX node appears once per body, and placement \
-             reads one graph (agent-docs/runtime-shapes-design.md, Phase 4)",
-            set.bodies.len()
-        )
-        .into());
-    }
     invocation.set_compile_to_phase(shapeset::PHASE);
     invocation.run_pipeline(Pipeline::Std)?;
     let installed = invocation.edit_module(|api, module| {
@@ -577,6 +573,7 @@ fn resolve_placement(
     }
     let rules = placement::load_rules(&common.place)?;
     let resolution = placement::resolve(graph, rules, set)?;
+    numerics::validate(graph, &resolution)?;
     if common.strict_offload && !sections::placed_off_npu(graph, &resolution).is_empty() {
         return Err(
             "--strict-offload fails any convolution or matmul left on the CPU, and \
@@ -896,6 +893,7 @@ fn placed_dispatches(invocation: &Invocation) -> Result<Vec<sections::Dispatch>,
     let dispatches = invocation.edit_module(|api, module| {
         sections::remove_sections(api, module);
         sections::remove_no_npu(api, module);
+        numerics::remove_numerics(api, module);
         sections::read_dispatches(api, module)
     })?;
     if env::var_os("ROCKET_DEBUG_DISPATCHES").is_some() {
@@ -952,10 +950,26 @@ fn apply_placement(
     }
     let mut record = identity::BuildRecord::default();
     record.push("placement", identity::sha256_text(&canonical));
-    invocation.edit_module(|api, module| {
+    let floats = numerics::float_nodes(graph, resolution);
+    let dequantize = numerics::dequantizes(graph, resolution);
+    let removed = invocation.edit_module(|api, module| {
         sections::write_sections(api, module, &map);
         identity::set_module_identity(api, module, &common.module_name, &record);
+        if dequantize {
+            numerics::write_numerics(api, module, &floats);
+            numerics::remove_internal_pairs(api, module, &floats)
+        } else {
+            0
+        }
     })?;
+    if dequantize {
+        eprintln!(
+            "--place: {} node(s) of this QDQ model run in float by rule; {removed} \
+             QuantizeLinear -> DequantizeLinear pair(s) inside those sections removed, and the \
+             QDQ rewrites leave them float",
+            floats.len()
+        );
+    }
     Ok(())
 }
 
@@ -966,8 +980,7 @@ fn strict_failure(
     common: &cli::CommonArgs,
     graph: &placement::Graph,
     resolution: Option<&placement::Resolution>,
-    dispatches: &[sections::Dispatch],
-    outcome: &sections::Outcome,
+    outcomes: &[sections::Outcome],
     npu_in_set: bool,
     record: &decisions::DecisionRecord,
 ) -> Option<String> {
@@ -985,8 +998,7 @@ fn strict_failure(
     sections::strict_failure(
         graph,
         resolution,
-        dispatches,
-        outcome,
+        outcomes,
         &common.rocket_device_name,
         npu_in_set,
         record,
@@ -1033,11 +1045,12 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     let source = Source::open_file(&session, &common.input)?;
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
-    let graph = parse_with_identity(&invocation, &source, common, &record, common.no_offload)?;
+    let graphs = parse_with_identity(&invocation, &source, common, &record, common.no_offload)?;
+    let graph = &graphs.graph;
     install_shape_set(&invocation, common)?;
-    let rules = resolve_placement(common, &graph, resolved.set)?;
+    let rules = resolve_placement(common, graph, resolved.set)?;
     if let Some(resolution) = &rules {
-        apply_placement(&invocation, common, &graph, resolution)?;
+        apply_placement(&invocation, common, graph, resolution)?;
     }
     // Only when something will read it: capturing the decision record costs
     // an extra full-module IR dump, and a plain compile has no use for one.
@@ -1047,7 +1060,7 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
         decisions::DecisionRecord::default()
     };
     if let Some(resolution) = &rules {
-        record.mark_placed(&sections::placed_off_npu(&graph, resolution));
+        record.mark_placed(&sections::placed_off_npu(graph, resolution));
     }
     let layout = pin_unclaimed_dispatches(
         &library,
@@ -1057,24 +1070,24 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     )?;
     let dispatches = placed_dispatches(&invocation)?;
     refuse_unplaced(&dispatches, &resolved)?;
-    let outcome = sections::outcome(&graph, &dispatches, &common.rocket_device_name, "cpu");
+    let outcomes = sections::outcomes(&graphs, &dispatches, &common.rocket_device_name, "cpu");
     if let Some(resolution) = &rules {
         sections::check(
-            &graph,
+            graph,
             resolution,
-            &dispatches,
-            &outcome,
+            &outcomes,
             &common.rocket_device_name,
             &record,
         )?;
-        eprint!("{}", outcome.render_boundaries());
+        for outcome in &outcomes {
+            eprint!("{}", outcome.render_boundaries());
+        }
     }
     if let Some(failure) = strict_failure(
         common,
-        &graph,
+        graph,
         rules.as_ref(),
-        &dispatches,
-        &outcome,
+        &outcomes,
         resolved.set.npu,
         &record,
     ) {
@@ -1139,17 +1152,18 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     // Same name and record as `compile`, so `--emit-ir` shows the executables
     // a compile would build; the audit keeps file locations, since it prints
     // them and writes no module.
-    let graph = parse_with_identity(&invocation, &source, common, &record, common.no_offload)?;
+    let graphs = parse_with_identity(&invocation, &source, common, &record, common.no_offload)?;
+    let graph = &graphs.graph;
     install_shape_set(&invocation, common)?;
-    let rules = resolve_placement(common, &graph, resolved.set)?;
+    let rules = resolve_placement(common, graph, resolved.set)?;
     if let Some(resolution) = &rules {
-        apply_placement(&invocation, common, &graph, resolution)?;
+        apply_placement(&invocation, common, graph, resolution)?;
     }
     // Read at the phase that wrote it, before anything downstream can drop
     // it; see DECISIONS_PHASE.
     let mut record = capture_decisions(&library, &invocation)?;
     if let Some(resolution) = &rules {
-        record.mark_placed(&sections::placed_off_npu(&graph, resolution));
+        record.mark_placed(&sections::placed_off_npu(graph, resolution));
     }
     // Same staging as `compile`, so the report describes the placement a
     // .vmfb from this input would actually get.
@@ -1160,31 +1174,31 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     // The refusals wait until the report is out: for `--npu` and `--place`
     // the report is half of the answer.
     let fallback = if resolved.set.gpu { "gpu" } else { "cpu" };
-    let outcome = sections::outcome(&graph, &dispatches, &common.rocket_device_name, fallback);
+    let outcomes = sections::outcomes(&graphs, &dispatches, &common.rocket_device_name, fallback);
     let checked = rules.as_ref().map(|resolution| {
         sections::check(
-            &graph,
+            graph,
             resolution,
-            &dispatches,
-            &outcome,
+            &outcomes,
             &common.rocket_device_name,
             &record,
         )
     });
     let strict = strict_failure(
         common,
-        &graph,
+        graph,
         rules.as_ref(),
-        &dispatches,
-        &outcome,
+        &outcomes,
         resolved.set.npu,
         &record,
     );
     let mut audit = audit::PlacementAudit::new(record, layout, placement);
     if let Some(resolution) = &rules {
-        print!("{}", resolution.render(&graph, Some(&outcome)));
-        print!("{}", outcome.render_boundaries());
-        audit.node_placement_json = Some(resolution.to_json(&graph, Some(&outcome)));
+        print!("{}", resolution.render(graph, &outcomes));
+        for outcome in &outcomes {
+            print!("{}", outcome.render_boundaries());
+        }
+        audit.node_placement_json = Some(resolution.to_json(graph, &outcomes));
     }
     print!("{audit}");
     refuse_unplaced(&dispatches, &resolved)?;

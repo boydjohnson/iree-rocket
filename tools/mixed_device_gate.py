@@ -15,16 +15,16 @@ goes where is a property of the model rather than of a flag.
     gpu     everything on vulkan-spirv         --no-offload --cpu-device-backend=vulkan
     mixed   rocket conv + vulkan-spirv softmax --cpu-device-backend=vulkan
 
-The first three run. **`mixed` does not**, and the gate asserts that it
-compiles with the placement it claims and then records how its run fails
-rather than passing or exiting: IREE 3.14 allocates a module's buffers from
-one device's allocator and hands them to the other device unchanged, and
-neither HAL driver can use the other's buffers. The Vulkan HAL type-checks
-and returns FAILED_PRECONDITION ("buffer is not backed by the Vulkan HAL");
-the Rocket HAL casts without checking and segfaults. The `mixed` arm is kept
-because the compile half *is* the answer to the first open item and should
-not silently rot, and because the day a driver learns to take the other's
-buffers this arm is the test that says so.
+All four run, and each must match the CPU arm; `mixed` must also match the
+`npu` arm, whose convolution it shares. IREE 3.14 allocates a buffer two
+devices share once, from one of them, and `iree-run-module` allocates the
+module's inputs and outputs from its lead device, so `mixed` hands the
+Rocket HAL Vulkan buffers. The Rocket HAL stages them: each dispatch binding
+that is another driver's buffer is copied into one of its own before the job
+and back out after it (`rocket-hal-driver/src/command_buffer.rs`,
+`stage_foreign_bindings`; device-placement-design.md, Phase 4). Until that
+landed the arm segfaulted. The Vulkan HAL does not do the same for Rocket
+buffers, which is why the GPU is the lead device (`arm_devices`).
 
 Why four arms and not two: `--no-offload` is the only honest CPU baseline
 here, because the transform spec rewrites conv layout whether or not anything
@@ -77,10 +77,9 @@ REPO = Path(__file__).resolve().parent.parent
 # bytes spell "mesa"; the Mali's do not.
 LLVMPIPE_UUID_PREFIX = "6d657361"
 
-# The arms that run. `mixed` is handled separately -- see the module docstring.
-ARMS = ("cpu", "npu", "gpu")
 MIXED_ARM = "mixed"
-ALL_ARMS = ARMS + (MIXED_ARM,)
+ARMS = ("cpu", "npu", "gpu", MIXED_ARM)
+ALL_ARMS = ARMS
 
 # Arms whose non-Rocket half is compiled for the GPU.
 VULKAN_ARMS = ("gpu", MIXED_ARM)
@@ -628,10 +627,11 @@ def arm_devices(arm: str, gpu_uri: str) -> list[str]:
 
     The `gpu` arm's module declares only `@gpu_device` -- the unused Rocket
     global is dropped -- so it takes the Mali alone. The `mixed` arm needs
-    both, and the order decides *which* driver is handed the other's buffers
-    and therefore how it fails; the GPU goes first because that is the order
-    `#hal.device.optimal<[@gpu_device, @rocket_device]>` already puts the
-    allocator-selection pairs in.
+    both, and the order decides *which* driver is handed the other's buffers.
+    The GPU goes first: the Rocket HAL stages a Vulkan buffer, while the
+    Vulkan HAL refuses a Rocket one ("buffer is not backed by the Vulkan
+    HAL"). It is also the order `#hal.device.optimal<[@gpu_device,
+    @rocket_device]>` puts the allocator-selection pairs in.
     """
     if arm == "gpu":
         return [f"--device={gpu_uri}"]
@@ -684,8 +684,8 @@ def run_arm(
 ) -> bool:
     """Runs one arm; returns whether it produced an output.
 
-    A failure is captured rather than raised, because the `mixed` arm is
-    expected to fail and the point of this gate is to say exactly how.
+    A failure is captured rather than raised, so every arm runs and the
+    gate reports each one that did not.
     """
     command = run_command(result, inputs, gpu_uri, cpu_ids, runtime_name, output_name)
     # The remote exit status is echoed rather than taken from ssh, which
@@ -975,7 +975,7 @@ def print_phases(
     """
     print(f"\n{case.name} marginal cost per phase (ms, from the loop figures):")
     print(f"{'arm':6} {'total':>8} {'softmax':>9} {'conv (rest)':>12}  softmax runs on")
-    softmax_for = {"cpu": "cpu", "npu": "cpu", "gpu": "gpu"}
+    softmax_for = {"cpu": "cpu", "npu": "cpu", "gpu": "gpu", MIXED_ARM: "gpu"}
     for arm in ARMS:
         total = results[arm].loop_ms
         softmax = phases[softmax_for[arm]].loop_ms
@@ -1094,8 +1094,7 @@ def main() -> None:
                     gpu_uri,
                     args.cpu_ids,
                 ):
-                    if arm != MIXED_ARM:
-                        failed.append(f"{case.name}: the {arm} arm did not run")
+                    failed.append(f"{case.name}: the {arm} arm did not run")
                     continue
                 run(
                     [
@@ -1106,23 +1105,20 @@ def main() -> None:
                 )
                 outputs[arm] = work_dir / output_name
 
-            if results[MIXED_ARM].ran:
-                print(
-                    f"{case.name}: NOTE -- the mixed NPU+Mali arm ran, and was not "
-                    "expected to. If a HAL driver has learnt to take the other's "
-                    "buffers, this gate's expectations and section 6 of the spike "
-                    "doc both need updating."
-                )
-            for arm in ("npu", "gpu"):
-                if arm in outputs and "cpu" in outputs:
+            pairs = [("cpu", arm) for arm in ("npu", "gpu", MIXED_ARM)]
+            pairs.append(("npu", MIXED_ARM))
+            for reference, arm in pairs:
+                if arm in outputs and reference in outputs:
                     if not compare(
-                        f"{case.name} {arm} vs cpu-only",
-                        outputs["cpu"],
+                        f"{case.name} {arm} vs {reference}-only",
+                        outputs[reference],
                         outputs[arm],
                         args.atol,
                         args.rtol,
                     ):
-                        failed.append(f"{case.name}: {arm} differs from the CPU arm")
+                        failed.append(
+                            f"{case.name}: {arm} differs from the {reference} arm"
+                        )
 
             if not args.skip_timing:
                 before_timing = read_conditions(args.board)
