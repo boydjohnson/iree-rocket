@@ -74,6 +74,43 @@ def Rocket_MatchAdmittedOp : Op<Transform_Dialect, "rocket.match.admitted",
   let cppNamespace = "mlir::iree_compiler::IREE::HAL::rocket_transform";
 }
 
+def Rocket_MatchNpuSectionOp : Op<Transform_Dialect, "rocket.match.npu_section",
+    [IsolatedFromAbove,
+     MatchOpInterface,
+     SingleOpMatcher,
+     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = [{Succeeds unless a placement rule put the operation's ONNX
+                  node on a device other than the NPU.}];
+  let description = [{
+    `rocket-compiler --place` writes `rocket.sections` on the top-level
+    module: ONNX node name -> the device a rule chose (`npu`, `cpu`, `gpu`).
+    This declines an op whose location names a node placed anywhere but the
+    NPU, so the CPU keeps it (device-placement-design.md, Phase 2). It reads
+    the location, not an attribute, because the rewrites inside the spec
+    rebuild ops and keep their locations.
+
+    `transform.rocket.match.admitted` runs the same check, so a convolution
+    or matmul matcher needs nothing more. Every other matcher -- pooling and
+    element-wise, which check extents with `transform.rocket.match.dim_bounds`
+    on their operands, not on the op -- opens with this one.
+
+    Without `rocket.sections` on the module it always succeeds, which keeps
+    every build without `--place` byte-identical.
+
+    #### Return modes
+
+    Succeeds if no rule keeps the op off the NPU; a silenceable failure
+    naming the node and the device otherwise. A definite failure if the
+    handle is not associated with a single payload op.
+  }];
+
+  let arguments = (ins TransformHandleTypeInterface:$operand_handle);
+  let assemblyFormat = "$operand_handle attr-dict `:` type($operand_handle)";
+  let extraClassDeclaration = SingleOpMatcher.extraDeclaration;
+
+  let cppNamespace = "mlir::iree_compiler::IREE::HAL::rocket_transform";
+}
+
 def Rocket_MatchDimBoundsOp : Op<Transform_Dialect, "rocket.match.dim_bounds",
     [IsolatedFromAbove,
      MatchOpInterface,

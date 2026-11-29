@@ -95,9 +95,15 @@ pub struct CommonArgs {
     /// names (and records the tensor names `between:` needs).
     /// agent-docs/device-placement-design.md, "Section selectors".
     ///
-    /// Phase 2 in progress: `audit` resolves the rules and prints the rule
-    /// behind every node; `compile` checks them and then refuses, because
-    /// nothing applies them to the IR yet.
+    /// A rule is a hard constraint. The spec's matchers decline every op
+    /// whose node a rule put off the NPU, and after placement the compile
+    /// fails, naming the node and the reason, if a rule did not hold: a node
+    /// placed on the NPU that no Rocket matcher claimed (with the planner's
+    /// reason, for a convolution or matmul), one placed on the CPU that the
+    /// NPU claimed, a dispatch that fuses nodes from two devices, or an
+    /// epilogue (a ReLU, a quantize) placed apart from the op it was fused
+    /// into. `audit` prints the rule behind every node, where each one ran,
+    /// and the tensors that cross between devices with their sizes.
     #[arg(long = "place", value_name = "RULE|FILE")]
     pub place: Vec<String>,
 

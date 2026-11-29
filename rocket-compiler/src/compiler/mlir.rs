@@ -51,6 +51,7 @@ handle!(
     MlirRegion,
     MlirBlock,
     MlirValue,
+    MlirType,
 );
 
 #[repr(C)]
@@ -139,6 +140,10 @@ api! {
     fn mlirOperationSetAttributeByName(op: MlirOperation, name: MlirStringRef<'_>, attr: MlirAttribute);
     fn mlirOperationGetNumRegions(op: MlirOperation) -> isize;
     fn mlirOperationGetNumOperands(op: MlirOperation) -> isize;
+    fn mlirOperationGetNumResults(op: MlirOperation) -> isize;
+    fn mlirOperationGetResult(op: MlirOperation, pos: isize) -> MlirValue;
+    fn mlirValueGetType(value: MlirValue) -> MlirType;
+    fn mlirTypePrint(ty: MlirType, callback: StringCallback, user_data: *mut c_void);
     fn mlirOperationGetOperand(op: MlirOperation, pos: isize) -> MlirValue;
     fn mlirOperationRemoveAttributeByName(op: MlirOperation, name: MlirStringRef<'_>) -> bool;
     fn mlirValueIsAOpResult(value: MlirValue) -> bool;

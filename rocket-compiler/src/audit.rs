@@ -144,7 +144,11 @@ impl PlacementAudit {
             );
         }
         let mut problems = Vec::new();
-        for decision in self.decisions.not_accepted() {
+        for decision in self
+            .decisions
+            .not_accepted()
+            .filter(|d| d.limit != "placement")
+        {
             problems.push(format!(
                 "  {} at {} -> {} [{}]: {}",
                 decision.kind,

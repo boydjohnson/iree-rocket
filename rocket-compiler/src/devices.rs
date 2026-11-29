@@ -21,12 +21,7 @@
 //! IREE drops a device nothing is placed on: a `--no-offload` module has no
 //! `rocket` reference left and runs with `--device=local-task` alone.
 
-use std::ffi::c_void;
-
-use crate::{
-    cli::CommonArgs,
-    compiler::mlir::{MlirApi, MlirAttribute, MlirLocation, MlirOperation, MlirStringRef},
-};
+use crate::{cli::CommonArgs, sections::Dispatch};
 
 /// The Vulkan target the GPU profile fixes: the Mali-G610 is a Valhall
 /// (G710-family) part (agent-docs/vulkan-panvk-spike.md).
@@ -187,135 +182,19 @@ pub fn resolve(args: &CommonArgs) -> Result<Resolved, String> {
     Ok(Resolved { common, set })
 }
 
-/// A dispatch that `--npu` has nowhere to put.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unclaimed {
-    /// The dispatch's entry point, as IREE named it.
-    pub entry_point: String,
-    /// The ONNX nodes (or file positions, for an input without names) the
-    /// dispatch's location says it came from.
-    pub nodes: Vec<String>,
-}
-
-/// Every `flow.dispatch` the pin placed on `cpu_device`, with the nodes in
-/// its location. Runs right after the pin, before locations are stripped.
-pub fn unclaimed_dispatches(
-    api: &MlirApi,
-    module: MlirOperation,
-    cpu_device: &str,
-) -> Vec<Unclaimed> {
-    struct Walk<'a> {
-        api: &'a MlirApi,
-        wanted: String,
-        found: Vec<Unclaimed>,
-    }
-
-    unsafe extern "C" fn callback(op: MlirOperation, user_data: *mut c_void) -> u32 {
-        let walk = unsafe { &mut *user_data.cast::<Walk<'_>>() };
-        let api = walk.api;
-        let name =
-            unsafe { (api.mlirIdentifierStr)((api.mlirOperationGetName)(op)).to_owned_string() };
-        if name == "flow.dispatch" {
-            let affinity = unsafe {
-                (api.mlirOperationGetAttributeByName)(op, MlirStringRef::new("stream.affinity"))
-            };
-            if !affinity.is_null() && print_attribute(api, affinity) == walk.wanted {
-                let entry = unsafe {
-                    (api.mlirOperationGetAttributeByName)(op, MlirStringRef::new("entry_points"))
-                };
-                let entry_point = if entry.is_null() {
-                    "?".to_string()
-                } else {
-                    // `[@executable::@export]`: the export alone names it.
-                    let printed = print_attribute(api, entry);
-                    let inner = printed.trim_matches(|c| c == '[' || c == ']');
-                    inner.rsplit("::").next().unwrap_or(inner).to_string()
-                };
-                let mut nodes = Vec::new();
-                location_names(
-                    api,
-                    unsafe { (api.mlirOperationGetLocation)(op) },
-                    &mut nodes,
-                );
-                walk.found.push(Unclaimed { entry_point, nodes });
-            }
-        }
-        crate::compiler::mlir::WALK_ADVANCE
-    }
-
-    let mut walk = Walk {
-        api,
-        wanted: format!("#hal.device.affinity<@{cpu_device}>"),
-        found: Vec::new(),
-    };
-    unsafe {
-        (api.mlirOperationWalk)(
-            module,
-            callback,
-            (&mut walk as *mut Walk<'_>).cast(),
-            crate::compiler::mlir::WALK_PRE_ORDER,
-        )
-    };
-    walk.found
-}
-
-fn print_attribute(api: &MlirApi, attr: MlirAttribute) -> String {
-    unsafe extern "C" fn append(piece: MlirStringRef<'static>, user_data: *mut c_void) {
-        let out = unsafe { &mut *user_data.cast::<String>() };
-        out.push_str(&unsafe { piece.to_owned_string() });
-    }
-    let mut out = String::new();
-    unsafe { (api.mlirAttributePrint)(attr, append, (&mut out as *mut String).cast()) };
-    out
-}
-
-/// The names a location carries, in order and without repeats: each
-/// `NameLoc`'s name, each fused member's, a call site's callee; a file
-/// position as `file:line:col` when there is no name around it.
-fn location_names(api: &MlirApi, loc: MlirLocation, out: &mut Vec<String>) {
-    let mut push = |name: String| {
-        if !name.is_empty() && !out.contains(&name) {
-            out.push(name);
-        }
-    };
-    unsafe {
-        if (api.mlirLocationIsAName)(loc) {
-            push((api.mlirIdentifierStr)((api.mlirLocationNameGetName)(loc)).to_owned_string());
-        } else if (api.mlirLocationIsAFused)(loc) {
-            let count = (api.mlirLocationFusedGetNumLocations)(loc) as usize;
-            let mut members = vec![MlirLocation::null(); count];
-            (api.mlirLocationFusedGetLocations)(loc, members.as_mut_ptr());
-            for member in members {
-                location_names(api, member, out);
-            }
-        } else if (api.mlirLocationIsACallSite)(loc) {
-            location_names(api, (api.mlirLocationCallSiteGetCallee)(loc), out);
-        } else if (api.mlirLocationIsAFileLineColRange)(loc) {
-            let file = (api.mlirIdentifierStr)((api.mlirLocationFileLineColRangeGetFilename)(loc))
-                .to_owned_string();
-            push(format!(
-                "{file}:{}:{}",
-                (api.mlirLocationFileLineColRangeGetStartLine)(loc),
-                (api.mlirLocationFileLineColRangeGetStartColumn)(loc)
-            ));
-        }
-    }
-}
-
 /// The `--npu` refusal: every dispatch left for a CPU and the nodes in it.
-pub fn npu_only_failure(unclaimed: &[Unclaimed]) -> String {
+pub fn npu_only_failure(unclaimed: &[&Dispatch]) -> String {
     let mut text = format!(
         "--npu: {} dispatch(es) have no device in this set; the NPU does not run them \
          and no CPU was asked for. Add --cpu to place them there.\n",
         unclaimed.len()
     );
     for dispatch in unclaimed {
-        let nodes = if dispatch.nodes.is_empty() {
-            "no location".to_string()
-        } else {
-            dispatch.nodes.join(", ")
-        };
-        text.push_str(&format!("  {}: {}\n", dispatch.entry_point, nodes));
+        text.push_str(&format!(
+            "  {}: {}\n",
+            dispatch.entry_point,
+            dispatch.describe()
+        ));
     }
     text.pop();
     text
@@ -437,16 +316,19 @@ mod tests {
 
     #[test]
     fn the_npu_refusal_names_every_dispatch_and_its_nodes() {
-        let text = npu_only_failure(&[
-            Unclaimed {
-                entry_point: "@main$async_dispatch_3_softmax_10xf32".to_string(),
-                nodes: vec!["/head/Softmax".to_string()],
-            },
-            Unclaimed {
-                entry_point: "@d".to_string(),
-                nodes: vec![],
-            },
-        ]);
+        let named = Dispatch {
+            device: "cpu_device".to_string(),
+            entry_point: "@main$async_dispatch_3_softmax_10xf32".to_string(),
+            nodes: vec!["/head/Softmax".to_string()],
+            positions: vec![],
+        };
+        let bare = Dispatch {
+            device: "cpu_device".to_string(),
+            entry_point: "@d".to_string(),
+            nodes: vec![],
+            positions: vec![],
+        };
+        let text = npu_only_failure(&[&named, &bare]);
         assert!(text.starts_with("--npu: 2 dispatch(es)"), "{text}");
         assert!(text.contains("softmax_10xf32: /head/Softmax"), "{text}");
         assert!(text.ends_with("@d: no location"), "{text}");

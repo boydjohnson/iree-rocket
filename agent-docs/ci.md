@@ -47,7 +47,11 @@ nightly's job.
   which no shipped build has, so it runs locally (`--gpu-row`). Then
   `rocket-compiler audit` on the fixture must name the ONNX nodes, and with
   three `--place` rules (`nodes:`, `op:`, `between:`) it must place each node
-  by the last rule that matches it and reject a rule that matches nothing.
+  by the last rule that matches it, report where each one ran, and reject a
+  rule that matches nothing. Those rules hold with any plugin. A rule that
+  moves a node needs `transform.rocket.match.npu_section`, which the borrowed
+  nightly plugin may predate, so moving one is gated by lit and on the board
+  instead.
   This workflow builds no IREE, so the job downloads `iree-compile-x86_64`
   from the latest successful nightly on `main` (`gh run download`, hence
   `permissions: actions: read`) and copies this commit's debug

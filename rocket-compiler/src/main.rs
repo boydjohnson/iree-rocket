@@ -8,6 +8,7 @@ mod identity;
 mod layout;
 mod placement;
 mod report;
+mod sections;
 mod spec;
 
 use std::{
@@ -421,6 +422,9 @@ fn build_record(
     // Calibration ranges (quantize-in-compiler-design.md) will be hashed
     // here; nothing applies one yet.
     record.push("ranges", "none");
+    // The hash of the resolved `--place` (node, device, numerics), written
+    // over this once the rules resolve; see `apply_placement`.
+    record.push("placement", "none");
     Ok(record)
 }
 
@@ -452,7 +456,16 @@ fn resolve_placement(
         return Ok(None);
     }
     let rules = placement::load_rules(&common.place)?;
-    Ok(Some(placement::resolve(graph, rules, set)?))
+    let resolution = placement::resolve(graph, rules, set)?;
+    if common.strict_offload && !sections::placed_off_npu(graph, &resolution).is_empty() {
+        return Err(
+            "--strict-offload fails any convolution or matmul left on the CPU, and \
+                    --place puts some there on purpose; the two are contradictory until \
+                    --strict replaces --strict-offload (device-placement-design.md, Phase 2)"
+                .into(),
+        );
+    }
+    Ok(Some(resolution))
 }
 
 /// Collects the device globals a transform spec refers to: every `@symbol`
@@ -722,7 +735,10 @@ fn assert_nothing_offloaded(report: &report::PlacementReport) -> Result<(), Box<
 /// Whether this invocation has to stop at `executable-targets` to look at
 /// the module before finishing the compile.
 fn needs_placement_pass(common: &cli::CommonArgs) -> bool {
-    common.no_offload
+    // `--place` reads the decision record for the planner's reason when a
+    // node placed on the NPU did not get there.
+    !common.place.is_empty()
+        || common.no_offload
         || common.strict_offload
         || common.strict_layout
         || common.report_json.is_some()
@@ -752,23 +768,66 @@ fn deliver_audit(
     Ok(())
 }
 
-/// `--npu` alone: after the pin, every dispatch it put on the CPU is one the
-/// set has no device for. Read before locations are stripped, so each one is
-/// named by its ONNX nodes.
+/// The dispatches as the pin left them, read before locations are stripped
+/// so each names its ONNX nodes. `audit` and `compile` both read them right
+/// after the pin: later stops have no `flow.dispatch` left.
+fn placed_dispatches(invocation: &Invocation) -> Result<Vec<sections::Dispatch>, Box<dyn Error>> {
+    // `rocket.sections` has done its job once every matcher has run; take it
+    // off so it rides no further.
+    Ok(invocation.edit_module(|api, module| {
+        sections::remove_sections(api, module);
+        sections::read_dispatches(api, module)
+    })?)
+}
+
+/// `--npu` alone: every dispatch the pin put on the CPU is one the set has
+/// no device for.
 fn refuse_unplaced(
-    invocation: &Invocation,
+    dispatches: &[sections::Dispatch],
     resolved: &devices::Resolved,
 ) -> Result<(), Box<dyn Error>> {
     if !resolved.set.npu_only() {
         return Ok(());
     }
-    let unclaimed = invocation.edit_module(|api, module| {
-        devices::unclaimed_dispatches(api, module, &resolved.common.cpu_device_name)
-    })?;
+    let unclaimed: Vec<&sections::Dispatch> = dispatches
+        .iter()
+        .filter(|d| d.device == resolved.common.cpu_device_name)
+        .collect();
     if unclaimed.is_empty() {
         return Ok(());
     }
     Err(devices::npu_only_failure(&unclaimed).into())
+}
+
+/// `--place`: writes the per-node devices onto the module for the spec's
+/// matcher predicates, and the canonical placement's hash into the build
+/// record.
+fn apply_placement(
+    invocation: &Invocation,
+    common: &cli::CommonArgs,
+    graph: &placement::Graph,
+    resolution: &placement::Resolution,
+) -> Result<(), Box<dyn Error>> {
+    let map = sections::sections(graph, resolution);
+    let mut canonical = String::new();
+    for (node, rule) in graph.nodes.iter().zip(&resolution.placed_by) {
+        if let Some(r) = rule {
+            let rule = &resolution.rules[*r];
+            canonical.push_str(&format!(
+                "{}\t{}\t{}\n",
+                node.name,
+                rule.device.name(),
+                rule.numerics.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    let mut record = identity::BuildRecord::default();
+    record.push("placement", identity::sha256_text(&canonical));
+    invocation.edit_module(|api, module| {
+        sections::write_sections(api, module, &map);
+        identity::set_module_identity(api, module, &common.module_name, &record);
+    })?;
+    Ok(())
 }
 
 /// `--strict-offload` and `--no-offload` ask for opposite things; letting
@@ -803,32 +862,40 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
     let graph = parse_with_identity(&invocation, &source, common, &record)?;
-    if let Some(resolution) = resolve_placement(common, &graph, resolved.set)? {
-        let placed = resolution.placed_by.iter().filter(|r| r.is_some()).count();
-        return Err(format!(
-            "--place: {} rule(s) resolve, placing {placed} of {} node(s) (`rocket-compiler \
-             audit --place ...` prints them), but nothing applies placement rules to the IR \
-             yet (agent-docs/device-placement-design.md, Phase 2). Refusing rather than \
-             compiling as if they were not there.",
-            resolution.rules.len(),
-            graph.nodes.len()
-        )
-        .into());
+    let rules = resolve_placement(common, &graph, resolved.set)?;
+    if let Some(resolution) = &rules {
+        apply_placement(&invocation, common, &graph, resolution)?;
     }
     // Only when something will read it: capturing the decision record costs
     // an extra full-module IR dump, and a plain compile has no use for one.
-    let record = if needs_placement_pass(common) {
+    let mut record = if needs_placement_pass(common) {
         capture_decisions(&library, &invocation)?
     } else {
         decisions::DecisionRecord::default()
     };
+    if let Some(resolution) = &rules {
+        record.mark_placed(&sections::placed_off_npu(&graph, resolution));
+    }
     let layout = pin_unclaimed_dispatches(
         &library,
         &invocation,
         needs_placement_pass(common),
         !common.no_pack_weights,
     )?;
-    refuse_unplaced(&invocation, &resolved)?;
+    let dispatches = placed_dispatches(&invocation)?;
+    refuse_unplaced(&dispatches, &resolved)?;
+    if let Some(resolution) = &rules {
+        let outcome = sections::outcome(&graph, &dispatches, &common.rocket_device_name, "cpu");
+        sections::check(
+            &graph,
+            resolution,
+            &dispatches,
+            &outcome,
+            &common.rocket_device_name,
+            &record,
+        )?;
+        eprint!("{}", outcome.render_boundaries());
+    }
     // After every record that reports a location has been read (decisions at
     // preprocessing, layout at flow), and before codegen copies locations
     // into the source map and each CPU executable's DWARF.
@@ -881,23 +948,46 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     // them and writes no module.
     let graph = parse_with_identity(&invocation, &source, common, &record)?;
     let rules = resolve_placement(common, &graph, resolved.set)?;
+    if let Some(resolution) = &rules {
+        apply_placement(&invocation, common, &graph, resolution)?;
+    }
     // Read at the phase that wrote it, before anything downstream can drop
     // it; see DECISIONS_PHASE.
-    let record = capture_decisions(&library, &invocation)?;
+    let mut record = capture_decisions(&library, &invocation)?;
+    if let Some(resolution) = &rules {
+        record.mark_placed(&sections::placed_off_npu(&graph, resolution));
+    }
     // Same staging as `compile`, so the report describes the placement a
     // .vmfb from this input would actually get.
     let layout = pin_unclaimed_dispatches(&library, &invocation, true, !common.no_pack_weights)?;
-    // The audit keeps file locations, so this can wait until the report is
-    // out: for `--npu` the report is half of the answer.
+    let dispatches = placed_dispatches(&invocation)?;
     let placement = capture_placement(&library, &invocation, args.emit_ir.as_deref())?;
 
+    // The refusals wait until the report is out: for `--npu` and `--place`
+    // the report is half of the answer.
+    let fallback = if resolved.set.gpu { "gpu" } else { "cpu" };
+    let outcome = sections::outcome(&graph, &dispatches, &common.rocket_device_name, fallback);
+    let checked = rules.as_ref().map(|resolution| {
+        sections::check(
+            &graph,
+            resolution,
+            &dispatches,
+            &outcome,
+            &common.rocket_device_name,
+            &record,
+        )
+    });
     let mut audit = audit::PlacementAudit::new(record, layout, placement);
-    if let Some(rules) = &rules {
-        print!("{}", rules.render(&graph));
-        audit.node_placement_json = Some(rules.to_json(&graph));
+    if let Some(resolution) = &rules {
+        print!("{}", resolution.render(&graph, Some(&outcome)));
+        print!("{}", outcome.render_boundaries());
+        audit.node_placement_json = Some(resolution.to_json(&graph, Some(&outcome)));
     }
     print!("{audit}");
-    refuse_unplaced(&invocation, &resolved)?;
+    refuse_unplaced(&dispatches, &resolved)?;
+    if let Some(Err(problems)) = checked {
+        return Err(problems.into());
+    }
     deliver_audit(common, &audit)?;
     Ok(())
 }
