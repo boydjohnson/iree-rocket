@@ -272,6 +272,9 @@ cosine of the CPU arm (0.9878).
   *(2026-11-29): 77.4, 77.1, 77.8 ms against 77.8 x3, so in the noise. Lever 1*
   *needs only `+dotprod`, not `cortex-a76`.*
 - **Int8 attention on the NPU** loses, per "The questions" above.
+- **Projections on the CPU's int8 ukernel** lose for every family: +2.2 to
+  +6.7 ms per family moved, +15.7 ms for the whole FFN (see "Projection
+  placement, measured" below).
 
 **Combined**, levers 1, 2, 3, 4, 5 and 6 project to roughly -40 ms, from
 about 90 to about 50 ms [projection]. They do not overlap much:
@@ -779,7 +782,8 @@ because ResNet50 int8's `--no-offload` arm does not compile with it (the
 stack-limit failure above). But it is the right CPU arm for an
 NPU-against-CPU claim on an int8 transformer, and it raises a placement
 question: which of the 72 projections are now cheaper on the CPU's ukernel
-than on the NPU with its pack and compaction.
+than on the NPU with its pack and compaction. "Projection placement,
+measured" below answers it: none.
 
 **The target-CPU question.** Lever 1 needs `+dotprod`, not `cortex-a76`, so
 the default stays `--llvmcpu-target-cpu generic` and gains `+dotprod` as a
@@ -833,3 +837,169 @@ scratch build with this tree's plugin, plus patches 0003, 0005 and LLVM 0001
 (`separate-compiler-build` recipe), and the `main` arm used
 `--llvmcpu-target-cpu-features "" --int8-data-tiling off`. With those two
 flags the CPU code is byte-identical to a build without patch 0005.
+
+## Projection placement, measured (2026-11-29)
+
+**The question.** With `--int8-data-tiling all`, the `--no-offload` arm runs
+the 72 projections on IREE's int8 `mmt4d` ukernel. It is then 70 ms against
+the NPU build's 55 ms, not 676. Is any projection family now cheaper on the
+CPU than on the NPU, once the NPU's host work and the boundary crossings it
+causes are counted?
+
+**Answer: no.** Each family is slower on the CPU, both per call and end to
+end. Every `--place 'cpu int8 ...'` arm is slower than the default. The
+default placement stays: all 72 projections on the NPU.
+
+**Setup.**
+- `main` at `d4cfa52` (#183, which includes #182).
+- `libIREECompiler.so` is lever 1's relink, with patches 0003 and 0005 and
+  LLVM 0001 (md5 `b70f3ca1...`).
+- The board runtime is built from this tree.
+- orangepi, 600 MHz, cpus 4-7. The board was idle throughout and stayed at
+  40-56 C.
+
+At `main` the two whole-model arms are:
+- NPU: 55.4, 55.4, 55.2 ms;
+- `--no-offload --int8-data-tiling all`: 70.1, 70.1 ms.
+
+The second arm's output is byte-identical to lever 1's.
+
+### Per family, per call [measured]
+
+The CPU column is wall time per dispatch, from `perf` on a profiling build of
+the `--no-offload --int8-data-tiling all` arm
+(`tools/bench/perf_wall_by_dispatch.py`, 31 inferences). That dispatch
+includes everything IREE fused into it: dequant, bias, requant, and for
+FFN up the GELU table.
+
+The NPU column is `ROCKET_PROFILE` on the default build (368 inferences),
+NPU hardware plus driver host time.
+
+| family (calls per inference) | CPU, ukernel | NPU total | NPU hw | NPU host | CPU work the NPU arm adds, per layer |
+|---|---|---|---|---|---|
+| `128x768 -> 768`: Q, K, V, attention out (48) | 0.416 ms | **0.258 ms** | 0.179 | 0.079 | K's dequant + bias + transpose, 0.18 ms (fused into the K matmul on the CPU) |
+| FFN up `128x768 -> 3072` (12) | 1.60 ms (GELU fused) | **0.614 ms** | 0.454 | 0.159 | the GELU table dispatch, 0.39 ms |
+| FFN down `128x3072 -> 768` (12) | 1.27 ms | **0.770 ms** | 0.630 | 0.140 | |
+
+The NPU arm adds two more costs:
+- **Heavier LayerNorm dispatches.** The first LayerNorm dispatch dequantizes
+  the NPU's output, so the 24 LayerNorms cost 3.53 ms against 2.74 on the
+  CPU arm.
+- **A wake-up per submission.** `outside` (28.0 ms per inference) minus the
+  CPU-dispatch wall (23.7 ms) leaves about 4.3 ms of runtime and wake-up
+  gaps. That is about 0.09 ms per submission, over 48 submissions.
+
+The weight `encode_*` dispatches run once, in a single 23 ms burst at module
+load, and are not an inference cost.
+
+**On the CPU the ukernel reaches 181 GMAC/s on the 768-wide projections
+(4 workers).** The NPU reaches 422 GMAC/s on hardware time alone and 293
+including host time.
+
+FFN down is the NPU's weakest family. It takes 0.630 ms of hardware for the
+same MACs that FFN up does in 0.454 ms, because of the 3 column tiles.
+
+Projected per layer (CPU against NPU + its CPU glue + one submission):
+
+| family | CPU | NPU | NPU ahead by |
+|---|---|---|---|
+| Q, K, V | 1.25 ms | 0.77 + 0.18 + 0.09 = 1.04 ms | 0.21 ms |
+| attention out | 0.42 ms | 0.26 + 0.09 = 0.35 ms | 0.07 ms |
+| FFN up | 1.60 ms | 0.61 + 0.39 + 0.09 = 1.09 ms | 0.51 ms |
+| FFN down | 1.27 ms | 0.77 + 0.09 = 0.86 ms | 0.41 ms |
+
+### End to end [measured]
+
+Each arm is the default build plus `--int8-data-tiling all` plus one
+`--place` rule. The globs are over the ONNX node names, for example
+`cpu int8 nodes: /inner/encoder/layer.*/attention/output/dense/MatMul`.
+
+FFN down needs `layer.?/output/dense/MatMul` and `layer.??/...`, because
+`layer.*/output/dense/MatMul` also matches attention out (`*` crosses `/`).
+
+Timings are `iree-benchmark-module` medians of 10, 3 interleaved rounds,
+none overlapped by another process. "vs default" is the median round
+against 55.4 ms.
+
+| arm: on the CPU | projections moved | ms (3 rounds) | vs default | per moved call | NPU submissions per inference |
+|---|---|---|---|---|---|
+| none (default) | 0 | **55.4, 55.4, 55.2** | | | 48 |
+| attention out | 12 | 57.7, 57.6, 57.5 | +2.2 ms | +0.18 ms | 36 |
+| V | 12 | 58.0, 58.2, 58.2 | +2.8 ms | +0.23 ms | 48 |
+| Q, K, V | 36 | 58.7, 59.3, 59.2 | +3.8 ms | +0.11 ms | 36 [measured] |
+| Q, K, V, attention out | 48 | 62.4, 62.4, 62.4 | +7.0 ms | +0.15 ms | 24 [measured] |
+| FFN up | 12 | 62.2, 61.7, 61.8 | +6.4 ms | +0.53 ms | 36 |
+| FFN down | 12 | 62.1, 62.4, 62.1 | +6.7 ms | +0.56 ms | 36 |
+| FFN up and down | 24 | 70.9, 71.1, 71.4 | +15.7 ms | +0.65 ms | 24 [measured] |
+| all (`--no-offload`) | 72 | 70.1, 70.1 | +14.7 ms | +0.20 ms | 0 |
+
+The submissions marked [measured] are `ROCKET_PROFILE`'s `queue` calls
+per inference. The others follow from which projections share a
+submission: Q, K and V share one, and each of the other three families has
+its own.
+
+Every mixed arm's output lies between the two pure arms: cosine 0.989-0.990
+against each. The NPU and CPU arms are 0.988 apart, from their different
+requant rounding. The default arm with `--int8-data-tiling all` has the
+default's output md5. It data-tiles nothing extra, because there are no CPU
+projections left to tile.
+
+**What the table says:**
+- **Nothing wins.** The closest is attention out, +2.2 ms. It is the
+  smallest per-call gap (0.07 ms projected), and moving it deletes a
+  submission per layer.
+- **No CPU/NPU overlap.** V on the CPU could in principle run alongside Q
+  and K on the NPU. It is the most expensive of the 768-wide moves instead
+  (+0.23 ms per call, about the CPU-minus-NPU-hardware gap). Q, K and V
+  stay in one serial chain, and moving V deletes no submission.
+- **The FFN costs more than projected.**
+  - FFN up was projected at 6.1 ms over the 12 layers and measured +6.4.
+  - FFN down was projected at 4.9 and measured +6.7.
+  - Both together cost +15.7, which is more than the CPU-only arm.
+
+**Why "FFN on the CPU" is slower than all-CPU** [measured,
+`ROCKET_PROFILE` and `perf` of that arm]. The 48 attention projections it
+leaves on the NPU take 14.3 ms of driver time, against 20.0 ms on the CPU.
+That saves 5.7 ms, but the arm pays for:
+- K's transpose dispatch (2.1 ms) and the heavier LayerNorms (+0.5 ms);
+- about 4.0 ms of gaps over its 24 submissions. That is about 0.17 ms per
+  submission, against 0.09 ms in the default arm.
+- slower NPU calls: 0.298 ms each (0.204 hardware), against 0.258 (0.179)
+  in the default arm.
+
+So the NPU's per-call lead only pays if the NPU segments are long. Short NPU
+islands between long CPU runs pay a fixed wake-up and lose their CPU-side
+fusions. That makes all-NPU the right policy for this model, not a mix of
+devices.
+
+**Recommendation.**
+- **Placement:** keep all 72 QDQ BERT projections on the NPU, and add no
+  `cpu` rules. No placement or default change was made.
+- **`--int8-data-tiling`:** keep `attention` as the default.
+  - `all` changes nothing in the NPU arm.
+  - In the CPU arm it is the baseline, but it breaks ResNet50 int8's
+    `--no-offload` compile (the stack-limit failure in "Lever 1, measured").
+  - A narrower 0005 filter is only worth writing if a placement needs CPU
+    projections, and none does.
+- **Baseline:** the fair NPU-against-CPU figure for QDQ BERT-base 128 is
+  **1.27x** (55.4 ms against 70.1 ms, `--no-offload --int8-data-tiling all`).
+  The 7.5x figure was against the CPU without the ukernel.
+- **What would change the answer:** the NPU's own host cost. Of its 0.079 ms
+  of host time per 768-wide call, `pack.bias` is 0.019 ms. That is 2.0 ms per
+  inference, rebuilding a constant (lever 6).
+
+Lever 6 widens the NPU's lead. Nothing measured here narrows it except a
+faster CPU kernel, and the A76 has no i8mm.
+
+**Reproducing.** Board directory `orangepi:~/place-2026-11-29/`:
+- `b.sh` is lever 1's bench, perf and run wrapper;
+- `rounds.sh N arm...` runs N interleaved rounds;
+- `p.{ao,v,qkv,att,up,dn,ffn}.vmfb` are the placement arms;
+- `npu`, `npu.all` and `cpuall` are the pure arms, and `*.prof.vmfb` the
+  profiling builds;
+- `prof.*.128` holds the `ROCKET_PROFILE` tables, `ps.*.txt.gz` the
+  `perf` scripts.
+
+Arms were compiled with `rocket-compiler compile ... --int8-data-tiling all
+--place 'cpu int8 nodes: <globs>'`. The profiling builds add the three
+`--iree-flag`s of "How it was measured".
