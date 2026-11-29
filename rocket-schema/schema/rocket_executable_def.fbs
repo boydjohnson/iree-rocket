@@ -273,8 +273,8 @@ table Conv2DDef {
   // -- packed at compile time by `rocket-pack-weights` through
   // `rocket_core::weights::WeightPlan`, the same function the runtime packs
   // with -- so the runtime binds it directly and runs no packer. The binding
-  // must be at least `WeightPlan::packed_bytes` long; the runtime refuses
-  // the dispatch otherwise. False (or absent, in an older executable) keeps
+  // must be exactly `WeightPlan::packed_bytes` long for the dispatch's
+  // resolved shape; the runtime refuses the dispatch otherwise. False (or absent, in an older executable) keeps
   // the logical HWCF filter and the runtime packer. Appended last, for the
   // vtable reason above. COMPILER_ROADMAP.md 6.3.
   weights_packed:bool = false;

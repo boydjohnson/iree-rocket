@@ -39,6 +39,33 @@ use crate::rocket::{
     regcmd::{KICK_DPU, KICK_DPU_RDMA, push_kick, zero},
 };
 
+/// The largest cube extent an element-wise task can program, per axis.
+///
+/// `DPU_DATA_CUBE_WIDTH`/`HEIGHT`/`CHANNEL`, their `WDMA` twins and the
+/// `DPU_RDMA` cube fields are all 13-bit `extent - 1` fields, so 8192 is the
+/// last value that encodes. The channel fields hold the count padded to the
+/// 16-lane feature atom, and 8192 is already a multiple of 16, so the bound
+/// is the same on the real channel count. The 28-bit surface strides
+/// (`width * height` atoms) cannot overflow inside it.
+pub const EW_MAX_EXTENT: u32 = 1 << 13;
+
+/// Whether a `width x height x channels` cube fits every field the
+/// element-wise builders ([`build_add_regcmd`], [`build_unary_regcmd`] and
+/// [`crate::rocket::activation::build_lut_regcmd`]) write.
+///
+/// The builders assert this, because an in-process caller builds a shape it
+/// controls. A shape whose extents came from a dispatch must be checked here
+/// first, so an extent past the envelope is a refusal and not a panic.
+pub fn validate_ew_geometry(width: u32, height: u32, channels: u32) -> Result<(), &'static str> {
+    if width == 0 || height == 0 || channels == 0 {
+        return Err("element-wise width, height, and channels must be nonzero");
+    }
+    if width > EW_MAX_EXTENT || height > EW_MAX_EXTENT || channels > EW_MAX_EXTENT {
+        return Err("element-wise width, height, and channels must each be at most 8192");
+    }
+    Ok(())
+}
+
 /// Element precision for [`EwAddShape`]. A separate enum from
 /// [`crate::rocket::conv::Precision`] -- this task carries no quantization
 /// payload of its own (its int8 fields are plain ratios/zero-points, not a
@@ -274,10 +301,9 @@ pub fn build_add_regcmd_with_relu(
     bufs: &EwAddBuffers,
     relu: bool,
 ) -> Vec<RegCmd> {
-    assert!(
-        shape.width > 0 && shape.height > 0 && shape.channels > 0,
-        "build_add_regcmd: width, height, and channels must be nonzero"
-    );
+    if let Err(refusal) = validate_ew_geometry(shape.width, shape.height, shape.channels) {
+        panic!("build_add_regcmd: {refusal}");
+    }
     assert!(
         !(shape.op.is_mul() && matches!(shape.precision, EwPrecision::Int8)),
         "build_add_regcmd: EwBinaryOp::Mul is fp16 only -- an int8 multiply needs an \
@@ -762,10 +788,9 @@ pub struct EwUnaryBuffers {
 // `vec![]` literal risks a copy/reorder mistake silently miscoding a register.
 #[allow(clippy::vec_init_then_push)]
 pub fn build_unary_regcmd(shape: &EwUnaryShape, bufs: &EwUnaryBuffers) -> Vec<RegCmd> {
-    assert!(
-        shape.width > 0 && shape.height > 0 && shape.channels > 0,
-        "build_unary_regcmd: width, height, and channels must be nonzero"
-    );
+    if let Err(refusal) = validate_ew_geometry(shape.width, shape.height, shape.channels) {
+        panic!("build_unary_regcmd: {refusal}");
+    }
     assert!(
         shape.operand == 0 || matches!(shape.algo, EwUnaryAlgo::Add),
         "build_unary_regcmd: operand is only meaningful for EwUnaryAlgo::Add, got algo={:?} \

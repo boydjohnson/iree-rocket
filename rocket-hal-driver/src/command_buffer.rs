@@ -2958,10 +2958,7 @@ unsafe fn dispatch_impl(
                     Some(grouped) => grouped.packed_bytes(),
                     None => weight_plan.packed_bytes(),
                 };
-                if !matches!(
-                    packed_bytes,
-                    Ok(bytes) if bytes as u64 <= refs[1].length as u64
-                ) {
+                if !packed_weights_match(packed_bytes.ok(), refs[1].length, "Conv2D") {
                     return status::from_code(
                         crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT,
                     );
@@ -3814,7 +3811,10 @@ unsafe fn dispatch_impl(
             } = if executable.weights_packed {
                 // See the convolution arm: the `[K, N]` operand is already
                 // the packed stream (`MatmulDef.weights_packed`).
-                if weight_scratch_bytes as u64 > refs[1].length as u64 {
+                let packed_bytes = WeightPlan::for_matmul(*shape)
+                    .and_then(|plan| plan.packed_bytes())
+                    .ok();
+                if !packed_weights_match(packed_bytes, refs[1].length, "matmul") {
                     return status::from_code(
                         crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT,
                     );
@@ -4707,6 +4707,38 @@ fn invalid_argument() -> iree_status_t {
     status::from_code(crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT)
 }
 
+/// Whether a compile-time packed weights binding (`weights_packed`) is the
+/// stream this dispatch needs (runtime-shapes-design.md D2).
+///
+/// A packed stream is laid out for one filter: its `Cin`, `Cout` and kernel.
+/// The executable cannot say which one. `rocket-pack-weights` retargets every
+/// packed dispatch of an executable at one clone, so the clone keeps all six
+/// conv dimensions (or `M`, `K`, `N`) runtime, and each dispatch site
+/// supplies its own constants. What the runtime can check is the size: the
+/// binding must be exactly the stream this dispatch's resolved shape packs
+/// to. It used to be enough for the binding to be at least that long, which
+/// let a stream packed for a larger filter be read as a smaller one. A
+/// same-size stream of a different geometry still passes; refusing that
+/// needs the compiler to record the packed geometry.
+fn packed_weights_match(expected: Option<usize>, binding_length: usize, kind: &str) -> bool {
+    match expected {
+        Some(bytes) if bytes == binding_length => true,
+        Some(bytes) => {
+            eprintln!(
+                "rocket: refusing packed {kind} weights: the binding is {binding_length} bytes, \
+                 this dispatch's packed stream is {bytes}"
+            );
+            false
+        }
+        None => {
+            eprintln!(
+                "rocket: refusing packed {kind} weights: this dispatch's shape does not pack"
+            );
+            false
+        }
+    }
+}
+
 /// The cube arithmetic both element-wise kinds share.
 ///
 /// `packed_channels` is the builders' own
@@ -5036,5 +5068,49 @@ mod lazy_compaction_tests {
         assert!(!compaction_elidable(1, 2, false));
         assert!(compaction_elidable(1, 1, false));
         assert!(compaction_elidable(2, 2, false));
+    }
+}
+
+#[cfg(test)]
+mod packed_weights_tests {
+    use super::packed_weights_match;
+    use iree_rocket_hal::rocket::{
+        conv::{self, Activation, Precision},
+        weights::WeightPlan,
+    };
+
+    fn stream_bytes(in_channels: u32, out_channels: u32, kernels: [usize; 2]) -> usize {
+        let shape = conv::Shape {
+            width: 16,
+            height: 16,
+            stride: 1,
+            in_channels,
+            out_channels,
+            precision: Precision::Fp16,
+            padding: Some([0, 0]),
+            activation: Activation::None,
+            depthwise: false,
+        };
+        WeightPlan::for_conv(shape, kernels).packed_bytes().unwrap()
+    }
+
+    // D2: one packed executable serves dispatch sites with different
+    // constant Cin/Cout/kernel, so a binding is checked against the stream
+    // this dispatch's own resolved shape packs to, exactly.
+    #[test]
+    fn packed_binding_must_be_exactly_this_dispatchs_stream() {
+        let wide = stream_bytes(64, 128, [3, 3]);
+        let narrow = stream_bytes(64, 64, [3, 3]);
+        let one_by_one = stream_bytes(64, 128, [1, 1]);
+        assert!(narrow < wide && one_by_one < wide);
+        assert!(packed_weights_match(Some(wide), wide, "Conv2D"));
+        // A stream packed for Cout 128 read by a dispatch that resolved Cout
+        // 64, or a 3x3 stream read as 1x1: the old `>=` check passed both.
+        assert!(!packed_weights_match(Some(narrow), wide, "Conv2D"));
+        assert!(!packed_weights_match(Some(one_by_one), wide, "Conv2D"));
+        // Too short was refused before and still is.
+        assert!(!packed_weights_match(Some(wide), narrow, "Conv2D"));
+        // A shape that does not pack at all.
+        assert!(!packed_weights_match(None, wide, "matmul"));
     }
 }
