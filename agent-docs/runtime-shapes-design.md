@@ -318,6 +318,13 @@ symbolic body. What decides whether this is affordable is whether the weights
 are shared: both bodies have to reference the same `util.global`s / resources,
 or the vmfb doubles per shape. That is a measurement, not an assumption.
 
+**Measured 2026-11-28; see "Phase 4 gate" below.**
+
+- The weights are stored once without being shared by hand, and a second
+  ResNet50 shape costs +16 KB.
+- The dispatch must sit at the ABI level, around out-of-line bodies. An
+  `scf.if` inside the model function defeats IREE's constant hoisting.
+
 ## Phase 0 results (2026-11-28)
 
 What changed:
@@ -1065,6 +1072,243 @@ Not done:
   value and deduplicates before Stream. The duplicate only appears when two
   computations of one extent are CSE'd after outlining.
 
+## Phase 4 gate: what a shape set costs (2026-11-28)
+
+The question from section 5: what does one module holding two static
+ResNet50 specializations cost? The specializations are 224x224 and 160x192.
+They are compared against one static build and against the symbolic-H/W
+build.
+
+**Answer: +16 KB, and the weights are stored once.** Each specialization
+runs at its standalone static latency, bit-exact. Shape sets are affordable.
+For int8 they also buy 12-14% over the best symbolic build.
+
+Setup:
+
+- `main` @ `4bbc35b`. The compiler is libIREECompiler relinked from this
+  tree's plugin, plus patch 0003. The board `iree-run-module` and
+  `iree-benchmark-module` are built from this tree.
+- Every arm comes from one symbolic ONNX file per precision, pinned with
+  `tools/import_onnx.py --dim`. That way the specializations and the
+  symbolic build share initializer names and bytes.
+  - fp16: `r50_hw.onnx`, the Phase 0-2 export, imported at
+    `--opset-version 20`. At the model's own opset 11 the MaxPool does not
+    legalize.
+  - int8: `r50q_hw.onnx`, the Phase 3 stock ORT `quantize_static` QDQ
+    export: 182 DequantizeLinear, 108 of them per-channel.
+- The symbolic arm uses `--dim height=LO:HI --dim width=LO:HI` at
+  `128:256` (Phase 2's range). For int8 there is also `128:224`, Phase 3's
+  range, the only one at which int8 ResNet50's CPU dispatch set is the static
+  one.
+
+### How the module was built: one script, no compiler change
+
+`tools/shape_set_splice.py` is the whole hand-built part, about 100 lines of
+text splicing.
+
+1. Import once per shape.
+2. Lower each import with
+   `iree-compile --compile-to=input --iree-input-type=onnx --mlir-print-debuginfo`.
+3. Rename each body `@main_graph$async` to `@main_<H>x<W>$async`. It already
+   has `#util.inline.never`.
+4. Emit either one ABI stub per shape (`--entry-per-shape`) or section 5's
+   single public `@main_graph` (`--dispatch`). That one compares
+   `hal.buffer_view.dim` [2] and [3] in an `scf.if` and calls one body.
+5. Hand the result to `rocket-compiler compile --input` unchanged.
+
+Facts about the result:
+
+- **The weights are not shared by hand.** At this level each body keeps
+  inline `arith.constant dense<"0x...">` weights, so the spliced `.mlir` holds
+  two copies: fp16 204.7 MB against 102.3 MB, int8 103.8 against 51.9.
+- Rebuilds are byte-identical.
+- A single-shape input-level build equals the torch-level build in every
+  section size.
+
+**The obvious first attempt is a trap. Don't dispatch at the torch level.**
+I tried splicing the two torch functions into one module, which shares one
+`dense_resource` block, and dispatching with `scf.if` over
+`torch_c.from_builtin_tensor` and `func.call`:
+
+- torch-mlir inlines both bodies into the `scf.if` arms. `noinline` does not
+  survive its pipeline, and `no_inline` gets the callee dropped ("does not
+  reference a valid function").
+- Inside the arms, IREE's const-expr analysis widens each weight's user to
+  the enclosing `scf.if`, which is not constant (`ConstExpr.cpp`,
+  `tryExpandToUseOrUseParent`). So no weight transpose is hoisted.
+  - rocket-pack-weights reports "0 packed, 108 with non-constant weights".
+  - The CPU-pinned dispatches go from 12 to 124 (fp16) and from 6 to 224
+    (int8). Every weight is transposed on the CPU at every call.
+  - int8 grows from 25.8 to 37.2 MB.
+
+The same `scf.if` at the ABI level, around calls to bodies that stay out of
+line, has none of this.
+
+### Size
+
+Every `.vmfb` is also a zip, so `unzip -l` gives the split:
+
+- `_const*.bin`: constants;
+- the Rocket `.fb` files: NPU executables;
+- `module_linked_embedded_elf_arm_64.so`: CPU executables;
+- `module.fb`: VM bytecode and metadata.
+
+Bytes:
+
+| fp16 ResNet50 | total | constants | NPU exe | CPU exe | VM |
+|---|---|---|---|---|---|
+| static 224 | 51,114,637 | 51,072,896 | 1,904 (8) | 7,696 | 29,436 |
+| static 160x192 | 51,114,637 | 51,072,896 | 1,904 (8) | 7,696 | 29,436 |
+| **224 + 160x192, entry per shape** | 51,130,477 | 51,072,896 | 1,904 (8) | 11,824 | 41,148 |
+| **224 + 160x192, one dispatching `@main_graph`** | 51,130,349 | 51,072,896 | 1,904 (8) | 11,824 | 41,020 |
+| symbolic 128:256 | 51,117,453 | 51,072,896 | 1,904 (8) | 9,040 | 30,908 |
+| torch-level `scf.if` (the trap) | 51,149,682 | 51,060,992 | 1,904 (8, none packed) | 31,880 | 52,092 |
+
+| QDQ int8 per-channel ResNet50 | total | constants | NPU exe | CPU exe | VM |
+|---|---|---|---|---|---|
+| static 224 | 25,800,466 | 25,764,224 | 1,504 (6) | 5,680 | 26,748 |
+| static 160x192 | 25,800,546 | 25,764,224 | 1,504 (6) | 5,696 | 26,812 |
+| **224 + 160x192, entry per shape** | 25,816,370 | 25,764,224 | 1,504 (6) | 7,704 | 40,636 |
+| **224 + 160x192, one dispatching `@main_graph`** | 25,816,306 | 25,764,224 | 1,504 (6) | 7,704 | 40,572 |
+| symbolic 128:224 | 25,801,666 | 25,764,224 | 1,504 (6) | 6,184 | 27,452 |
+| symbolic 128:256 | 25,808,149 | 25,764,224 | 1,272 (5) | 10,976 | 29,628 |
+| torch-level `scf.if` (the trap) | 37,172,748 | 37,048,320 | 1,504 (6, none packed) | 50,592 | 69,884 |
+
+The second specialization costs:
+
+| | fp16 | int8 |
+|---|---|---|
+| total | +15,712 B (+0.03%) | +15,840 B (+0.06%) |
+| of which VM bytecode | +11.6 KB | +13.8 KB |
+| of which CPU code | +4.1 KB | +2.0 KB |
+
+Against the symbolic build it costs 13 KB (fp16) and 8-15 KB (int8).
+
+Why it is that small:
+
+- The NPU executables are shape-independent: the shapes are push constants
+  (Phase 2), so both bodies call the same 8 or 6 executables.
+- The CPU executables are the stem's and the head's few shape-specialized
+  kernels.
+- Everything that grows per shape is bytecode: about 12-14 KB per ResNet50
+  body.
+
+### Weight sharing: stored once, without asking
+
+- **fp16:** the constants blob is byte-identical (md5) in static 224, static
+  160x192 and both two-shape modules. The symbolic build's blob has the
+  same size and different bytes.
+- **int8:** the two static builds' blobs are byte-identical. The two-shape
+  blob has the same size and different bytes: the same constants, packed in
+  another order.
+- **rocket-pack-weights** packs 108 dispatches in the two-shape module into
+  the same output as 54 in the single build: fp16 51,011,584 -> 51,019,776
+  B, int8 25,502,912 -> 25,543,680 B. That is what
+  `the_packed_stream_is_independent_of_the_spatial_extent` predicts. IREE
+  then folds the identical packed constants by value.
+- I did not trace which IREE pass does the folding. It works whether the
+  input names one `dense_resource` from both bodies (torch-level splice) or
+  carries two inline copies (input-level splice).
+
+### Correctness and latency (board `orangepi`, 600 MHz, performance governor, NPU IRQs on cpu6)
+
+How it ran:
+
+- `--device=rocket --device=local-task --task_topology_cpu_ids=4,5,6,7`.
+- Another session was benchmarking the same board. The script waited for it
+  to go idle before each case, and flagged any case that another
+  `iree-*-module` overlapped. One int8 row was flagged and dropped.
+
+Outputs:
+
+- Every specialization is **bit-exact** against its standalone static build:
+  fp16 and int8, at 224 and 160x192, through both the per-shape entry and
+  the dispatcher.
+- The symbolic builds are bit-exact too, at both sizes, including int8
+  128:224 at 160x192.
+- An unlisted shape, 200x200, sent to the dispatcher fails cleanly. It
+  reaches the fallback body's ABI assert: `INVALID_ARGUMENT; tensor shape
+  dimension 2 mismatch; expected 160 but have 200`.
+
+Latency, ms. fp16 is the median of 10 in one pass. int8 is the median of the
+per-pass medians: 5 passes of 10 or 20 for the static builds and the
+dispatcher, 3 for entry per shape, 4 for 128:224 and 2-3 for 128:256.
+
+| fp16 | 224 | 160x192 |
+|---|---|---|
+| static, own module | 28.8 | 21.1 |
+| shape set, entry per shape | 29.2 | 21.3 |
+| shape set, dispatching `@main_graph` | 28.9 | 20.5 |
+| symbolic 128:256 | 29.7 | 22.0 |
+
+| QDQ int8 per-channel | 224 | 160x192 |
+|---|---|---|
+| static, own module | 17.3 (16.9-18.5) | 12.6 (12.5-12.9) |
+| shape set, entry per shape | 17.0 (17.0-17.1) | 13.0 (12.7-13.6) |
+| shape set, dispatching `@main_graph` | 17.5 (16.8-18.7) | 12.9 (12.6-14.6) |
+| symbolic 128:224 | 20.1 (18.6-20.6) | 14.4 (13.8-15.2) |
+| symbolic 128:256 | 23.4 (23.2-23.6) | 16.9 (16.3-17.5) |
+
+What the tables say:
+
+- The shape set runs at static speed within noise; int8's per-run stddev on
+  this board is about 1 ms.
+- **fp16:** symbolic costs only 3-4%. That is Phase 2's result.
+- **int8:** the shape set saves about 2.8 ms (14%) at 224 and 1.8 ms (12%)
+  at 160x192 against the best symbolic range.
+  - Phase 3 measured 16.6 against 18.2 ms. The symbolic build's three dense
+    max-pool edges are the plausible cause there (not profiled).
+  - At 128:256, three int8 adds and one conv leave the NPU (Phase 3) and it
+    costs 35%.
+
+### Compile cost
+
+`rocket-compiler compile`, host, wall time and peak RSS:
+
+- fp16: one shape 4.3 s and 694 MiB, two shapes 5.7 s and 788 MiB.
+- int8: one shape 4.2 s and 493 MiB, two shapes 5.8 s and 546 MiB.
+
+The per-shape import and input-level lowering come on top of that; I did
+not time them.
+
+### Recommendation
+
+**Shape sets are affordable; build Phase 4.** One more shape costs about
+0.03-0.06% of the module, about 1.5 s of compile, and nothing at run time.
+Static speed is worth having for int8 (12-14% against the best range) and
+marginal for fp16 (3%).
+
+**The smallest design that shares the weights is the one measured here, and
+it needs no new compiler pass.**
+
+1. The CLI takes a set, e.g. `--dim height=224,160 --dim width=224,192` or
+   `--shapes 224x224,160x192`, and imports once per shape with
+   `tools/import_onnx.py`'s pinning.
+2. Lower each import to input level.
+3. Splice as `tools/shape_set_splice.py --dispatch` does: one
+   `@main_<shape>$async` per shape, `#util.inline.never`, under one public
+   ABI stub that switches on `hal.buffer_view.dim`.
+   - With an optional `--dim NAME=LO:HI`, the generic symbolic body becomes
+     the `else` arm instead of the last static shape.
+4. Compile once.
+
+What the design must keep:
+
+- **Do not share globals by hand.** Leave each body's weights inline: IREE
+  folds identical constants, and the packer's output is extent-independent.
+- **Dispatch only at the ABI level, around out-of-line bodies.** Never
+  inside the model function (the trap above).
+
+Two things to settle when building it:
+
+- **A shape outside the set.** The fallback's ABI assert gives
+  `INVALID_ARGUMENT`. The real feature should make the miss explicit, either
+  with its own `util.status.check_ok` arm naming the set or with the
+  symbolic `else`, rather than leaning on whichever shape happens to be last.
+- **The audit and report.** They already see 108 candidates as 2 x 54 and
+  sum hardware jobs (fp16 132 + 94 = 226, int8 72 + 60 = 132). They should
+  say per shape which body each candidate belongs to.
+
 ## Phases and gates
 
 **Phase 0: compiles at all. Done 2026-11-28; see above.**
@@ -1106,8 +1350,15 @@ stem.**
 - The global avgpool's runtime divisor.
 - Gate: symbolic mnv2 int8, exact against the static int8 module at 224.
 
-**Phase 4: shape sets (section 5)**, behind a measurement of module size with
-two specializations of ResNet50.
+**Phase 4: shape sets (section 5).** The gate measurement is done
+(2026-11-28, above).
+- Two ResNet50 specializations cost +16 KB (0.03-0.06%), with the weights
+  stored once.
+- Each runs at its standalone static latency, bit-exact.
+- int8 gains 12-14% over the best symbolic range.
+- What is left is the feature: a set-valued CLI and the
+  `tools/shape_set_splice.py --dispatch` structure inside `rocket-compiler`,
+  with an explicit miss arm.
 
 **Out of scope: symbolic batch (DS2).** It is a wire-format and
 `conv::Shape` change, `N == 1` still covers every model here, and a batch is
@@ -1123,6 +1374,9 @@ served today by calling the N=1 module N times.
 3. **Shape sets vs ranges first.** Recommended: ranges (Phases 0-2) first,
    because Phase 0 is mostly done and it exercises the passes the shape set
    would skip. Then sets once the module-size measurement says they're
-   affordable.
+   affordable. **Resolved 2026-11-28.** Ranges landed (Phases 0-3), and the
+   measurement says sets are affordable: +16 KB per extra ResNet50 shape,
+   with the weights stored once. Build them, as the ABI-level dispatch in
+   "Phase 4 gate".
 4. **W1**: carry it as a patch only, or upstream it. Recommended: both; the
    patch directory exists for exactly this.
