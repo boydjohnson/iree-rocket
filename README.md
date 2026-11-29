@@ -162,10 +162,11 @@ and [`rocket-runtime/rust`](rocket-runtime/rust) the Rust bindings.
   f16-in/f32-accumulate). Where an f32 stem feeds int8 quantization, as in
   MobileNetV2, that is ~0.35-0.42 max|err| on the final logits, with the
   predicted class stable except on near-ties.
-- **One known-wrong case is open:** a HuggingFace float16-converted ViT
-  mis-imports through torch-mlir -- on the host CPU, with no NPU involved
-  (ISSUES.md C14). (VGG int8 aborting under a repeated benchmark loop,
-  ISSUES.md C11, was re-run on 2026-11-29 and no longer reproduces.)
+- **No known-wrong case is open.** A float16-converted graph whose LayerNorm
+  is left decomposed in f16 overflows as written; `tools/import_onnx.py` runs
+  those statistics in f32, as ONNX Runtime does (ISSUES.md C14, closed). VGG
+  int8 aborting under a repeated benchmark loop (ISSUES.md C11) was re-run on
+  2026-11-29 and no longer reproduces.
 - **[`LIMITS.md`](LIMITS.md) records measurements, not capability.** A shape
   outside it is untested rather than unsupported; the register fields are
   almost always wider than the constants.

@@ -1780,6 +1780,84 @@ What was settled and how, newest first, in place of the narratives — those are
 in this file's git history (`git log -p ISSUES.md`). Everything cited below is
 something that still exists: a commit, a file, or a memory.
 
+**C14 (S2): the HuggingFace float16-converter ViT was not computable in f16
+as written; ONNX Runtime only ever ran it in f32 — 2026-11-29. Fixed at
+import: IREE fp16 max|diff| 6.02 -> 0.0098 against the f32 oracle (ORT's own
+fp16 run: 0.034), top-1 600 -> 767, top-5 identical.** Host CPU only throughout; no NPU, no board.
+`onnx-community/vit-base-patch16-224-ONNX` `model_fp16.onnx`, imported with
+`tools/import_onnx.py` and compiled `iree-compile --iree-hal-local-target-device-backends=llvm-cpu`
+for the host (the fault is in what the input conversion is handed, so the
+host build shows it exactly as `rocket-compiler --no-offload` did).
+
+- **Where it first diverges [verified].** Every LayerNorm's variance and
+  every block's intermediates were exposed as graph outputs and compared,
+  IREE against ORT, on the same input. Layers 0-4 agree to f16 rounding
+  (relative error under 1.5% everywhere). The first divergence is
+  `layer.5/layernorm_before`: its input, `layer.4/output/Add`, is still
+  within 1.3% (max 304), and its output is off by 82%. The variance there is
+  **INF on 5 of 197 tokens**, 13 by layer 6, all 197 by layer 11.
+- **Why [verified].** The converter leaves LayerNorm decomposed in f16:
+  `ReduceMean`, `Sub`, `Pow(d, 2)`, `ReduceMean`, `Add eps`, `Sqrt`, `Div`,
+  `Mul gamma`, `Add beta`. HF ViT's residual stream has outlier channels on a
+  few tokens from layer 4 on (304 at layer 4's output, 932 at layer 5's,
+  1500 by layer 8), so `Pow(x - mean, 2)` passes 65504 and is INF in f16, and
+  even where no single square overflows, the 768-wide sum does (174144 at
+  layer 5, 4.5e6 by layer 10). `d / Sqrt(INF)` is 0, so those tokens
+  normalize to `beta`, and the error compounds through the residual stream.
+- **Why ONNX Runtime was right [verified].** Its CPU provider has no f16
+  kernel for `Pow`, `Sqrt`, `ReduceMean` (or `Erf`), so `InsertCastTransformer`
+  wraps each one in `Cast`, and the duplicate-cast removal leaves the whole
+  LayerNorm, input `Cast` through the final `Add`, in f32: the optimized
+  graph (`SessionOptions.optimized_model_filepath`) shows every one of those
+  nodes reading and writing `InsertedPrecisionFreeCast_*` tensors. A lone
+  f16 `Pow(400, 2)` is INF in ORT too. So ORT's 0.04 against f32 was never a
+  measurement of this graph in f16, and IREE was computing the graph as
+  written.
+- **A second, independent defect [verified]: torch-mlir sums an f16
+  `ReduceMean` in f16.** `DecomposeAtenMeanDimOp` emits
+  `aten.sum.dim_IntList` in the result dtype, then divides. The mean of 768
+  values of 100.0 comes back INF (ORT: 100); PyTorch eager would accumulate a
+  half sum in f32. On ViT this alone would already overflow every
+  layer-5-onward variance, but fixing only this (an import-time widening of
+  every f16 `ReduceMean`) left the logits wrong (top-1 380, max|diff| 6.6),
+  because the `Pow` still overflows. Native f16 `LayerNormalization`, f16
+  `MatMul` (it accumulates wide: no partial-sum overflow at K 3072, exact to
+  the ulp against ORT) and f16 `Erf` (2.2e-4 from exact, same as ORT) are
+  all fine in IREE.
+- **The fix**, in `tools/import_onnx.py`: `widen_half_layernorm` matches the
+  decomposed chain (same-axis reductions, exponent 2, a constant epsilon,
+  each link read only by the next, and the `* gamma + beta` tail when there
+  is one) and runs it in f32 behind a `Cast` with f32 copies of its
+  constants, casting the result back to f16: ORT's own f32 region, op for
+  op. `widen_half_reduce_mean` then widens any f16 `ReduceMean` left over.
+  ViT: 25 LayerNorms widened, 0 left over.
+- **The oracle is still ORT on the model as shipped.** `<stem>.pinned.onnx`
+  stays unwidened and is what the oracle runs; the rewrite is written to
+  `<stem>.widened.onnx` (only when something was widened) and that is what
+  gets imported. Two reasons: an oracle should not depend on our rewrite,
+  and ORT cannot load the widened LayerNorm at all -- its `LayerNormFusion`
+  fuses the f32 chain, absorbs the input `Cast`, and then refuses the node
+  for mixing f16 and f32. (A first version left `gamma`/`beta` f16, which ORT
+  does load; on ViT it moved ORT's own answer by 0.035, the whole fp16 cost,
+  which is how the oracle question came up.)
+- **Reproducer**: `tools/fixtures/c14_half_layernorm.py` (host only, about a
+  minute). Two cases: one f16 `ReduceMean`, and a converter-shaped decomposed
+  LayerNorm with an outlier row. Both raw arms reproduce the overflow (INF;
+  19.7 on the outlier row); both widened arms match ORT on the raw graph (0,
+  and 0.00049 = one f16 ulp). Exit status is the gate.
+- **Blast radius: none.** No model the survey or the board set imports has a
+  decomposed f16 LayerNorm or any f16 `ReduceMean` (torchvision ViT, BLIP,
+  ConvNeXt, BERT, the CNNs, Qwen3, Whisper-tiny: all native
+  `LayerNormalization` or none), so their `.mlir` is unchanged.
+- **Still upstream**: torch-mlir's f16 `ReduceMean` accumulation. Not
+  patched here (it needs a rebuilt `libIREECompiler.so` and would change the
+  numerics of any f16 sum); the import rewrite covers every case this repo
+  has met. The f32 import remains a good choice for a model that ships both
+  (per-op demotion), but it is no longer the only correct one.
+- **Lesson**: an ORT fp16 oracle can be an f32 oracle in disguise. When ORT
+  is right and IREE is not, read ORT's optimized graph for
+  `InsertedPrecisionFreeCast_` before suspecting the importer.
+
 **C11 (S2) — CLOSED 2026-11-29. VGG int8 does not abort under a repeated
 benchmark loop any more: 1,984 benchmark iterations, 0 hung jobs, 89 ms per
 iteration steady state. It was C17.** The 2026-09-05 report was "VGG int8
