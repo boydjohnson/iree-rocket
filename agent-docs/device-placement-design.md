@@ -1,6 +1,6 @@
 # rocket-compiler's end goal: ONNX in, devices chosen, a deterministic vmfb out (2026-11-28)
 
-Status: **Phases 0 and 1 done.**
+Status: **Phases 0, 1 and 2 done; Phase 3 done for QDQ models.**
 - [Phase 0](#phase-0-results-2026-11-28): the same model compiled from any
   path, working directory or thread count gives the same bytes, the module
   carries a build record, and the audit names ONNX nodes.
@@ -21,8 +21,13 @@ Status: **Phases 0 and 1 done.**
 
 - [`--strict`](#strict-results-2026-11-28): every node on its first-choice
   device, or the compile fails, listing the ones that fell back.
+- [Phase 3](#phase-3-results-2026-11-29): a rule's numerics take effect.
+  On a QDQ model, `fp16`/`f32` runs a section in float. An int8
+  MobileNetV2 with an fp16 head is bit-identical on the board to the same
+  mixed QDQ model compiled by hand, and agrees with ONNX Runtime. Quantizing
+  a float section (`int8` on a float model) waits for `rocket-quantize`.
 
-A CI job gates them on every pull request. Phases 3-5 are plans. It
+A CI job gates Phases 0-2 on every pull request. Phases 4-5 are plans. It
 builds on [quantize-in-compiler-design.md](quantize-in-compiler-design.md) (#133).
 
 The goal: a user runs
@@ -387,7 +392,9 @@ byte-identical to `spec::neutralize`, then retire it.
   - `--cpu` through sections byte-identical to `spec::neutralize`, then
     retire neutralize.
 
-**Phase 3: numerics per section.**
+**Phase 3: numerics per section.** *Done 2026-11-29 for QDQ models; see
+[results](#phase-3-results-2026-11-29). Per-section `rocket-quantize` and
+fp16 GPU sections remain.*
 - The numerics field, per-section `rocket-quantize` (#133), and fp16 GPU
   sections.
 - Gate: an int8 backbone with an fp16 head, exact on the board against ORT
@@ -965,6 +972,84 @@ Gates:
   softmax, and `--strict --place 'cpu op: GlobalAveragePool Softmax'`
   compiles. Checked against the nightly package; the existing CI steps still
   pass.
+
+## Phase 3 results (2026-11-29)
+
+Scope, decided with the user: `rocket-quantize`
+([quantize-in-compiler-design.md](quantize-in-compiler-design.md)) is not
+built, so nothing can quantize a float section. Phase 3 therefore starts
+from a QDQ model and makes the other direction work: running a quantized
+section in float. The fp16 GPU sections wait for Phase 4's mixed modules.
+
+What a rule's numerics do now (`rocket-compiler/src/numerics.rs`):
+
+| device | `fp16` | `int8` | `f32` |
+|---|---|---|---|
+| npu | float, or a QDQ section run in float | a QDQ section, int8 requant (the default for one) | refused: the NPU computes fp16 or int8 |
+| cpu | refused: no CPU fp16 path yet | a QDQ section, IREE's integer math | float, or a QDQ section run in float |
+| gpu | refused: not built | refused: float-only | float |
+
+`int8` on a node that isn't quantized is refused, naming `rocket-quantize`.
+
+How a QDQ section runs in float:
+
+- **On the torch IR, right after parsing**, every QuantizeLinear ->
+  DequantizeLinear pair *inside* the section is removed, through the MLIR C
+  API. A pair is inside when its Q reads a float-section node and every
+  reader of its DQ is one. The tensor between two float nodes stays float.
+  The section's boundary pairs stay, so it still reads the int8 codes the
+  backbone wrote, and its output is quantized for whatever reads it.
+- **`rocket.numerics`** (node -> numerics) goes on the module, read through
+  `RocketSections.h`. Seven QDQ rewrites check it on their central op and
+  leave a named node in float:
+  - `rocket-fuse-qdq-conv`'s conv, depthwise conv and matmul;
+  - `rocket-fuse-int8-requant-epilogue`;
+  - the int8 residual add, max pool and global average pool.
+
+  Without the check, a one-node section like a head `Gemm` sits between a
+  DQ and a Q and would still be folded into an int8 conv. With it, the
+  Gemm becomes an fp16 matmul.
+- **`tools/dequantize_onnx_section.py`** applies the same pair rule to the
+  ONNX, reading the float nodes from the compile's own `--report-json`. Its
+  output is the "same mixed QDQ model" ONNX Runtime runs.
+
+The gate: MobileNetV2 `ort_qdq` (stock ORT QDQ) with an fp16 head.
+- **Rule:** `npu fp16 between:
+  /features/features.18/features.18.2/Clip_output_0_DequantizeLinear_Output
+  -> output_QuantizeLinear_Input`.
+- **It selects** 7 nodes: GlobalAveragePool, Flatten and Gemm, plus the two
+  Q/DQ pairs between them, both of which are removed.
+- **The result:** the pool runs as an fp16 NPU pool and the Gemm as an fp16
+  NPU matmul. The default build has 53 NPU sites, with the head as an int8
+  1x1 conv; this one has 54.
+
+| check | result |
+|---|---|
+| `--place` module vs the mixed ONNX compiled with no rules | bytecode, source map, every executable and weight segment identical; only the build record's input and placement hashes differ |
+| the same, run on the board (first ImageNet eval image) | **bit-identical** |
+| board vs ORT on the mixed model, whole network | same top-1 and top-5; max\|diff\| 0.337 = 5 output-quantization steps. The int8 default build vs ORT on the original model is also 5 steps: the backbone's int8 rounding dominates |
+| head alone, identical int8 input (the codes from ORT's backbone), board fp16 vs ORT f32 | logits before the output Q: max\|diff\| 0.0063 on logits up to 8.2, about 8e-4 relative, as expected for an fp16 dot product over 1280 inputs. After the Q: 5 of 1000 logits differ, each by exactly one step; top-1 the same |
+
+Also checked:
+- **One-node section:** `npu fp16 nodes: /classifier/*` removes no pairs,
+  and the rewrite check alone turns the Gemm from `dense_conv2d [int8_accumulator]`
+  into `matmul [fp16]`.
+- **CPU head:** `cpu f32 nodes: /classifier/*` puts it on the CPU.
+- **Refusals:** `npu f32`, `cpu fp16` and `int8` on a float model are each
+  refused with the reason.
+- **Lit 66/66.** `rocket_place_numerics.mlir` is new: the same QDQ FC
+  twice, with the one named in `rocket.numerics` left as a matmul. It fails
+  against a library without the check.
+- **`cargo test -p rocket-compiler`: 92** (89 before).
+- **No `--place`, no change:** QDQ MobileNetV2, mnv2 int8 and ResNet50 fp16
+  differ from main only in the build record's library hash.
+
+Left open:
+- Quantizing float sections (`rocket-quantize`), fp16 on the CPU, and fp16
+  GPU sections.
+- The CI job can't exercise the rewrite check until a nightly carries it,
+  and there is no small QDQ fixture yet. Add both together.
+- Removed Q/DQ nodes still appear in the audit table, as `(folded)`.
 
 ## Decisions to make
 

@@ -75,6 +75,7 @@
 // (see `requantized-int8-conv-path`: the device rounds half away from zero
 // where the f32 reference rounds half to even).
 
+#include "RocketSections.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -534,6 +535,9 @@ struct FuseInt8RequantEpilogue : public OpRewritePattern<ConvOp> {
     auto accType = dyn_cast<RankedTensorType>(convOp.getResult(0).getType());
     if (!accType || !accType.getElementType().isSignlessInteger(32)) {
       return rewriter.notifyMatchFailure(convOp, "not an i32 convolution");
+    }
+    if (std::optional<std::string> section = rocketFloatNumerics(convOp)) {
+      return rewriter.notifyMatchFailure(convOp, *section);
     }
     // The per-channel factor operand is a constant of the channel extent.
     if (ShapedType::isDynamic(accType.getShape().back())) {

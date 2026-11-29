@@ -67,6 +67,7 @@
 // state the same arithmetic -- round half to even, clamp to
 // `[quant_min, quant_max]` -- so the rewrite is unchanged.
 
+#include "RocketSections.h"
 #include "RocketShapeQueries.h"
 #include "iree/compiler/Dialect/LinalgExt/IR/LinalgExtOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -468,6 +469,9 @@ struct FuseInt8ResidualAdd : public RewritePattern {
     if (!add || !rocket_shape::hasOneDataUse(add->getResult(0))) {
       return failure();
     }
+    if (std::optional<std::string> section = rocketFloatNumerics(add)) {
+      return rewriter.notifyMatchFailure(quant, *section);
+    }
     std::optional<Dequant> a = matchDequant(add.getDpsInputs()[0]);
     std::optional<Dequant> b = matchDequant(add.getDpsInputs()[1]);
     if (!a || !b) {
@@ -608,6 +612,9 @@ struct FuseInt8MaxPool : public RewritePattern {
     auto pool = output->input.getDefiningOp<linalg::PoolingNchwMaxOp>();
     if (!pool || !rocket_shape::hasOneDataUse(pool->getResult(0))) {
       return failure();
+    }
+    if (std::optional<std::string> section = rocketFloatNumerics(pool)) {
+      return rewriter.notifyMatchFailure(quant, *section);
     }
     // The init has to be -inf: anything else is a different reduction.
     auto initFill = pool.getDpsInits()[0].getDefiningOp<linalg::FillOp>();
@@ -772,6 +779,9 @@ struct FuseInt8GlobalAvgPool : public RewritePattern {
         divide.getDpsInputs()[0].getDefiningOp<linalg::PoolingNchwSumOp>();
     if (!pool || !pool->hasOneUse()) {
       return failure();
+    }
+    if (std::optional<std::string> section = rocketFloatNumerics(pool)) {
+      return rewriter.notifyMatchFailure(quant, *section);
     }
     if (!divisor) {
       return rewriteSymbolic(quant, *output, divide, pool, rewriter);

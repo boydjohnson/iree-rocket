@@ -6,20 +6,25 @@
 //
 // What `rocket-compiler` tells the plugin about placement, and the one
 // reading of it every consumer shares (agent-docs/device-placement-design.md,
-// Phase 2). Two module attributes, both on the top-level module and both
-// removed by the driver once the pin has run:
+// Phases 2 and 3). Three module attributes, all on the top-level module and
+// all removed by the driver once the pin has run:
 //
 // - `rocket.sections`: ONNX node name -> the device a `--place` rule chose
 //   (`npu`, `cpu`, `gpu`). An op whose location names a node placed off the
 //   NPU is not Rocket's.
+// - `rocket.numerics`: ONNX node name -> the float numerics a `--place` rule
+//   chose for it (`fp16`, `f32`), for nodes of a QDQ model a rule takes out
+//   of int8. The QDQ rewrites (`rocket-fuse-qdq-conv` and its siblings) leave
+//   such a node in float, between its DequantizeLinear and QuantizeLinear,
+//   and the driver has already removed the Q -> DQ pairs inside its section.
 // - `rocket.no_npu`: the device set has no NPU (`--cpu`, `--gpu`, and their
 //   old spelling `--no-offload`). No op is Rocket's, and the offload-only
 //   rewrites (`rocket-block-diagonal-grouped-conv`,
 //   `rocket-fold-constant-dequant`) stand down, so the CPU baseline is not
 //   charged for work that only pays on the NPU.
 //
-// Without either attribute nothing changes, which keeps every build that
-// asks for neither byte-identical.
+// Without them nothing changes, which keeps every build that asks for none
+// byte-identical.
 
 #ifndef IREE_ROCKET_SECTIONS_H_
 #define IREE_ROCKET_SECTIONS_H_
@@ -36,6 +41,7 @@
 namespace mlir::iree_compiler::IREE::HAL {
 
 inline constexpr llvm::StringLiteral kRocketSectionsAttrName = "rocket.sections";
+inline constexpr llvm::StringLiteral kRocketNumericsAttrName = "rocket.numerics";
 inline constexpr llvm::StringLiteral kRocketNoNpuAttrName = "rocket.no_npu";
 
 inline Operation *rocketTopLevel(Operation *op) {
@@ -90,6 +96,29 @@ inline std::optional<std::string> rocketSectionRefusal(Operation *op) {
     auto device = dyn_cast_or_null<StringAttr>(sections.get(name));
     if (device && device.getValue() != "npu") {
       return ("ONNX node '" + name + "' is placed on the " + device.getValue() +
+              " by --place")
+          .str();
+    }
+  }
+  return std::nullopt;
+}
+
+/// The float numerics a `--place` rule chose for some node `op`'s location
+/// names, if one did: a QDQ rewrite must leave `op` in float.
+inline std::optional<std::string> rocketFloatNumerics(Operation *op) {
+  if (!op) {
+    return std::nullopt;
+  }
+  auto numerics =
+      rocketTopLevel(op)->getAttrOfType<DictionaryAttr>(kRocketNumericsAttrName);
+  if (!numerics) {
+    return std::nullopt;
+  }
+  llvm::SmallVector<llvm::StringRef> names;
+  rocketCollectNodeNames(op->getLoc(), names);
+  for (llvm::StringRef name : names) {
+    if (auto choice = dyn_cast_or_null<StringAttr>(numerics.get(name))) {
+      return ("ONNX node '" + name + "' runs " + choice.getValue() +
               " by --place")
           .str();
     }
