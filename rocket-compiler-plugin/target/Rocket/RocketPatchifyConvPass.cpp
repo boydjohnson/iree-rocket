@@ -31,10 +31,18 @@
 // IREE fuses with the channels-last transpose that precedes it.
 //
 // Rows or columns a floor-mode convolution never reads (H not a multiple of
-// the stride) are cropped first. Only static shapes, unit dilation and a
-// kernel larger than 1x1 are rewritten; a 1x1 convolution is already the
-// matmul the planner handles.
+// the stride) are cropped first. Only unit dilation and a kernel larger than
+// 1x1 are rewritten; a 1x1 convolution is already the matmul the planner
+// handles.
+//
+// Symbolic height and width (agent-docs/runtime-shapes-design.md, "BLIP at a
+// symbolic resolution") take the same rewrite with every spatial size a
+// value: the output extents come from the init, the crop is a slice to
+// `OH*kh x OW*kw` (a no-op when the extent divides), and the matmul's row
+// count is `N*OH*OW`, which `rocketExtentRange` bounds as a product. Batch,
+// channels, features and the filter must be static.
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -59,10 +67,15 @@ struct PatchifyConv : OpRewritePattern<linalg::Conv2DNhwcHwcfOp> {
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto filterType = dyn_cast<RankedTensorType>(filter.getType());
     auto initType = dyn_cast<RankedTensorType>(init.getType());
-    if (!inputType || !filterType || !initType ||
-        !inputType.hasStaticShape() || !filterType.hasStaticShape() ||
-        !initType.hasStaticShape()) {
-      return rewriter.notifyMatchFailure(conv, "dynamic shape");
+    if (!inputType || !filterType || !initType || !filterType.hasStaticShape() ||
+        inputType.getRank() != 4 || initType.getRank() != 4) {
+      return rewriter.notifyMatchFailure(conv, "dynamic filter");
+    }
+    // Only the spatial extents may be symbolic.
+    for (RankedTensorType type : {inputType, initType}) {
+      if (type.isDynamicDim(0) || type.isDynamicDim(3)) {
+        return rewriter.notifyMatchFailure(conv, "dynamic batch or channels");
+      }
     }
 
     int64_t kh = filterType.getDimSize(0);
@@ -82,51 +95,87 @@ struct PatchifyConv : OpRewritePattern<linalg::Conv2DNhwcHwcfOp> {
     }
 
     int64_t batch = inputType.getDimSize(0);
-    int64_t height = inputType.getDimSize(1);
-    int64_t width = inputType.getDimSize(2);
-    int64_t outHeight = initType.getDimSize(1);
-    int64_t outWidth = initType.getDimSize(2);
-    if (inputType.getDimSize(3) != channels ||
-        initType.getDimSize(0) != batch || initType.getDimSize(3) != features ||
-        outHeight != height / kh || outWidth != width / kw || outHeight == 0 ||
-        outWidth == 0) {
+    if (inputType.getDimSize(3) != channels || initType.getDimSize(0) != batch ||
+        initType.getDimSize(3) != features) {
       return rewriter.notifyMatchFailure(conv, "inconsistent extents");
+    }
+    bool symbolic = !inputType.hasStaticShape() || !initType.hasStaticShape();
+    if (!symbolic) {
+      int64_t height = inputType.getDimSize(1);
+      int64_t width = inputType.getDimSize(2);
+      int64_t outHeight = initType.getDimSize(1);
+      int64_t outWidth = initType.getDimSize(2);
+      if (outHeight != height / kh || outWidth != width / kw || outHeight == 0 ||
+          outWidth == 0) {
+        return rewriter.notifyMatchFailure(conv, "inconsistent extents");
+      }
     }
 
     Location loc = conv.getLoc();
     Type inputElement = inputType.getElementType();
+    SmallVector<OpFoldResult> inSizes = tensor::getMixedSizes(rewriter, loc, input);
+    SmallVector<OpFoldResult> outSizes = tensor::getMixedSizes(rewriter, loc, init);
+    auto staticOrDynamic = [](OpFoldResult size) {
+      if (auto attr = dyn_cast<Attribute>(size)) {
+        return cast<IntegerAttr>(attr).getInt();
+      }
+      return ShapedType::kDynamic;
+    };
+    // `out * k` as a size, folded when `out` is a constant.
+    auto scaled = [&](OpFoldResult out, int64_t k) -> OpFoldResult {
+      if (auto attr = dyn_cast<Attribute>(out)) {
+        return rewriter.getIndexAttr(cast<IntegerAttr>(attr).getInt() * k);
+      }
+      return arith::MulIOp::create(rewriter, loc, cast<Value>(out),
+                                   arith::ConstantIndexOp::create(rewriter, loc, k))
+          .getResult();
+    };
+    OpFoldResult outHeight = outSizes[1], outWidth = outSizes[2];
+    OpFoldResult readHeight = scaled(outHeight, kh), readWidth = scaled(outWidth, kw);
+    int64_t oh = staticOrDynamic(outHeight), ow = staticOrDynamic(outWidth);
+    auto times = [](int64_t a, int64_t b) {
+      return ShapedType::isDynamic(a) || ShapedType::isDynamic(b) ? ShapedType::kDynamic
+                                                                    : a * b;
+    };
 
-    // Crop what a floor-mode convolution never reads.
-    if (height != outHeight * kh || width != outWidth * kw) {
+    // Crop what a floor-mode convolution never reads. With symbolic extents
+    // the slice is unconditional; it reads everything when the stride
+    // divides.
+    if (symbolic || staticOrDynamic(inSizes[1]) != staticOrDynamic(readHeight) ||
+        staticOrDynamic(inSizes[2]) != staticOrDynamic(readWidth)) {
       SmallVector<OpFoldResult> offsets(4, rewriter.getIndexAttr(0));
-      SmallVector<OpFoldResult> sizes = {
-          rewriter.getIndexAttr(batch), rewriter.getIndexAttr(outHeight * kh),
-          rewriter.getIndexAttr(outWidth * kw),
-          rewriter.getIndexAttr(channels)};
+      SmallVector<OpFoldResult> sizes = {rewriter.getIndexAttr(batch), readHeight,
+                                         readWidth, rewriter.getIndexAttr(channels)};
       SmallVector<OpFoldResult> unit(4, rewriter.getIndexAttr(1));
-      input = tensor::ExtractSliceOp::create(rewriter, loc, input, offsets,
-                                             sizes, unit);
+      input = tensor::ExtractSliceOp::create(
+          rewriter, loc,
+          RankedTensorType::get({batch, times(oh, kh), times(ow, kw), channels},
+                                inputElement),
+          input, offsets, sizes, unit);
     }
 
     // [N, OH*kh, OW*kw, C] -> [N, OH, kh, OW, kw, C]
-    auto patchedType = RankedTensorType::get(
-        {batch, outHeight, kh, outWidth, kw, channels}, inputElement);
+    auto patchedType =
+        RankedTensorType::get({batch, oh, kh, ow, kw, channels}, inputElement);
+    SmallVector<OpFoldResult> patchedSizes = {
+        rewriter.getIndexAttr(batch), outHeight, rewriter.getIndexAttr(kh),
+        outWidth, rewriter.getIndexAttr(kw), rewriter.getIndexAttr(channels)};
     Value patched = tensor::ExpandShapeOp::create(
         rewriter, loc, patchedType, input,
-        SmallVector<ReassociationIndices>{{0}, {1, 2}, {3, 4}, {5}});
+        SmallVector<ReassociationIndices>{{0}, {1, 2}, {3, 4}, {5}}, patchedSizes);
 
     // -> [N, OH, OW, kh, kw, C]
-    SmallVector<int64_t> patchMajorShape = {batch, outHeight, outWidth,
-                                            kh,    kw,        channels};
-    Value empty = tensor::EmptyOp::create(rewriter, loc, patchMajorShape,
-                                          inputElement);
+    SmallVector<OpFoldResult> patchMajorSizes = {
+        rewriter.getIndexAttr(batch), outHeight, outWidth, rewriter.getIndexAttr(kh),
+        rewriter.getIndexAttr(kw), rewriter.getIndexAttr(channels)};
+    Value empty = tensor::EmptyOp::create(rewriter, loc, patchMajorSizes, inputElement);
     Value patchMajor =
         linalg::TransposeOp::create(rewriter, loc, patched, empty,
                                     ArrayRef<int64_t>{0, 1, 3, 2, 4, 5})
             .getResult()[0];
 
     // -> [N*OH*OW, kh*kw*C]
-    int64_t rows = batch * outHeight * outWidth;
+    int64_t rows = times(batch, times(oh, ow));
     int64_t depth = kh * kw * channels;
     Value lhs = tensor::CollapseShapeOp::create(
         rewriter, loc, RankedTensorType::get({rows, depth}, inputElement),
@@ -147,8 +196,8 @@ struct PatchifyConv : OpRewritePattern<linalg::Conv2DNhwcHwcfOp> {
                                  ValueRange{lhs, rhs}, ValueRange{acc})
             .getResult(0);
     rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(
-        conv, initType, product,
-        SmallVector<ReassociationIndices>{{0, 1, 2}, {3}});
+        conv, initType, product, SmallVector<ReassociationIndices>{{0, 1, 2}, {3}},
+        outSizes);
     return success();
   }
 };
@@ -168,7 +217,7 @@ struct RocketPatchifyConvPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const final {
-    registry.insert<linalg::LinalgDialect, tensor::TensorDialect>();
+    registry.insert<arith::ArithDialect, linalg::LinalgDialect, tensor::TensorDialect>();
   }
 
   void runOnOperation() final {

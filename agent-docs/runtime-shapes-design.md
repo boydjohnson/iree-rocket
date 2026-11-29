@@ -2061,7 +2061,63 @@ So two compile-time rewrites are still static-only:
 - the softmax rewrites, `rocket-defer-softmax-normalization` and whatever
   splits the softmax into the reductions static gets.
 
-They are the next levers, about 80 ms and 50 ms. Not done here.
+They are the next levers, about 80 ms and 50 ms.
+
+### Both levers, symbolic (2026-11-29)
+
+- **`rocket-patchify-conv-to-matmul` at symbolic extents.**
+  - The rewrite is reshapes and one transpose, so every spatial size became
+    a value taken from the init. The crop to `OH*16 x OW*16` is an
+    unconditional slice, and the matmul has `OH*OW` rows, which
+    `rocketExtentRange` bounds as a product.
+  - Batch, channels, features and the filter must still be static.
+  - The patch embedding is on the NPU again: 170 NPU sites, the same as
+    static.
+  - The slice is a `slow_memcpy` of the 0.9 MB image.
+- **`rocket-defer-softmax-normalization` at symbolic extents.**
+  - The payoff gate (keys N longer than the head dim D) uses N's lower bound
+    from `rocketExtentRange`, and declines when N could be D or shorter, or
+    has no bound.
+  - New tensors take mixed sizes. The divisor check lets a dynamic dim match
+    a dynamic dim.
+  - The single-use checks skip shape queries, and the pass retires them
+    (`RocketShapeQueries.h`).
+  - The vision softmax becomes the same reductions static gets.
+- Found here and fixed on #180's branch: a use-after-free in the interval
+  fallback. Ranging over `collapse.getReassociationIndices()[dim]` reads a
+  destroyed temporary. The patch embedding's collapse was the first path to
+  reach it, and it crashed the compiler.
+
+Gates:
+
+- Lit 82/82. New: `@symbolic_patch_embedding` and
+  `@symbolic_channels_decline`; `@symbolic_keys`,
+  `@symbolic_short_keys_declined` and `@unbounded_keys_declined`.
+- Byte gate against the #180 lib: twelve builds identical apart from the
+  library hash. They are the ten CNN builds, the symbolic BERT (whose keys
+  are `[1..512]`, so the softmax gate declines) and the *static* BLIP.
+- Board: bit-for-bit the same error as before against the f32 export at
+  all six sizes. For example 384: max|d| 0.029, cos 0.999997; 300x300:
+  0.030, 0.999994.
+
+| ms, median of 5, 3 passes | static 384 | symbolic 384 | symbolic 256x384 | symbolic 448x448 |
+|---|---|---|---|---|
+| #180 | 736-741 | 920-938 | 601-604 | 1515-1521 |
+| this change | | 803-811 | 508-518 | 1461-1475 |
+
+**What is left at 384, about 65 ms (9%).** `perf`: the softmax reductions
+now match static to within 0.5 ms each. The remainder is mostly the QKV
+head split.
+
+- IREE emits each `Gather` of a constant index over the
+  `[N, 3, 12, 64]` reshape as a flat gather loop. Its index math divides by
+  N.
+- Static's N is the constant 577, so the divides compile to multiplies.
+  Symbolic's is a run-time divide per element.
+- That is `elementwise_broadcast_D_f16`, 46.8 ms against static's 12.5.
+- Rewriting a constant-index `Gather` into a `Slice` at import would remove
+  the divides, from static models too, but it changes every model with such
+  a gather. Not done here.
 
 ## Phases and gates
 
