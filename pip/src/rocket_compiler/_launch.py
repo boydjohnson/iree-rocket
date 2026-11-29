@@ -9,13 +9,19 @@ installed package, whatever directory the script itself was run from.
 The import tools run as scripts, not as imported modules: `import_onnx.py`
 imports its siblings by bare name and re-runs itself and
 `import_onnx_named.py` by path, which only works with the script's own
-directory first on `sys.path`. They run under this interpreter, the one this
+directory first on `sys.path`.
+
+`rocket-compiler calibrate` loads onnxruntime's C library. Unless
+`$ORT_DYLIB_PATH` already names one, the launcher points it at the copy in
+this environment's `onnxruntime` wheel, so the int8 recipe needs no
+`--onnxruntime-lib`. Compiling never loads it. They run under this interpreter, the one this
 package's `iree-base-compiler` is installed in, unless `$IREE_IMPORT_PYTHON`
 says otherwise (`iree_import_python` in import_onnx.py).
 """
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -29,7 +35,27 @@ def _exec(program: Path, argv: list[str]) -> None:
     os.execv(program, argv + sys.argv[1:])
 
 
+def _onnxruntime_library() -> Path | None:
+    """This environment's onnxruntime/capi/libonnxruntime.so.<version>.
+
+    Found without importing onnxruntime, which would load it and numpy into
+    a process that is about to exec the compiler.
+    """
+    spec = importlib.util.find_spec("onnxruntime")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    for location in spec.submodule_search_locations:
+        found = sorted((Path(location) / "capi").glob("libonnxruntime.so*"))
+        if found:
+            return found[-1]
+    return None
+
+
 def rocket_compiler() -> None:
+    if not os.environ.get("ORT_DYLIB_PATH"):
+        library = _onnxruntime_library()
+        if library is not None:
+            os.environ["ORT_DYLIB_PATH"] = str(library)
     _exec(_NATIVE / "bin" / "rocket-compiler", ["rocket-compiler"])
 
 
@@ -43,3 +69,7 @@ def import_onnx() -> None:
 
 def qoperator_expand() -> None:
     _run_tool("qoperator_expand.py")
+
+
+def quantize_prepare() -> None:
+    _run_tool("quantize_prepare.py")

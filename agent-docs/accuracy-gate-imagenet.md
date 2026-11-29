@@ -47,6 +47,35 @@ subset against torchvision's published 80.86 / 72.15 on all 50000, for the
 `IMAGENET1K_V2` weights both ONNX files hold (their classifier weights match
 torchvision's V2 checkpoints exactly, and not V1).
 
+## The documented path: `rocket-compiler calibrate` (2026-11-29)
+
+The `rc_*` variants are quantized inside the compiler, the documented way
+([onnx-to-numbers.md step 9](onnx-to-numbers.md#9-int8-quantize-inside-the-compiler)):
+`tools/quantize_prepare.py`, then `rocket-compiler calibrate` at its default
+of one onnxruntime thread, then `compile --quantize-ranges` with the flags
+of the `ours_*` variant beside them. They use the same 500 calibration
+images. The only difference from the Python model is the ranges:
+`quantize_onnx_int8.py` calibrated on one thread per physical core, and
+onnxruntime's conv kernels give ranges a few ulp apart at different thread
+counts. NPU arm, 10000 images, orangepi at 600 MHz, compiler at `5c295e7`.
+There is no ORT arm, because no quantized `.onnx` exists.
+
+| model | variant | NPU top-1 | Python model's NPU top-1 | vs Python model (pp, 95%) | agree w/ Python model | NPU vs fp32 ORT |
+|---|---|---|---|---|---|---|
+| ResNet50 | **`rc_skip_cls_pc`** | **80.86** | 80.92 (`ours_skip_cls_pc`) | -0.06 ± 0.19 | 98.54% | -0.41 ± 0.34 |
+| ResNet50 | `rc_skip_cls` | 79.28 | 79.27 (`ours_skip_cls`) | +0.01 ± 0.12 | 99.48% | -1.99 ± 0.48 |
+| MobileNetV2 | **`rc_cls_pc`** | **71.79** | 71.89 (`ours_cls_pc`) | -0.10 ± 0.15 | 98.79% | -0.24 ± 0.32 |
+| MobileNetV2 | `rc_cls` | 66.77 | 66.87 (`ours_cls`) | -0.10 ± 0.10 | 99.46% | -5.26 ± 0.65 |
+
+All four are within their 95% interval of the published Python numbers
+(MobileNetV2 per-tensor only just: its interval is [-0.20, +0.004]). The two
+per-channel rows are bit-identical, image for image, to the 1-thread
+measurement in
+[quantize-in-compiler-design.md](quantize-in-compiler-design.md#phase-1-results-2026-11-29).
+`calibrate --intra-op-threads 0` on the machine that made the Python model
+reproduces its logits exactly (same note). So the `ours_*` rows above are
+the reference, and these rows are what a user of the documented path gets.
+
 ## What it shows
 
 1. **Per-tensor weight scales are the loss, and they were our default.**
@@ -69,15 +98,19 @@ torchvision's V2 checkpoints exactly, and not V1).
 
 **Recommended recipes**, best accuracy at the best NPU latency in this table:
 
-- ResNet50: `quantize_onnx_int8.py --quantize-residual-skip
-  --quantize-classifier` (-0.35, 18.6 ms), or stock `ort_qdq_pc` (-0.38,
-  18.6 ms).
-- MobileNetV2: `quantize_onnx_int8.py --quantize-classifier` (-0.14, 8.6 ms),
-  or `ort_qdq_pc` (-0.22, 8.6 ms).
+- ResNet50: `--quantize-residual-skip --quantize-classifier` (-0.35,
+  18.6 ms), or stock `ort_qdq_pc` (-0.38, 18.6 ms).
+- MobileNetV2: `--quantize-classifier` (-0.14, 8.6 ms), or `ort_qdq_pc`
+  (-0.22, 8.6 ms).
 
-Per-channel is the tool's default from this change on, so neither recipe
-names it. `--no-per-channel` reproduces the old per-tensor output byte for
-byte.
+Since 2026-11-29 those flags go to `rocket-compiler calibrate` and `compile
+--quantize-ranges`, which quantize inside the compiler
+([onnx-to-numbers.md step 9](onnx-to-numbers.md#9-int8-quantize-inside-the-compiler)).
+The table's `ours_*` rows were measured with `tools/quantize_onnx_int8.py`
+and its flags of the same names. That script is now the frozen reference.
+The compiler path's own rows are in
+[the next section](#the-documented-path-rocket-compiler-calibrate-2026-11-29).
+Per-channel is the default on both paths, so neither recipe names it.
 
 ## `--per-channel` (now the default), and why it is not just `per_channel=True`
 
@@ -152,7 +185,7 @@ Then, with a `libIREECompiler.so` built from the same sources:
 ```sh
 G=tools/accuracy_gate/accuracy_gate.py
 python $G prepare                      # download, split, preprocess (~10 min)
-python $G quantize                     # every variant's .onnx
+python $G quantize                     # every variant's .onnx (rc_*: the prepared model)
 python $G ort                          # host arms
 python $G compile --compiler-lib $LIB \
   --compiler-flag=--iree-flag=--iree-llvmcpu-embedded-linker-path=$IREE_LLD
@@ -162,10 +195,13 @@ python $G score                        # writes score.md and score.json
 ```
 
 Every stage skips what already exists, and `--models` / `--variants` narrow
-it. The preprocessing is the weights' own torchvision transform
+it. For the `rc_*` variants, `compile` also runs `rocket-compiler
+calibrate` with the same `--compiler-lib` and this Python's onnxruntime
+(`--onnxruntime-lib` to override) before compiling. They have no `ort` arm. The preprocessing is the weights' own torchvision transform
 ([`tools/imagenet_preprocess.py`](../tools/imagenet_preprocess.py): resize
 232, crop 224, per-channel mean/std), shared with
-`quantize_onnx_int8.py --torchvision-weights` so calibration and evaluation
+`quantize_prepare.py --torchvision-weights` (and the frozen
+`quantize_onnx_int8.py`'s flag of that name) so calibration and evaluation
 cannot drift apart. The tool's old `--calibration-dir` defaults (a scalar
 0.5/0.5 normalization and a 256 resize) are the Google MobileNet convention,
 not torchvision's.

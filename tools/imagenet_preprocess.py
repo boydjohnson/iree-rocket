@@ -5,8 +5,9 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """The eval transform a torchvision classifier was trained against, as numpy.
 
-One place for it, so calibration (`quantize_onnx_int8.py --calibration-dir`)
-and evaluation (`accuracy_gate/accuracy_gate.py`) cannot drift apart. The
+One place for it, so calibration (`quantize_prepare.py --calibration-dir`, and
+the frozen `quantize_onnx_int8.py --torchvision-weights`) and evaluation
+(`accuracy_gate/accuracy_gate.py`) cannot drift apart. The
 transform comes from the weights enum itself rather than being restated: the
 `.DEFAULT` weights `export_onnx.py` exports are `IMAGENET1K_V2` for ResNet50
 and MobileNetV2, which resize the short side to 232 (not the classic 256)

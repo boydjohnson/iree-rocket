@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+# Copyright 2026 The iree-rocket Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Prepare a float ONNX model for int8 quantization inside rocket-compiler.
+
+This is the Python step that stays when rocket-compiler quantizes
+(agent-docs/quantize-in-compiler-design.md). It does two jobs, and does not
+quantize anything:
+
+  1. **The prepared model.** It pins the batch to 1, then runs onnxruntime's
+     `quant_pre_process` (symbolic shape inference and ORT's basic graph
+     optimizations). That is the model you import, calibrate and compile.
+     The output is byte-identical to what
+     `tools/quantize_onnx_int8.py --keep-prepared` writes, so ranges and
+     modules made from it match the Python-quantized reference.
+
+  2. **The calibration inputs**, written as one `.npy` per sample for
+     `rocket-compiler calibrate --calibration-inputs`. The sources are:
+     - a directory of images, preprocessed with a torchvision weights enum's
+       own eval transform (`--torchvision-weights`, the transform
+       `tools/imagenet_preprocess.py` shares with the accuracy gate);
+     - an already-preprocessed `[N, ...]` array (`--calibration-npy`);
+     - random inputs (`--synthetic-calibration`), for bring-up only.
+     Any other preprocessing can write the `.npy` files itself: one float32
+     sample per file, of the model's input shape, read in name order.
+
+The whole recipe:
+
+    tools/quantize_prepare.py --input m.f32.onnx --output m/m.prepared.onnx \\
+      --calibration-dir images/ --torchvision-weights ResNet50_Weights.DEFAULT \\
+      --calibration-out m/calib
+    tools/import_onnx.py m/m.prepared.onnx --out-dir m --skip-oracle
+    rocket-compiler calibrate --input m/m.prepared.mlir --onnx m/m.prepared.onnx \\
+      --calibration-inputs m/calib --output m/m.ranges.json
+    rocket-compiler compile --input m/m.prepared.mlir --quantize-ranges m/m.ranges.json \\
+      --output m.int8.vmfb --llvmcpu-target-triple aarch64-linux-gnu
+
+`calibrate` loads onnxruntime's C library. This tool prints where this
+Python's copy is, for `--onnxruntime-lib` or `$ORT_DYLIB_PATH`.
+
+Needs onnx, onnxruntime and numpy; `--calibration-dir` also needs Pillow and
+torchvision.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import onnx
+from onnx import shape_inference
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def pin_batch(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Replace every symbolic dim on the graph boundary with 1 and re-infer.
+
+    The same function as `quantize_onnx_int8.pin_batch`, kept separate so
+    the frozen reference script stays self-contained.
+    """
+
+    def pin(values) -> None:
+        for value in values:
+            for dim in value.type.tensor_type.shape.dim:
+                if dim.HasField("dim_param"):
+                    dim.ClearField("dim_param")
+                    dim.dim_value = 1
+
+    pin(model.graph.input)
+    pin(model.graph.output)
+    # Stale value_info carries the old symbolic dims through inference and
+    # produces a model that disagrees with its own inputs.
+    del model.graph.value_info[:]
+    return shape_inference.infer_shapes(model)
+
+
+def prepare(source: Path, out: Path) -> onnx.ModelProto:
+    from onnxruntime.quantization.shape_inference import quant_pre_process
+
+    model = pin_batch(onnx.load(source))
+    with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
+        pinned = Path(scratch) / f"{out.stem}.pinned.onnx"
+        onnx.save(model, pinned)
+        # ORT recommends this before static quantization: without its shape
+        # inference and constant folding the calibrator sees far fewer
+        # tensors, and the taps would index a different graph.
+        quant_pre_process(str(pinned), str(out), skip_symbolic_shape=False)
+    return model
+
+
+def input_shape(model: onnx.ModelProto) -> tuple[str, list[int]]:
+    initializers = {init.name for init in model.graph.initializer}
+    inputs = [i for i in model.graph.input if i.name not in initializers]
+    if len(inputs) != 1:
+        raise SystemExit(
+            f"the model has {len(inputs)} inputs; rocket-compiler calibrate "
+            "takes single-input models only"
+        )
+    value = inputs[0]
+    if value.type.tensor_type.elem_type != onnx.TensorProto.FLOAT:
+        raise SystemExit(f"input {value.name} is not float32")
+    return value.name, [d.dim_value for d in value.type.tensor_type.shape.dim]
+
+
+def image_samples(directory: Path, count: int, weights: str) -> np.ndarray:
+    from PIL import Image
+
+    from imagenet_preprocess import describe, preprocess, torchvision_transform
+
+    paths = sorted(p for p in directory.rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES)
+    if not paths:
+        raise SystemExit(f"no images found under {directory}")
+    paths = paths[:count]
+    transform = torchvision_transform(weights)
+    print(f"preprocessing {len(paths)} image(s) from {directory} as {weights}: {describe(transform)}")
+    return np.stack([preprocess(Image.open(p), transform) for p in paths])
+
+
+def synthetic_samples(count: int, shape: list[int]) -> np.ndarray:
+    """Standard-normal inputs: a model that runs, with meaningless accuracy."""
+    rng = np.random.default_rng(20260830)
+    return rng.standard_normal((count, *shape[1:])).astype(np.float32)
+
+
+def refuse_stale(out: Path) -> None:
+    stale = sorted(out.glob("*.npy")) if out.is_dir() else []
+    if stale:
+        raise SystemExit(f"{out} already holds {len(stale)} .npy file(s); calibrate reads them all")
+
+
+def write_samples(samples: np.ndarray, shape: list[int], out: Path) -> None:
+    if list(samples.shape[1:]) != shape[1:]:
+        raise SystemExit(
+            f"calibration samples are {list(samples.shape[1:])} per sample; "
+            f"the model's input is {shape}"
+        )
+    refuse_stale(out)
+    out.mkdir(parents=True, exist_ok=True)
+    width = max(5, len(str(len(samples) - 1)))
+    for i in range(len(samples)):
+        np.save(out / f"calib_{i:0{width}d}.npy", samples[i : i + 1].astype(np.float32))
+    print(f"wrote {len(samples)} calibration input(s) to {out}")
+
+
+def onnxruntime_library() -> Path | None:
+    import onnxruntime
+
+    capi = Path(onnxruntime.__file__).resolve().parent / "capi"
+    found = sorted(capi.glob("libonnxruntime.so*"))
+    return found[-1] if found else None
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--input", type=Path, help="float32 .onnx model")
+    parser.add_argument("--output", type=Path, help="the prepared .onnx to write")
+    parser.add_argument(
+        "--calibration-out",
+        type=Path,
+        metavar="DIR",
+        help="write the calibration inputs here, one .npy per sample "
+        "(for `rocket-compiler calibrate --calibration-inputs DIR`)",
+    )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--calibration-dir", type=Path, metavar="IMAGES", help="a directory of calibration images")
+    source.add_argument(
+        "--calibration-npy",
+        type=Path,
+        metavar="ARRAY",
+        help="an already-preprocessed float32 array, [N, ...input dims without batch]",
+    )
+    source.add_argument(
+        "--synthetic-calibration",
+        type=int,
+        metavar="N",
+        help="N random inputs. The model runs, but its accuracy is meaningless: "
+        "for bringing up the offload path, never for judging accuracy",
+    )
+    parser.add_argument(
+        "--torchvision-weights",
+        metavar="ENUM.MEMBER",
+        help="with --calibration-dir: preprocess with these weights' eval transform, "
+        "e.g. ResNet50_Weights.DEFAULT",
+    )
+    parser.add_argument(
+        "--calibration-count",
+        type=int,
+        default=500,
+        help="with --calibration-dir: use the first N images in name order (default 500)",
+    )
+    parser.add_argument(
+        "--print-onnxruntime-lib",
+        action="store_true",
+        help="print this Python's libonnxruntime.so, for `calibrate --onnxruntime-lib`, and exit",
+    )
+    args = parser.parse_args()
+
+    if args.print_onnxruntime_lib:
+        lib = onnxruntime_library()
+        if lib is None:
+            raise SystemExit("this onnxruntime has no libonnxruntime.so under capi/")
+        print(lib)
+        return
+    if not (args.input and args.output):
+        parser.error("--input and --output are required")
+    has_source = args.calibration_dir or args.calibration_npy or args.synthetic_calibration
+    if bool(args.calibration_out) != bool(has_source):
+        parser.error("--calibration-out goes with one of --calibration-dir, --calibration-npy, --synthetic-calibration")
+    if args.calibration_dir and not args.torchvision_weights:
+        parser.error(
+            "--calibration-dir needs --torchvision-weights; for any other preprocessing, "
+            "write the .npy files yourself or pass --calibration-npy"
+        )
+
+    if args.calibration_out:
+        refuse_stale(args.calibration_out)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    print(f"pinning batch to 1 and running quant_pre_process: {args.input} -> {args.output}")
+    model = prepare(args.input, args.output)
+    name, shape = input_shape(model)
+    print(f"input {name}: {shape}")
+
+    if args.calibration_out:
+        if args.calibration_dir:
+            samples = image_samples(args.calibration_dir, args.calibration_count, args.torchvision_weights)
+        elif args.calibration_npy:
+            samples = np.load(args.calibration_npy)
+            print(f"{len(samples)} sample(s) from {args.calibration_npy}")
+        else:
+            samples = synthetic_samples(args.synthetic_calibration, shape)
+            print(
+                f"WARNING: {len(samples)} RANDOM calibration inputs. The model will run, "
+                "but its accuracy is meaningless.",
+                file=sys.stderr,
+            )
+        write_samples(samples, shape, args.calibration_out)
+
+    lib = onnxruntime_library()
+    if lib is not None:
+        print(f"onnxruntime library for calibrate: {lib}")
+
+
+if __name__ == "__main__":
+    main()

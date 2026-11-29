@@ -30,7 +30,9 @@ pub enum Command {
     /// Calibrate a float model for `--quantize-ranges`: run it with
     /// onnxruntime over `.npy` inputs and write the min and max of every
     /// tensor the `rocket-quantize` pass reads a range for, as
-    /// `ranges.json`. agent-docs/quantize-in-compiler-design.md, Phase 1.
+    /// `ranges.json`. `tools/quantize_prepare.py` prepares the model and
+    /// writes the inputs; the recipe is in agent-docs/onnx-to-numbers.md,
+    /// step 9.
     Calibrate(CalibrateArgs),
 }
 
@@ -333,16 +335,15 @@ pub struct QuantizeArgs {
     /// Quantize this float model to int8 with the calibrated ranges in this
     /// `ranges.json`: uint8 asymmetric activations, int8 symmetric
     /// per-channel weights, int32 biases, Relu and Clip(0, 6) folded into the
-    /// convolution in front of them, written as the QuantizeLinear /
-    /// DequantizeLinear form `tools/quantize_onnx_int8.py --per-channel`
-    /// writes. The file is tied to one import of one model and one set of
-    /// these options by a fingerprint of its tap list, and the compile is
-    /// refused when they do not match. `rocket-compiler calibrate` writes
-    /// it, as does `quantize_onnx_int8.py --quantize-taps ... --ranges-output
-    /// ...` (Phase 0); both take the ranges from onnxruntime's own kernels.
-    /// The file's hash is recorded in the module's build record. A shape set
-    /// is quantized body by body from the one file, made for one of its
-    /// shapes.
+    /// convolution in front of them, written as QuantizeLinear /
+    /// DequantizeLinear (the form the frozen reference,
+    /// `tools/quantize_onnx_int8.py --per-channel`, writes). The file is tied
+    /// to one import of one model and one set of these options by a
+    /// fingerprint of its tap list, and the compile is refused when they do
+    /// not match. `rocket-compiler calibrate` writes it, with the same
+    /// options. The file's hash is recorded in the module's build record. A
+    /// shape set is quantized body by body from the one file, made for one
+    /// of its shapes.
     #[arg(long, value_name = "RANGES")]
     pub quantize_ranges: Option<PathBuf>,
 
@@ -388,9 +389,10 @@ pub struct CalibrateArgs {
     #[arg(long)]
     pub input: PathBuf,
 
-    /// The ONNX model the import was made from. For the Phase 0 reference,
-    /// the prepared model (`quantize_onnx_int8.py --keep-prepared`). Taps map
-    /// to its tensors by op ordinal, checked by op type, node name and shape.
+    /// The ONNX model the import was made from: the prepared model
+    /// `tools/quantize_prepare.py` writes (batch pinned, onnxruntime's
+    /// `quant_pre_process` applied). Taps map to its tensors by op ordinal,
+    /// checked by op type, node name and shape.
     #[arg(long)]
     pub onnx: PathBuf,
 

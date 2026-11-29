@@ -128,6 +128,15 @@ install gives
 Without it, those Python packages go in a venv you set up yourself. See
 [`pip/`](pip).
 
+**int8.** The compiler quantizes a float model itself, from ranges it
+calibrates with onnxruntime: `tools/quantize_prepare.py` prepares the model
+and writes the calibration images as `.npy`, then `rocket-compiler calibrate`
+and `rocket-compiler compile --quantize-ranges` do the rest. The recipe is
+[step 9 of the walkthrough](agent-docs/onnx-to-numbers.md#9-int8-quantize-inside-the-compiler),
+and the ImageNet cost of each option is in the
+[accuracy gate](agent-docs/accuracy-gate-imagenet.md). A model onnxruntime
+already quantized imports and compiles like a float one.
+
 `audit` is the command worth running first on any model of your own: it prints
 one line per convolution and matmul -- shape, precision, where it went, and
 the decisive reason -- then reconciles that against the dispatches the
