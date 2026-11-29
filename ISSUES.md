@@ -27,8 +27,9 @@ is which MLIR operations the hardware could run but no compiled model reaches
 yet.
 
 Reordered and re-ranked 2026-11-29 at main `7f8fbc6`; C11 (it did not
-reproduce), C14 (root-caused, fixed at import) and C18 (not a defect: fp16
-noise at one element) closed the same day and the ranks below were
+reproduce), C14 (root-caused, fixed at import), C18 (not a defect: fp16
+noise at one element), P10 (superseded by the softmax deferral) and P12
+(Conv1d on the NPU) closed the same day and the ranks below were
 renumbered. The old "Suggested order" (last revised 2026-11-25) is kept in the
 archive, because its history of overturned verdicts is the context for several
 entries below.
@@ -47,22 +48,21 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
 | 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs 2026-11-29, exact; Qwen3 prefill 1314 -> 721 ms, BLIP flat, decode +3 ms. Next: fan a split's slices across the 3 cores (decode head 28 ms on one core) |
-| 2 | [P10](#p10-s3--iree-compiles-the-cpu-softmax-with-a-4-wide-vector-tile-a-16-wide-tile-is-bit-identical-and-139x-faster-and-nothing-in-this-stack-can-set-it) | S3 | CPU softmax 4-wide tile; 16-wide is bit-identical and 1.39x on the kernel | **Superseded by #130/#134 (re-measured 2026-11-29)**: no `linalg.softmax` is left in any surveyed attention but BLIP's 16-token text one; the best bit-identical tile on the new max+exp/sum dispatches saves ~3 ms per BLIP. Close; `def2` (blip-attention-cpu-ops.md D1) is the remaining lever |
-| 3 | [P12](#p12-s3--rank-3-convolutions-conv1d-never-reach-a-matcher-and-the-placement-report-cannot-show-it) | S3 | Conv1d never reaches a matcher, and the placement report cannot see it | **Fixed on `claude/p12-conv1d-lowering-e85554`, not merged**: both Whisper stem convs on the NPU, exact; the report names every non-candidate contraction. Move to Closed on merge |
-| 4 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | Rewrite constant-index `Gather` to `Slice` at import |
-| 5 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
-| 6 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
-| 7 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
-| 8 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
-| 9 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
-| 10 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
-| 11 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
+| 2 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | Rewrite constant-index `Gather` to `Slice` at import |
+| 3 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
+| 4 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
+| 5 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
+| 6 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
+| 7 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
+| 8 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
+| 9 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
 
 **What the ranking assumes.** The offload now beats a fair `--no-offload` arm
 on every surveyed model, so a new offload's bar is "does this op do more work
 than its dispatch costs", not a rule about site counts (the old P8 law, kept
 in the archive: the cost is flat per dispatch and parallelises). Coverage
-gaps that leave big ops on the CPU (P11, P12) rank above the last few percent
+gaps that leave big ops on the CPU (P11; P12 was the other, closed
+2026-11-29) rank above the last few percent
 on a model that already offloads.
 
 ---
@@ -98,6 +98,8 @@ means the same-named section of that file.
 | P7 | S2 | Depthwise: demote on by default, pads fold; MobileNetV2 10.0 ms, 3.1x faster than `--no-offload` | 2026-11-25 |
 | P8 | S2 | The offload's cost is a flat per-dispatch tax that parallelises. Mechanism stands; the "offload loses" verdict was starved-core int8 and is superseded | 2026-11-25 |
 | P9 | S2 | Every IREE transient was a fresh GEM object; reuse made R50 int8 1.46x faster | 2026-11-23 |
+| P10 | S3 | The CPU softmax tile lever was superseded by the softmax deferral (#130/#134): no `linalg.softmax` is left in any surveyed attention but BLIP's 16-token text one, and the best bit-identical tile on the new dispatches is ~3 ms per BLIP. `def2` (blip-attention-cpu-ops.md D1) is the remaining lever | 2026-11-29 |
+| P12 | S3 | `Conv1d` lowers through the H = 1 2-D path: Whisper-tiny's stem convs on the NPU, bit-exact, 625 -> 592 ms; the placement report names every contraction that was never a candidate. Kernels above 3 at stride > 1 (wav2vec2) still need admission work | 2026-11-29 |
 | M1, M3 | S2, S3 | Applied, measured not to bind | 2026-09-03 |
 | M2 | S3 | The NPU ran at 200 MHz; it runs at 600 (a driver patch that was already built) | 2026-09-09 |
 | M4 | S2 | Every NPU-vs-CPU number before 2026-09-04 used the wrong CPU baseline (NCHW) | 2026-09-05 |
@@ -467,219 +469,6 @@ so they must disagree somewhere.
 
 ---
 
-## P10 (S3) — IREE compiles the CPU softmax with a 4-wide vector tile; a 16-wide tile is bit-identical and 1.39x faster, and nothing in this stack can set it
-
-**Re-measured 2026-11-29 at `main` `a0e5ebd`: superseded by #130/#134. The
-dispatch this entry measured no longer exists, and the tile lever left in
-its replacement is ~3 ms per BLIP inference, not 33.** Everything below
-the line is the 2026-11-24 finding, kept as found.
-
-**The `linalg.softmax` is gone from every surveyed attention.**
-**[verified]** `rocket-defer-softmax-normalization` (#130; f32 and BERT's NaN
-guard #134; first in the spec, both arms) rewrites `truncf(exp(x - max) / l) · V` into
-`(exp(x - max) · V) / l` before dispatch formation, so IREE never raises a
-`linalg.softmax` there. The 10 survey models were compiled at main, both
-arms, with `--iree-hal-dump-executable-configurations-to`. Exactly one
-dispatch in all 20 builds still has a softmax root: BLIP's 16-token text
-self-attention, `softmax_12x16x16xf32` (192 rows of 16). Every vision,
-ViT and BERT attention softmax is now three CPU dispatches. In BLIP's
-vision layer they are:
-
-| dispatch | work | IREE's config |
-|---|---|---|
-| `reduction_6924x577_f32` (d21) | row max of `x/8`, then `exp(x/8 - max)` stored as f32 | `vector_common_parallel = [4, 0]`, `vector_reduction = [0, 8]`, exp `vector_inner_parallel = [0, 4]` |
-| `elementwise_3995148_f32xf16` (d22) | `truncf` of E for the AV matmul | `vector_common_parallel = [4]` |
-| `reduction_12x577x577_f32` (d25) | row sum of the f32 E, then the deferred divide of the AV output | `vector_common_parallel = [1, 1, 0]`, `vector_reduction = [0, 0, 4]` |
-
-ViT-B/16 (`2364x197`), ViT-L/16 (`3152x197`) and BERT at 128 and 384
-(`1536x128`, `4608x384`) get the same d21 form and config.
-
-The 2026-11-24 diagnosis was one 4-wide vector per iteration, so every
-iteration was a single dependent `exp` chain. d21 no longer has that
-problem: its exp pass tiles **4 rows × 4 columns**, i.e. four independent
-chains, the same ILP the 16-wide tile bought.
-
-**Standalone kernels, tile variants.** **[verified]** The three dispatches
-were written out as standalone `linalg.generic` functions. Compiled with
-plain `iree-compile` (llvm-cpu, `aarch64-linux-gnu`, `generic`,
-`+dotprod`, the main-exact library), each gets exactly the lowering config
-the BLIP build gives it. The lowering config was edited between
-`--compile-to=executable-configurations` and `--compile-from=...`. Runs:
-orangepi, governor `performance`, `iree-benchmark-module` built from this
-tree, 15 repetitions × 20 iterations, median ms. Inputs are synthetic
-(scores N(0, 3) after the 1/8 scale). **Every variant's output is
-byte-identical to the default's** (md5 per kernel).
-
-| kernel, variant | 4×A76 | 1×A76 |
-|---|---|---|
-| d21 default (4 rows, exp 4 wide, max 8 wide) | **3.69** | 13.5 |
-| d21, exp 16 wide | 3.98 | 14.1 |
-| d21, exp and max 16 wide | 4.26 | 14.0 |
-| d21, 8 rows | 3.61 | 12.7 |
-| d21, 1 row, exp and max 16 wide | **3.45** | 12.8 |
-| d25 default (1 row, sum 4 wide) | **1.62** | 4.51 |
-| d25, sum 16 wide | 1.64 | 4.51 |
-| d25, 4 rows (distribution 12×4) | 1.58 | 4.01 |
-| d25, 8 rows (distribution 12×8) | **1.58** | 3.35 |
-| d25, distribution 12×4 only | 1.58 | 4.47 |
-| d22 (`truncf`, memory-bound) | 1.72 | 1.75 |
-
-The best variants save 0.24 ms (d21) + 0.04 ms (d25) per vision layer:
-**about 3.4 ms per BLIP inference, ~0.4% of 745 ms.** The 16-wide exp tile
-that won 1.39x on the old dispatch is now *slower* (3.98 vs 3.69): with
-four rows already in flight, a wider row adds register pressure, not ILP.
-The whole vision softmax chain is 7.0 ms a layer at 4×A76 (3.69 + 1.72 +
-1.62), against 9.96 ms for the old `softmax` dispatch alone.
-
-**Landing option 1 was not built.** **[hypothesis, from IREE `5332c68`]**
-Both of its routes end in the same mechanism. A tuning spec
-(`--iree-codegen-tuning-spec-path`, read by `MaterializeTuningSpecs` in
-the llvm-cpu configuration pipeline) and a pre-configuration
-`compilation_info` both reach `MaterializeUserConfigs`. That pass runs
-after `DecomposeSoftmax`, so it sees the decomposed generics, not a
-`linalg.softmax`. A user config sets the dispatch's `translation_info`,
-and `initCPULaunchConfig` then returns early for the whole dispatch. So
-the hook would have to spell a complete config, distribution tiles
-included, for every op in the dispatch, as fixed attributes. A transform
-script cannot compute those from the shape. A hook that matches by
-structure, not by shape, would therefore pin one distribution for
-192-row and 6924-row reductions alike. That is the first CPU lowering
-hook in the stack, with that fragility, for ~0.4%. Not worth it unless a
-bigger CPU-codegen lever comes along that needs the same plumbing.
-
-**What is left on this path is a dispatch-formation lever, not a tile.**
-The chain writes E as f32 (16 MB per layer) and reads it twice: once
-for the `truncf` (d22, 1.72 ms of pure memory traffic) and once for the
-f32 row sum (d25). The `def2` form in
-[agent-docs/blip-attention-cpu-ops.md](agent-docs/blip-attention-cpu-ops.md)
-§D1 sums the f16 E inside the max+exp dispatch. It measured 6.0 ms a
-layer against `def`'s 6.4 there. It is not bit-identical to today's
-output; its accuracy against f64 was equal. That doc already lists it as
-D1's open refinement. Today's chain at 7.0 ms against `def2`'s 6.0
-suggests ~1 ms a layer, ~12 ms per BLIP inference [hypothesis: different
-methods, kernel wall here vs `perf` cycles there]. The rest of the old
-entry's ~33 ms was taken by #130 itself (783 -> 745 ms).
-
-**Recommendation: close P10 as superseded by #130/#134**, and track `def2` under
-D1, where it already lives.
-
-**To reproduce the re-measure:** dump configs with `rocket-compiler compile
-... --iree-flag=--iree-hal-dump-executable-configurations-to=<dir>` (both
-arms; `--iree-hal-dump-executable-benchmarks-to` refuses a multi-device
-module). Then write the three dispatches as standalone functions in the
-dumped source's op form, and edit configs between the two
-`executable-configurations` phases, as before.
-
----
-
-Found 2026-11-24 profiling BLIP fp16 at `main` `74787f0` on `orangepi`
-(governor `performance`, NPU 600 MHz, `--task_topology_cpu_ids=4,5,6,7`).
-BLIP runs 825 ms against 5305 ms `--no-offload`, and its CPU half is now the
-larger half: **[verified]** `ROCKET_PROFILE` puts `outside` (CPU dispatches) at
-~512 ms per inference against `wait.npu` 283, `record` 46, `pack.input` 26,
-`compact` 27.
-
-**Where the CPU time is.** **[verified]** `perf record -e cycles:u
---user-callchains` on a system-linked build (the recipe in the `rocket-compiler
-compile --iree-flag` help), A76 counter only:
-
-| CPU dispatch group | share of A76 cycles |
-|---|---|
-| vision self-attention, 577 tokens | ~70% |
-| ↳ `softmax_12x577x577xf32` | **24.0%** |
-| ↳ `batch_matmul_12x577x577x64` (QKᵀ) | 19.5% |
-| ↳ `batch_matmul_12x577x64x577` (AV) | 18.7% |
-| ↳ head split / broadcast reshapes | ~8% |
-| vision GELU (the f32 `erf` alone 7.5%) | 13.5% |
-| LM head `16x30524x768` (refused, `N` > 4096) | 3.2% |
-| cross-attention | ~2.7% |
-| every LayerNorm (252 of the 621 CPU sites) | ~2.6% |
-| the whole 16-token text side | ~0.3% |
-
-Site counts mislead here: LayerNorm is 40% of the CPU *sites* and 3% of the
-CPU *time*.
-
-**Why the softmax is slow.** **[verified]** The dispatch reads f16 scores,
-scales by 1/8, runs `linalg.softmax` in f32 along the 577-wide row, and
-truncates to f16. IREE (`a869dc3`, unpatched) configures the decomposition
-with `vector_inner_parallel = [0, 0, 4]` and `vector_reduction = [0, 0, 4]`
-(8 for the sum): one 4-wide f32 vector per loop iteration. The `exp` is a
-vectorized `fmla` polynomial, not a libm call, but one vector per iteration
-makes every iteration one long dependent chain. `perf annotate` on the
-standalone kernel shows IPC below 1, about 44 cycles per 4 elements. Three
-further costs, read off the assembly:
-
-- `exp` is computed **twice**, once in the sum pass and again in the
-  normalize pass (45% and 48% of the kernel's cycles; the max pass is 6%).
-- The normalize pass divides with a vector `fdiv` per element instead of
-  multiplying by a reciprocal.
-- With FP reassociation off (IREE's global default is `O0`), the sum is 8
-  dependent scalar `fadd`s per iteration.
-
-**Standalone kernel, `12x577x577`.** **[verified]** Median ms, 4×A76 / 1×A76.
-The lowering config was edited between `--compile-to=executable-configurations`
-and `--compile-from=executable-configurations`. Every variant has the same
-4.1e-05 error against an f64 reference.
-
-| variant | 4×A76 | 1×A76 | output vs default |
-|---|---|---|---|
-| IREE default (tile 4) | 9.96 | 38.2 | — |
-| tile 8 | 8.98 | 34.9 | bit-identical |
-| **tile 16** | **7.23** | **27.5** | **bit-identical** |
-| tile 32 | 6.93 | 26.3 | bit-identical |
-| tile 32 + reassociated sum | 6.31 | 23.6 | 1.5e-05 (one f16 ulp) |
-
-**Flags that do not fix it.** **[verified]**
-`--iree-llvmcpu-use-decompose-softmax-fuse=false` produces a byte-identical
-binary (codegen's tile-and-fuse recomputes the `exp` anyway).
-`--iree-llvmcpu-target-cpu=cortex-a76` changes nothing.
-`--iree-llvmcpu-reassociate-fp-reductions=true` (the same binary as
-`--iree-opt-level=O2` for this dispatch) is 7% on the kernel and **826 -> 817
-ms on BLIP end to end** (the `--no-offload` arm 4990 -> 5006), so not worth
-taking alone.
-
-**The attention matmuls do not share the problem.** **[verified]** QKᵀ and AV
-(f16 in, f32 accumulate) under IREE's default (`DoubleTilingExpert`, 8×8
-register tile, K step 4) run 8.16 / 8.24 ms at 4×A76 and 31.1 / 29.7 ms on
-one core: ~16.4 GFLOP/s, about 43% of the A76's f32 NEON peak, scaling 3.8x.
-That default beat every alternative tried. Data tiling is +32%, and data
-tiling with microkernels is +35% (QK) / +88% (AV): this A76 has `asimdhp` and
-`asimddp` but **not `fhm`**, so there is no f16→f32 widening-FMA microkernel
-to win with. Tiles 4×16, 16×4, 8×8 k1/k8 and 6×16 were all slower, and 8×12
-was 5x slower (register spill). The fused `iree_linalg_ext.attention` op is
-correct (4.8e-4 vs f64) but **1902 ms** at 4×A76 against ~26 ms for QKᵀ +
-softmax + AV unfused, and nothing in this IREE raises the three ops into it
-anyway. So the softmax tile is the only CPU code-generation lever found in
-BLIP's attention. Offloading attention is C15's question, and it lost there.
-
-**What a fix is worth.** Tile 16 saves ~2.7 ms per call × 12 vision layers ≈
-**33 ms per BLIP inference (~4%)**. The same dispatch shape appears in every
-transformer in the survey (ViT-B/16, ViT-L/16, BERT at 128 and 384), whose
-softmax shares have not been measured.
-
-**Ways to land it, none built:**
-
-1. A compiler hook that pins the softmax dispatch's lowering config: IREE's
-   tuning-spec mechanism (`--iree-codegen-tuning-spec-path`) or a
-   `compilation_info` attribute attached before configuration. Nothing in
-   `rocket-compiler` or the plugin sets CPU lowering configs today, so this
-   would be the first. Wherever it lands, it must apply to both arms: the
-   `--no-offload` baseline must get the same CPU softmax, or the survey ratio
-   stops being like-for-like.
-2. Upstream: change IREE's CPU heuristic so the softmax decomposition's
-   parallel vector size is not the native vector width. That benefits every
-   CPU target, at the cost of carrying the change until a rebase.
-
-**To reproduce:** the standalone MLIR is one `linalg.softmax` between an
-`extf`/`mulf` generic and a `truncf` generic, which is exactly the source
-`--iree-hal-dump-executable-sources-to` shows for BLIP's
-`main_graph$async_dispatch_27`. Benchmark it with `iree-benchmark-module
---device=local-task --task_topology_cpu_ids=4,5,6,7`.
-
----
-
----
-
 ## P11 (S3) — matmuls past the 4096 M and N ceilings stay on the CPU: SegFormer, and every LLM head
 
 Found in the 2026-11-29 multimodal pilot ([survey-multimodal.md](agent-docs/survey-multimodal.md),
@@ -852,146 +641,6 @@ compile-time-packed operand) and channel-ranged compaction rects. At the
 3.0x three opens measure on three cores ([P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core)),
 the decode head would be about 10 ms and the step about 128 ms [projection]. For M: nothing,
 until a model with compute-heavy matmuls past 4096 rows is surveyed.
-
----
-
-## P12 (S3) — rank-3 convolutions (`Conv1d`) never reach a matcher, and the placement report cannot show it
-
-Found 2026-11-29 ([survey-multimodal.md](agent-docs/survey-multimodal.md),
-finding 1). Whisper-tiny's two stem convolutions (`onnx.Conv` over rank 3,
-lowered to `linalg.conv_1d_nwc_wcf` as `conv_3000x384x3x80` and
-`conv_1500x384x3x384`) are never offered to any matcher, so they appear in
-neither the candidate list nor the decline histogram.
-
-**The report hid it.** The placement report counts *candidates*, and these are
-not candidates: the report said 24 candidates and 24 accepted, exactly the 4
-layers x 6 projections, and read as total coverage. It was found by comparing
-the candidate count against an op census (two `conv` sites left on the CPU).
-This is the same shape as the gap C15 found for `batch_matmul`, whose
-reconciliation against final placement showed 24 sites the decision record had
-never heard of. [verified] The fix to the *report* is separate from the fix to
-the *compiler*: the audit should reconcile candidates against the final
-placement of every contraction-shaped op, not only the ones a matcher read.
-
-**What it is worth.** Small for Whisper-tiny: about 0.94 GMAC of roughly 18 G
-for the encoder. Large for the models that open with a 1-D stack: wav2vec2 has
-seven Conv1d layers, with kernels up to 10 and strides up to 5, and most of its
-work is in them.
-
-**Next step.** Lower rank-3 conv through the H = 1 2-D path (compiler work, not a hardware question). wav2vec2's kernels
-up to 10 and strides up to 5 will then meet the existing limit that planning
-above 3x3 has capture backing only at stride 1 (the same note SegFormer's
-7x7 stride-4 stem hit). Then teach the audit to name an unmatched contraction.
-
-### Fixed 2026-11-29 (branch `claude/p12-conv1d-lowering-e85554`, base `a36c394`)
-
-**The compiler half.** `rocket-expand-conv1d-to-conv2d`
-(`RocketExpandConv1dPass.cpp`, in the spec right before the patchify
-rewrite) writes a `linalg.conv_1d_nwc_wcf` as a `conv_2d_nhwc_hwcf` of unit
-height. A 1xK kernel has no matcher and no admission class (both describe
-square 1x1 and 3x3 only), so when the planner *and* the admission envelope
-accept the squared problem, the kernel is written KxK with the taps in the
-middle row and zero rows above and below, and the input padded to K rows.
-The products against zero weights add exact zeros, so it is the same
-convolution bit for bit; it costs K times the multiply-adds on the NPU. If
-the squared problem is refused, the 1xK form is kept, so a CPU never pays
-for a squared kernel, and the record gives the true reason. No limit moved:
-wav2vec2's 10-wide stride-5 layer stays 1x10 and is recorded as
-non-square, and a 1x2 stride-2 layer comes out in the form
-`rocket-patchify-conv-to-matmul` turns into a matmul. Off the NPU
-(`--no-offload`, a `--place` rule) the pass does nothing, so the CPU arm
-compiles as before.
-
-Three things it has to get exactly right, each found by a convolution that
-offloaded but not on the path it should have [verified]:
-
-- **The pad is several reshapes away.** The channels-last conversion and
-  the spec's unit-extent fold leave the ONNX pad as `collapse(expand(pad))`
-  on a rank-2 `[W, C]` tensor. Stacking a height-only pad on top of that
-  offloaded the convolution with the padded input materialized on the CPU
-  (`3x3002x80`). The pass walks the reshapes back to the pad and merges the
-  rows into it.
-- **The pad-1 templates match a spelling.** They read a rank-5
-  `1x1xHxWxC` pad and a collapse. A rank-4 pad of the same amounts is
-  marked by `rocket-fold-conv-pad` and claimed by nothing. The pass emits
-  the rank-5 form.
-- **The bias decides which loop claims it.** The main loop runs after
-  `rocket-annotate-original-placement` tags every convolution, so no DAG
-  template can match there. A pad-1 convolution is claimed in the first loop
-  by the pad-1 *bias* template, which exists only once `rocket-fuse-conv-relu6`
-  has lifted a `broadcast` or `transpose(broadcast)` bias onto the BS plane.
-  The pass rebuilds the bias as a rank-4 broadcast. Without it the plain 3x3
-  matcher claims the convolution and the pad is fused into a CPU dispatch.
-
-Whisper's two stems now run on `rocket_dynamic_pad1_executable{,_s2}` and
-read their unpadded `3000 x 1` rows; the CNA pads.
-
-**The report half.** `rocket-plan-candidates` now also records every
-contraction-shaped op that is not a candidate, as `rocket.plan_uncovered`
-with operand shapes, a reason and the location: a convolution of any rank
-under the convolution interface (a multiply in the body, which leaves pooling
-out), `batch_matmul`, and a contraction written as a `linalg.generic`. The
-audit prints them in their own section ("none" when there are none),
-`--report-json` gains `uncovered` and `summary.uncovered`, `--strict-offload`
-fails on each one no `--place` rule put on the CPU, and `model_survey.py`
-pools them into the reason histogram as `no_matcher` and adds a column.
-Whisper's NPU arm now names its 8 attention `batch_matmul`s; before the
-compiler half, its CPU arm names the two Conv1d's too. The byte gate below
-names BERT's 24 and BLIP's 72 attention `batch_matmul`s, which is C15's gap
-read off the record rather than an op census.
-
-**Whisper-tiny encoder fp16, orangepi** (7.3.6, NPU 600 MHz, governor
-`performance`, NPU IRQs on cpu6). `tools/model_survey.py`, 6 repetitions,
-cold sample discarded, one run per build, base lib = `a36c394` relinked
-[measured]:
-
-| build | NPU sites | CPU sites | candidates | not candidates | NPU 4xA76 ms | NPU 8c ms | CPU 4xA76 ms | CPU 8c ms | NPU max\|err\| vs f32 ORT |
-|---|---|---|---|---|---|---|---|---|---|
-| `a36c394` | 24 | 65 | 24 (24 accepted) | (not recorded) | 625 [623-633] | 658 [652-666] | 860 | 779 | 0.299, top-5 != |
-| this change | 26 | 65 | 26 (26 accepted) | 8 `batch_matmul` | 592 [587-605] | 625 [623-634] | 855 | 769 | **0.0956**, top-5 == |
-
-The CPU arm is unchanged, at max|err| 0.7618 in both builds. On the NPU
-arm the two `conv` CPU dispatches are gone, and the input transpose dispatch
-now writes f16 instead of f32. The CPU site count stays at 65 because the
-GELU after each convolution is now its own CPU dispatch instead of being
-fused into the convolution's. The NPU arm is about 33 ms (5%) faster. The
-CPU time of the two convolutions was not profiled, so this run does not say
-how the 33 ms splits. The error drop is **not** evidence about the stem
-convolutions: C18 showed that every fp16 arm's max|err| on this model is the
-same one element, which moves between 0.015 and 0.57 when the input moves
-by one f16 ulp, and that the stem convolutions match ORT f32 to 4e-4 on the
-CPU arm.
-
-Gates:
-
-- Lit 86/86. New: `rocket_expand_conv1d.mlir` (the real reshaped-pad
-  form, stride 2, valid, pointwise, k10 s5 kept 1x10, 1x2 s2 to patchify,
-  dilated, the bias broadcast, `rocket.no_npu`), `rocket_conv1d_match.mlir`
-  (the whole spec on an ONNX-form Conv1d: the pad-1 executable claims it and
-  reads the unpadded 64 x 1 input), and three uncovered cases in
-  `rocket_plan_candidates.mlir`, with a sum pool and an elementwise square
-  that must not be listed.
-- `cargo test -p rocket-compiler` 140/140, 4 new.
-- Board, `tools/e2e_conv_regression.py`, three new cases at Whisper's exact
-  shapes in the ONNX form, each pinned to its pad-1 executable: ternary
-  `conv1d_whisper_stem` (80 -> 384, W 3000) and `conv1d_whisper_stem_s2`
-  (384 -> 384, stride 2), **max|error| 0 at atol = rtol = 0** (1,152,000
-  and 576,000 elements); `conv1d_whisper_stem_s2_normal`, realistic
-  magnitudes, max|error| 0.0019 under the fp16 tolerance.
-- Byte gate, base lib against new lib (each with its own spec and
-  `rocket-compiler`): the ten CNN builds (static and ranged int8 and fp16
-  ResNet50, MobileNetV2, the survey's fp16 exports), the symbolic BERT and
-  the static BLIP on the NPU arm, plus the `--no-offload` arms of ResNet50
-  fp16 and MobileNetV2 fp16. All 14 are the same size and differ in 126
-  bytes: the spec and library sha256 in the build-identity record, and the
-  container checksums. Their reports' candidates, placement, reconciliation
-  and layout are identical.
-
-**Still open.** Kernels above 3 (wav2vec2's 10/5 and its 3/2s at stride 2)
-need square-kernel admission at those strides, which is C9's territory and a
-measurement, not this rewrite. `depthwise_conv_1d_nwc_wc` (a Conformer's
-depthwise conv) is not lowered and is listed as a non-candidate. The 1x2
-stride-2 patchify path is lit-tested only, with no board run.
 
 ---
 
