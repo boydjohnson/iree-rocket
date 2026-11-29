@@ -157,7 +157,6 @@ api! {
     fn mlirOpOperandGetOwner(operand: MlirOpOperand) -> MlirOperation;
     fn mlirOpOperandGetNextUse(operand: MlirOpOperand) -> MlirOpOperand;
     fn mlirValueReplaceAllUsesOfWith(of: MlirValue, with: MlirValue);
-    fn mlirOperationDestroy(op: MlirOperation);
     fn mlirBlockArgumentGetArgNumber(value: MlirValue) -> isize;
     fn mlirOperationGetRegion(op: MlirOperation, pos: isize) -> MlirRegion;
     fn mlirOperationWalk(op: MlirOperation, callback: WalkCallback, user_data: *mut c_void, order: u32);
