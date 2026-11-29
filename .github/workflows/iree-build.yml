@@ -384,7 +384,7 @@ jobs:
       # is moved aside first: the binary still carries that source path as its
       # last fallback, and on this runner it exists, so it would otherwise
       # hide a broken packaged lookup. --no-offload also prints the path of
-      # the spec it derived from, which is checked to be the packaged one.
+      # the spec it compiles with, which is checked to be the packaged one.
       - name: Smoke-test the packaged rocket-compiler
         if: inputs.target == 'compiler-host'
         run: |
