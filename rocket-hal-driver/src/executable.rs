@@ -191,6 +191,33 @@ pub fn trailing_layout(
     }
 }
 
+/// The filter a compile-time packed coefficient stream was packed for
+/// (`*Def.packed_filter`): everything the stream's layout depends on that
+/// the executable leaves to a push constant. A matmul's is its 1x1 lowering,
+/// K and N as the input and output channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedFilter {
+    pub input_channels: u32,
+    pub output_channels: u32,
+    /// `[height, width]`, the order [`Kernels`] uses.
+    pub kernels: Kernels,
+}
+
+impl PackedFilter {
+    /// The refusal a dispatch gets when it resolves to another filter than
+    /// the stream holds (runtime-shapes-design.md D2). Both go to stderr.
+    fn check(&self, resolved: PackedFilter, kind: &str) -> Result<(), &'static str> {
+        if *self == resolved {
+            return Ok(());
+        }
+        eprintln!(
+            "rocket: refusing {kind} dispatch: its weights were packed for {self:?}, it resolved \
+             to {resolved:?}"
+        );
+        Err("dispatch resolves to a different filter than its packed weights")
+    }
+}
+
 /// Conv2D executable metadata before per-dispatch runtime dimensions resolve.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conv2dExecutable {
@@ -226,6 +253,10 @@ pub struct Conv2dExecutable {
     /// per-tensor output conversion; the bindings are then input, weights,
     /// bias, scales, output. Int8 with runtime quantization only.
     pub per_channel_scale: bool,
+    /// `Conv2DDef.packed_filter`: with `weights_packed`, the Cin, Cout and
+    /// kernel the stream was packed for. `None` in an executable built
+    /// before the field, which leaves only the record path's length check.
+    pub packed_filter: Option<PackedFilter>,
 }
 
 impl Conv2dExecutable {
@@ -242,6 +273,7 @@ impl Conv2dExecutable {
             weights_packed: false,
             groups: 1,
             per_channel_scale: false,
+            packed_filter: None,
         }
     }
 
@@ -312,11 +344,36 @@ impl Conv2dExecutable {
             return Err("per-channel Conv2D scales require int8 runtime quantization");
         }
 
+        if self.packed_filter.is_some() && !self.weights_packed {
+            return Err("a packed filter is only meaningful with packed weights");
+        }
+
         if self.runtime_dimensions.is_empty() && self.runtime_quantization.is_empty() {
             validate_conv_shape(&self.shape_template, self.kernels).map_err(plan_refusal)?;
             self.validate_epilogue(&self.shape_template, self.kernels)?;
+            self.check_packed_filter(&self.shape_template, self.kernels)?;
         }
         Ok(())
+    }
+
+    /// A packed stream holds one filter, and every dispatch of this
+    /// executable must resolve to it (runtime-shapes-design.md D2).
+    fn check_packed_filter(
+        &self,
+        shape: &conv::Shape,
+        kernels: Kernels,
+    ) -> Result<(), &'static str> {
+        let Some(packed) = self.packed_filter else {
+            return Ok(());
+        };
+        packed.check(
+            PackedFilter {
+                input_channels: shape.in_channels,
+                output_channels: shape.out_channels,
+                kernels,
+            },
+            "Conv2D",
+        )
     }
 
     /// The residual epilogue's EW task covers the whole output cube, so the
@@ -429,6 +486,7 @@ impl Conv2dExecutable {
             shape.precision = Precision::Int8(quantization);
         }
 
+        self.check_packed_filter(&shape, kernels)?;
         validate_conv_shape(&shape, kernels).map_err(plan_refusal)?;
         self.validate_epilogue(&shape, kernels)?;
         Ok((shape, kernels))
@@ -1195,6 +1253,9 @@ pub struct MatmulExecutable {
     /// time by the same `rocket_core::weights::WeightPlan` the runtime packs
     /// with; bind it directly, run no packer. COMPILER_ROADMAP.md 6.3.
     pub weights_packed: bool,
+    /// `MatmulDef.packed_filter`: K, N and a 1x1 kernel. See
+    /// [`Conv2dExecutable::packed_filter`].
+    pub packed_filter: Option<PackedFilter>,
 }
 
 impl MatmulExecutable {
@@ -1205,6 +1266,7 @@ impl MatmulExecutable {
             runtime_dense_readers: false,
             runtime_layout: false,
             weights_packed: false,
+            packed_filter: None,
         }
     }
 
@@ -1231,6 +1293,14 @@ impl MatmulExecutable {
         ] {
             if !seen[dimension.index()] && dimension.get(&self.shape_template) == 0 {
                 return Err("static matmul dimensions must be nonzero in the executable template");
+            }
+        }
+        if let Some(packed) = self.packed_filter {
+            if !self.weights_packed {
+                return Err("a packed filter is only meaningful with packed weights");
+            }
+            if packed.kernels != fc::KERNELS {
+                return Err("a matmul's packed filter is its 1x1 lowering");
             }
         }
         if self.runtime_dimensions.is_empty() {
@@ -1270,6 +1340,16 @@ impl MatmulExecutable {
                 return Err("runtime matmul dimensions must be nonzero");
             }
             dimension.set(&mut shape, value);
+        }
+        if let Some(packed) = self.packed_filter {
+            packed.check(
+                PackedFilter {
+                    input_channels: shape.k,
+                    output_channels: shape.n,
+                    kernels: fc::KERNELS,
+                },
+                "matmul",
+            )?;
         }
         let conv = shape.try_as_conv_shape().map_err(plan_refusal)?;
         validate_conv_shape(&conv, fc::KERNELS).map_err(plan_refusal)?;
@@ -1420,6 +1500,7 @@ mod tests {
             weights_packed: false,
             groups: 1,
             per_channel_scale: false,
+            packed_filter: None,
         }
     }
 
@@ -1489,6 +1570,7 @@ mod tests {
             weights_packed: false,
             groups: 1,
             per_channel_scale: false,
+            packed_filter: None,
         };
         assert!(executable.resolve_shape(&constants(&[99, 99])).is_err());
     }
@@ -1593,5 +1675,162 @@ mod tests {
         // The refusal is the epilogue's: the conv plan tiles the row, so
         // the same conv without the epilogue resolves at 8193.
         assert!(plain.resolve_shape(&constants(&[1, 8193])).is_ok());
+    }
+
+    /// Every conv dimension runtime, as `#rocket_dynamic_target` declares
+    /// them, with the weights packed for a 3x3 32 -> 16 filter.
+    fn packed_dynamic_executable() -> Conv2dExecutable {
+        Conv2dExecutable {
+            shape_template: conv::Shape {
+                width: 0,
+                height: 0,
+                in_channels: 0,
+                out_channels: 0,
+                ..dynamic_spatial_executable().shape_template
+            },
+            kernels: [0, 0],
+            runtime_dimensions: vec![
+                RuntimeConv2dDimension::InputWidth,
+                RuntimeConv2dDimension::InputHeight,
+                RuntimeConv2dDimension::InputChannels,
+                RuntimeConv2dDimension::OutputChannels,
+                RuntimeConv2dDimension::WeightsWidth,
+                RuntimeConv2dDimension::WeightsHeight,
+            ],
+            weights_packed: true,
+            packed_filter: Some(PackedFilter {
+                input_channels: 32,
+                output_channels: 16,
+                kernels: [3, 3],
+            }),
+            ..dynamic_spatial_executable()
+        }
+    }
+
+    /// D2: a packed executable lists Cin, Cout and the kernel as runtime
+    /// dimensions, and a dispatch that resolves to another filter than the
+    /// stream was packed for is refused.
+    #[test]
+    fn packed_filter_mismatch_is_refused() {
+        let executable = packed_dynamic_executable();
+        executable.validate_template().unwrap();
+        // width, height, Cin, Cout, KW, KH.
+        assert!(
+            executable
+                .resolve_shape(&constants(&[16, 16, 32, 16, 3, 3]))
+                .is_ok()
+        );
+        // The spatial extent is free: the stream does not depend on it.
+        assert!(
+            executable
+                .resolve_shape(&constants(&[40, 24, 32, 16, 3, 3]))
+                .is_ok()
+        );
+        for wrong in [
+            [16, 16, 24, 16, 3, 3], // Cin
+            [16, 16, 32, 32, 3, 3], // Cout
+            [16, 16, 32, 16, 1, 1], // kernel
+            [16, 16, 32, 16, 3, 1], // one kernel axis
+        ] {
+            assert_eq!(
+                executable.resolve_shape(&constants(&wrong)),
+                Err("dispatch resolves to a different filter than its packed weights"),
+                "{wrong:?}"
+            );
+        }
+        // An executable from before the field: only the record path's
+        // binding-length check stands.
+        let older = Conv2dExecutable {
+            packed_filter: None,
+            ..packed_dynamic_executable()
+        };
+        assert!(
+            older
+                .resolve_shape(&constants(&[16, 16, 24, 16, 3, 3]))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn packed_filter_without_packed_weights_is_refused_at_decode() {
+        let executable = Conv2dExecutable {
+            weights_packed: false,
+            ..packed_dynamic_executable()
+        };
+        assert!(executable.validate_template().is_err());
+    }
+
+    /// A fully static template is checked against its filter at decode.
+    #[test]
+    fn static_template_must_match_its_packed_filter() {
+        let mut executable = Conv2dExecutable::new_static(
+            conv::Shape {
+                width: 16,
+                height: 16,
+                in_channels: 32,
+                out_channels: 16,
+                ..dynamic_spatial_executable().shape_template
+            },
+            [3, 3],
+        );
+        executable.weights_packed = true;
+        executable.packed_filter = packed_dynamic_executable().packed_filter;
+        executable.validate_template().unwrap();
+        executable.packed_filter = Some(PackedFilter {
+            input_channels: 64,
+            ..executable.packed_filter.unwrap()
+        });
+        assert!(executable.validate_template().is_err());
+    }
+
+    #[test]
+    fn packed_matmul_filter_mismatch_is_refused() {
+        let executable = MatmulExecutable {
+            runtime_dimensions: vec![
+                RuntimeMatmulDimension::M,
+                RuntimeMatmulDimension::K,
+                RuntimeMatmulDimension::N,
+            ],
+            weights_packed: true,
+            packed_filter: Some(PackedFilter {
+                input_channels: 64,
+                output_channels: 128,
+                kernels: fc::KERNELS,
+            }),
+            ..MatmulExecutable::new_static(fc::Shape {
+                m: 0,
+                k: 0,
+                n: 0,
+                precision: conv::Precision::Fp16,
+                activation: Activation::None,
+            })
+        };
+        executable.validate_template().unwrap();
+        // M, K, N. M is the activation's rows and stays free.
+        assert!(
+            executable
+                .resolve_shape(&constants(&[128, 64, 128]))
+                .is_ok()
+        );
+        assert!(executable.resolve_shape(&constants(&[7, 64, 128])).is_ok());
+        assert!(
+            executable
+                .resolve_shape(&constants(&[128, 128, 128]))
+                .is_err()
+        );
+        assert!(
+            executable
+                .resolve_shape(&constants(&[128, 64, 64]))
+                .is_err()
+        );
+
+        let not_1x1 = MatmulExecutable {
+            packed_filter: Some(PackedFilter {
+                kernels: [3, 3],
+                ..executable.packed_filter.unwrap()
+            }),
+            ..executable.clone()
+        };
+        assert!(not_1x1.validate_template().is_err());
     }
 }

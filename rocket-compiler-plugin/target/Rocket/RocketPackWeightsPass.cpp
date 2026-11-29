@@ -21,7 +21,17 @@
 // `weights_packed = true`, which RocketTarget serializes as
 // `Conv2DDef.weights_packed` / `MatmulDef.weights_packed`: the flag is an
 // executable property, so no push constant, pipeline layout or shim changes,
-// and an executable without the flag packs at runtime exactly as before. A
+// and an executable without the flag packs at runtime exactly as before.
+//
+// The clone also records the filter it was packed for, `packed_filter =
+// [Cin, Cout, KH, KW]` (a matmul's K, N, 1, 1), serialized as
+// `*Def.packed_filter`. The executable lists those four as runtime
+// dimensions, so without it the runtime cannot tell which filter a binding
+// holds; with it, a dispatch that resolves to a different filter is refused
+// (runtime-shapes-design.md D2). One value per executable means one clone
+// per packed geometry: dispatches of the same filter shape share a clone,
+// and the first clone of each (executable, groups) keeps the plain
+// `_packed` / `_packed_g<G>` name, later geometries a uniqued suffix. A
 // dispatch whose filter is not a constant (a function argument, another
 // dispatch's result), whose dimensions are not all constants, or whose
 // bytes the packer refuses is left alone and counted in the remark.
@@ -29,8 +39,11 @@
 // Runs at the flow phase after rocket-assign-layout; rocket-compiler
 // drives it by name the same way.
 
+#include <array>
+#include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "RocketDispatchQuery.h"
@@ -55,6 +68,11 @@ using namespace rocket_query;
 
 constexpr StringLiteral kWeightsPackedKey = "weights_packed";
 constexpr StringLiteral kGroupsKey = "groups";
+constexpr StringLiteral kPackedFilterKey = "packed_filter";
+
+// [Cin, Cout, KH, KW]: everything the coefficient stream's layout depends on
+// that the executable leaves to a push constant.
+using PackedFilter = std::array<uint32_t, 4>;
 
 size_t elementBytes(uint32_t precision) { return inputElementBytes(precision); }
 
@@ -71,6 +89,8 @@ struct PackRequest {
   // A memoization key: the same global packed for the same geometry is the
   // same bytes.
   std::string key;
+  // What the packed clone records as `packed_filter`.
+  PackedFilter filter{};
 };
 
 std::optional<PackRequest> readRequest(DictionaryAttr config,
@@ -121,6 +141,7 @@ std::optional<PackRequest> readRequest(DictionaryAttr config,
     request.matmul_desc.n = static_cast<uint64_t>(*n);
     request.matmul_desc.activation = ROCKET_PLAN_ACTIVATION_NONE;
     request.matmul_desc.quantization = quantization;
+    request.filter = {static_cast<uint32_t>(*k), static_cast<uint32_t>(*n), 1, 1};
     key << "matmul|" << *precision << "|" << *k << "x" << *n;
     return request;
   }
@@ -157,6 +178,8 @@ std::optional<PackRequest> readRequest(DictionaryAttr config,
   request.conv.activation = ROCKET_PLAN_ACTIVATION_NONE;
   request.conv.depthwise = depthwise ? 1 : 0;
   request.conv.quantization = quantization;
+  request.filter = {static_cast<uint32_t>(*cin), static_cast<uint32_t>(*cout),
+                    static_cast<uint32_t>(*kh), static_cast<uint32_t>(*kw)};
   key << "conv2d|" << *precision << "|" << (depthwise ? "dw|" : "") << *cin
       << "->" << *cout << "|k" << *kh << "x"
       << *kw << "|s" << *stride << "|zp" << quantization.weight_zero_point;
@@ -220,11 +243,13 @@ struct RocketPackWeightsPass
       return signalPassFailure();
     }
     SymbolTable symbolTable(module);
-    // One packed clone per source executable, and one packed global per
-    // (global, geometry): a filter shared by two dispatches is packed once.
-    // Keyed by (executable, groups): a grouped dispatch gets its own clone
-    // carrying `groups`, a dense one the plain `_packed` clone.
-    llvm::DenseMap<std::pair<Operation *, unsigned>, IREE::HAL::ExecutableOp>
+    // One packed clone per (source executable, groups, packed filter), and
+    // one packed global per (global, geometry): a filter shared by two
+    // dispatches is packed once. A grouped dispatch gets its own clone
+    // carrying `groups`; each distinct filter shape its own clone carrying
+    // `packed_filter`. Looked up only, never iterated, so the pointer key
+    // does not make the output order depend on addresses.
+    std::map<std::tuple<Operation *, unsigned, PackedFilter>, IREE::HAL::ExecutableOp>
         packedExecutables;
     llvm::StringMap<std::pair<IREE::Util::GlobalOp, unsigned>> packedGlobals;
     unsigned grouped = 0;
@@ -419,8 +444,12 @@ struct RocketPackWeightsPass
       }
 
       // Retarget at the packed clone of the executable.
-      IREE::HAL::ExecutableOp packedExecutable =
-          packedExecutables.lookup({target->executableOp, groups});
+      std::tuple<Operation *, unsigned, PackedFilter> cloneKey{
+          target->executableOp, groups, request->filter};
+      IREE::HAL::ExecutableOp packedExecutable;
+      if (auto found = packedExecutables.find(cloneKey); found != packedExecutables.end()) {
+        packedExecutable = found->second;
+      }
       if (!packedExecutable) {
         Operation *cloned = target->executableOp->clone();
         packedExecutable = cast<IREE::HAL::ExecutableOp>(cloned);
@@ -438,12 +467,19 @@ struct RocketPackWeightsPass
           SmallVector<NamedAttribute> entries;
           for (NamedAttribute entry : variantTarget.getConfiguration()) {
             if (entry.getName().getValue() != kWeightsPackedKey &&
-                entry.getName().getValue() != kGroupsKey) {
+                entry.getName().getValue() != kGroupsKey &&
+                entry.getName().getValue() != kPackedFilterKey) {
               entries.push_back(entry);
             }
           }
           entries.emplace_back(builder.getStringAttr(kWeightsPackedKey),
                                builder.getBoolAttr(true));
+          SmallVector<int32_t, 4> filter;
+          for (uint32_t extent : request->filter) {
+            filter.push_back(static_cast<int32_t>(extent));
+          }
+          entries.emplace_back(builder.getStringAttr(kPackedFilterKey),
+                               builder.getDenseI32ArrayAttr(filter));
           if (groups > 1) {
             entries.emplace_back(builder.getStringAttr(kGroupsKey),
                                  builder.getI32IntegerAttr(groups));
@@ -452,7 +488,7 @@ struct RocketPackWeightsPass
               builder.getContext(), variantTarget.getBackend(),
               variantTarget.getFormat(), builder.getDictionaryAttr(entries)));
         }
-        packedExecutables[{target->executableOp, groups}] = packedExecutable;
+        packedExecutables[cloneKey] = packedExecutable;
       }
       dispatchOp.setEntryPointsAttr(builder.getArrayAttr({SymbolRefAttr::get(
           builder.getContext(), packedExecutable.getSymName(),
