@@ -470,8 +470,14 @@ impl Resolution {
     /// The audit's table: every node, the device and numerics it was given,
     /// and the rule that gave them; `default` for the rest. With outcomes,
     /// where each node ran: once when every shape-set body agrees, per body
-    /// when they do not.
-    pub fn render(&self, graph: &Graph, outcomes: &[crate::sections::Outcome]) -> String {
+    /// when they do not. With int8 sections (`quantized`, node -> what
+    /// `rocket-quantize` did with it), that too.
+    pub fn render(
+        &self,
+        graph: &Graph,
+        outcomes: &[crate::sections::Outcome],
+        quantized: &BTreeMap<String, String>,
+    ) -> String {
         let placed = self.placed_by.iter().filter(|r| r.is_some()).count();
         let mut out = format!(
             "Placement rules ({} rule(s); {} of {} node(s) placed by a rule, the rest by \
@@ -504,8 +510,12 @@ impl Resolution {
                 }
                 None => "default".to_string(),
             };
+            let quantize = quantized
+                .get(&node.name)
+                .map(|q| format!("  [{q}]"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "    {:width$}  {:op_width$}  {placement}{ran}\n",
+                "    {:width$}  {:op_width$}  {placement}{ran}{quantize}\n",
                 node.name, node.op_type
             ));
         }
@@ -515,7 +525,12 @@ impl Resolution {
     /// `"node_placement"` for `--report-json`. `ran_on` is a string for a
     /// module with one graph, and an object from body to string for a shape
     /// set; each boundary of a shape set names its `body`.
-    pub fn to_json(&self, graph: &Graph, outcomes: &[crate::sections::Outcome]) -> String {
+    pub fn to_json(
+        &self,
+        graph: &Graph,
+        outcomes: &[crate::sections::Outcome],
+        quantized: &BTreeMap<String, String>,
+    ) -> String {
         use crate::audit::json_string;
         let mut out = String::from("  \"node_placement\": [\n");
         for (i, (node, rule)) in graph.nodes.iter().zip(&self.placed_by).enumerate() {
@@ -550,9 +565,14 @@ impl Resolution {
                 }
                 None => ("null".into(), "null".into(), "\"default\"".into()),
             };
+            // Only with int8 sections, so no other report changes.
+            let quantize = quantized
+                .get(&node.name)
+                .map(|q| format!(", \"quantize\": {}", json_string(q)))
+                .unwrap_or_default();
             out.push_str(&format!(
                 "    {{\"node\": {}, \"op\": {}, \"device\": {device}, \"numerics\": \
-                 {numerics}, \"rule\": {origin}, \"ran_on\": {ran}}}{comma}\n",
+                 {numerics}, \"rule\": {origin}, \"ran_on\": {ran}{quantize}}}{comma}\n",
                 crate::audit::json_string(&node.name),
                 crate::audit::json_string(&node.op_type),
             ));
@@ -1161,14 +1181,14 @@ mod tests {
             BOTH,
         )
         .unwrap();
-        let text = r.render(&g, &[]);
+        let text = r.render(&g, &[], &Default::default());
         assert!(text.contains("3 of 4 node(s)"), "{text}");
         assert!(
             text.contains("/a/Conv        Conv     npu fp16 t:1"),
             "{text}"
         );
         assert!(text.contains("/b/Conv        Conv     default"), "{text}");
-        let json = r.to_json(&g, &[]);
+        let json = r.to_json(&g, &[], &Default::default());
         assert!(
             json.contains(r#"{"node": "/head/Softmax", "op": "Softmax", "device": "cpu", "numerics": null, "rule": "t:1", "ran_on": null}"#),
             "{json}"
@@ -1235,7 +1255,7 @@ mod tests {
                 ran([RanOn::Npu, RanOn::Npu, RanOn::Fallback, RanOn::Fallback]),
             ),
         ];
-        let text = r.render(&g, &outcomes);
+        let text = r.render(&g, &outcomes, &Default::default());
         assert!(
             text.contains("/a/Conv        Conv     default  runs on npu\n"),
             "{text}"
@@ -1247,7 +1267,7 @@ mod tests {
             ),
             "{text}"
         );
-        let json = r.to_json(&g, &outcomes);
+        let json = r.to_json(&g, &outcomes, &Default::default());
         assert!(
             json.contains(
                 r#""node": "/b/Conv", "op": "Conv", "device": null, "numerics": null, "rule": "default", "ran_on": {"main_graph$224x224": "npu", "main_graph$160x192": "cpu"}}"#

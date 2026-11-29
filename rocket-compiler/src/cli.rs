@@ -96,8 +96,12 @@ pub struct CommonArgs {
     /// and must be in the device set; NUMERICS is `fp16`, `int8` or `f32`
     /// (npu: fp16 or int8; cpu: f32 or int8; gpu: f32). On a QDQ model,
     /// float numerics run the section in float: the Q/DQ pairs inside it are
-    /// removed and its nodes are not folded into int8. `int8` needs a
-    /// section that is already quantized; SELECTOR is `nodes: GLOB...` over ONNX
+    /// removed and its nodes are not folded into int8. `int8` on a QDQ
+    /// section keeps it int8; on a float section it quantizes the section with
+    /// `--quantize-ranges`, a file `calibrate` wrote for the same rules (only
+    /// the `int8` rules' nodes are quantized; without `int8` rules, float
+    /// rules carve their nodes out of a whole-model `--quantize-ranges`).
+    /// SELECTOR is `nodes: GLOB...` over ONNX
     /// node names (`*` crosses `/`), `op: TYPE...` over ONNX op types, or
     /// `between: START[, ...] -> END[, ...]` over ONNX tensor names: every
     /// node on a path from a start tensor to an end tensor. A rule that
@@ -419,6 +423,29 @@ pub struct CalibrateArgs {
     /// Calibrate for `compile --quantize-exclude=NODE`. Repeatable.
     #[arg(long, value_name = "NODE")]
     pub quantize_exclude: Vec<String>,
+
+    /// The `compile --place` rules the ranges are for. With `int8` rules, or
+    /// float rules carving sections out of the model, only the nodes the
+    /// compile will quantize get taps, and the sections are in the file's
+    /// fingerprint: a compile with other rules refuses it
+    /// (agent-docs/device-placement-design.md, Phase 3). Repeatable, as in
+    /// `compile`.
+    #[arg(long = "place", value_name = "RULE|FILE")]
+    pub place: Vec<String>,
+
+    /// The `compile` device flags `--place` resolves against (`compile
+    /// --npu`); none means `--npu --cpu`. They decide which rules are legal,
+    /// not the taps: an NPU and a CPU build of one section share a file.
+    #[arg(long)]
+    pub npu: bool,
+
+    /// See `--npu`.
+    #[arg(long)]
+    pub cpu: bool,
+
+    /// See `--npu`.
+    #[arg(long)]
+    pub gpu: bool,
 
     /// Also write the ranges for another option set from the same run:
     /// `OPTIONS=PATH`, OPTIONS being `none` or a comma list of

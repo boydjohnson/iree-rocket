@@ -1,6 +1,8 @@
 # rocket-compiler's end goal: ONNX in, devices chosen, a deterministic vmfb out (2026-11-28)
 
-Status: **Phases 0, 1 and 2 done; Phase 3 done for QDQ models; Phase 4 NPU + GPU done.**
+Status: **Phases 0, 1, 2 and 3 done; Phase 4 NPU + GPU done.** Open: fp16 on
+the CPU and fp16 GPU sections (both refused today), and the Phase 5 cost
+policy.
 - [Phase 0](#phase-0-results-2026-11-28): the same model compiled from any
   path, working directory or thread count gives the same bytes, the module
   carries a build record, and the audit names ONNX nodes.
@@ -24,8 +26,13 @@ Status: **Phases 0, 1 and 2 done; Phase 3 done for QDQ models; Phase 4 NPU + GPU
 - [Phase 3](#phase-3-results-2026-11-29): a rule's numerics take effect.
   On a QDQ model, `fp16`/`f32` runs a section in float. An int8
   MobileNetV2 with an fp16 head is bit-identical on the board to the same
-  mixed QDQ model compiled by hand, and agrees with ONNX Runtime. Quantizing
-  a float section (`int8` on a float model) waits for `rocket-quantize`.
+  mixed QDQ model compiled by hand, and agrees with ONNX Runtime.
+- [Phase 3, int8 sections](#phase-3-int8-sections-results-2026-11-29):
+  `int8` on a float model's section quantizes that section through
+  `rocket-quantize`, from ranges `calibrate` wrote for the same rules. A
+  float MobileNetV2 with an int8 backbone and its head left fp16 is
+  bit-identical on the board, NPU and CPU, to the same split quantized by
+  hand with the Python quantizer.
 - [Phase 4, NPU + GPU](#phase-4-npu--gpu-results-2026-11-29): the Rocket HAL
   stages the Vulkan buffers IREE hands it, so `--npu --gpu` modules run on
   the board and match the NPU + CPU build.
@@ -305,7 +312,8 @@ Rules:
   inserts QDQ only in sections whose device and numerics are int8. A float
   section next to an int8 section gets a DQ or Q at the boundary. The
   calibration ranges for the boundary tensor come from the same
-  `ranges.json`.
+  `ranges.json`. *Built 2026-11-29; see
+  [int8 sections](#phase-3-int8-sections-results-2026-11-29).*
 - **A conversion at a boundary runs on the consumer's device**, so the
   producer's output is always in the producer's own precision. A fixed rule
   is needed so the bytes don't depend on pass order.
@@ -401,9 +409,11 @@ byte-identical to `spec::neutralize`, then retire it.
   - `--cpu` through sections byte-identical to `spec::neutralize`, then
     retire neutralize.
 
-**Phase 3: numerics per section.** *Done 2026-11-29 for QDQ models; see
-[results](#phase-3-results-2026-11-29). Per-section `rocket-quantize` and
-fp16 GPU sections remain.*
+**Phase 3: numerics per section.** *Done 2026-11-29: QDQ sections run in
+float ([results](#phase-3-results-2026-11-29)), and float sections are
+quantized by `rocket-quantize`
+([results](#phase-3-int8-sections-results-2026-11-29)). Still open: fp16 on
+the CPU and fp16 GPU sections, both refused by `numerics.rs`.*
 - The numerics field, per-section `rocket-quantize` (#133), and fp16 GPU
   sections.
 - Gate: an int8 backbone with an fp16 head, exact on the board against ORT
@@ -1001,7 +1011,9 @@ What a rule's numerics do now (`rocket-compiler/src/numerics.rs`):
 | cpu | refused: no CPU fp16 path yet | a QDQ section, IREE's integer math | float, or a QDQ section run in float |
 | gpu | refused: not built | refused: float-only | float |
 
-`int8` on a node that isn't quantized is refused, naming `rocket-quantize`.
+`int8` on a node that isn't quantized was refused here, naming
+`rocket-quantize`. It now quantizes the section; see
+[int8 sections](#phase-3-int8-sections-results-2026-11-29).
 
 How a QDQ section runs in float:
 
@@ -1057,11 +1069,174 @@ Also checked:
   differ from main only in the build record's library hash.
 
 Left open:
-- Quantizing float sections (`rocket-quantize`), fp16 on the CPU, and fp16
-  GPU sections.
+- Quantizing float sections (`rocket-quantize`): done, see the next
+  section. fp16 on the CPU and fp16 GPU sections are still open.
 - The CI job can't exercise the rewrite check until a nightly carries it,
   and there is no small QDQ fixture yet. Add both together.
 - Removed Q/DQ nodes still appear in the audit table, as `(folded)`.
+
+## Phase 3, int8 sections results (2026-11-29)
+
+The other direction of Phase 3: `int8` on a section of a **float** model
+quantizes that section with `rocket-quantize`
+([quantize-in-compiler-design.md](quantize-in-compiler-design.md)), from a
+ranges file `calibrate` wrote for the same rules.
+
+```bash
+rocket-compiler calibrate --input m.mlir --onnx m.onnx --calibration-inputs calib/ \
+  --place 'npu int8 between: input -> /features/features.17/conv/conv.2/Conv_output_0' \
+  --place 'cpu int8 op: Add' --output sec.ranges.json
+rocket-compiler compile --input m.mlir --quantize-ranges sec.ranges.json \
+  --place 'npu int8 between: input -> /features/features.17/conv/conv.2/Conv_output_0' \
+  --place 'cpu int8 op: Add' --output m.vmfb
+```
+
+**Which nodes `--quantize-ranges` quantizes** (`numerics::QuantizeScope`):
+
+| rules | quantized |
+|---|---|
+| none, or none with numerics | the whole model, exactly as before (no attribute is written) |
+| some `int8` | only the nodes the `int8` rules place; the rest stay float |
+| `fp16`/`f32` but no `int8` | the whole model minus those rules' nodes |
+
+`int8` on a float node without `--quantize-ranges` is refused, naming
+`calibrate`. `gpu int8` is still refused (contract 2). The third row
+changes one combination: a float model compiled with `--quantize-ranges` and
+an `fp16` rule. Before, the rule was silently ignored and its nodes were
+quantized; now they stay float, and the old ranges file is refused by its
+fingerprint.
+
+**What landed:**
+
+- **`rocket.quantize_sections`** (node -> `npu`, `cpu`, or `default` for an
+  unplaced node) goes on the module right after parsing. It has to be that
+  early: a shape set runs the pipeline to `abi`, which includes the input
+  conversion where `rocket-quantize` runs, before `apply_placement`. Every
+  node outside the scope goes into `rocket.numerics`, so the QDQ rewrites
+  leave it float. Both attributes are removed with the others before codegen.
+- **The planner** treats a node outside the scope exactly as
+  `--quantize-exclude` treats it, with its own reason ("outside the int8
+  sections"). So a section boundary is where an excluded node meets a
+  quantized one, the case ORT's `nodes_to_exclude` already defines. A
+  MaxPool outside the scope doesn't share its input's quantization, and an
+  Add outside it doesn't read its skip operand through int8.
+- **The fingerprint** mixes in the scope's node names, so a file calibrated
+  for other sections is refused even where the taps agree. The devices are
+  not in it: an NPU and a CPU build of one section share a file (the gate's
+  two files are byte-identical).
+- **Boundary conversions carry the consumer's location.** The QuantizeLinear
+  of a float tensor an int8 op reads takes that reader's location when the
+  two are in different sections. An int8 result read from another section is
+  dequantized once per reading section, with that section's first reader's
+  location. A section here is (device, int8 or float), from
+  `rocket.quantize_sections` and `rocket.sections`. Without sections, the
+  locations are the producer's, as before.
+- **`calibrate --place RULE [--npu --cpu --gpu]`** resolves the rules on the
+  import as `compile` does and writes the same attribute before listing taps.
+- **The audit** prints, beside each node's placement, what `rocket-quantize`
+  did with it: `[int8]`, `[int8: folded into its producer's quantization]`,
+  `[int8: shares its input's scale and zero point]`, or `[float: <why>]`.
+  The reasons are "outside the int8 sections (--place)", "rocket-quantize has
+  no int8 form for Add", "its input is float", or the planner's own reason
+  (`--quantize-exclude`, an unfoldable clamp). `--report-json`'s
+  `node_placement` rows get a `"quantize"` field, only with sections. The
+  pass writes this as `rocket.quantize_nodes`.
+
+**The gate**: a float MobileNetV2 (Phase 0's prepared ONNX and its import)
+with the backbone int8 and the head left fp16.
+
+- **Rules:** `npu int8 between: input ->
+  /features/features.17/conv/conv.2/Conv_output_0` and `cpu int8 op: Add`.
+  - The section is 95 of the 100 nodes. The head is `features.18`'s conv and
+    Clip, the pool, the Flatten and the Gemm, placed by the default policy.
+  - The cut is after `features.17`'s projection conv, so the boundary has a
+    real DequantizeLinear: an int8 result read by an fp16 conv.
+  - The Add rule is needed. The ten residual Adds have no NPU matcher (the
+    int8 residual add is opt-in), so with the NPU rule alone the compile
+    fails, naming each one: "placed on the NPU ... runs on the cpu_device".
+    That is Phase 2's hard constraint working. The CPU arm is `--cpu` with
+    `cpu int8 between: ...`.
+- **Ranges:** `calibrate --intra-op-threads 0` (to reproduce the Python
+  script on this machine, as in Phase 1) over the accuracy gate's 500
+  `calib.npy` images gives 62 taps. Python's whole-model `ours_pc` has 63.
+  All 62 are equal to the Python dump, and the missing one is
+  `features.18`'s Clip output.
+- **The same split by hand:** `tools/quantize_onnx_int8.py --per-channel
+  --exclude-node /features/features.18/features.18.0/Conv` on the f32 model,
+  imported with `tools/import_onnx.py` and compiled with no rules. That gives
+  51 QLinearConvs and 1 float conv, and its prepared ONNX has the same md5 as
+  Phase 0's. ORT's own node exclusion is the reference. The Phase 3 QDQ-to-float
+  rewrite cannot build this split: removing Q/DQ pairs leaves a conv's int8
+  weights and drops its folded Clip.
+- **Board:** `orangepi` at 600 MHz, Phase 1's runtime, Phase 0's 8 ImageNet
+  images, one `iree-run-module` per run. The whole set was run twice, and the
+  second run reproduced all 48 outputs byte for byte.
+
+| check | result |
+|---|---|
+| section build vs by-hand build, NPU | **bit-identical, 8/8**; 23 CPU dispatches and 53 NPU candidates each |
+| section build vs by-hand build, `--cpu` | **bit-identical, 8/8**; 64 dispatches each |
+| `npu fp16 nodes: <head>` with no `int8` rule (the carve-out form, same ranges file: same scope, same fingerprint) vs by hand, NPU | bit-identical, 8/8 |
+| the by-hand model plus Phase 3's `npu fp16 nodes: <head>` vs by hand, NPU | bit-identical, 8/8 |
+| negative control: section build vs Phase 1's whole-model `ours_pc` (head conv int8) | differs on all 8, max\|diff\| 0.010-0.014; same top-1 |
+| section build vs ONNX Runtime on the by-hand QDQ model, NPU | max\|diff\| 0.20-0.37; top-1 8/8 |
+| the same, `--cpu` | max\|diff\| 0.10-0.16; top-1 8/8 |
+
+The ORT gap is the same size as Phase 3's (0.337 there) and is the
+backbone's int8 rounding. The NPU arm is further from ORT than the CPU
+arm because its head is fp16.
+
+**Unchanged without int8 sections.** Whole-model `--quantize-ranges` builds,
+compiled by `main`'s driver and library and by this branch's, are
+byte-identical except for the build record's library hash and the two zip
+CRC32s that cover it. That holds for MobileNetV2 `ours_pc` and
+`ours_cls_pc` and ResNet50 `ours_pc` and `ours_skip_cls_pc`, NPU and
+`--cpu`: 8 of 8.
+
+**Tests:**
+- `rocket_quantize_sections.mlir` covers an int8 section in a float model:
+  its taps, the per-node record, the boundary Q on the consumer's side, one
+  DQ per reading section (in-section, default policy, CPU), and the lowering
+  through iree-compile.
+- `rocket_quantize_sections_fingerprint.mlir` covers a file refused when
+  the sections widen without moving a tap, and when the attribute is dropped
+  (the whole model). It also checks the plugin's own refusal of an int8
+  section on the GPU, in both passes. Both tests fail against `main`'s
+  library.
+- Lit 84/84. `cargo test -p rocket-compiler` 132/132: the scope rules, the
+  float-outside map, `int8` refused without ranges and on the GPU with them,
+  and the audit record. `cargo fmt --check` is clean.
+
+**What turned out differently:**
+
+1. **"The conversion runs on the consumer's device" is a statement about
+   locations, not about where the code executes.** The boundary Q and DQ
+   carry the consumer's name, deterministically. But the NPU runs no
+   standalone quantize or dequantize, so in the gate both still execute on
+   the CPU:
+   - each Q into an NPU conv runs inside the CPU dispatch of the Add that
+     produces its input;
+   - the DQ into the fp16 head conv runs in a CPU dispatch with the f16
+     demotion (`elementwise_15680_i8xf16`).
+
+   The by-hand build does the same, and `sections::check` accepts it. Where
+   a conversion executes is decided by what the matchers claim, as for any
+   op.
+2. **An `npu int8` section must leave out what the NPU doesn't run.** Here
+   that was the residual Adds, put in a `cpu int8` section of their own. The
+   Adds stay float in either section, since `rocket-quantize` has no int8
+   form for them without `--quantize-residual-skip`. They need a rule only
+   because an `npu` rule is a hard constraint.
+
+**Not covered:**
+- **A shape set with int8 sections.** The attribute is written before the
+  `abi` stop for that reason, but no set was compiled with one.
+- **Other quantize options with sections:** `--quantize-per-tensor`,
+  `--quantize-classifier` and `--quantize-residual-skip` weren't gated on the
+  board. Lit covers the planner change, which is the same one for every
+  option.
+- **The CI job** can't exercise any of this until a nightly carries the
+  plugin, as with Phase 3's rewrite check.
 
 ## Phase 4, NPU + GPU results (2026-11-29)
 

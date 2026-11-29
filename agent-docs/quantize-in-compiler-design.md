@@ -820,6 +820,14 @@ the file then quantizes every body.
      calibrating on the board (aarch64): neither was attempted.
    - The doc's other names for inputs. `.npy` only, as planned.
 
+**Sections (2026-11-29).** `--place` rules choose what `--quantize-ranges`
+quantizes: only the `int8` rules' nodes, or the whole model minus the
+`fp16`/`f32` rules' nodes. The scope reaches both passes as
+`rocket.quantize_sections` and is in the fingerprint, so `calibrate` takes
+the same `--place` rules. A node outside it is planned like a
+`--quantize-exclude` one. See device-placement-design.md,
+[Phase 3, int8 sections](device-placement-design.md#phase-3-int8-sections-results-2026-11-29).
+
 **Phase 2: switch the default.** The docs point at `calibrate` plus
 `--quantize-ranges`. `quantize_onnx_int8.py` stays, frozen, as the
 reference phases 0 and 1 compare against. Delete its workarounds only once

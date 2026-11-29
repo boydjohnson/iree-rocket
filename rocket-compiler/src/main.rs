@@ -17,7 +17,7 @@ mod shapeset;
 mod spec;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     error::Error,
     fs,
@@ -631,7 +631,11 @@ fn resolve_placement(
     }
     let rules = placement::load_rules(&common.place)?;
     let resolution = placement::resolve(graph, rules, set)?;
-    numerics::validate(graph, &resolution)?;
+    numerics::validate(
+        graph,
+        &resolution,
+        common.quantize.quantize_ranges.is_some(),
+    )?;
     if common.strict_offload && !sections::placed_off_npu(graph, &resolution).is_empty() {
         return Err(
             "--strict-offload fails any convolution or matmul left on the CPU, and \
@@ -979,6 +983,7 @@ fn placed_dispatches(invocation: &Invocation) -> Result<Vec<sections::Dispatch>,
         sections::remove_no_npu(api, module);
         quantize::remove_decisions(api, module);
         numerics::remove_numerics(api, module);
+        numerics::remove_quantize_sections(api, module);
         sections::read_dispatches(api, module)
     })?;
     if env::var_os("ROCKET_DEBUG_DISPATCHES").is_some() {
@@ -1037,11 +1042,12 @@ fn apply_placement(
     record.push("placement", identity::sha256_text(&canonical));
     let floats = numerics::float_nodes(graph, resolution);
     let dequantize = numerics::dequantizes(graph, resolution);
+    let scope = quantize_scope(common, graph, resolution);
     let removed = invocation.edit_module(|api, module| {
         sections::write_sections(api, module, &map);
         identity::set_module_identity(api, module, &common.module_name, &record);
         if dequantize {
-            numerics::write_numerics(api, module, &floats);
+            numerics::write_numerics(api, module, &section_numerics(graph, resolution, &scope));
             numerics::remove_internal_pairs(api, module, &floats)
         } else {
             0
@@ -1055,6 +1061,69 @@ fn apply_placement(
             floats.len()
         );
     }
+    Ok(())
+}
+
+/// The int8 sections `--quantize-ranges` quantizes when `--place` makes them
+/// less than the whole model (`numerics::QuantizeScope`).
+fn quantize_scope(
+    common: &cli::CommonArgs,
+    graph: &placement::Graph,
+    resolution: &placement::Resolution,
+) -> Option<numerics::QuantizeScope> {
+    common.quantize.quantize_ranges.as_ref()?;
+    numerics::QuantizeScope::of(graph, resolution)
+}
+
+/// `rocket.numerics`: the float rules' nodes, and with int8 sections every
+/// node outside them, so the QDQ rewrites leave all of them float.
+fn section_numerics(
+    graph: &placement::Graph,
+    resolution: &placement::Resolution,
+    scope: &Option<numerics::QuantizeScope>,
+) -> BTreeMap<String, String> {
+    let mut nodes = scope
+        .as_ref()
+        .map(|s| s.float_outside(graph, resolution))
+        .unwrap_or_default();
+    nodes.extend(numerics::float_nodes(graph, resolution));
+    nodes
+}
+
+/// Puts the int8 sections on the module right after parsing: the
+/// `rocket-quantize` pass runs at input conversion, which a shape set's
+/// `abi` stop runs before `apply_placement` does.
+fn apply_quantize_sections(
+    invocation: &Invocation,
+    common: &cli::CommonArgs,
+    graph: &placement::Graph,
+    resolution: &placement::Resolution,
+) -> Result<(), Box<dyn Error>> {
+    let scope = quantize_scope(common, graph, resolution);
+    let Some(sections) = &scope else {
+        return Ok(());
+    };
+    let numerics = section_numerics(graph, resolution, &scope);
+    invocation.edit_module(|api, module| {
+        sections.write(api, module);
+        numerics::write_numerics(api, module, &numerics);
+    })?;
+    let mut devices: BTreeMap<&str, usize> = BTreeMap::new();
+    for device in sections.nodes.values() {
+        *devices.entry(device.as_str()).or_default() += 1;
+    }
+    eprintln!(
+        "--place: --quantize-ranges quantizes {} of {} node(s), in int8 sections ({}); the \
+         other {} stay float",
+        sections.nodes.len(),
+        graph.nodes.len(),
+        devices
+            .iter()
+            .map(|(d, n)| format!("{n} {d}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        graph.nodes.len() - sections.nodes.len()
+    );
     Ok(())
 }
 
@@ -1140,8 +1209,11 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     invocation.enable_console_diagnostics();
     let graphs = parse_with_identity(&invocation, &source, common, &record, common.no_offload)?;
     let graph = &graphs.graph;
-    install_shape_set(&invocation, common)?;
     let rules = resolve_placement(common, graph, resolved.set)?;
+    if let Some(resolution) = &rules {
+        apply_quantize_sections(&invocation, common, graph, resolution)?;
+    }
+    install_shape_set(&invocation, common)?;
     if let Some(resolution) = &rules {
         apply_placement(&invocation, common, graph, resolution)?;
     }
@@ -1248,8 +1320,11 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     // them and writes no module.
     let graphs = parse_with_identity(&invocation, &source, common, &record, common.no_offload)?;
     let graph = &graphs.graph;
-    install_shape_set(&invocation, common)?;
     let rules = resolve_placement(common, graph, resolved.set)?;
+    if let Some(resolution) = &rules {
+        apply_quantize_sections(&invocation, common, graph, resolution)?;
+    }
+    install_shape_set(&invocation, common)?;
     if let Some(resolution) = &rules {
         apply_placement(&invocation, common, graph, resolution)?;
     }
@@ -1290,14 +1365,15 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
         resolved.set.npu,
         &record,
     );
+    let quantized_nodes = quantized.nodes.clone();
     let mut audit = audit::PlacementAudit::new(record, layout, placement);
     audit.quantize = quantized;
     if let Some(resolution) = &rules {
-        print!("{}", resolution.render(graph, &outcomes));
+        print!("{}", resolution.render(graph, &outcomes, &quantized_nodes));
         for outcome in &outcomes {
             print!("{}", outcome.render_boundaries());
         }
-        audit.node_placement_json = Some(resolution.to_json(graph, &outcomes));
+        audit.node_placement_json = Some(resolution.to_json(graph, &outcomes, &quantized_nodes));
     }
     print!("{audit}");
     refuse_unplaced(&dispatches, &resolved)?;

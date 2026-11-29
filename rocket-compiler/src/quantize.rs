@@ -19,6 +19,9 @@ use crate::{
 
 const DECISIONS_ATTR: &str = "rocket.quantize_decisions";
 
+/// With int8 sections: ONNX node -> `int8` or `float: <why>`, every node.
+const NODES_ATTR: &str = "rocket.quantize_nodes";
+
 /// The plugin flag that names the ranges file. Its value is a path, so the
 /// build record keeps the flag without it and records the file's hash under
 /// `ranges` instead.
@@ -85,14 +88,29 @@ pub struct QuantizeDecision {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuantizeRecord {
     pub decisions: Vec<QuantizeDecision>,
+    /// With int8 sections (`rocket.quantize_sections`), what the pass did
+    /// with every node, by name; empty when it quantized the whole model.
+    pub nodes: BTreeMap<String, String>,
 }
 
 impl QuantizeRecord {
     /// Reads the `rocket.quantize_decisions` attribute out of `ir_text`.
     pub fn scan(ir_text: &str) -> Self {
         let marker = format!("{DECISIONS_ATTR} = ");
+        let nodes_marker = format!("{NODES_ATTR} = ");
         let mut record = QuantizeRecord::default();
         for line in ir_text.lines() {
+            if let Some(at) = line.find(&nodes_marker)
+                && let Some(dictionary) = balanced(&line[at + nodes_marker.len()..], '{', '}')
+            {
+                for entry in top_level_split(dictionary, ',') {
+                    if let Some((node, status)) = entry.split_once(" = ") {
+                        record
+                            .nodes
+                            .insert(unquote(node.trim()), unquote(status.trim()));
+                    }
+                }
+            }
             let Some(at) = line.find(&marker) else {
                 continue;
             };
@@ -195,6 +213,7 @@ impl fmt::Display for QuantizeRecord {
 pub fn remove_decisions(api: &MlirApi, module: MlirOperation) {
     unsafe {
         (api.mlirOperationRemoveAttributeByName)(module, MlirStringRef::new(DECISIONS_ATTR));
+        (api.mlirOperationRemoveAttributeByName)(module, MlirStringRef::new(NODES_ATTR));
     }
 }
 
@@ -254,6 +273,7 @@ mod tests {
             ("Conv:0:input0", 0, 114, "0.0186584476")
         );
         assert_eq!(record.decisions[1].reason, "its input has other consumers");
+        assert!(record.nodes.is_empty());
         let text = record.to_string();
         assert!(
             text.contains("1 tensor(s) quantized, 1 candidate(s) left float"),
@@ -270,5 +290,25 @@ mod tests {
             "{text}"
         );
         assert!(record.to_json().contains("\"zero_point\": 114"));
+    }
+
+    #[test]
+    fn the_record_reads_what_each_node_of_an_int8_section_got() {
+        let ir = r#"module attributes {rocket.quantize_nodes = {"/a/Conv" = "float: outside the int8 sections (--place)", "/b/Conv" = "int8", "/b/Relu" = "int8: folded into its producer's quantization"}, rocket.quantize_decisions = []} {"#;
+        let record = QuantizeRecord::scan(ir);
+        assert_eq!(
+            record.nodes,
+            BTreeMap::from([
+                (
+                    "/a/Conv".to_string(),
+                    "float: outside the int8 sections (--place)".to_string()
+                ),
+                ("/b/Conv".to_string(), "int8".to_string()),
+                (
+                    "/b/Relu".to_string(),
+                    "int8: folded into its producer's quantization".to_string()
+                ),
+            ])
+        );
     }
 }

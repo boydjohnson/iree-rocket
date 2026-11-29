@@ -6,13 +6,24 @@
 //!
 //! | device | `fp16` | `int8` | `f32` |
 //! |---|---|---|---|
-//! | npu | float, or a QDQ section run in float | a QDQ section, as int8 requant | refused: the NPU computes fp16 or int8 |
-//! | cpu | refused: no CPU fp16 path yet | a QDQ section, IREE's integer math | float, or a QDQ section run in float |
+//! | npu | float, or a QDQ section run in float | a QDQ section, as int8 requant; a float section quantized by `rocket-quantize` | refused: the NPU computes fp16 or int8 |
+//! | cpu | refused: no CPU fp16 path yet | a QDQ section, IREE's integer math; a float section quantized by `rocket-quantize` | float, or a QDQ section run in float |
 //! | gpu | refused: no GPU fp16 sections yet | refused: the GPU is float-only | float |
 //!
-//! `int8` on a section that is not already quantized is refused: quantizing
-//! a float section is `rocket-quantize` (quantize-in-compiler-design.md),
-//! which is not built.
+//! `int8` on a float section quantizes it with `rocket-quantize`
+//! (quantize-in-compiler-design.md), from the `--quantize-ranges` file
+//! `rocket-compiler calibrate` wrote for the same rules. Without a ranges
+//! file it is refused. Which part of the model `--quantize-ranges`
+//! quantizes ([`QuantizeScope`]):
+//! - no rule with numerics: all of it, exactly as before sections existed;
+//! - `int8` rules: only the nodes they place, the rest stays float;
+//! - otherwise, `fp16`/`f32` rules carve their nodes out of the whole model.
+//!
+//! The scope reaches the plugin as `rocket.quantize_sections` (node ->
+//! device), which `rocket-quantize` and `rocket-quantize-taps` both read and
+//! which is in the ranges file's fingerprint, so `calibrate` has to be given
+//! the same rules. Every node outside it goes into `rocket.numerics`, so the
+//! QDQ rewrites leave it float.
 //!
 //! A QDQ section given float numerics runs in float. Two things make that
 //! true:
@@ -58,9 +69,13 @@ fn quantized(graph: &Graph, node: usize) -> bool {
         })
 }
 
+/// The attribute naming the int8 sections of a float model.
+pub const QUANTIZE_SECTIONS_ATTR: &str = "rocket.quantize_sections";
+
 /// Refuses numerics a device does not have here, and `int8` on a section
-/// that is not quantized. Every problem, not just the first.
-pub fn validate(graph: &Graph, resolution: &Resolution) -> Result<(), String> {
+/// that is not quantized unless `quantizing` (`--quantize-ranges`, or
+/// `calibrate`) will quantize it. Every problem, not just the first.
+pub fn validate(graph: &Graph, resolution: &Resolution, quantizing: bool) -> Result<(), String> {
     let mut problems = Vec::new();
     for (index, rule) in resolution.rules.iter().enumerate() {
         let Some(numerics) = rule.numerics.as_deref() else {
@@ -79,7 +94,7 @@ pub fn validate(graph: &Graph, resolution: &Resolution) -> Result<(), String> {
             problems.push(format!("{}: `{rule}`: {why}", rule.origin));
             continue;
         }
-        if numerics == "int8" {
+        if numerics == "int8" && !quantizing {
             let unquantized: Vec<&str> = resolution
                 .placed_by
                 .iter()
@@ -91,9 +106,9 @@ pub fn validate(graph: &Graph, resolution: &Resolution) -> Result<(), String> {
                 let shown: Vec<&str> = unquantized.iter().take(5).copied().collect();
                 problems.push(format!(
                     "{}: `{rule}` asks for int8 on {} node(s) that are not quantized ({}{}): \
-                     quantizing a float section needs rocket-quantize \
-                     (quantize-in-compiler-design.md), which is not built. Quantize the model \
-                     with tools/quantize_onnx_int8.py, or drop `int8` from the rule",
+                     rocket-quantize quantizes a float section from calibrated ranges. Run \
+                     `rocket-compiler calibrate` with the same --place rules and pass its file \
+                     as --quantize-ranges, or drop `int8` from the rule",
                     rule.origin,
                     unquantized.len(),
                     shown.join(", "),
@@ -114,6 +129,80 @@ pub fn validate(graph: &Graph, resolution: &Resolution) -> Result<(), String> {
             problems.len(),
             problems.join("\n  ")
         ))
+    }
+}
+
+/// The part of a float model `--quantize-ranges` quantizes, when rules make
+/// it less than the whole model: node name -> the device of its int8
+/// section (`npu`, `cpu`, or `default` for a node no rule placed).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuantizeScope {
+    pub nodes: BTreeMap<String, String>,
+}
+
+impl QuantizeScope {
+    /// `None` when the whole model is in scope, which is what leaves a build
+    /// without such rules byte-identical to one from before sections.
+    pub fn of(graph: &Graph, resolution: &Resolution) -> Option<Self> {
+        let numerics = |i: usize| {
+            resolution.placed_by[i].and_then(|r| resolution.rules[r].numerics.as_deref())
+        };
+        let device = |i: usize| match resolution.placed_by[i] {
+            Some(r) => resolution.rules[r].device.name().to_string(),
+            None => "default".to_string(),
+        };
+        let any_int8 = (0..graph.nodes.len()).any(|i| numerics(i) == Some("int8"));
+        let nodes: BTreeMap<String, String> = (0..graph.nodes.len())
+            .filter(|&i| {
+                if any_int8 {
+                    numerics(i) == Some("int8")
+                } else {
+                    !numerics(i).is_some_and(is_float)
+                }
+            })
+            .map(|i| (graph.nodes[i].name.clone(), device(i)))
+            .collect();
+        (nodes.len() < graph.nodes.len()).then_some(QuantizeScope { nodes })
+    }
+
+    /// Node -> float numerics for every node outside the scope: its rule's
+    /// `fp16`/`f32`, else its device's float (`fp16` on the NPU, `f32`
+    /// elsewhere), else `float` for a node the default policy places.
+    pub fn float_outside(
+        &self,
+        graph: &Graph,
+        resolution: &Resolution,
+    ) -> BTreeMap<String, String> {
+        graph
+            .nodes
+            .iter()
+            .zip(&resolution.placed_by)
+            .filter(|(node, _)| !self.nodes.contains_key(&node.name))
+            .map(|(node, rule)| {
+                let numerics = match rule.map(|r| &resolution.rules[r]) {
+                    Some(rule) => match rule.numerics.as_deref() {
+                        Some(n) if is_float(n) => n.to_string(),
+                        _ if rule.device == Device::Npu => "fp16".to_string(),
+                        _ => "f32".to_string(),
+                    },
+                    None => "float".to_string(),
+                };
+                (node.name.clone(), numerics)
+            })
+            .collect()
+    }
+
+    pub fn write(&self, api: &MlirApi, module: MlirOperation) {
+        write_dictionary(api, module, QUANTIZE_SECTIONS_ATTR, &self.nodes);
+    }
+}
+
+pub fn remove_quantize_sections(api: &MlirApi, module: MlirOperation) {
+    unsafe {
+        (api.mlirOperationRemoveAttributeByName)(
+            module,
+            MlirStringRef::new(QUANTIZE_SECTIONS_ATTR),
+        );
     }
 }
 
@@ -142,6 +231,16 @@ pub fn dequantizes(graph: &Graph, resolution: &Resolution) -> bool {
 }
 
 pub fn write_numerics(api: &MlirApi, module: MlirOperation, nodes: &BTreeMap<String, String>) {
+    write_dictionary(api, module, NUMERICS_ATTR, nodes);
+}
+
+/// A `{node = "value"}` dictionary attribute on the module.
+fn write_dictionary(
+    api: &MlirApi,
+    module: MlirOperation,
+    name: &str,
+    nodes: &BTreeMap<String, String>,
+) {
     unsafe {
         let context = (api.mlirOperationGetContext)(module);
         let entries: Vec<MlirNamedAttribute> = nodes
@@ -153,11 +252,7 @@ pub fn write_numerics(api: &MlirApi, module: MlirOperation, nodes: &BTreeMap<Str
             .collect();
         let dictionary =
             (api.mlirDictionaryAttrGet)(context, entries.len() as isize, entries.as_ptr());
-        (api.mlirOperationSetAttributeByName)(
-            module,
-            MlirStringRef::new(NUMERICS_ATTR),
-            dictionary,
-        );
+        (api.mlirOperationSetAttributeByName)(module, MlirStringRef::new(name), dictionary);
     }
 }
 
@@ -333,22 +428,102 @@ mod tests {
             "cpu f32 nodes: /head/*",
             "cpu int8 nodes: /head/*",
         ] {
-            validate(&g, &resolution(&[ok])).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            validate(&g, &resolution(&[ok]), false).unwrap_or_else(|e| panic!("{ok}: {e}"));
         }
         for (bad, why) in [
             ("npu f32 nodes: /head/*", "the NPU computes fp16 or int8"),
             ("cpu fp16 nodes: /head/*", "no CPU fp16 path"),
         ] {
-            let err = validate(&g, &resolution(&[bad])).unwrap_err();
+            let err = validate(&g, &resolution(&[bad]), true).unwrap_err();
             assert!(err.contains(why), "{bad}: {err}");
         }
     }
 
     #[test]
-    fn int8_on_a_float_section_names_rocket_quantize() {
-        let err = validate(&graph(), &resolution(&["npu int8 nodes: /f/*"])).unwrap_err();
-        assert!(err.contains("rocket-quantize"), "{err}");
+    fn int8_on_a_float_section_needs_ranges() {
+        let r = resolution(&["npu int8 nodes: /f/*"]);
+        let err = validate(&graph(), &r, false).unwrap_err();
+        assert!(err.contains("rocket-compiler calibrate"), "{err}");
+        assert!(err.contains("--quantize-ranges"), "{err}");
         assert!(err.contains("/f/Add"), "{err}");
+        validate(&graph(), &r, true).unwrap();
+        // The GPU is float-only whether or not there are ranges.
+        let gpu = DeviceSet {
+            npu: true,
+            cpu: true,
+            gpu: true,
+        };
+        let rules = vec![parse_rule("gpu int8 nodes: /f/*", "t:1").unwrap()];
+        let err = validate(&graph(), &resolve(&graph(), rules, gpu).unwrap(), true).unwrap_err();
+        assert!(err.contains("float-only"), "{err}");
+    }
+
+    /// A float model: Conv -> Relu -> Conv -> Gemm.
+    fn float_graph() -> Graph {
+        let node = |name: &str, op: &str, operands: Vec<Source>| Node {
+            name: name.to_string(),
+            op_type: op.to_string(),
+            operands,
+            result_types: vec![],
+            outputs: vec![],
+        };
+        Graph {
+            nodes: vec![
+                node("/a/Conv", "Conv", vec![Source::Input(0)]),
+                node("/a/Relu", "Relu", vec![Source::Node(0, 0)]),
+                node("/b/Conv", "Conv", vec![Source::Node(1, 0)]),
+                node("/head/Gemm", "Gemm", vec![Source::Node(2, 0)]),
+            ],
+            inputs: vec!["input".to_string()],
+            tensors: Default::default(),
+            has_node_outputs: false,
+        }
+    }
+
+    fn float_resolution(rules: &[&str]) -> Resolution {
+        let rules = rules
+            .iter()
+            .map(|r| parse_rule(r, "t:1").unwrap())
+            .collect();
+        resolve(&float_graph(), rules, DeviceSet::DEFAULT).unwrap()
+    }
+
+    #[test]
+    fn the_scope_follows_the_rules() {
+        let g = float_graph();
+        let names = |scope: &QuantizeScope| scope.nodes.keys().cloned().collect::<Vec<_>>();
+        // No numerics anywhere: the whole model, and no attribute at all.
+        assert_eq!(
+            QuantizeScope::of(&g, &float_resolution(&["cpu nodes: /b/*"])),
+            None
+        );
+        // int8 rules: only what they place, on their devices.
+        let scope = QuantizeScope::of(
+            &g,
+            &float_resolution(&["npu int8 nodes: /a/*", "cpu int8 nodes: /b/*"]),
+        )
+        .unwrap();
+        assert_eq!(names(&scope), ["/a/Conv", "/a/Relu", "/b/Conv"]);
+        assert_eq!(scope.nodes["/b/Conv"], "cpu");
+        let r = float_resolution(&["npu int8 nodes: /a/*", "cpu int8 nodes: /b/*"]);
+        assert_eq!(
+            scope.float_outside(&g, &r),
+            BTreeMap::from([("/head/Gemm".to_string(), "float".to_string())])
+        );
+        // Float rules carve out of the whole model; the rest is default.
+        let r = float_resolution(&["npu fp16 nodes: /head/*"]);
+        let scope = QuantizeScope::of(&g, &r).unwrap();
+        assert_eq!(names(&scope), ["/a/Conv", "/a/Relu", "/b/Conv"]);
+        assert_eq!(scope.nodes["/a/Conv"], "default");
+        assert_eq!(
+            scope.float_outside(&g, &r),
+            BTreeMap::from([("/head/Gemm".to_string(), "fp16".to_string())])
+        );
+        // int8 on every node is the whole model again.
+        assert_eq!(
+            QuantizeScope::of(&g, &float_resolution(&["npu int8 nodes: *"])),
+            None
+        );
     }
 
     #[test]
