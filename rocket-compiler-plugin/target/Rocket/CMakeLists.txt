@@ -90,6 +90,7 @@ set(_ROCKET_SRCS
   "RocketSpaceToDepthStemPass.cpp"
   "RocketUnbatchMatmulPass.cpp"
   "RocketFoldConstantDequantPass.cpp"
+  "RocketTabulateInt8ElementwisePass.cpp"
   "RocketDeferSoftmaxNormalizationPass.cpp"
   "RocketFoldConvPadPass.cpp"
   "RocketFoldNeutralInitPass.cpp"

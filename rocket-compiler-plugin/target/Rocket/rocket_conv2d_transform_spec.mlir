@@ -13508,7 +13508,19 @@ module attributes {transform.with_named_sequence} {
         "rocket-drop-unit-channel-scales" to %folded_module
       : (!transform.any_op) -> !transform.any_op
 
-    transform.apply_dce to %unit_scale_module : !transform.any_op
+    // An elementwise chain from one i8 tensor to an i8 result with a
+    // transcendental in it -- a QDQ transformer's Q(gelu(DQ(x) + bias)) --
+    // is a function of (channel, code) only, so it becomes one lookup into
+    // a [channels x 256] table evaluated here from the chain's own scalar
+    // code. QDQ BERT-base's GELU dispatch was 12.5 of its 90 ms
+    // (agent-docs/qdq-bert-profile.md lever 2). Last, after every match:
+    // an NPU dispatch's i8 result is just the chain's input, and no matcher
+    // ever sees the table. A CPU rewrite, so `--no-offload` gets it too.
+    %tabulated_module = transform.apply_registered_pass
+        "rocket-tabulate-int8-elementwise" to %unit_scale_module
+      : (!transform.any_op) -> !transform.any_op
+
+    transform.apply_dce to %tabulated_module : !transform.any_op
     transform.yield
   }
 }
