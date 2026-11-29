@@ -327,7 +327,10 @@ std::optional<Interval> intervalOfDim(Value shaped, int64_t dim, int depth) {
   }
   if (auto collapse = dyn_cast<tensor::CollapseShapeOp>(op)) {
     std::optional<Interval> product = Interval{1, 1};
-    for (int64_t source : collapse.getReassociationIndices()[dim]) {
+    // A local: ranging over an element of the temporary vector would read
+    // it after it is destroyed (no lifetime extension through operator[]).
+    SmallVector<ReassociationIndices> groups = collapse.getReassociationIndices();
+    for (int64_t source : groups[dim]) {
       std::optional<Interval> part = intervalOfDim(collapse.getSrc(), source, depth - 1);
       if (!part || !(product = mul(*product, *part))) {
         return std::nullopt;
