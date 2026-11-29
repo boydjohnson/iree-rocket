@@ -26,7 +26,8 @@ measured to do, and which layer enforces each bound); [ROADMAP.md](ROADMAP.md)
 is which MLIR operations the hardware could run but no compiled model reaches
 yet.
 
-Reordered and re-ranked 2026-11-29 at main `7f8fbc6`. The old "Suggested
+Reordered and re-ranked 2026-11-29 at main `7f8fbc6`; C11 closed the same day
+(it did not reproduce) and the ranks below were renumbered. The old "Suggested
 order" (last revised 2026-11-25) is kept in the archive, because its history of
 overturned verdicts is the context for several entries below.
 
@@ -43,20 +44,19 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
-| 1 | [C11](#c11-s2--vgg-int8-aborts-under-a-repeated-benchmark-loop-on-main-as-well-as-with-the-pooling-matchers) | S2 | VGG int8 aborts in a benchmark loop; probably already fixed by C17 | Re-run VGG int8 under the loop, with `ROCKET_DISPATCH_TIMES`. One command either closes it or gives a lead |
-| 2 | [C14](#c14-s2--the-huggingface-float16-converter-vit-mis-imports-through-torch-mlir-the-f32-import-of-the-same-model-is-exact) | S2 | HF fp16-converter ViT mis-imports through torch-mlir (max diff 6.0, no NPU involved) | Layer-wise comparison of the f32 and fp16 imports; the f32 import is the workaround |
-| 3 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | `find_structural_limits` first (a limit is policy until it says otherwise), then a tiled-M/N plan |
-| 4 | [P10](#p10-s3--iree-compiles-the-cpu-softmax-with-a-4-wide-vector-tile-a-16-wide-tile-is-bit-identical-and-139x-faster-and-nothing-in-this-stack-can-set-it) | S3 | CPU softmax 4-wide tile; 16-wide is bit-identical and 1.39x on the kernel | First CPU lowering hook (a tuning spec); must apply to both arms |
-| 5 | [P12](#p12-s3--rank-3-convolutions-conv1d-never-reach-a-matcher-and-the-placement-report-cannot-show-it) | S3 | Conv1d never reaches a matcher, and the placement report cannot see it | Lower rank-3 conv through the H=1 2-D path |
-| 6 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | Rewrite constant-index `Gather` to `Slice` at import |
-| 7 | [C18](#c18-s2--whisper-tiny-encoders-cpu-arm-is-less-accurate-than-its-npu-arm-against-the-f32-oracle-and-nobody-knows-why) | S2 | Whisper-tiny CPU arm is the *less* accurate one (0.76 vs 0.30) | Run the CPU arm at f32 and layer-diff against ORT |
-| 8 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
-| 9 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
-| 10 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
-| 11 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
-| 12 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
-| 13 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
-| 14 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
+| 1 | [C14](#c14-s2--the-huggingface-float16-converter-vit-mis-imports-through-torch-mlir-the-f32-import-of-the-same-model-is-exact) | S2 | HF fp16-converter ViT mis-imports through torch-mlir (max diff 6.0, no NPU involved) | Layer-wise comparison of the f32 and fp16 imports; the f32 import is the workaround |
+| 2 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | `find_structural_limits` first (a limit is policy until it says otherwise), then a tiled-M/N plan |
+| 3 | [P10](#p10-s3--iree-compiles-the-cpu-softmax-with-a-4-wide-vector-tile-a-16-wide-tile-is-bit-identical-and-139x-faster-and-nothing-in-this-stack-can-set-it) | S3 | CPU softmax 4-wide tile; 16-wide is bit-identical and 1.39x on the kernel | First CPU lowering hook (a tuning spec); must apply to both arms |
+| 4 | [P12](#p12-s3--rank-3-convolutions-conv1d-never-reach-a-matcher-and-the-placement-report-cannot-show-it) | S3 | Conv1d never reaches a matcher, and the placement report cannot see it | Lower rank-3 conv through the H=1 2-D path |
+| 5 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | Rewrite constant-index `Gather` to `Slice` at import |
+| 6 | [C18](#c18-s2--whisper-tiny-encoders-cpu-arm-is-less-accurate-than-its-npu-arm-against-the-f32-oracle-and-nobody-knows-why) | S2 | Whisper-tiny CPU arm is the *less* accurate one (0.76 vs 0.30) | Run the CPU arm at f32 and layer-diff against ORT |
+| 7 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
+| 8 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
+| 9 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
+| 10 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
+| 11 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
+| 12 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
+| 13 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
 
 **What the ranking assumes.** The offload now beats a fair `--no-offload` arm
 on every surveyed model, so a new offload's bar is "does this op do more work
@@ -84,6 +84,7 @@ means the same-named section of that file.
 | C8 | S1 | An int8 dispatch hung the next fp16 one: `brdma_data_use` left set on the accumulator path | 2026-09-05 |
 | C9 | S2 | Kernel size above 3x3: the `Cin` cliff was a starved grant | 2026-09-07 |
 | C10 | S2 | A wide input row returned silently wrong data and the planner never split it (11-bit CBUF slab base) | 2026-09-05 |
+| C11 | S2 | VGG int8 "aborting under a benchmark loop" does not reproduce: 1,984 clean iterations, 0 hung jobs, 89 ms/iteration steady state; it was C17 | 2026-11-29 |
 | C12 | S1 | The "11/1 silent-zero" 3x3 hazard was a watchdog-killed job on a planner that no longer exists | 2026-09-08 |
 | C13 | S1 | A dispatch read another's output before it was written; chained dispatches packed early | 2026-09-08 |
 | C15 | S3 | Attention offloads correctly and is **slower** on every arm measured; implemented, off by default | see entry |
@@ -399,58 +400,6 @@ question 4.5.1).
 While in that register: `FC_DATA_BANK[10:8]` is live on the conv datapath and
 any non-zero value corrupts the output. This repo leaves it 0 [verified] --
 correct, and worth not touching.
-
----
-
-## C11 (S2) — VGG int8 aborts under a repeated benchmark loop, on `main` as well as with the pooling matchers
-
-Found 2026-09-05 while benchmarking VGG for the Phase 0 pooling work. **Not
-introduced by that work**: the arm built from `main`'s own transform spec,
-with no pooling offloaded at all, hangs identically.
-
-`iree-benchmark-module` on `bench-vgg/vgg.int8.mlir`, `taskset -c 4-7`,
-governors `performance`:
-
-| `--benchmark_min_time` | main arm | branch arm |
-|---|---|---|
-| 0.001s | 982 ms, clean | 792 ms, clean |
-| 0.5s | 997 ms, clean | 799 ms, clean |
-| 2s | **abort**, hung-job floor | **abort**, hung-job floor |
-| 5s | **abort**, hung-job floor | **abort**, hung-job floor |
-
-Single `iree-run-module` invocations are clean and produce correct logits, so
-the discriminator is repeated invocation in one process -- the same shape as
-C8, but **not the same cause**: C8's `ROCKET_PM_DWELL=suspend
-ROCKET_PM_DWELL_AT=transition` workaround does not clear this (still 1 hang,
-both arms), and C8 itself is resolved. (Neither knob is in the tree any more:
-the `ROCKET_PM_DWELL` family was removed with C8's fix, 62056c1, and
-`ROCKET_PM_DWELL_AT` survives only in docs.)
-
-VGG's int8 convolutions reach the NPU through the same `int8_accumulator`
-path MobileNetV2 uses, and MobileNetV2's int8 arm no longer hangs, so
-whatever this is either scales with something VGG has more of, or is a
-different mechanism wearing the same symptom.
-
-**What this blocks.** VGG can only be timed one iteration per process, which
-means every VGG number in this file and in LIMITS.md includes a cold weight
-cache. The comparisons are still valid -- every arm pays it equally -- but the
-absolute numbers are pessimistic for the NPU arms and should not be quoted
-against a steady-state figure from another model.
-
-Next step: `ROCKET_DISPATCH_TIMES` to name which dispatch hits the floor and
-at which iteration, then whether it is the int8 path alone (build a VGG arm
-with only the conv matchers, no pooling) or the mix. **C16 does exactly that
-for ResNet50 int8 and names the pooling dispatches** -- which this arm has
-none of. C16 is resolved (2026-11-23) as a *pooling* program that leaves PPU
-state behind (see Resolved), and this arm offloads no pooling, so C11 is a
-different mechanism unless VGG's pools reach the NPU in some build.
-
-**Probably C17 (2026-11-23), not re-run.** VGG's first convolution is a
-`Cin` 3 dense input (`features.0`, lowered to 226x226), read straight out of
-IREE's buffer, and C17 is exactly "clean once, hangs under a repeated
-benchmark loop, depending on what the allocator put after that buffer". The
-fix there should clear this; the VGG model was not on the re-flashed board
-to confirm it.
 
 ---
 
