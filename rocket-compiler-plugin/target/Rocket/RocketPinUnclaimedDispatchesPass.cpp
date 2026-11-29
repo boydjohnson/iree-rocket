@@ -36,9 +36,19 @@
 // and before ConvertToStream consumes the affinities. There is no plugin
 // hook that late in the pipeline, so rocket-compiler drives it by name over
 // a --compile-to=flow module and then resumes with --compile-from=flow.
+//
+// With `gpu-device` set (`rocket-compiler --gpu --cpu`, a GPU section beside a
+// CPU fallback), a dispatch whose location names a node `rocket.sections`
+// put on the GPU, and none placed anywhere else, is pinned to that device
+// instead. `rocket-assign-sections` has already put transfers on the
+// sections' boundaries, so no dispatch spans one.
+
+#include "RocketSections.h"
 
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
+#include "iree/compiler/Dialect/HAL/IR/HALDialect.h"
 #include "iree/compiler/Dialect/Stream/IR/StreamTypes.h"
+#include "mlir/AsmParser/AsmParser.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 
@@ -52,6 +62,42 @@ struct RocketPinUnclaimedDispatchesPass
     : public PassWrapper<RocketPinUnclaimedDispatchesPass,
                          OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RocketPinUnclaimedDispatchesPass)
+
+  RocketPinUnclaimedDispatchesPass() = default;
+  RocketPinUnclaimedDispatchesPass(const RocketPinUnclaimedDispatchesPass &other)
+      : PassWrapper(other) {}
+
+  void getDependentDialects(DialectRegistry &registry) const final {
+    registry.insert<IREE::HAL::HALDialect>();
+  }
+
+  Option<std::string> gpuDevice{
+      *this, "gpu-device",
+      llvm::cl::desc("The GPU's device global, for dispatches in a GPU "
+                     "section; empty when the GPU is not a section device."),
+      llvm::cl::init("")};
+
+  /// Whether every placed node `op`'s location names is on the GPU, and
+  /// there is at least one.
+  static bool inGpuSection(Operation *op, DictionaryAttr sections) {
+    if (!sections) {
+      return false;
+    }
+    SmallVector<StringRef> names;
+    rocketCollectNodeNames(op->getLoc(), names);
+    bool gpu = false;
+    for (StringRef name : names) {
+      auto device = dyn_cast_or_null<StringAttr>(sections.get(name));
+      if (!device) {
+        continue;
+      }
+      if (device.getValue() != "gpu") {
+        return false;
+      }
+      gpu = true;
+    }
+    return gpu;
+  }
 
   StringRef getArgument() const final {
     return "rocket-pin-unclaimed-dispatches";
@@ -80,9 +126,20 @@ struct RocketPinUnclaimedDispatchesPass
       return signalPassFailure();
     }
 
+    Attribute gpuAffinityAttr;
+    if (!gpuDevice.empty()) {
+      gpuAffinityAttr = parseAttribute(
+          "#hal.device.affinity<@" + gpuDevice + ">", &getContext());
+    }
+    auto sections = module->getAttrOfType<DictionaryAttr>(kRocketSectionsAttrName);
+
     unsigned pinnedCount = 0;
     module.walk([&](IREE::Flow::DispatchOp dispatchOp) {
       if (dispatchOp->hasAttr(kAffinityAttrName)) {
+        return;
+      }
+      if (gpuAffinityAttr && inGpuSection(dispatchOp, sections)) {
+        dispatchOp->setAttr(kAffinityAttrName, gpuAffinityAttr);
         return;
       }
       dispatchOp->setAttr(kAffinityAttrName, defaultAffinityAttr);

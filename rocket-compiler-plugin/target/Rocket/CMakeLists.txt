@@ -101,6 +101,7 @@ set(_ROCKET_SRCS
   "RocketFuseQdqConvPass.cpp"
   "RocketAssignLayoutPass.cpp"
   "RocketPackWeightsPass.cpp"
+  "RocketAssignSectionsPass.cpp"
   "RocketPinUnclaimedDispatchesPass.cpp"
   "RocketPlanCandidatesPass.cpp"
   "RocketPlanQuery.cpp"
@@ -114,6 +115,7 @@ set(_ROCKET_SRCS
 set(_ROCKET_DEPS
   ::RocketTransformOpsGen
   LLVMSupport
+  MLIRAsmParser
   MLIRIR
   MLIRTransformDialect
   MLIRTransformDialectInterfaces

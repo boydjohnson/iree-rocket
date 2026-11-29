@@ -23,7 +23,9 @@
 #   0001-vulkan-flush-invalidate-noncoherent-mappings.patch
 #     IREE's Vulkan HAL never flushes or invalidates mappings of
 #     non-coherent HOST_CACHED memory, which panvk on the Mali-G610 hands
-#     out, so results come back wrong with no error.
+#     out, so results come back wrong with no error. A mapping with
+#     IREE_HAL_MEMORY_ACCESS_ANY (local-task's dispatch bindings) counts as
+#     a read and a write.
 #     agent-docs/vulkan-panvk-spike.md section 3.
 #
 #   0002-tooling-size-output-transfers-by-byte-length.patch
@@ -41,6 +43,15 @@
 #     a different extent: the symbolic QDQ BERT was wrong on the CPU at
 #     L >= 128 and segfaulted on the NPU at 384.
 #     agent-docs/runtime-shapes-design.md, "Two bugs in the symbolic QDQ BERT".
+#
+#   0004-local-task-map-foreign-transient-backing.patch
+#     Vulkan's queue_alloca returns IREE's local transient wrapper, and marks
+#     it dealloca-queued as soon as it accepts the dealloca: before a CPU
+#     dispatch in the same GPU + CPU module has used it. local-task's map of
+#     the wrapper then fails ("transient buffer has been queued for
+#     deallocation"). It maps the staged backing instead, as the Vulkan HAL
+#     resolves its own wrappers.
+#     agent-docs/device-placement-design.md, Phase 4, GPU + CPU.
 #
 #   third_party/llvm-project/0001-linalg-push-unpack-through-pad-dynamic-dims.patch
 #     MLIR's PushDownUnPackThroughPadOp builds a static tensor.empty for a

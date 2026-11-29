@@ -79,7 +79,11 @@ corruption is cache-line granular and varies run to run.
 
 **The fix** is `iree-build/patches/0001-vulkan-flush-invalidate-noncoherent-mappings.patch`:
 flush on unmap of a write mapping, invalidate on map for read. Both are no-ops
-for coherent memory, so nothing else regresses.
+for coherent memory, so nothing else regresses. *Amended 2026-11-29:* a
+mapping with `IREE_HAL_MEMORY_ACCESS_ANY` counts as both. That is how
+local-task maps every dispatch binding, so a CPU dispatch on a Vulkan buffer
+(a GPU + CPU module) went unflushed and read stale lines
+(device-placement-design.md, Phase 4, GPU + CPU).
 
 **The invalidate alone did not fix it.** On ARM, invalidate is clean+invalidate,
 which writes the stale lines back -- so the flush on unmap is the load-bearing

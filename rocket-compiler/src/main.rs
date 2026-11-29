@@ -368,9 +368,26 @@ fn compile_flags(common: &cli::CommonArgs, transform_spec: &Path) -> Vec<String>
             "--iree-hal-target-device={}={}",
             common.cpu_device_name, common.cpu_device_backend
         ),
-        format!("--iree-hal-default-device={}", common.cpu_device_name),
-        "--iree-hal-indirect-command-buffers=false".to_string(),
     ];
+    // `--gpu --cpu`: the GPU is a third device, which only GPU sections reach.
+    if let Some(gpu) = &common.gpu_section_device {
+        flags.push(format!("--iree-hal-target-device={gpu}=vulkan"));
+    }
+    flags.push(format!(
+        "--iree-hal-default-device={}",
+        common.cpu_device_name
+    ));
+    // The Rocket HAL builds its register program when a dispatch is recorded,
+    // so it needs every binding's buffer then: no binding tables. A `--gpu
+    // --cpu` module has no NPU, and it needs them: local-task maps a direct
+    // binding once, persistently, at record time, which a Vulkan buffer
+    // refuses (no MAPPING_PERSISTENT) and which would skip the
+    // invalidate/flush around each execution that non-coherent Mali memory
+    // needs. A binding-table binding is mapped for the execution and unmapped
+    // before it signals (patch 0001).
+    if !(common.gpu_section_device.is_some() && common.no_offload) {
+        flags.push("--iree-hal-indirect-command-buffers=false".to_string());
+    }
     // Only meaningful for IREE's `local` device, which is the only backend
     // that fans out to llvm-cpu. Setting them for, say, a Vulkan device
     // would be inert at best -- and `--iree-llvmcpu-target-triple` on a
@@ -429,11 +446,44 @@ fn recorded_flags(flags: &[String]) -> Vec<String> {
 /// The passes this CLI runs itself between IREE's phases, which no IREE
 /// flag records.
 fn driver_passes(common: &cli::CommonArgs) -> String {
-    let mut passes = vec![PIN_PASS, ASSIGN_LAYOUT_PASS];
+    let mut passes = Vec::new();
+    if let Some(sections) = sections_pass(common) {
+        passes.push(sections);
+    }
+    passes.push(pin_pass(common));
+    passes.push(ASSIGN_LAYOUT_PASS.to_string());
     if !common.no_pack_weights {
-        passes.push(PACK_WEIGHTS_PASS);
+        passes.push(PACK_WEIGHTS_PASS.to_string());
     }
     passes.join(",")
+}
+
+/// The pin, told where GPU-section dispatches go when the GPU is a section
+/// device.
+fn pin_pass(common: &cli::CommonArgs) -> String {
+    match &common.gpu_section_device {
+        Some(gpu) => format!("{PIN_PASS}{{gpu-device={gpu}}}"),
+        None => PIN_PASS.to_string(),
+    }
+}
+
+/// `rocket-assign-sections` with its devices, when a `--place` rule can put
+/// a node on a GPU that is a section device; `None` otherwise, and the pass
+/// does not run.
+fn sections_pass(common: &cli::CommonArgs) -> Option<String> {
+    let gpu = common.gpu_section_device.as_ref()?;
+    if common.place.is_empty() {
+        return None;
+    }
+    let rocket = if common.no_offload {
+        String::new()
+    } else {
+        format!(" rocket-device={}", common.rocket_device_name)
+    };
+    Some(format!(
+        "{ASSIGN_SECTIONS_PASS}{{gpu-device={gpu} cpu-device={}{rocket}}}",
+        common.cpu_device_name
+    ))
 }
 
 /// The build record a compile embeds (agent-docs/device-placement-design.md,
@@ -671,10 +721,13 @@ fn check_spec_device_names(
             transform_spec.display()
         )
     })?;
-    let declared = [
+    let mut declared = vec![
         common.rocket_device_name.as_str(),
         common.cpu_device_name.as_str(),
     ];
+    if let Some(gpu) = &common.gpu_section_device {
+        declared.push(gpu.as_str());
+    }
     let dangling: Vec<&str> = spec_device_symbols(&spec)
         .into_iter()
         .filter(|symbol| !declared.contains(symbol))
@@ -763,6 +816,12 @@ const PIN_PHASE: &str = "flow";
 /// Registered by the compiler plugin; see RocketPinUnclaimedDispatchesPass.cpp.
 const PIN_PASS: &str = "rocket-pin-unclaimed-dispatches";
 
+/// Registered by the compiler plugin; see RocketAssignSectionsPass.cpp. Runs
+/// after preprocessing, once the spec's matchers have declined every op in a
+/// GPU section, and before global optimization would delete the GPU device
+/// that nothing references yet.
+const ASSIGN_SECTIONS_PASS: &str = "rocket-assign-sections";
+
 /// Registered by the compiler plugin; see RocketAssignLayoutPass.cpp. Runs at
 /// the same phase as the pin for the same reason: it needs every reader of a
 /// Rocket dispatch's result to be a formed dispatch, and it needs the
@@ -798,12 +857,12 @@ const PACK_WEIGHTS_PASS: &str = "rocket-pack-weights";
 fn pin_unclaimed_dispatches(
     library: &Library,
     invocation: &Invocation,
+    common: &cli::CommonArgs,
     capture: bool,
-    pack_weights: bool,
 ) -> Result<layout::LayoutRecord, Box<dyn Error>> {
     invocation.set_compile_to_phase(PIN_PHASE);
     invocation.run_pipeline(Pipeline::Std)?;
-    invocation.run_pass_pipeline(PIN_PASS)?;
+    invocation.run_pass_pipeline(&pin_pass(common))?;
     invocation.run_pass_pipeline(ASSIGN_LAYOUT_PASS)?;
     let record = if capture {
         let output = Output::open_membuffer(library)?;
@@ -813,11 +872,25 @@ fn pin_unclaimed_dispatches(
     } else {
         layout::LayoutRecord::default()
     };
-    if pack_weights {
+    if !common.no_pack_weights {
         invocation.run_pass_pipeline(PACK_WEIGHTS_PASS)?;
     }
     invocation.set_compile_from_phase(PIN_PHASE);
     Ok(record)
+}
+
+/// `--gpu --cpu --place 'gpu ...'`: transfers on the GPU sections' boundaries
+/// and the GPU linked to the CPU, at the end of preprocessing, where
+/// `capture_decisions` (which every `--place` compile runs) left the
+/// invocation.
+fn assign_sections(
+    invocation: &Invocation,
+    common: &cli::CommonArgs,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(pass) = sections_pass(common) {
+        invocation.run_pass_pipeline(&pass)?;
+    }
+    Ok(())
 }
 
 /// The `--no-offload` baseline's last line of defence: after placement is
@@ -1059,18 +1132,19 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     } else {
         decisions::DecisionRecord::default()
     };
+    assign_sections(&invocation, common)?;
     if let Some(resolution) = &rules {
         record.mark_placed(&sections::placed_off_npu(graph, resolution));
     }
-    let layout = pin_unclaimed_dispatches(
-        &library,
-        &invocation,
-        needs_placement_pass(common),
-        !common.no_pack_weights,
-    )?;
+    let layout =
+        pin_unclaimed_dispatches(&library, &invocation, common, needs_placement_pass(common))?;
     let dispatches = placed_dispatches(&invocation)?;
     refuse_unplaced(&dispatches, &resolved)?;
-    let outcomes = sections::outcomes(&graphs, &dispatches, &common.rocket_device_name, "cpu");
+    let outcomes = sections::outcomes(
+        &graphs,
+        &dispatches,
+        &sections::Devices::of(common, resolved.set),
+    );
     if let Some(resolution) = &rules {
         sections::check(
             graph,
@@ -1162,19 +1236,23 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     // Read at the phase that wrote it, before anything downstream can drop
     // it; see DECISIONS_PHASE.
     let mut record = capture_decisions(&library, &invocation)?;
+    assign_sections(&invocation, common)?;
     if let Some(resolution) = &rules {
         record.mark_placed(&sections::placed_off_npu(graph, resolution));
     }
     // Same staging as `compile`, so the report describes the placement a
     // .vmfb from this input would actually get.
-    let layout = pin_unclaimed_dispatches(&library, &invocation, true, !common.no_pack_weights)?;
+    let layout = pin_unclaimed_dispatches(&library, &invocation, common, true)?;
     let dispatches = placed_dispatches(&invocation)?;
     let placement = capture_placement(&library, &invocation, args.emit_ir.as_deref())?;
 
     // The refusals wait until the report is out: for `--npu` and `--place`
     // the report is half of the answer.
-    let fallback = if resolved.set.gpu { "gpu" } else { "cpu" };
-    let outcomes = sections::outcomes(&graphs, &dispatches, &common.rocket_device_name, fallback);
+    let outcomes = sections::outcomes(
+        &graphs,
+        &dispatches,
+        &sections::Devices::of(common, resolved.set),
+    );
     let checked = rules.as_ref().map(|resolution| {
         sections::check(
             graph,
@@ -1240,6 +1318,7 @@ mod tests {
             llvmcpu_target_triple: triple.to_string(),
             module_name: identity::DEFAULT_MODULE_NAME.to_string(),
             iree_flags: Vec::new(),
+            gpu_section_device: None,
         }
     }
 

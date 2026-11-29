@@ -64,9 +64,11 @@ pub struct CommonArgs {
     /// built with `vulkan-spirv`); and `--npu` alone, which compiles only if
     /// the NPU claims every dispatch and otherwise fails naming each ONNX node
     /// left over. That makes it the way to ask "what does not run on the
-    /// NPU?". `--gpu --cpu` is refused until a board gate measures it, and
-    /// any set with both `--npu` and `--gpu` because such a module crashes
-    /// at run time today.
+    /// NPU?". `--npu --gpu` puts what the NPU does not claim on the GPU.
+    /// `--gpu --cpu` runs on the CPU except what `--place 'gpu ...'` rules
+    /// put on the GPU; run it with the GPU as the lead device
+    /// (`--device=vulkan://... --device=local-task`). `--npu --gpu --cpu` is
+    /// refused until a board gate measures it.
     #[arg(long)]
     pub npu: bool,
 
@@ -302,6 +304,14 @@ pub struct CommonArgs {
     /// `IREE_PRESERVE_DYLIB_TEMP_FILES=1`).
     #[arg(long = "iree-flag", allow_hyphen_values = true)]
     pub iree_flags: Vec<String>,
+
+    /// The GPU's device global when the GPU is a *section* device: in the
+    /// set beside a CPU fallback (`--gpu --cpu`), so only the nodes a
+    /// `--place 'gpu ...'` rule names run on it. Not a flag: `devices::resolve`
+    /// sets it. `None` when the GPU is absent, or is itself the fallback
+    /// (`--gpu`, `--npu --gpu`), where it is `--cpu-device-name` renamed.
+    #[arg(skip)]
+    pub gpu_section_device: Option<String>,
 }
 
 #[derive(Args)]
