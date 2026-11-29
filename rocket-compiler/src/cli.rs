@@ -313,6 +313,50 @@ pub struct CommonArgs {
     /// (`--gpu`, `--npu --gpu`), where it is `--cpu-device-name` renamed.
     #[arg(skip)]
     pub gpu_section_device: Option<String>,
+
+    #[command(flatten)]
+    pub quantize: QuantizeArgs,
+}
+
+/// Static int8 quantization inside the compiler
+/// (agent-docs/quantize-in-compiler-design.md). The `rocket-quantize` pass
+/// runs at input conversion, on the `onnx.*` ops of a float model's import,
+/// so the `--no-offload` baseline compiles the same quantized model the NPU
+/// arm does.
+#[derive(Args, Clone, Debug, Default)]
+pub struct QuantizeArgs {
+    /// Quantize this float model to int8 with the calibrated ranges in this
+    /// `ranges.json`: uint8 asymmetric activations, int8 symmetric
+    /// per-channel weights, int32 biases, Relu and Clip(0, 6) folded into the
+    /// convolution in front of them, written as the QuantizeLinear /
+    /// DequantizeLinear form `tools/quantize_onnx_int8.py --per-channel`
+    /// writes. The file is tied to one import of one model and one set of
+    /// these options by a fingerprint of its tap list, and the compile is
+    /// refused when they do not match. Phase 0 writes it with
+    /// `quantize_onnx_int8.py --quantize-taps ... --ranges-output ...` from
+    /// onnxruntime's own calibration. The file's hash is recorded in the
+    /// module's build record.
+    #[arg(long, value_name = "RANGES")]
+    pub quantize_ranges: Option<PathBuf>,
+
+    /// With `--quantize-ranges`: read each residual Add's float skip operand
+    /// back through its int8 quantization, so the NPU's int8 add can run it.
+    /// Lossy, and a model change.
+    #[arg(long)]
+    pub quantize_residual_skip: bool,
+
+    /// With `--quantize-ranges`: quantize the classifier tail too -- the
+    /// residual Add whose ReLU only the global pool reads, the pool, the
+    /// Flatten, and the Gemm as a per-tensor QLinearMatMul plus a float bias
+    /// Add. Lossy, and a model change.
+    #[arg(long)]
+    pub quantize_classifier: bool,
+
+    /// With `--quantize-ranges`: leave this node float. `Op:ordinal` (`Conv:0`
+    /// is the first Conv in the model) or the ONNX node name a
+    /// `tools/import_onnx.py` import keeps. Repeatable.
+    #[arg(long, value_name = "NODE")]
+    pub quantize_exclude: Vec<String>,
 }
 
 #[derive(Args)]

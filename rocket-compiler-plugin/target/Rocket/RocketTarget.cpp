@@ -42,6 +42,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -66,11 +67,38 @@ namespace mlir::iree_compiler::IREE::HAL {
 namespace {
 
 struct RocketOptions {
-  // No real flags needed for v1 -- kept as an empty options struct rather
-  // than omitted, since PluginSession's template contract expects one
-  // (matches samples/compiler_plugins/example/src/PluginRegistration.cpp's
-  // MyOptions, the minimal real example of this shape in this checkout).
-  void bindOptions(OptionsBinder &binder) {}
+  // In-compiler static quantization (agent-docs/quantize-in-compiler-design.md).
+  // rocket-compiler's `--quantize-*` flags set these; with no ranges file
+  // the rocket-quantize pass is never added, so a float model compiles
+  // exactly as it did before these existed.
+  std::string quantizeRanges;
+  bool quantizeResidualSkip = false;
+  bool quantizeClassifier = false;
+  std::vector<std::string> quantizeExclude;
+
+  void bindOptions(OptionsBinder &binder) {
+    static llvm::cl::OptionCategory category("Rocket NPU target options");
+    binder.opt<std::string>(
+        "iree-rocket-quantize-ranges", quantizeRanges,
+        llvm::cl::desc("Quantize the ONNX input to int8 with the calibrated "
+                       "ranges in this ranges.json (rocket-quantize)."),
+        llvm::cl::cat(category));
+    binder.opt<bool>(
+        "iree-rocket-quantize-residual-skip", quantizeResidualSkip,
+        llvm::cl::desc("With --iree-rocket-quantize-ranges: read each "
+                       "residual Add's float skip through int8."),
+        llvm::cl::cat(category));
+    binder.opt<bool>(
+        "iree-rocket-quantize-classifier", quantizeClassifier,
+        llvm::cl::desc("With --iree-rocket-quantize-ranges: quantize the "
+                       "classifier tail (pool, Flatten, Gemm)."),
+        llvm::cl::cat(category));
+    binder.list<std::string>(
+        "iree-rocket-quantize-exclude", quantizeExclude,
+        llvm::cl::desc("With --iree-rocket-quantize-ranges: leave this node "
+                       "float (Op:ordinal or ONNX node name)."),
+        llvm::cl::ZeroOrMore, llvm::cl::cat(category));
+  }
 };
 
 // The 20 ConvShape-mirroring config-dict keys a hand-authored
@@ -2131,6 +2159,19 @@ struct RocketSession final
     // arrive as Type::plugin), so the pass is added for every input type and
     // no-ops when the module holds no onnx.ConvInteger.
     passManager.addPass(createRocketExpandOnnxConvIntegerPass());
+    // In-compiler quantization runs here too, on the same onnx.* ops, so
+    // the CPU baseline (`--no-offload`) compiles the same quantized model
+    // the NPU arm does: the transform spec, which --no-offload rewrites,
+    // never sees it. Only when asked for.
+    if (!options.quantizeRanges.empty()) {
+      QuantizeOptions quantize;
+      quantize.residualSkip = options.quantizeResidualSkip;
+      quantize.classifier = options.quantizeClassifier;
+      quantize.exclude.assign(options.quantizeExclude.begin(),
+                              options.quantizeExclude.end());
+      passManager.addPass(
+          createRocketQuantizePass(quantize, options.quantizeRanges));
+    }
   }
 #endif // ROCKET_ENABLE_ONNX_INPUT
 };

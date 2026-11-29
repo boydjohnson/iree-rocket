@@ -14,8 +14,12 @@
 #define ROCKET_COMPILER_PLUGIN_TARGET_ROCKET_ROCKETPASSES_H_
 
 #include <memory>
+#include <string>
 
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Value.h"
 #include "mlir/Pass/Pass.h"
+#include "llvm/ADT/SmallVector.h"
 
 namespace mlir::iree_compiler::IREE::HAL {
 
@@ -23,6 +27,47 @@ namespace mlir::iree_compiler::IREE::HAL {
 // Only built when IREE_INPUT_TORCH is enabled -- see target/Rocket's
 // CMakeLists.txt and the ROCKET_ENABLE_ONNX_INPUT define it sets.
 std::unique_ptr<Pass> createRocketExpandOnnxConvIntegerPass();
+
+// What `rocket-quantize` quantizes beyond convolutions, and what it leaves
+// alone (agent-docs/quantize-in-compiler-design.md). These are the
+// `--quantize-*` flags of rocket-compiler.
+struct QuantizeOptions {
+  // Read each residual Add's float skip operand back through its int8
+  // quantization (`--quantize-residual-skip`).
+  bool residualSkip = false;
+  // Quantize the classifier tail: the pool's residual Add, the global
+  // average pool, the Flatten and the Gemm (`--quantize-classifier`).
+  bool classifier = false;
+  // Nodes to leave float, as `Op:ordinal` (`Conv:0` is the first onnx.Conv
+  // in program order) or the ONNX node name the import kept as a location.
+  llvm::SmallVector<std::string> exclude;
+};
+
+// One tensor that needs a calibrated range. Keyed by program order: the
+// |ordinal|-th `onnx.<op>` in the function, and which of its values
+// (`input<i>`, `result0`, or `product` for a classifier Gemm's pre-bias
+// MatMul result).
+struct QuantTap {
+  unsigned index = 0;
+  std::string op;
+  unsigned ordinal = 0;
+  std::string slot;
+  // The tapped value (for `product`, the Gemm result, which has its type).
+  Value value;
+  Operation *owner = nullptr;
+  // The ONNX node name, when the import kept it.
+  std::string name;
+};
+
+// The ordered tap list for |module| under |options|: what both
+// `rocket-quantize-taps` writes and `rocket-quantize` reads ranges for, so
+// the two cannot disagree about what a tap index means.
+FailureOr<llvm::SmallVector<QuantTap>>
+collectQuantTaps(ModuleOp module, const QuantizeOptions &options);
+
+// rocket-quantize with the ranges file at |rangesPath|.
+std::unique_ptr<Pass> createRocketQuantizePass(const QuantizeOptions &options,
+                                               llvm::StringRef rangesPath);
 
 } // namespace mlir::iree_compiler::IREE::HAL
 

@@ -8,6 +8,7 @@ mod identity;
 mod layout;
 mod numerics;
 mod placement;
+mod quantize;
 mod report;
 mod sections;
 mod shapeset;
@@ -401,6 +402,8 @@ fn compile_flags(common: &cli::CommonArgs, transform_spec: &Path) -> Vec<String>
             ));
         }
     }
+    // Validated in `check_quantize_flags` before anything reads them.
+    flags.extend(quantize::plugin_flags(&common.quantize).unwrap_or_default());
     flags.extend(common.iree_flags.iter().cloned());
     flags
 }
@@ -426,6 +429,10 @@ fn recorded_flags(flags: &[String]) -> Vec<String> {
         .iter()
         .filter(|flag| !flag.starts_with(SPEC_FLAG))
         .map(|flag| {
+            // The ranges file's content is hashed under `ranges`.
+            if flag.starts_with(quantize::RANGES_FLAG) {
+                return format!("{}<path>", quantize::RANGES_FLAG);
+            }
             match TOOL_PATH_FLAGS
                 .iter()
                 .find(|prefix| flag.starts_with(**prefix))
@@ -535,9 +542,13 @@ fn build_record(
     };
     record.push("llvmcpu_target_triple", triple);
     record.push("llvmcpu_target_cpu", cpu);
-    // Calibration ranges (quantize-in-compiler-design.md) will be hashed
-    // here; nothing applies one yet.
-    record.push("ranges", "none");
+    // The calibration ranges `--quantize-ranges` quantized the model with
+    // (quantize-in-compiler-design.md); the flag itself is recorded without
+    // its path.
+    match &common.quantize.quantize_ranges {
+        Some(ranges) => record.push("ranges", identity::sha256_file(ranges)?),
+        None => record.push("ranges", "none"),
+    }
     // The hash of the resolved `--place` (node, device, numerics), written
     // over this once the rules resolve; see `apply_placement`.
     record.push("placement", "none");
@@ -762,15 +773,18 @@ const DECISIONS_PHASE: &str = "preprocessing";
 fn capture_decisions(
     library: &Library,
     invocation: &Invocation,
-) -> Result<decisions::DecisionRecord, Box<dyn Error>> {
+) -> Result<(decisions::DecisionRecord, quantize::QuantizeRecord), Box<dyn Error>> {
     invocation.set_compile_to_phase(DECISIONS_PHASE);
     invocation.run_pipeline(Pipeline::Std)?;
     let output = Output::open_membuffer(library)?;
     invocation.output_ir(&output)?;
     let ir_bytes = output.map_memory()?;
-    let record = decisions::DecisionRecord::scan(&String::from_utf8_lossy(ir_bytes));
+    let ir_text = String::from_utf8_lossy(ir_bytes);
+    let record = decisions::DecisionRecord::scan(&ir_text);
+    // Written at input conversion, which this phase includes.
+    let quantized = quantize::QuantizeRecord::scan(&ir_text);
     invocation.set_compile_from_phase(DECISIONS_PHASE);
-    Ok(record)
+    Ok((record, quantized))
 }
 
 /// Runs the rest of the pipeline to `executable-targets`, tags placement,
@@ -960,6 +974,7 @@ fn placed_dispatches(invocation: &Invocation) -> Result<Vec<sections::Dispatch>,
     let dispatches = invocation.edit_module(|api, module| {
         sections::remove_sections(api, module);
         sections::remove_no_npu(api, module);
+        quantize::remove_decisions(api, module);
         numerics::remove_numerics(api, module);
         sections::read_dispatches(api, module)
     })?;
@@ -1074,6 +1089,13 @@ fn strict_failure(
 
 /// `--strict-offload` and `--no-offload` ask for opposite things; letting
 /// both through would make the baseline arm fail on purpose.
+/// `--quantize-*` options name what `--quantize-ranges` quantizes, so they
+/// are refused without it rather than silently ignored.
+fn check_quantize_flags(common: &cli::CommonArgs) -> Result<(), Box<dyn Error>> {
+    quantize::plugin_flags(&common.quantize)?;
+    Ok(())
+}
+
 fn check_offload_flags(common: &cli::CommonArgs) -> Result<(), Box<dyn Error>> {
     if common.no_offload && common.strict_offload {
         return Err(
@@ -1089,6 +1111,7 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     let resolved = devices::resolve(&args.common)?;
     let common = &resolved.common;
     check_offload_flags(common)?;
+    check_quantize_flags(common)?;
     identity::validate_module_name(&common.module_name)?;
     let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
@@ -1121,10 +1144,10 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     }
     // Only when something will read it: capturing the decision record costs
     // an extra full-module IR dump, and a plain compile has no use for one.
-    let mut record = if needs_placement_pass(common) {
+    let (mut record, quantized) = if needs_placement_pass(common) {
         capture_decisions(&library, &invocation)?
     } else {
-        decisions::DecisionRecord::default()
+        Default::default()
     };
     assign_sections(&invocation, common)?;
     if let Some(resolution) = &rules {
@@ -1174,10 +1197,9 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
         if common.no_offload {
             assert_nothing_offloaded(&placement)?;
         }
-        deliver_audit(
-            common,
-            &audit::PlacementAudit::new(record, layout, placement),
-        )?;
+        let mut audit = audit::PlacementAudit::new(record, layout, placement);
+        audit.quantize = quantized;
+        deliver_audit(common, &audit)?;
     }
     invocation.set_compile_to_phase("end");
     invocation.run_pipeline(Pipeline::Std)?;
@@ -1194,6 +1216,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     let resolved = devices::resolve(&args.common)?;
     let common = &resolved.common;
     check_offload_flags(common)?;
+    check_quantize_flags(common)?;
     identity::validate_module_name(&common.module_name)?;
     let lib_path = resolve_lib_path(common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
@@ -1229,7 +1252,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     }
     // Read at the phase that wrote it, before anything downstream can drop
     // it; see DECISIONS_PHASE.
-    let mut record = capture_decisions(&library, &invocation)?;
+    let (mut record, quantized) = capture_decisions(&library, &invocation)?;
     assign_sections(&invocation, common)?;
     if let Some(resolution) = &rules {
         record.mark_placed(&sections::placed_off_npu(graph, resolution));
@@ -1265,6 +1288,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
         &record,
     );
     let mut audit = audit::PlacementAudit::new(record, layout, placement);
+    audit.quantize = quantized;
     if let Some(resolution) = &rules {
         print!("{}", resolution.render(graph, &outcomes));
         for outcome in &outcomes {
@@ -1313,6 +1337,7 @@ mod tests {
             module_name: identity::DEFAULT_MODULE_NAME.to_string(),
             iree_flags: Vec::new(),
             gpu_section_device: None,
+            quantize: cli::QuantizeArgs::default(),
         }
     }
 
@@ -1498,6 +1523,33 @@ mod tests {
             recorded.contains("--iree-llvmcpu-target-triple=aarch64-linux-gnu"),
             "{recorded}"
         );
+    }
+
+    #[test]
+    fn the_ranges_file_is_recorded_by_hash_not_path() {
+        let dir = std::env::temp_dir().join(format!("rocket-ranges-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ranges = dir.join("ranges.json");
+        fs::write(&ranges, "{}").unwrap();
+        let mut args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
+        args.quantize.quantize_ranges = Some(ranges.clone());
+        args.quantize.quantize_classifier = true;
+        let flags = compile_flags(&args, Path::new("spec.mlir"));
+        assert!(flags.iter().any(|f| f.starts_with(quantize::RANGES_FLAG)));
+        let recorded = recorded_flags(&flags).join(" ");
+        assert!(!recorded.contains(&*dir.to_string_lossy()), "{recorded}");
+        assert!(
+            recorded
+                .contains("--iree-rocket-quantize-ranges=<path> --iree-rocket-quantize-classifier"),
+            "{recorded}"
+        );
+        // Without the flag nothing quantize-related reaches IREE.
+        let plain = compile_flags(
+            &common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE),
+            Path::new("spec.mlir"),
+        );
+        assert!(!plain.iter().any(|f| f.contains("quantize")), "{plain:?}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

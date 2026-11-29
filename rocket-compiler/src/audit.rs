@@ -29,7 +29,7 @@
 use crate::layout::LayoutRecord;
 use std::fmt;
 
-use crate::{decisions::DecisionRecord, report::PlacementReport};
+use crate::{decisions::DecisionRecord, quantize::QuantizeRecord, report::PlacementReport};
 
 /// How the two records line up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,6 +66,8 @@ pub struct PlacementAudit {
     /// The `"node_placement"` member `--place` adds, already rendered
     /// (`placement::Resolution::to_json`).
     pub node_placement_json: Option<String>,
+    /// What `--quantize-ranges` quantized, one line per tap.
+    pub quantize: QuantizeRecord,
 }
 
 impl PlacementAudit {
@@ -79,6 +81,7 @@ impl PlacementAudit {
             layout,
             placement,
             node_placement_json: None,
+            quantize: QuantizeRecord::default(),
         }
     }
 
@@ -289,6 +292,10 @@ impl PlacementAudit {
             out.push_str(",\n");
             out.push_str(nodes);
         }
+        if !self.quantize.is_empty() {
+            out.push_str(",\n");
+            out.push_str(&self.quantize.to_json());
+        }
         out.push_str("\n}\n");
         out
     }
@@ -314,6 +321,9 @@ pub(crate) fn json_string(value: &str) -> String {
 impl fmt::Display for PlacementAudit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let r = self.reconciliation();
+        if !self.quantize.is_empty() {
+            write!(f, "{}", self.quantize)?;
+        }
         if self.decisions.is_empty() {
             writeln!(
                 f,

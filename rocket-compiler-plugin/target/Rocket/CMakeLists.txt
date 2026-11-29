@@ -148,7 +148,10 @@ set(_ROCKET_DEFINES)
 # plugin's own INTERFACE target, and carries the include root for the
 # tablegen-generated torch op headers alongside torch-mlir's include/ tree.
 if(IREE_INPUT_TORCH)
-  list(APPEND _ROCKET_SRCS "RocketExpandOnnxConvIntegerPass.cpp")
+  list(APPEND _ROCKET_SRCS
+    "RocketExpandOnnxConvIntegerPass.cpp"
+    "RocketQuantizePass.cpp"
+  )
   list(APPEND _ROCKET_DEPS
     torch-iree_compiler_defs
     iree::compiler::plugins::input::Torch::torch-mlir::TorchDialectIR

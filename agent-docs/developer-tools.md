@@ -327,6 +327,25 @@ It costs cold-start time by construction: on `orangepi` at 600 MHz an
 unhoisted MobileNetV2 fp16 starts in 79 ms against 67 hoisted, and an
 unhoisted ResNet50-224 in 286 ms against 178.
 
+### In-compiler int8: `--quantize-ranges`
+
+`--quantize-ranges ranges.json` quantizes a float ONNX import inside the
+compiler (`rocket-quantize`, at input conversion, so `--no-offload` compiles
+the same quantized model). It writes the same QDQ form as
+`tools/quantize_onnx_int8.py --per-channel`.
+
+- `--quantize-residual-skip`, `--quantize-classifier` and
+  `--quantize-exclude NODE` choose what it quantizes, as the script's flags
+  of the same names do.
+- The ranges come from the script's `--quantize-taps` / `--ranges-output`
+  for now (Phase 0). A fingerprint ties each ranges file to one import and
+  one set of options.
+- The audit lists every tap with its scale and zero point.
+
+[quantize-in-compiler-design.md](quantize-in-compiler-design.md) has the
+recipe and the gates: bit-identical to the Python-quantized models on the
+board.
+
 ### Placement pinning
 
 The Rocket backend has no code generator. `serializeExecutable` only knows how
