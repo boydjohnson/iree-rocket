@@ -134,6 +134,7 @@ api! {
 
     fn mlirOperationGetContext(op: MlirOperation) -> MlirContext;
     fn mlirOperationGetName(op: MlirOperation) -> MlirIdentifier;
+    fn mlirOperationGetParentOperation(op: MlirOperation) -> MlirOperation;
     fn mlirOperationGetLocation(op: MlirOperation) -> MlirLocation;
     fn mlirOperationSetLocation(op: MlirOperation, loc: MlirLocation);
     fn mlirOperationGetAttributeByName(op: MlirOperation, name: MlirStringRef<'_>) -> MlirAttribute;

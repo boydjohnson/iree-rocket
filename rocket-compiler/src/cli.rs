@@ -217,6 +217,24 @@ pub struct CommonArgs {
     #[arg(long)]
     pub strict_offload: bool,
 
+    /// Fail the compile unless every ONNX node runs on its first-choice
+    /// device: the one its `--place` rule names, or, for a node no rule
+    /// places, the NPU when the NPU is in the device set. The default policy
+    /// falls back to the CPU quietly; with `--strict` nothing does, so a node
+    /// meant for the CPU needs a rule that says so (`cpu op: Softmax`).
+    ///
+    /// The failure lists every node that fell back, with the planner's reason
+    /// for a convolution or matmul, and a count by op type. Shape-only ops
+    /// (Reshape, Flatten, ...) run nowhere and are exempt; a node that has no
+    /// dispatch of its own counts on the device it was folded into.
+    ///
+    /// This widens `--strict-offload` (convolution and matmul candidates
+    /// only) to every node (device-placement-design.md, "The CLI"). It reads
+    /// node names, so it needs a module imported with `tools/import_onnx.py`.
+    /// A device set without the NPU (`--cpu`, `--gpu`) passes trivially.
+    #[arg(long)]
+    pub strict: bool,
+
     /// Fail the compile if any edge between two Rocket dispatches was left
     /// dense by `rocket-assign-layout`: the consumer would repack what the
     /// producer's cube already holds, because the two geometries differ (a

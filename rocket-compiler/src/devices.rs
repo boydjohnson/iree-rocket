@@ -320,12 +320,14 @@ mod tests {
             device: "cpu_device".to_string(),
             entry_point: "@main$async_dispatch_3_softmax_10xf32".to_string(),
             nodes: vec!["/head/Softmax".to_string()],
+            body_nodes: vec![],
             positions: vec![],
         };
         let bare = Dispatch {
             device: "cpu_device".to_string(),
             entry_point: "@d".to_string(),
             nodes: vec![],
+            body_nodes: vec![],
             positions: vec![],
         };
         let text = npu_only_failure(&[&named, &bare]);

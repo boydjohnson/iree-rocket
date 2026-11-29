@@ -19,8 +19,10 @@ Status: **Phases 0 and 1 done.**
   module attribute instead of a rewritten spec; `spec::neutralize` remains
   only as the fallback for a library that predates it.
 
-A CI job gates them on every pull request. `--strict` and Phases 3-5 are
-plans. It
+- [`--strict`](#strict-results-2026-11-28): every node on its first-choice
+  device, or the compile fails, listing the ones that fell back.
+
+A CI job gates them on every pull request. Phases 3-5 are plans. It
 builds on [quantize-in-compiler-design.md](quantize-in-compiler-design.md) (#133).
 
 The goal: a user runs
@@ -811,8 +813,9 @@ Left open:
   `npu_section`. Its rules are ones that hold with either plugin, and lit is
   what covers moving a node. Once a nightly has the predicate, add a
   `compile --place` row.
-- `--strict` (every node on its first-choice device) remains; step C is
-  [below](#phase-2-step-c-results-2026-11-28).
+- `--strict` (every node on its first-choice device) is
+  [below](#strict-results-2026-11-28), and so is step C
+  ([results](#phase-2-step-c-results-2026-11-28)).
 
 ## Phase 2, step C results (2026-11-28)
 
@@ -890,6 +893,66 @@ All on named imports, with a scratch library relinked from this tree.
 - **CI scripts:** `check_determinism.sh` and `check_device_forms.sh` pass
   against the nightly package, which takes the fallback, and against this
   branch's library, which takes `rocket.no_npu`.
+
+## `--strict` results (2026-11-28)
+
+What it does:
+
+- **First choice:** a node's rule's device, or, for a node no rule places,
+  the NPU when the NPU is in the set. `--strict` fails the compile when any
+  node is elsewhere. So with it nothing falls back quietly, and a node meant
+  for the CPU needs a rule. Rule-placed nodes were already held to their
+  device by step B's checks; `--strict` adds every other node.
+- **The failure** lists each node that fell back: its op type, the CPU
+  dispatch it runs in, and the planner's reason for a conv/matmul. It gives a
+  count by op type, and a rule to paste:
+
+  ```text
+  error: --strict: 2 node(s) fell back to the CPU instead of running on the NPU (GlobalAveragePool x1, Softmax x1). Place the ones meant for the CPU with a rule, e.g. --place 'cpu op: GlobalAveragePool Softmax':
+    /pool/GlobalAveragePool (GlobalAveragePool) runs on the CPU in @tiny_cnn$async_dispatch_1_reduction_64x1024_f32
+    /head/Softmax (Softmax) runs on the CPU in @tiny_cnn$async_dispatch_3_softmax_10xf32_dispatch_tensor_store
+  ```
+- **Exemptions:** shape-only ops (Reshape, Flatten, ...) run nowhere and are
+  exempt. A device set without the NPU passes trivially. A module without
+  node names fails with "import it with tools/import_onnx.py".
+- **Alongside the older flag:** `--strict-offload` stays as it was
+  (convolution and matmul candidates, no names needed). It is still refused
+  together with an off-NPU `--place` rule, and the message now points at
+  `--strict`.
+
+What building it changed:
+
+- **Nodes are read from inside CPU dispatches too.** IREE names a dispatch
+  after its root op alone. mnv2 int8's residual `Add`s are fused into the
+  *next* block's input relayout, so the dispatch named only that block's
+  conv. The conv also has a Rocket dispatch, so every `Add` counted as NPU,
+  and a first `--strict` run blamed only the input quantize. The driver now
+  also reads the op locations in each CPU dispatch's outlined body (the
+  `flow.executable` function its entry point names). Body names decide where
+  a node ran. The "two devices in one dispatch" check still uses the
+  dispatch's own location, because a CPU dispatch legitimately holds a CPU
+  node and the relayout glue for the next NPU conv.
+- That also corrects step B's boundary counts. The block-3 split of mnv2
+  int8 now shows 27 crossing tensors (961,184 B per inference), not 3: the
+  CPU residual adds, which the default build has as well, are now
+  attributed. Its module bytes are unchanged apart from the build record's
+  library hash.
+
+Measured, default device set, named imports:
+
+| model | `--strict` reports |
+|---|---|
+| mnv2 fp16 | 2 nodes: the input and output `Cast` (f32 <-> f16) |
+| mnv2 int8 | 37: the 10 residual `Add`s with 16 `DequantizeLinear` and 10 `QuantizeLinear` around them (the int8 residual add is opt-in, so the default runs them on the CPU), plus the input `QuantizeLinear`. With `--place 'cpu op: Add QuantizeLinear DequantizeLinear'` it passes |
+| ResNet50 fp16 | 26: 10 residual `Add`s, 14 `Relu`s, 2 `Cast`s |
+
+Gates:
+- `cargo test -p rocket-compiler`: 92. `fmt` and `clippy` are clean.
+- No plugin or spec change.
+- CI: on the fixture, `--strict` alone fails naming the pool and the
+  softmax, and `--strict --place 'cpu op: GlobalAveragePool Softmax'`
+  compiles. Checked against the nightly package; the existing CI steps still
+  pass.
 
 ## Decisions to make
 

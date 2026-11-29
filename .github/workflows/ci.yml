@@ -114,6 +114,24 @@ jobs:
             tools/fixtures/determinism/tiny_cnn.mlir -- \
             --transform-spec "${PKG}/share/rocket/rocket_conv2d_transform_spec.mlir"
 
+      # --strict: every node on its first-choice device. On the fixture the
+      # pool and the softmax fall back to the CPU, so --strict alone fails
+      # naming both, and passes once rules put them there. Neither rule moves
+      # a node, so this holds with any plugin.
+      - name: --strict names every node that fell back
+        run: |
+          set -euo pipefail
+          RC="${PKG}/bin/rocket-compiler"
+          FIXTURE=tools/fixtures/determinism/tiny_cnn.mlir
+          if "${RC}" compile --input "${FIXTURE}" --output strict.vmfb --strict 2>strict.txt; then
+            echo "::error::--strict passed a model whose softmax runs on the CPU"; exit 1
+          fi
+          grep -q -- '--strict: 2 node(s) fell back' strict.txt
+          grep -q '/head/Softmax (Softmax) runs on the CPU' strict.txt
+          grep -q '/pool/GlobalAveragePool (GlobalAveragePool) runs on the CPU' strict.txt
+          "${RC}" compile --input "${FIXTURE}" --output strict.vmfb --strict \
+            --place 'cpu op: GlobalAveragePool Softmax'
+
       - name: The audit names ONNX nodes
         run: |
           set -euo pipefail
