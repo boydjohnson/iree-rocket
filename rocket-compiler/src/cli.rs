@@ -212,9 +212,11 @@ pub struct CommonArgs {
     pub cpu_device_backend: String,
 
     /// LLVM CPU name for the CPU half (`--iree-llvmcpu-target-cpu`).
-    /// `generic` is the board default: `cortex-a76` changes every model's
-    /// CPU code and measured no faster on any model in
-    /// agent-docs/qdq-bert-profile.md, "Lever 1, measured".
+    /// `generic` is the board default. `cortex-a76` changes every model's
+    /// CPU code (and fp16 rounding, through `+fullfp16`) and measured
+    /// between 5% faster and 5% slower across the survey, while the one
+    /// feature the int8 ukernel needs comes from `--llvmcpu-target-cpu-features`
+    /// (agent-docs/qdq-bert-profile.md, "Lever 1, measured").
     #[arg(long, default_value = "generic")]
     pub llvmcpu_target_cpu: String,
 
