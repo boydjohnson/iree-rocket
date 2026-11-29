@@ -52,6 +52,7 @@ handle!(
     MlirBlock,
     MlirValue,
     MlirType,
+    MlirOpOperand,
 );
 
 #[repr(C)]
@@ -151,6 +152,11 @@ api! {
     fn mlirOpResultGetOwner(value: MlirValue) -> MlirOperation;
     fn mlirOpResultGetResultNumber(value: MlirValue) -> isize;
     fn mlirValueIsABlockArgument(value: MlirValue) -> bool;
+    fn mlirValueGetFirstUse(value: MlirValue) -> MlirOpOperand;
+    fn mlirOpOperandIsNull(operand: MlirOpOperand) -> bool;
+    fn mlirOpOperandGetOwner(operand: MlirOpOperand) -> MlirOperation;
+    fn mlirOpOperandGetNextUse(operand: MlirOpOperand) -> MlirOpOperand;
+    fn mlirValueReplaceAllUsesOfWith(of: MlirValue, with: MlirValue);
     fn mlirBlockArgumentGetArgNumber(value: MlirValue) -> isize;
     fn mlirOperationGetRegion(op: MlirOperation, pos: isize) -> MlirRegion;
     fn mlirOperationWalk(op: MlirOperation, callback: WalkCallback, user_data: *mut c_void, order: u32);

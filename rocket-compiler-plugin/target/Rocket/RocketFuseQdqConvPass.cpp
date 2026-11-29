@@ -110,6 +110,7 @@
 // depends on the activation, not just the filter), a bias whose scale is not
 // `sx * sw[c]`, and any clamp range narrower than the full 8-bit one.
 
+#include "RocketSections.h"
 #include "RocketShapeQueries.h"
 #include "iree/compiler/Dialect/LinalgExt/IR/LinalgExtOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -1070,6 +1071,9 @@ struct FuseQdqConv : public OpRewritePattern<QuantizeAffineOp> {
     if (!conv || !rocket_shape::hasOneDataUse(accumulator)) {
       return rewriter.notifyMatchFailure(quant, "not fed by a NHWC conv");
     }
+    if (std::optional<std::string> section = rocketFloatNumerics(conv)) {
+      return rewriter.notifyMatchFailure(quant, *section);
+    }
     auto accType = cast<RankedTensorType>(conv.getResult(0).getType());
     // Spatial extents may be symbolic; the channel count sizes the folded
     // bias and the per-channel factors, so it may not.
@@ -1215,6 +1219,9 @@ struct FuseQdqDepthwiseConv : public OpRewritePattern<QuantizeAffineOp> {
     auto conv = accumulator.getDefiningOp<linalg::DepthwiseConv2DNchwChwOp>();
     if (!conv || !rocket_shape::hasOneDataUse(accumulator)) {
       return rewriter.notifyMatchFailure(quant, "not fed by a NCHW depthwise");
+    }
+    if (std::optional<std::string> section = rocketFloatNumerics(conv)) {
+      return rewriter.notifyMatchFailure(quant, *section);
     }
     auto accType = cast<RankedTensorType>(conv.getResult(0).getType());
     // NCHW: batch and channels static, height and width may be symbolic.
@@ -1485,6 +1492,9 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
     if (!matmul || !rocket_shape::hasOneDataUse(value) ||
         matmul.getDpsInits().size() != 1 || matmul.hasUserDefinedMaps()) {
       return rewriter.notifyMatchFailure(quant, "not fed by a matmul");
+    }
+    if (std::optional<std::string> section = rocketFloatNumerics(matmul)) {
+      return rewriter.notifyMatchFailure(quant, *section);
     }
     Value initValue = matmul.getDpsInits()[0];
     if (Value source = unitBatchSource(initValue)) {

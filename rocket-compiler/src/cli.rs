@@ -84,7 +84,10 @@ pub struct CommonArgs {
     ///
     /// A rule is `DEVICE [NUMERICS] SELECTOR`: DEVICE is `npu`, `cpu` or `gpu`
     /// and must be in the device set; NUMERICS is `fp16`, `int8` or `f32`
-    /// (recorded, applied in Phase 3); SELECTOR is `nodes: GLOB...` over ONNX
+    /// (npu: fp16 or int8; cpu: f32 or int8; gpu: f32). On a QDQ model,
+    /// float numerics run the section in float: the Q/DQ pairs inside it are
+    /// removed and its nodes are not folded into int8. `int8` needs a
+    /// section that is already quantized; SELECTOR is `nodes: GLOB...` over ONNX
     /// node names (`*` crosses `/`), `op: TYPE...` over ONNX op types, or
     /// `between: START[, ...] -> END[, ...]` over ONNX tensor names: every
     /// node on a path from a start tensor to an end tensor. A rule that

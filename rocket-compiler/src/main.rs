@@ -6,6 +6,7 @@ mod decisions;
 mod devices;
 mod identity;
 mod layout;
+mod numerics;
 mod placement;
 mod report;
 mod sections;
@@ -572,6 +573,7 @@ fn resolve_placement(
     }
     let rules = placement::load_rules(&common.place)?;
     let resolution = placement::resolve(graph, rules, set)?;
+    numerics::validate(graph, &resolution)?;
     if common.strict_offload && !sections::placed_off_npu(graph, &resolution).is_empty() {
         return Err(
             "--strict-offload fails any convolution or matmul left on the CPU, and \
@@ -891,6 +893,7 @@ fn placed_dispatches(invocation: &Invocation) -> Result<Vec<sections::Dispatch>,
     let dispatches = invocation.edit_module(|api, module| {
         sections::remove_sections(api, module);
         sections::remove_no_npu(api, module);
+        numerics::remove_numerics(api, module);
         sections::read_dispatches(api, module)
     })?;
     if env::var_os("ROCKET_DEBUG_DISPATCHES").is_some() {
@@ -947,10 +950,26 @@ fn apply_placement(
     }
     let mut record = identity::BuildRecord::default();
     record.push("placement", identity::sha256_text(&canonical));
-    invocation.edit_module(|api, module| {
+    let floats = numerics::float_nodes(graph, resolution);
+    let dequantize = numerics::dequantizes(graph, resolution);
+    let removed = invocation.edit_module(|api, module| {
         sections::write_sections(api, module, &map);
         identity::set_module_identity(api, module, &common.module_name, &record);
+        if dequantize {
+            numerics::write_numerics(api, module, &floats);
+            numerics::remove_internal_pairs(api, module, &floats)
+        } else {
+            0
+        }
     })?;
+    if dequantize {
+        eprintln!(
+            "--place: {} node(s) of this QDQ model run in float by rule; {removed} \
+             QuantizeLinear -> DequantizeLinear pair(s) inside those sections removed, and the \
+             QDQ rewrites leave them float",
+            floats.len()
+        );
+    }
     Ok(())
 }
 
