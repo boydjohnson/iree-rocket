@@ -123,18 +123,23 @@ jobs:
               || { echo "::error::the audit does not name ${node}"; exit 1; }
           done
 
-      # Phase 2, first step: --place rules resolve on the ONNX graph, the last
-      # matching rule wins, and a rule that matches nothing is an error.
+      # Phase 2: --place rules resolve on the ONNX graph, the last matching
+      # rule wins, and a rule that matches nothing is an error. The rules here
+      # hold whatever the plugin: the nightly's may predate the matcher check
+      # that moves a node, and the audit now fails a placement that did not
+      # hold. Moving a node is gated by rocket_place_sections.mlir (lit) and on
+      # the board (device-placement-design.md, Phase 2 step B).
       - name: Placement rules resolve by node, op and tensor
         run: |
           set -euo pipefail
           RC="${PKG}/bin/rocket-compiler"
           FIXTURE=tools/fixtures/determinism/tiny_cnn.mlir
-          "${RC}" audit --input "${FIXTURE}" --place 'npu nodes: *' \
-            --place 'cpu op: Softmax' --place 'cpu between: stem_relu -> proj' | tee place.txt
-          grep -Eq '^ +/head/Softmax +Softmax +cpu - --place #2$' place.txt
-          grep -Eq '^ +/proj/Conv +Conv +cpu - --place #3$' place.txt
-          grep -Eq '^ +/stem/Conv +Conv +npu - --place #1$' place.txt
+          "${RC}" audit --input "${FIXTURE}" --place 'npu nodes: /stem/*' \
+            --place 'cpu op: Softmax' --place 'cpu between: proj_relu -> pool' | tee place.txt
+          grep -Eq '^ +/stem/Conv +Conv +npu - --place #1  runs on npu$' place.txt
+          grep -Eq '^ +/head/Softmax +Softmax +cpu - --place #2  runs on cpu$' place.txt
+          grep -Eq '^ +/pool/GlobalAveragePool +GlobalAveragePool +cpu - --place #3  runs on cpu$' place.txt
+          grep -q '^Device boundaries' place.txt
           if "${RC}" audit --input "${FIXTURE}" --place 'cpu nodes: /typo/*' 2>err.txt; then
             echo "::error::a rule that matches nothing was accepted"; exit 1
           fi

@@ -6963,6 +6963,9 @@ module attributes {transform.with_named_sequence} {
       %root: !transform.any_op {transform.readonly})
       -> (!transform.any_value, !transform.any_value) {
     transform.match.operation_name %root ["linalg.generic"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     // The extents `ew_int8_add_hw` measured: NHWC `1 x H x W x C` up to
     // ResNet50's residuals, 56x56 at 256 channels and 7x7 at 2048. Both
     // operands share the result's geometry (the DAG below has one).
@@ -7044,6 +7047,9 @@ module attributes {transform.with_named_sequence} {
 
   transform.named_sequence @match_elementwise_add_f32(
       %root: !transform.any_op {transform.readonly}) -> !transform.any_op {
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     transform.rocket.match.elementwise %root <{kind = "add"}> : !transform.any_op
 
     %lhs_value = transform.get_operand %root[0] : (!transform.any_op) -> !transform.any_value
@@ -7092,6 +7098,9 @@ module attributes {transform.with_named_sequence} {
   // silent-decline traps to fall into.
   transform.named_sequence @match_elementwise_sub_f32(
       %root: !transform.any_op {transform.readonly}) -> !transform.any_op {
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     transform.rocket.match.elementwise %root <{kind = "sub"}> : !transform.any_op
 
     %lhs_value = transform.get_operand %root[0] : (!transform.any_op) -> !transform.any_value
@@ -7140,6 +7149,9 @@ module attributes {transform.with_named_sequence} {
   // silent-decline traps to fall into.
   transform.named_sequence @match_elementwise_mul_f32(
       %root: !transform.any_op {transform.readonly}) -> !transform.any_op {
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     transform.rocket.match.elementwise %root <{kind = "mul"}> : !transform.any_op
 
     %lhs_value = transform.get_operand %root[0] : (!transform.any_op) -> !transform.any_value
@@ -7223,6 +7235,9 @@ module attributes {transform.with_named_sequence} {
 
   transform.named_sequence @match_pooling_nhwc_max(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %root ["linalg.pooling_nhwc_max"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = f32, rhs_type = f32, output_type = f32
@@ -7248,6 +7263,9 @@ module attributes {transform.with_named_sequence} {
 
   transform.named_sequence @match_pooling_nhwc_max_s2(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %root ["linalg.pooling_nhwc_max"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = f32, rhs_type = f32, output_type = f32
@@ -7276,6 +7294,9 @@ module attributes {transform.with_named_sequence} {
   // 114x114x64 3x3 stride 2 on a pre-padded input.
   transform.named_sequence @match_pooling_nhwc_max_s2_i8(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %root ["linalg.pooling_nhwc_max"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = i8, rhs_type = i8, output_type = i8
@@ -7324,6 +7345,9 @@ module attributes {transform.with_named_sequence} {
       %root: !transform.any_op {transform.readonly})
       -> (!transform.any_value, !transform.any_value) {
     transform.match.operation_name %root ["linalg.pooling_nhwc_max"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = i8, rhs_type = i8, output_type = i8
@@ -7383,6 +7407,9 @@ module attributes {transform.with_named_sequence} {
 
   transform.named_sequence @match_pooling_nchw_max(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %root ["linalg.pooling_nchw_max"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = f32, rhs_type = f32, output_type = f32
@@ -7408,6 +7435,9 @@ module attributes {transform.with_named_sequence} {
 
   transform.named_sequence @match_pooling_nchw_max_s2(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %root ["linalg.pooling_nchw_max"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = f32, rhs_type = f32, output_type = f32
@@ -7433,6 +7463,9 @@ module attributes {transform.with_named_sequence} {
 
   transform.named_sequence @match_pooling_nchw_sum_avg(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %root ["linalg.pooling_nchw_sum"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = f32, rhs_type = f32, output_type = f32
@@ -7463,6 +7496,9 @@ module attributes {transform.with_named_sequence} {
   // is what claims it; the executable is shared, since it was always fp16.
   transform.named_sequence @match_pooling_nchw_sum_avg_f16(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %root ["linalg.pooling_nchw_sum"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = f16, rhs_type = f16, output_type = f16
@@ -7499,6 +7535,9 @@ module attributes {transform.with_named_sequence} {
   // it needs a second executable and is deliberately left for its own change.
   transform.named_sequence @match_pooling_nhwc_sum_avg(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %root ["linalg.pooling_nhwc_sum"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = f32, rhs_type = f32, output_type = f32
@@ -7528,6 +7567,9 @@ module attributes {transform.with_named_sequence} {
 
   transform.named_sequence @match_pooling_nhwc_min(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %root ["linalg.pooling_nhwc_min"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = f32, rhs_type = f32, output_type = f32
@@ -7553,6 +7595,9 @@ module attributes {transform.with_named_sequence} {
 
   transform.named_sequence @match_pooling_nhwc_min_s2(%root: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %root ["linalg.pooling_nhwc_min"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = f32, rhs_type = f32, output_type = f32
@@ -8278,6 +8323,9 @@ module attributes {transform.with_named_sequence} {
       %root: !transform.any_op {transform.readonly})
       -> (!transform.any_value, !transform.any_value) {
     transform.match.operation_name %root ["linalg.pooling_nhwc_max"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
     %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
         transform.iree.match.convolution %root,
           lhs_type = f32, rhs_type = f32, output_type = f32

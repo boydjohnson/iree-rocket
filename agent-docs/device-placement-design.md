@@ -10,10 +10,13 @@ Status: **Phases 0 and 1 done.**
 
 - [Phase 2, step A](#phase-2-step-a-results-2026-11-28): `--place` rules
   resolve on the ONNX graph and the audit prints the rule behind every node.
-  Nothing applies them to the IR yet, so `compile --place` refuses.
+- [Phase 2, step B](#phase-2-step-b-results-2026-11-28): rules move nodes
+  between the NPU and the CPU. A rule that does not hold fails the compile,
+  by node. mnv2 int8 with block 3 on the CPU is bit-identical on the board
+  to the same split built by hand from three submodels.
 
-A CI job gates all three on every pull request. The rest of Phase 2 and
-Phases 3-5 are plans. It
+A CI job gates them on every pull request. Phase 2 step C and Phases 3-5
+are plans. It
 builds on [quantize-in-compiler-design.md](quantize-in-compiler-design.md) (#133).
 
 The goal: a user runs
@@ -363,9 +366,11 @@ The audit should say which sections are exact and which are only close.
 
 **Phase 2: sections on NPU + CPU** (the only mixed pair that runs today).
 In three steps: A, rules and their resolution
-([done](#phase-2-step-a-results-2026-11-28)); B, the sections pass, the
-`admitted` check, `rocket-assign-devices` and the board split; C, `--cpu`
-through sections byte-identical to `spec::neutralize`, then retire it.
+([done](#phase-2-step-a-results-2026-11-28)); B, the sections themselves,
+the matcher check and the board split
+([done](#phase-2-step-b-results-2026-11-28), without a separate sections
+pass or `rocket-assign-devices`; see there); C, `--cpu` through sections
+byte-identical to `spec::neutralize`, then retire it.
 - `rocket-assign-sections`, the section check in `admitted`,
   `rocket-assign-devices`, and strict errors by ONNX node.
 - Gates:
@@ -516,12 +521,14 @@ plugin is exactly main's. "main" below is main's `rocket-compiler`, given
 
 Differently from the plan, or left open:
 
-- **Layout-edge rows don't name nodes yet.** A dispatch the transform spec
-  builds carries the location of the spec's template op, not the node's. So
-  the audit's layout section prints `rocket_conv2d_transform_spec.mlir:6236:18`
-  (stripped from the module, so it is no leak). Phase 2's "strict errors by
-  ONNX node" and its fused-location check need those dispatches to carry the
-  matched op's location. That is a spec/plugin change.
+- **Layout-edge rows don't name nodes yet.** The audit's layout section
+  prints `rocket_conv2d_transform_spec.mlir:6236:18` (stripped from the
+  module, so it is no leak). *Corrected in Phase 2 step B:* the dispatch does
+  carry its node. Inlining the spec's template leaves a call-site location
+  whose callee is the template and whose caller is the matched op's NameLoc;
+  all 54 Rocket dispatches of mnv2 int8 name theirs. The text formatter
+  (`decisions::format_location`) reads the callee first, which is a small
+  fix in the driver, not a spec change.
 - **The CI gate covers the driver, not the plugin.** It borrows the last
   nightly's library and spec, so a plugin or spec change is only covered
   after it merges and a nightly builds it.
@@ -681,6 +688,126 @@ Left for step B. These are things the resolution can't see:
 ORT's QDQ naming also means a block glob (`/features/features.3/*`) leaves out
 that block's own `..._DequantizeLinear` boundary nodes, which ORT names after
 the tensor they convert. A rule writer will want `between:` for those.
+
+## Phase 2, step B results (2026-11-28)
+
+What changed:
+
+- **No `rocket-assign-sections` pass, no `flow.tensor.transfer`, no
+  `rocket-assign-devices`.** On NPU + CPU, a node goes to the CPU when no
+  NPU matcher claims it. The existing pin then puts the dispatch on the CPU,
+  and IREE's affinity analysis handles the crossing over the topology's
+  unified-memory links, as it already did for every unclaimed op. So placing
+  a node on the CPU means making the matchers decline it, and nothing else.
+  A transfer op starts to matter when the GPU joins (Phase 4), not here.
+- **Sections travel by location.** Right after parsing, the driver writes
+  `rocket.sections` on the module: node name -> device, for every node a rule
+  placed. The spec's rewrites rebuild ops but keep their locations (often as
+  a fused or call-site location), so the check reads the op's location names.
+  Attributes would have been lost. The driver removes the attribute after
+  the pin.
+- **The check, in C++:**
+  - `transform.rocket.match.admitted` declines an op whose location names a
+    node placed off the NPU (the 92 convolution and matmul matchers).
+  - A new predicate, `transform.rocket.match.npu_section %root`, does the
+    same for the 16 pooling and element-wise matchers, which carry no
+    `admitted`. It was inserted into each one by a script, after its
+    `operation_name` line.
+  - A first try put the check in `match.dim_bounds` instead. Those matchers
+    bound their *operands*, whose defining op is a pad or a collapse, not the
+    pool, so the lit test caught it still claiming the pool.
+  - Without `rocket.sections` every check passes, so builds without
+    `--place` keep their bytes (below).
+- **Verified after the pin, by node, in the driver**
+  (`rocket-compiler/src/sections.rs`). Each `flow.dispatch`'s location names
+  its nodes: a Rocket one through its call-site caller, an IREE-formed one
+  through its fused location. The compile fails, listing every case, when:
+  - a node placed on the CPU is in a Rocket dispatch, because a matcher
+    without the check took it;
+  - a node placed on the NPU is in no Rocket dispatch and in a CPU one. The
+    message carries the planner's reason when the node is a convolution or
+    matmul candidate (`... the planner refused it [status]: detail`), and
+    otherwise says no Rocket matcher claimed it;
+  - one dispatch names nodes that rules put on two devices;
+  - a rule-placed node with no dispatch of its own was folded into one on
+    the other device. This is an epilogue: `cpu nodes: /stem/Relu` alone
+    leaves the ReLU inside its NPU conv, because the conv matchers check the
+    conv, not the fused epilogue. It is decided only when all of the node's
+    producers ran on one device, and never for shape-only ops (Reshape,
+    Flatten, ...).
+
+  With a plugin that predates the matcher check (the nightly's, today), a
+  rule that moves a node fails here instead of building the wrong placement.
+- **The audit**, with `--place`:
+  - each node's row gains `runs on npu | cpu | npu (folded) | cpu? (folded)`;
+  - a "Device boundaries" section lists every tensor crossing between the
+    devices, with its size in bytes per inference (from the ONNX types, so an
+    fp16-demoted tensor is counted at f32);
+  - `--report-json` gains `ran_on` and `boundaries`;
+  - conv/matmul candidates a rule placed read `-> CPU [placed]` with the
+    rule, and count neither as accepted nor as declined.
+
+  `--strict-offload` with a rule that places anything off the NPU is refused
+  as contradictory, until `--strict` replaces it.
+- **Build record:** `rocket.build.placement` is `none`, or the sha256 of the
+  resolved (node, device, numerics) list.
+- **Fixed on the way:** `audit --npu` (Phase 1) looked for leftover
+  dispatches after the pipeline had passed `flow`, so it never refused. Both
+  subcommands now read the dispatches right at the pin.
+
+Gates, with a scratch library relinked from this tree:
+
+- **Lit 64/64**, with `rocket_place_sections.mlir` new. It has the same
+  classifier matmul three times: placed on the CPU it stays `linalg.matmul`;
+  placed on the NPU, or by no rule, it becomes a Rocket dispatch. A max pool
+  placed on the CPU is not claimed either, through `npu_section`.
+- **`cargo test -p rocket-compiler`: 88** (81 before). They cover the
+  checks, folded-node attribution, and boundaries.
+- **No `--place`, no change.** main and this branch, both arms, on mnv2 fp16,
+  mnv2 int8 and ResNet50 fp16:
+  - dispatch sites are identical per op kind;
+  - bytecode, source map, and every executable and weight segment are
+    byte-identical;
+  - only the build record differs: the library and spec hashes, and the new
+    `placement: none`.
+- **mnv2 int8, `cpu nodes: /features/features.3/*`:**
+  - 51 Rocket sites (54 by default) and 27 CPU sites;
+  - the three block-3 convs run on the CPU;
+  - 3 boundary tensors, 526,848 bytes per inference, counting the input
+    quantize, which is on the CPU by default too.
+- **Board, bit-exact against the split by hand.** The ONNX was cut at block
+  3's two boundary tensors into three submodels (`onnx.utils.extract_model`).
+  Input -> block 2 and block 4 -> output were compiled by default, block 3
+  `--cpu`, and they were chained on the board through raw uint8 tensors:
+
+  | comparison | result |
+  |---|---|
+  | `--place` split vs the chain with block 3 on the CPU | **bit-identical** |
+  | default NPU module vs the chain with block 3 on the NPU (the control) | bit-identical |
+  | block 3's output, NPU vs CPU | 567 of 75,264 bytes differ |
+  | NPU vs `--cpu` arms, logits | max \|diff\| 0.069 (all three have the same top-1) |
+
+  The NPU and CPU int8 paths of this QOperator model are not bit-identical
+  to each other, so "the split equals both arms" was never available. The
+  hand split is the reference the plan asked for.
+- **Determinism:** a `--place` build is byte-identical across paths, working
+  directories and thread counts (`check_determinism.sh`, fixture and mnv2
+  int8). The CI checks still pass against the nightly.
+
+Left open:
+
+- **Epilogue rules are refused, not honoured.** Putting a fused ReLU or
+  quantize on another device than its op would need the epilogue-fusion
+  rewrites to read sections too.
+- **Folded-node attribution is a heuristic**: a node with producers on both
+  devices shows its consumer's device with a `?`. The QDQ residual-add
+  rewrite drops the `Add`'s location, so mnv2's residual adds always show as
+  folded.
+- **The CI job cannot test moving a node** until a nightly carries
+  `npu_section`. Its rules are ones that hold with either plugin, and lit is
+  what covers moving a node. Once a nightly has the predicate, add a
+  `compile --place` row.
+- `--strict` (every node on its first-choice device) and step C remain.
 
 ## Decisions to make
 
