@@ -282,16 +282,17 @@ static std::optional<SmallVector<double>> constantF32Vector(Value value,
   return result;
 }
 
-/// Identity-mapped input and output, and an f32 scale indexed by the first
-/// loop alone: one scale per entry of dimension 0. For a filter that is the
-/// output channel (FCHW, and the depthwise C11HW); for a rank-1 bias, the
-/// channel itself.
+/// Identity-mapped input and output, and an f32 scale indexed by one loop
+/// alone: one scale per entry of dimension `axis`, 0 unless given. For a
+/// filter that is the output channel (FCHW, and the depthwise C11HW); for a
+/// rank-1 bias, the channel itself; for an ONNX `MatMul` weight `[K, N]`,
+/// axis 1, the output column.
 template <typename AffineOp>
-static bool isPerChannel(AffineOp op) {
+static bool isPerChannel(AffineOp op, unsigned axis = 0) {
   AffineMap scaleMap = op.getScaleMap();
   return op->getNumResults() == 1 && op.getInputMap().isIdentity() &&
          op.getOutputMap().isIdentity() && scaleMap.getNumResults() == 1 &&
-         scaleMap.getResult(0) == getAffineDimExpr(0, op.getContext()) &&
+         scaleMap.getResult(0) == getAffineDimExpr(axis, op.getContext()) &&
          op.getScaleElementType().isF32();
 }
 
@@ -303,7 +304,10 @@ struct WeightDequant {
   SmallVector<double> scales;
 };
 
-static std::optional<WeightDequant> matchWeightDequant(DequantizeAffineOp op) {
+/// `axis` is the weight's output-channel dimension: 0 for a filter, 1 for a
+/// `[K, N]` matmul weight.
+static std::optional<WeightDequant> matchWeightDequant(DequantizeAffineOp op,
+                                                       unsigned axis = 0) {
   if (!op || op.getInputUnsigned() ||
       !op.getInputType().getElementType().isInteger(8) ||
       !op.getOutputType().getElementType().isF32() ||
@@ -318,9 +322,9 @@ static std::optional<WeightDequant> matchWeightDequant(DequantizeAffineOp op) {
       return std::nullopt;
     }
     found.scales.push_back(*scale);
-  } else if (isPerChannel(op) && op.getInputType().hasStaticShape()) {
+  } else if (isPerChannel(op, axis) && op.getInputType().hasStaticShape()) {
     std::optional<SmallVector<double>> scales =
-        constantF32Vector(op.getScale(), op.getInputType().getDimSize(0));
+        constantF32Vector(op.getScale(), op.getInputType().getDimSize(axis));
     if (!scales) {
       return std::nullopt;
     }
@@ -1350,19 +1354,41 @@ struct FuseQdqDepthwiseConv : public OpRewritePattern<QuantizeAffineOp> {
   }
 };
 
-/// A QDQ fully-connected layer, `Q(DQ(x) @ transpose(DQ(w)) + DQ(b))` --
-/// ONNX `Gemm` with `transB = 1`, as ORT's `quantize_static` writes the
-/// classifier of every model it quantizes -- rewritten into the requantized
-/// int8 path as the 1x1 convolution `iree-rocket-hal`'s FC lowering
-/// (`fc.rs`) already is: `[M, K]` activation codes as the NHWC image
-/// `[1, 1, M, K]`, the `[N, K]` weight codes transposed to the HWCF filter
-/// `[1, 1, K, N]`, then the same canonical requantization a convolution
-/// gets, collapsed back to `[M, N]`. The `rocket_dynamic_int8_requant`
-/// matcher claims it like any 1x1, per-channel factors included, so the
-/// classifier no longer runs in fp16 between a CPU dequantization and a
-/// CPU quantization.
+/// `value`'s source when it is `tensor.collapse_shape [[0, 1], ...]` of a
+/// tensor with a static unit dimension 0 -- the reshape
+/// `fold_unit_extent_dims_via_reshapes` puts around a unit-batch matmul --
+/// and null otherwise.
+static Value unitBatchSource(Value value) {
+  auto collapse = value.getDefiningOp<tensor::CollapseShapeOp>();
+  if (!collapse) {
+    return Value();
+  }
+  auto sourceType = cast<RankedTensorType>(collapse.getSrcType());
+  SmallVector<ReassociationIndices> reassociation =
+      collapse.getReassociationIndices();
+  if (sourceType.getRank() != collapse.getResultType().getRank() + 1 ||
+      sourceType.getDimSize(0) != 1 || reassociation.front().size() != 2 ||
+      !llvm::all_of(ArrayRef(reassociation).drop_front(),
+                    [](const ReassociationIndices &group) {
+                      return group.size() == 1;
+                    })) {
+    return Value();
+  }
+  return collapse.getSrc();
+}
+
+/// A QDQ fully-connected layer, `Q(DQ(x) @ DQ(w) + DQ(b))`, rewritten into
+/// the requantized int8 path as the 1x1 convolution `iree-rocket-hal`'s FC
+/// lowering (`fc.rs`) already is: `[M, K]` activation codes as the NHWC
+/// image `[1, 1, M, K]`, the weight codes as the HWCF filter `[1, 1, K, N]`,
+/// then the same canonical requantization a convolution gets, collapsed back
+/// to `[M, N]`. The `rocket_dynamic_int8_requant` matcher claims it like any
+/// 1x1, per-channel factors included, so the layer no longer runs in fp16
+/// between a CPU dequantization and a CPU quantization.
 ///
-/// What arrives (IREE 3.14, stock ResNet50 and MobileNetV2):
+/// Two forms arrive (IREE 3.14). ONNX `Gemm` with `transB = 1`, as ORT's
+/// `quantize_static` writes the classifier of stock ResNet50 and
+/// MobileNetV2:
 ///
 ///   %x  = dequantize_affine(%codes : [M, K] i8, sx, zx)
 ///   %wt = transpose(dequantize_affine(%wq : [N, K] i8 const, sw), [1, 0])
@@ -1370,6 +1396,24 @@ struct FuseQdqDepthwiseConv : public OpRewritePattern<QuantizeAffineOp> {
 ///   %yb = elementwise <add>(%y, dequantize_affine(%bq : [N] i32, sb))
 ///                                         // (d0, d1) -> (d1); optional
 ///   %q  = quantize_affine(%yb, sy, zy)
+///
+/// And ONNX `MatMul` on a rank-3 activation, every projection of a QDQ
+/// transformer (BERT): the weight is `[K, N]` with its per-channel scales on
+/// dimension 1, broadcast to the unit batch, and the bias, when there is
+/// one, is added after the output's own Q/DQ, so outside this rewrite. The
+/// spec has dropped the unit batch by this point (its batch-matmul fold),
+/// so the matmul is rank 2 between the reshapes that fold leaves:
+///
+///   %x  = dequantize_affine(%codes : [1, M, K] i8, sx, zx)
+///   %w  = broadcast(dequantize_affine(%wq : [K, N] i8 const, sw), [0])
+///   %y  = matmul(collapse(%x), collapse(%w)) outs(collapse(fill 0.0))
+///   %q  = quantize_affine(expand(%y) : [1, M, N], sy, zy)
+///
+/// M -- the batch of an FC, the sequence length of a transformer -- may be
+/// symbolic; K and N are the weight's and static. Every tensor built here is
+/// sized from the activation, so the image's width is M at run time and the
+/// matcher reads it as a runtime dimension, the way a symbolic-H/W
+/// convolution's width is read (agent-docs/runtime-shapes-design.md).
 ///
 /// The arithmetic is the convolution's (see the file comment): the bias
 /// scale is `sx * sw[n]`, the input zero point folds into the bias, and the
@@ -1385,24 +1429,30 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
     }
     Value value = output->codes;
     auto resultType = dyn_cast<RankedTensorType>(value.getType());
-    if (!resultType || resultType.getRank() != 2 ||
-        !resultType.hasStaticShape() || !resultType.getElementType().isF32()) {
+    if (!resultType || !resultType.getElementType().isF32()) {
       return failure();
     }
+    // [M, N], or [1, M, N] over a unit batch.
+    int64_t rank = resultType.getRank();
+    if ((rank != 2 && rank != 3) ||
+        (rank == 3 && resultType.getDimSize(0) != 1) ||
+        ShapedType::isDynamic(resultType.getDimSize(rank - 1))) {
+      return failure();
+    }
+    MLIRContext *context = rewriter.getContext();
 
     // The optional bias add: the matmul result plus a rank-1 DQ'd bias
     // broadcast over rows.
     DequantizeAffineOp biasDequant;
     if (auto add = value.getDefiningOp<linalg::ElementwiseOp>()) {
       SmallVector<AffineMap> maps = add.getIndexingMapsArray();
-      MLIRContext *context = rewriter.getContext();
-      AffineMap identity = AffineMap::getMultiDimIdentityMap(2, context);
-      AffineMap row = AffineMap::get(2, 0, {getAffineDimExpr(1, context)},
-                                     context);
+      AffineMap identity = AffineMap::getMultiDimIdentityMap(rank, context);
+      AffineMap row = AffineMap::get(
+          rank, 0, {getAffineDimExpr(rank - 1, context)}, context);
       if (add.getKind() != linalg::ElementwiseKind::add ||
           add.getNumDpsInputs() != 2 || maps.size() != 3 ||
           maps[0] != identity || maps[1] != row || maps[2] != identity ||
-          !value.hasOneUse()) {
+          !rocket_shape::hasOneDataUse(value)) {
         return rewriter.notifyMatchFailure(quant, "not a matmul + bias");
       }
       biasDequant = add.getDpsInputs()[1].getDefiningOp<DequantizeAffineOp>();
@@ -1415,54 +1465,104 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
       }
       value = add.getDpsInputs()[0];
     }
-    auto matmul = value.getDefiningOp<linalg::MatmulOp>();
-    if (!matmul || !value.hasOneUse() ||
-        matmul.getDpsInits().size() != 1) {
-      return rewriter.notifyMatchFailure(quant, "not fed by a matmul");
+    // The unit batch restored around the rank-2 matmul.
+    if (rank == 3) {
+      auto expand = value.getDefiningOp<tensor::ExpandShapeOp>();
+      if (!expand || !rocket_shape::hasOneDataUse(value)) {
+        return rewriter.notifyMatchFailure(quant, "no unit batch to drop");
+      }
+      SmallVector<ReassociationIndices> reassociation =
+          expand.getReassociationIndices();
+      if (expand.getSrcType().getRank() != 2 || reassociation.size() != 2 ||
+          reassociation[0].size() != 2) {
+        return rewriter.notifyMatchFailure(quant, "no unit batch to drop");
+      }
+      value = expand.getSrc();
     }
     // Plain row-major [M, K] x [K, N]: the default maps, no broadcast or
     // transpose folded into the op itself.
-    if (matmul.hasUserDefinedMaps()) {
-      return failure();
+    auto matmul = value.getDefiningOp<linalg::MatmulOp>();
+    if (!matmul || !rocket_shape::hasOneDataUse(value) ||
+        matmul.getDpsInits().size() != 1 || matmul.hasUserDefinedMaps()) {
+      return rewriter.notifyMatchFailure(quant, "not fed by a matmul");
     }
-    auto init = matmul.getDpsInits()[0].getDefiningOp<linalg::FillOp>();
-    std::optional<double> initValue =
+    Value initValue = matmul.getDpsInits()[0];
+    if (Value source = unitBatchSource(initValue)) {
+      initValue = source;
+    }
+    auto init = initValue.getDefiningOp<linalg::FillOp>();
+    std::optional<double> fillValue =
         init ? constantFloat(init.getInputs()[0]) : std::nullopt;
-    if (!initValue || *initValue != 0.0) {
+    if (!fillValue || *fillValue != 0.0) {
       return rewriter.notifyMatchFailure(quant, "matmul init is not zero");
     }
 
-    auto lhsDequant = matmul.getDpsInputs()[0].getDefiningOp<DequantizeAffineOp>();
-    FailureOr<LayoutChain> filterChain = walkToDequant(matmul.getDpsInputs()[1]);
+    // The activation: the DQ'd codes, `[M, K]` or `[1, M, K]` behind the
+    // unit-batch collapse. A symbolic model may compute K at run time
+    // (BERT's attention output is reshaped to `[1, s, 12 * 64]` through
+    // `tensor.reshape`, whose extents are values) and cast it back to the
+    // static K the weight has; the codes take the same cast.
+    Value lhs = matmul.getDpsInputs()[0];
+    if (Value source = unitBatchSource(lhs)) {
+      lhs = source;
+    }
+    auto lhsCast = lhs.getDefiningOp<tensor::CastOp>();
+    if (lhsCast) {
+      lhs = lhsCast.getSource();
+    }
+    auto lhsDequant = lhs.getDefiningOp<DequantizeAffineOp>();
     std::optional<Affine8> input = matchActivationDequant(lhsDequant);
+    // Behind the unit-batch collapse, the weight is one matrix broadcast to
+    // the batch.
+    Value rhs = matmul.getDpsInputs()[1];
+    if (Value source = unitBatchSource(rhs)) {
+      auto broadcast = source.getDefiningOp<linalg::BroadcastOp>();
+      if (!broadcast || broadcast.getDimensions() != ArrayRef<int64_t>{0}) {
+        return rewriter.notifyMatchFailure(quant, "weight is not one matrix");
+      }
+      rhs = broadcast.getInput();
+    }
+    FailureOr<LayoutChain> filterChain = walkToDequant(rhs);
     if (!input || failed(filterChain)) {
       return rewriter.notifyMatchFailure(quant, "operands are not DQ'd");
     }
-    // The weight is the ONNX [N, K] tensor behind one [1, 0] transpose, so
-    // its per-channel scales index the output column, as a filter's do.
-    if (filterChain->ops.size() != 1) {
-      return failure();
-    }
-    auto transpose = dyn_cast<linalg::TransposeOp>(filterChain->ops[0]);
-    if (!transpose || transpose.getPermutation() != ArrayRef<int64_t>{1, 0}) {
+    // The weight is the ONNX `Gemm` [N, K] tensor behind one [1, 0]
+    // transpose, its per-channel scales on dimension 0 as a filter's are; or
+    // the ONNX `MatMul` [K, N] tensor as it stands, its scales on dimension 1.
+    bool columnMajor;
+    if (filterChain->ops.empty()) {
+      columnMajor = true;
+    } else if (filterChain->ops.size() == 1) {
+      auto transpose = dyn_cast<linalg::TransposeOp>(filterChain->ops[0]);
+      if (!transpose || transpose.getPermutation() != ArrayRef<int64_t>{1, 0}) {
+        return failure();
+      }
+      columnMajor = false;
+    } else {
       return failure();
     }
     std::optional<WeightDequant> weights =
-        matchWeightDequant(filterChain->dequant);
+        matchWeightDequant(filterChain->dequant, columnMajor ? 1 : 0);
     if (!weights) {
       return rewriter.notifyMatchFailure(quant, "weight DQ is not supported");
     }
-    int64_t rows = resultType.getDimSize(0);
-    int64_t channels = resultType.getDimSize(1);
-    auto codesType = cast<RankedTensorType>(input->codes.getType());
+    int64_t channels = resultType.getDimSize(rank - 1);
+    auto codesType = cast<RankedTensorType>(
+        lhsCast ? withElementType(lhsCast.getType(),
+                                  getElementTypeOrSelf(input->codes.getType()))
+                : input->codes.getType());
     auto weightType = cast<RankedTensorType>(weights->codes.getType());
-    if (codesType.getRank() != 2 || !codesType.hasStaticShape() ||
-        codesType.getDimSize(0) != rows ||
-        weightType.getDimSize(0) != channels ||
-        weightType.getDimSize(1) != codesType.getDimSize(1)) {
+    if (weightType.getRank() != 2 || !weightType.hasStaticShape()) {
       return failure();
     }
-    int64_t depth = codesType.getDimSize(1);
+    int64_t depth = weightType.getDimSize(columnMajor ? 0 : 1);
+    int64_t codesRank = codesType.getRank();
+    if (weightType.getDimSize(columnMajor ? 1 : 0) != channels ||
+        (codesRank != 2 && codesRank != 3) ||
+        codesType.getDimSize(codesRank - 1) != depth ||
+        (codesRank == 3 && codesType.getDimSize(0) != 1)) {
+      return failure();
+    }
     if (biasDequant &&
         (biasDequant.getInputType().getDimSize(0) != channels ||
          !biasScaleMatches(biasDequant, input->scale, *weights, channels))) {
@@ -1475,6 +1575,12 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
           quant, "requantization ratio out of range, or a live channel's "
                  "factor below what the BS lanes carry");
     }
+    // The dead-channel fold reads and rewrites a filter channel-major, which
+    // a [K, N] weight is not: with a channel that needs it, the layer stays
+    // as it is (no stock model has one since the BS shift lanes).
+    if (columnMajor && !scales->deadChannels.empty()) {
+      return rewriter.notifyMatchFailure(quant, "dead channel on a [K, N] weight");
+    }
 
     Location loc = matmul.getLoc();
     rewriter.setInsertionPoint(quant);
@@ -1484,30 +1590,44 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
     Type i8 = rewriter.getI8Type();
     Type i32 = rewriter.getI32Type();
 
-    // [M, K] -> NHWC [1, 1, M, K].
+    // [M, K] or [1, M, K] -> NHWC [1, 1, M, K], M from the codes.
     Value codes = input->codes;
+    if (codes.getType() != codesType) {
+      codes = tensor::CastOp::create(rewriter, loc, codesType, codes);
+    }
     if (input->isUnsigned) {
       codes = emitShift(rewriter, loc, codes);
     }
-    SmallVector<ReassociationIndices> toImage = {{0, 1, 2}, {3}};
-    Value image = tensor::ExpandShapeOp::create(
-        rewriter, loc, RankedTensorType::get({1, 1, rows, depth}, i8), codes,
-        toImage);
-    // [N, K] -> [K, N] -> HWCF [1, 1, K, N].
-    Value weightEmpty = tensor::EmptyOp::create(rewriter, loc, {depth, channels}, i8);
-    Value transposed =
-        linalg::TransposeOp::create(rewriter, loc, filterCodes, weightEmpty,
-                                    ArrayRef<int64_t>{1, 0})
-            .getResult()[0];
+    SmallVector<ReassociationIndices> toImage =
+        codesRank == 2 ? SmallVector<ReassociationIndices>{{0, 1, 2}, {3}}
+                       : SmallVector<ReassociationIndices>{{0, 1}, {2}, {3}};
+    OpFoldResult rows = tensor::getMixedSize(rewriter, loc, codes, codesRank - 2);
+    OpFoldResult one = rewriter.getIndexAttr(1);
+    SmallVector<OpFoldResult> imageSizes = {one, one, rows,
+                                            rewriter.getIndexAttr(depth)};
+    auto imageType = RankedTensorType::get(
+        {1, 1, codesType.getDimSize(codesRank - 2), depth}, i8);
+    Value image = tensor::ExpandShapeOp::create(rewriter, loc, imageType, codes,
+                                                toImage, imageSizes);
+    // [K, N] -> HWCF [1, 1, K, N]; the [N, K] form is transposed first.
+    Value matrix = filterCodes;
+    if (!columnMajor) {
+      Value weightEmpty =
+          tensor::EmptyOp::create(rewriter, loc, {depth, channels}, i8);
+      matrix = linalg::TransposeOp::create(rewriter, loc, filterCodes,
+                                           weightEmpty, ArrayRef<int64_t>{1, 0})
+                   .getResult()[0];
+    }
     SmallVector<ReassociationIndices> toFilter = {{0, 1, 2}, {3}};
     Value filter = tensor::ExpandShapeOp::create(
         rewriter, loc, RankedTensorType::get({1, 1, depth, channels}, i8),
-        transposed, toFilter);
+        matrix, toFilter);
 
     Value zero =
         arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(0));
-    SmallVector<int64_t> accShape = {1, 1, rows, channels};
-    Value accEmpty = tensor::EmptyOp::create(rewriter, loc, accShape, i32);
+    SmallVector<OpFoldResult> accSizes = {one, one, rows,
+                                          rewriter.getIndexAttr(channels)};
+    Value accEmpty = tensor::EmptyOp::create(rewriter, loc, accSizes, i32);
     Value accInit = linalg::FillOp::create(rewriter, loc, ValueRange{zero},
                                            ValueRange{accEmpty})
                         .getResult(0);
@@ -1523,7 +1643,9 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
                                 input->zeroPoint, channels);
     Value result = emitRequantTail(rewriter, loc, integerAcc, bias, *scales,
                                    *output, ArrayRef<int64_t>{});
-    SmallVector<ReassociationIndices> toMatrix = {{0, 1, 2}, {3}};
+    SmallVector<ReassociationIndices> toMatrix =
+        rank == 2 ? SmallVector<ReassociationIndices>{{0, 1, 2}, {3}}
+                  : SmallVector<ReassociationIndices>{{0, 1}, {2}, {3}};
     result = tensor::CollapseShapeOp::create(
         rewriter, loc, quant->getResult(0).getType(), result, toMatrix);
     rewriter.replaceOp(quant, result);

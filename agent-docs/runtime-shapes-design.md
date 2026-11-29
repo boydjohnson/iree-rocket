@@ -1,6 +1,6 @@
 # Runtime shapes: survey and design (2026-11-28)
 
-Status: **Phases 0, 1, 2 and 3 done.**
+Status: **Phases 0, 1, 2 and 3 done**, plus the QDQ matmul on a symbolic M.
 - [Phase 0](#phase-0-results-2026-11-28): symbolic-H/W ResNet50 and
   MobileNetV2 compile with the shipped spec and match `--no-offload` on the
   board at three resolutions; static builds are byte-identical.
@@ -742,12 +742,109 @@ symbolic again; baseline = the same build with HEAD's two QDQ passes):
     ResNet50's +1.6 ms is plausibly the three dense max-pool edges
     (repack and compaction). Not profiled.
 
-Not done in Phase 3:
+Not done in Phase 3: the QDQ Gemm-as-1x1-conv rewrite still needed a static
+row count. It was done next; see the following section.
 
-- **The QDQ Gemm-as-1x1-conv rewrite** (`FuseQdqMatmul`) still needs a
-  static row count. Every classifier here has M = 1, so it never mattered.
-  A transformer's QDQ projections with a symbolic sequence length would
-  need it.
+### Phase 3, the QDQ matmul (2026-11-28)
+
+Model: BERT-base, the symbolic-length export from Phase 1, through ORT
+`quantize_static` (QDQ, S8S8, per-channel, MatMul and Gemm only, calibrated
+at 128). It was imported pinned at 128 and ranged `sequence_length=1:512`.
+
+What was wrong:
+
+- **Static QDQ BERT never reached the int8 path either.** All 72 projections
+  ran as fp16 matmuls between CPU dequantizations and quantizations.
+- **`FuseQdqMatmul` knew one form**, the ONNX `Gemm` `transB = 1` classifier
+  of ResNet50 and MobileNetV2: an `[N, K]` weight behind a `[1, 0]`
+  transpose, a rank-2 static result.
+- **BERT arrives in another form.** Each projection is ONNX `MatMul`: a
+  `[K, N]` weight with its per-channel scales on dimension 1, broadcast to a
+  unit batch. The spec's batch-matmul fold has already turned it into a
+  rank-2 `linalg.matmul` between `collapse_shape` / `expand_shape`, and the
+  bias is added after the output's own Q/DQ.
+- **Symbolic models add a cast on 12 of the 72.** The attention output's K
+  is computed through `tensor.reshape`, so it arrives as `?`, with a
+  `tensor.cast` back to 768 in front of the matmul.
+
+What landed (`RocketFuseQdqConvPass.cpp`):
+
+- **The `[K, N]` weight form**, read with no transpose. `isPerChannel` and
+  `matchWeightDequant` take the channel axis.
+  - A `[K, N]` weight with a channel that needs the dead-channel fold is
+    declined, since that fold reads a filter channel-major. No stock model
+    has one since the BS shift lanes.
+  - A `[K, N]` weight whose scales index K is still declined; the existing
+    test pins that.
+- **The unit batch read through.** The result's `expand_shape`, the
+  operands' and init's `collapse_shape`, and the weight's broadcast to the
+  batch.
+- **A symbolic M.**
+  - The image `[1, 1, M, K]`, the i32 accumulator and the result are sized
+    from the codes.
+  - The matmul and the bias add count only data uses
+    (`rocket_shape::hasOneDataUse`), as the conv rewrite does.
+- **A computed K.** A `tensor.cast` on the activation is replayed on the
+  codes.
+
+Gates:
+
+- **Lit:** 63/63. New cases: the BERT form at a symbolic M, rewritten with
+  no transpose and sized from the codes; and the computed-K cast.
+- **Static builds unchanged.** Identical to the baseline apart from the build
+  record's library hash and its CRC: ResNet50 and MobileNetV2, fp16 and
+  static QDQ (whose classifier is the Gemm form), plus the fp16 BERT, NPU and
+  `--no-offload`.
+- **Compile.** 72/72 projections become int8 1x1 convolutions, static and
+  `1:512`.
+  - The 48 768x768 projections are claimed by the requantized matcher.
+  - The 24 FFN projections (768 -> 3072 and 3072 -> 768) are past the 1x1
+    requantized ceiling of 2048 (`admission.rs`). They take the accumulator
+    path, with a CPU requantization.
+  - The candidate report prints `int8_accumulator` for every QDQ conv, the
+    planner's pre-match view. ResNet50 QDQ shows the same. The claimed
+    executable is the truth.
+- **Board** (`orangepi`, 600 MHz; median of 12 on the NPU, 4 on the CPU):
+
+  | QDQ BERT | before | now |
+  |---|---|---|
+  | static 128, NPU | 377 ms | **107 ms** |
+  | static 128, `--no-offload` | 733 ms | 677 ms |
+  | symbolic, NPU, at 64 | 336 ms | **69.3 ms** |
+  | symbolic, NPU, at 128 | 434 ms | **160 ms** |
+
+  - The `--no-offload` arm changes too, since the rewrite runs in both
+    specs: its projections become integer convolutions on the CPU. Against
+    that arm, NPU static goes from 1.9x to 6.3x.
+  - The symbolic build is slower than static by the same amount before and
+    after (+57 ms, +53 ms), so the extra time is in the CPU part of the
+    graph, not this rewrite. Not profiled.
+- **Accuracy, not bit-exactness, is this model's gate.**
+  - The static and symbolic NPU modules are not bit-identical at 128, and
+    never were: max|d| 0.24 with the old library, 0.32 now, nearly every
+    element.
+  - A QDQ transformer requantizes after every LayerNorm and softmax, so a
+    last-ulp f32 difference between two CPU codegens flips a code, and the
+    flip propagates. The static `--no-offload` arm moves by 0.35 from this
+    change alone, for the same reason.
+  - Measured instead against ONNX Runtime on the same tokens. Every NPU
+    build, static or symbolic, sits at ORT's own QDQ error. Cosine against
+    ORT-QDQ at 128: static NPU 0.9895, symbolic NPU 0.9896, static CPU
+    0.9899. Cosine against f32: about 0.98 for all of them, and 0.981 for
+    ORT-QDQ itself.
+
+Found, not fixed (both pre-existing, both reproduced with the old library):
+
+- **The symbolic QDQ BERT is wrong on the CPU at lengths >= 128.** Cosine
+  against f32 is 0.98 at 64, 0.67 at 128 and 0.12 at 384.
+  - It reproduces on x86 with stock `iree-compile` and no Rocket spec, so
+    it is IREE's CPU path or the import, not the plugin.
+  - The f32 symbolic BERT is exact on the CPU at all three lengths (Phase
+    1), so it is specific to QDQ.
+  - The NPU arm is right at 64 and 128. That points at what it moves off
+    the CPU, the projections' dispatches; not yet bisected.
+- **The symbolic QDQ BERT NPU module segfaults at 384**, with the old
+  library and the new.
 
 ## Phases and gates
 
