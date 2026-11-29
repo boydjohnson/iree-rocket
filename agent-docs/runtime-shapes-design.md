@@ -1,6 +1,7 @@
 # Runtime shapes: survey and design (2026-11-28)
 
-Status: **Phases 0, 1, 2 and 3 done**, plus the QDQ matmul on a symbolic M.
+Status: **Phases 0, 1, 2, 3 and 4 done**, plus the QDQ matmul on a symbolic M
+and the runtime hardening D1 (D2 in part).
 - [Phase 0](#phase-0-results-2026-11-28): symbolic-H/W ResNet50 and
   MobileNetV2 compile with the shipped spec and match `--no-offload` on the
   board at three resolutions; static builds are byte-identical.
@@ -20,6 +21,12 @@ Status: **Phases 0, 1, 2 and 3 done**, plus the QDQ matmul on a symbolic M.
   extents, so stock ONNX Runtime per-channel QDQ MobileNetV2 and ResNet50
   stay int8 end to end. At 224 the symbolic NPU builds are **bit-exact**
   against the static int8 modules.
+- [Phase 4](#phase-4-results-2026-11-28): shape sets, with `--place` and
+  `--strict` per body.
+- [D1 and D2](#d-runtime), the runtime hardening (2026-11-29). An
+  element-wise extent past 8192 is refused with `INVALID_ARGUMENT`, and so is
+  a packed weights binding that is not exactly this dispatch's stream. D2's
+  full form, comparing the packed geometry, needs a compiler change.
 
 This updates
 [DYNAMIC_SHAPES.md](../DYNAMIC_SHAPES.md) (2026-09). That file read the
@@ -202,15 +209,59 @@ note.
 
 ### D. Runtime
 
-1. **The EW kinds abort the process above 8192.** The resolver checks only
-   for nonzero dims. `Bits::new(width-1)` asserts on its 13-bit fields
-   (`elementwise.rs:359`, `builders.rs:135`), outside `catch_unwind` in an
-   `extern "C"` path. The conv residual epilogue's EW task is exposed the same
-   way. Needs an envelope check in `resolve_elementwise_geometry`.
-2. **Packed weights with runtime Cin/Cout/kernel are accepted and only
-   length-checked** (`executable.rs:246-315`, `command_buffer.rs:2755`, `:3611`).
-   Today's compiler packs only static filters, but the runtime should refuse
-   the combination.
+1. **Done 2026-11-29: the EW envelope.** The resolver checked only for
+   nonzero dims, and `Bits::new(width-1)` asserts on the 13-bit DPU cube
+   fields (`elementwise.rs`, `builders.rs`). When this was written that
+   assert aborted the process. Since #138, `dispatch` runs under
+   `status::catch`, so it had become an `INTERNAL` from a panic in the
+   middle of recording, after the foreign bindings were staged. Now:
+   - `iree_rocket_hal::rocket::elementwise::validate_ew_geometry` states the
+     envelope: each of width, height and channels is 1..=8192 (`EW_MAX_EXTENT`;
+     the channel fields hold the count padded to 16, and 8192 is a multiple of
+     16). The add, unary and LUT builders assert through it, with a message
+     that names the bound.
+   - `resolve_elementwise_geometry_with`, which every EW kind (unary, binary,
+     LUT) resolves through, returns that refusal, and the record path maps it
+     to `INVALID_ARGUMENT` before any work. A static template past 8192 is
+     refused at decode.
+   - The conv residual epilogue's EW task covers the whole output cube.
+     `Conv2dExecutable::resolve_shape` (and `validate_template` for a static
+     one) checks the output against the same envelope. This one was really
+     exposed: a 1x1 conv at output width 8193 plans (the conv tiles the row),
+     but its epilogue's EW task cannot.
+   - Gates: `rocket-hal-driver` unit tests
+     `elementwise_runtime_extent_past_envelope_is_refused` (unary, binary,
+     channels: 8192 resolves, 8193 refused),
+     `elementwise_static_extent_past_envelope_is_refused_at_decode`,
+     `residual_epilogue_past_envelope_is_refused`, and
+     `elementwise_builder_still_asserts_past_envelope`.
+2. **Packed weights with runtime Cin/Cout/kernel: hardened 2026-11-29, not
+   closed.** This item's premise was wrong. "Refuse the combination" would
+   refuse every packed model.
+   - Every conv executable comes from `#rocket_dynamic_target`, which lists
+     all six dims, Cin, Cout and the kernel included, in
+     `runtime_dimensions`. `rocket-pack-weights` packs a dispatch only when
+     its push constants are constants, and retargets every packed dispatch
+     of an executable at one `_packed` clone. So one packed executable
+     serves sites with different constant Cin/Cout/kernel.
+   - The runtime cannot tell at decode which geometry a stream was packed
+     for. A first cut that refused it at decode failed ResNet50 fp16 at
+     `hal.executable.create`.
+   - What landed is in the record path (`packed_weights_match` in
+     `command_buffer.rs`, the conv/grouped and matmul `weights_packed`
+     arms). The binding must be *exactly* the stream this dispatch's
+     resolved shape packs to (`WeightPlan::packed_bytes`, or
+     `GroupedConv::packed_bytes`). Before, it only had to be at least that
+     long, so a stream packed for a larger filter could be read as a smaller
+     one. A refusal is `INVALID_ARGUMENT`, with both sizes on stderr.
+   - Exact equality holds for what the compiler emits today. ResNet50 and
+     ResNeXt50 fp16 (packed and grouped convs) and BERT (packed matmuls) run
+     bit-identical to before on the board.
+   - Still open: a same-size stream of a different geometry passes. Closing
+     that needs the compiler to record the packed geometry: key the packed
+     clone by geometry and serialize it, or bake Cin/Cout/kernel static into
+     the clone. Then the runtime compares it against the resolved shape.
+   - Gate: `packed_binding_must_be_exactly_this_dispatchs_stream`.
 3. **Out-of-envelope is still a hard `INVALID_ARGUMENT` with no CPU
    fallback.** That is fine if the compile-time range is checked against the
    envelope (E below); then this is a backstop only.
@@ -307,7 +358,8 @@ makes that specialization a symbolic body.
 ### 4. Runtime
 
 D1 (the EW envelope) and D2 (the packed-weights refusal) are small, needed
-regardless, and come first. Nothing else changes: the runtime contract has
+regardless, and come first. D1 done 2026-11-29, and D2 hardened; see
+[D](#d-runtime). Nothing else changes: the runtime contract has
 been dynamic since the wire format was written.
 
 ### 5. Shape sets: static specializations

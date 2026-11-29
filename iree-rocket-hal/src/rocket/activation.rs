@@ -653,10 +653,11 @@ pub struct LutBuffers {
 // wrong register value.
 #[allow(clippy::vec_init_then_push)]
 pub fn build_lut_regcmd(shape: &LutShape, bufs: &LutBuffers, table: LutTable) -> Vec<RegCmd> {
-    assert!(
-        shape.width > 0 && shape.height > 0 && shape.channels > 0,
-        "build_lut_regcmd: width, height, and channels must be nonzero"
-    );
+    if let Err(refusal) =
+        crate::rocket::elementwise::validate_ew_geometry(shape.width, shape.height, shape.channels)
+    {
+        panic!("build_lut_regcmd: {refusal}");
+    }
 
     const FEATURE_ATOMIC_SIZE: u32 = 16;
 

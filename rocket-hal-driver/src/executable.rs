@@ -23,7 +23,10 @@ use crate::{
 use iree_rocket_hal::rocket::{
     activation::{LutShape, LutTable},
     conv::{self, Kernels, Multiplier, PlanError, Precision},
-    elementwise::{EwAddShape, EwBinaryOp, EwInt8Quant, EwPrecision, EwUnaryAlgo, EwUnaryShape},
+    elementwise::{
+        EW_MAX_EXTENT, EwAddShape, EwBinaryOp, EwInt8Quant, EwPrecision, EwUnaryAlgo, EwUnaryShape,
+        validate_ew_geometry,
+    },
     executable_format::validate_conv_shape,
     fc,
     layout::DispatchLayout,
@@ -310,8 +313,24 @@ impl Conv2dExecutable {
 
         if self.runtime_dimensions.is_empty() && self.runtime_quantization.is_empty() {
             validate_conv_shape(&self.shape_template, self.kernels).map_err(plan_refusal)?;
+            self.validate_epilogue(&self.shape_template, self.kernels)?;
         }
         Ok(())
+    }
+
+    /// The residual epilogue's EW task covers the whole output cube, so the
+    /// output has to fit the element-wise envelope as well as the conv's own
+    /// (runtime-shapes-design.md D1). The conv plan tiles the output; the EW
+    /// task does not.
+    fn validate_epilogue(&self, shape: &conv::Shape, kernels: Kernels) -> Result<(), &'static str> {
+        if !self.epilogue_add {
+            return Ok(());
+        }
+        validate_ew_geometry(
+            shape.output_width(kernels),
+            shape.output_height(kernels),
+            shape.out_channels,
+        )
     }
 
     /// The compiler's count of Rocket dispatches that read this dispatch's
@@ -410,6 +429,7 @@ impl Conv2dExecutable {
         }
 
         validate_conv_shape(&shape, kernels).map_err(plan_refusal)?;
+        self.validate_epilogue(&shape, kernels)?;
         Ok((shape, kernels))
     }
 }
@@ -728,6 +748,9 @@ fn validate_elementwise_template(
                 "static element-wise dimensions must be nonzero in the executable template",
             );
         }
+        if dimension.get(geometry) > EW_MAX_EXTENT {
+            return Err("static element-wise dimensions must each be at most 8192");
+        }
     }
     Ok(())
 }
@@ -779,6 +802,10 @@ fn resolve_elementwise_geometry_with(
         }
         dimension.set(&mut geometry, value);
     }
+    // The 13-bit cube fields are asserted on inside the builders, which run
+    // under an `extern "C"` record call: an extent past them has to be a
+    // refusal here (runtime-shapes-design.md D1).
+    validate_ew_geometry(geometry.width, geometry.height, geometry.channels)?;
     Ok(geometry)
 }
 
@@ -1463,5 +1490,107 @@ mod tests {
             per_channel_scale: false,
         };
         assert!(executable.resolve_shape(&constants(&[99, 99])).is_err());
+    }
+
+    fn runtime_width_geometry() -> ElementwiseGeometry {
+        ElementwiseGeometry {
+            width: 0,
+            height: 1,
+            channels: 16,
+        }
+    }
+
+    /// D1: every element-wise kind resolves its extents through the one
+    /// resolver, so a runtime width one past the 13-bit cube fields is an
+    /// error here instead of a `Bits::new` assert inside the builder.
+    #[test]
+    fn elementwise_runtime_extent_past_envelope_is_refused() {
+        let unary = ElementwiseUnaryExecutable {
+            runtime_dimensions: vec![RuntimeElementwiseDimension::Width],
+            ..ElementwiseUnaryExecutable::new_static(runtime_width_geometry(), EwUnaryAlgo::Abs, 0)
+        };
+        unary.validate_template().unwrap();
+        assert!(unary.resolve_shape(&constants(&[8192])).is_ok());
+        assert_eq!(
+            unary.resolve_shape(&constants(&[8193])).err(),
+            Some("element-wise width, height, and channels must each be at most 8192")
+        );
+
+        let binary = ElementwiseBinaryExecutable {
+            runtime_dimensions: vec![RuntimeElementwiseDimension::Width],
+            ..ElementwiseBinaryExecutable::new_static(runtime_width_geometry(), EwBinaryOp::Add)
+        };
+        binary.validate_template().unwrap();
+        assert!(binary.resolve_shape(&constants(&[8192])).is_ok());
+        assert!(binary.resolve_shape(&constants(&[8193])).is_err());
+
+        let channels = ElementwiseBinaryExecutable {
+            runtime_dimensions: vec![RuntimeElementwiseDimension::Channels],
+            ..ElementwiseBinaryExecutable::new_static(
+                ElementwiseGeometry {
+                    width: 4,
+                    height: 4,
+                    channels: 0,
+                },
+                EwBinaryOp::Add,
+            )
+        };
+        assert!(channels.resolve_shape(&constants(&[8192])).is_ok());
+        assert!(channels.resolve_shape(&constants(&[8193])).is_err());
+    }
+
+    /// The refusal stands in for a panic: the same shape handed straight to
+    /// the builder still asserts, which is what the resolver now keeps away
+    /// from the `extern "C"` record path.
+    #[test]
+    fn elementwise_builder_still_asserts_past_envelope() {
+        use iree_rocket_hal::rocket::elementwise::{EwAddBuffers, build_add_regcmd};
+        let shape = EwAddShape {
+            width: 8193,
+            height: 1,
+            channels: 16,
+            precision: EwPrecision::Fp16,
+            op: EwBinaryOp::Add,
+            int8: None,
+        };
+        let buffers = EwAddBuffers {
+            intermediate_addr: 0,
+            w_addr: 0,
+            output_addr: 0,
+        };
+        assert!(std::panic::catch_unwind(|| build_add_regcmd(&shape, &buffers)).is_err());
+    }
+
+    #[test]
+    fn elementwise_static_extent_past_envelope_is_refused_at_decode() {
+        let unary = ElementwiseUnaryExecutable::new_static(
+            ElementwiseGeometry {
+                width: 8193,
+                height: 1,
+                channels: 16,
+            },
+            EwUnaryAlgo::Abs,
+            0,
+        );
+        assert!(unary.validate_template().is_err());
+    }
+
+    /// D1, the conv residual epilogue: its EW task covers the whole output
+    /// cube, which the conv plan may tile wider than the EW fields hold.
+    #[test]
+    fn residual_epilogue_past_envelope_is_refused() {
+        let plain = dynamic_spatial_executable();
+        let epilogue = Conv2dExecutable {
+            epilogue_add: true,
+            ..dynamic_spatial_executable()
+        };
+        assert!(epilogue.resolve_shape(&constants(&[1, 8192])).is_ok());
+        assert_eq!(
+            epilogue.resolve_shape(&constants(&[1, 8193])),
+            Err("element-wise width, height, and channels must each be at most 8192")
+        );
+        // The refusal is the epilogue's: the conv plan tiles the row, so
+        // the same conv without the epilogue resolves at 8193.
+        assert!(plain.resolve_shape(&constants(&[1, 8193])).is_ok());
     }
 }
