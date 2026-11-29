@@ -256,7 +256,7 @@ cosine of the CPU arm (0.9878).
 | 2 | GELU as an int8 lookup table (CPU) | **-9 to -10** | LUT dispatch 0.195 vs 1.04 ms per call [measured] | A pass that turns a one-i8-input elementwise chain into a table. A per-tensor table needs the FFN-up bias folded into the NPU requant (one rounding fewer, so the cosine gate applies). A per-channel table (768 KiB per layer, 9 MiB per model) needs nothing else and matches today's f32 math. |
 | 2b | ...or GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18 | 12.5 + FFN-up `compact` 3.2 + FFN-down `pack.input` 3.0 + 12 crossings [projection] | The int8 requant-path LUT is uncharacterized [hypothesis]. Needs the bias fold and int8 NPU->NPU chaining. |
 | 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | Port `try_new_row_major_output` and the dense input to int8 atoms. Needs `padded_out_channels == N`, which holds for 768 and 3072. |
-| 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | Small Rust change, bit-identical |
+| 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | **Done: -3.3 to -4.2 ms measured, bit-identical** (see "Lever 3a, measured" below) |
 | 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | A spec or pass rewrite; the numerics are table-exact |
 | 5 | Fold the Q/K/V bias into the NPU requant; the head split becomes layout only | -3 to -3.5 | 36 dispatches, 3.5 ms [measured] | One rounding fewer, so the cosine gate applies |
 | 6 | Cache the constant bias pack and the per-site record | -3 to -4 | `pack.bias` 2.0 + `record` 2.8 [measured] | Driver; COMPILER_ROADMAP §4 |
@@ -281,9 +281,61 @@ After them the NPU's 21.6 ms would be about 45% of the inference. Only then
 do the NPU-side levers matter (FFN down's 3-tile rate, the clock).
 
 **Suggested order:** 3a, then 2 (per-channel table), then 1. 3a is a small,
-bit-identical driver change. 2 is the single biggest CPU dispatch and needs
-no numerics decision. 1 has the most ms but needs an IREE-side
-investigation first.
+bit-identical driver change, and it is done (next section). 2 is the single
+biggest CPU dispatch and needs no numerics decision. 1 has the most ms but
+needs an IREE-side investigation first.
+
+## Lever 3a, measured (2026-11-28)
+
+**The change.** `tensor_layout::copy_block` copies a whole 16-byte atom as a
+`[u8; 16]` and keeps `copy_from_slice` for every other length: partial
+tails, and the accumulator's 128-byte blocks. All four pack and compaction
+loops use it:
+- `pack_nhwc_to_nc1hwc2_padded`;
+- `compact_atomic_output`;
+- `compact_atomic_output_rect`;
+- `compact_tiled_accumulator_output`.
+
+In the aarch64 build each whole-atom copy is now one `ldr q`/`str q` pair.
+The `memcpy` call that remains is the fallback for partial blocks.
+
+A unit test, `atom_copies_match_the_variable_length_copy_they_replaced`,
+compares all four functions byte for byte against the loops as they were. It
+covers 1-128 pixels, 1-768 bytes per pixel, padded widths, 128-byte blocks
+and short destinations.
+
+**How it was timed.** Two board runtimes were built from the same tree, one
+with the change and one with `tensor_layout.rs` as on `main`. They ran the
+same modules, interleaved, with `iree-benchmark-module` medians of 10
+repetitions.
+
+| model | before | after | output |
+|---|---|---|---|
+| QDQ BERT-base 128 (this note's module) | 90.1, 89.4 ms | **85.9, 86.1 ms** | byte-identical |
+| ResNet50 fp16 (`placement-phase0` `r50_fp16.main`) | 51.6, 51.7 ms | **42.8, 42.6 ms** | byte-identical |
+| ResNet50 QDQ per-channel (`qdq-pc` `ap.resnet50.ort_qdq_pc`) | 16.6-21.0 ms | 16.7-19.1 ms | byte-identical |
+| MobileNetV2 fp16 | 9.46, 9.44 ms | 9.54, 9.43 ms | byte-identical |
+| MobileNetV2 int8 | 9.21, 9.45 ms | **8.94, 8.82 ms** | byte-identical |
+
+The ResNet50 QDQ arms are bimodal on both runtimes. That module chains every
+reader, so its pack and compaction total about 0.1 ms per inference and there
+is nothing for this change to remove.
+
+`ROCKET_PROFILE` throughput, before -> after:
+
+| model | `pack.input` | `compact` |
+|---|---|---|
+| BERT | 1554 -> 2115 MB/s | 1393 -> 1922 MB/s |
+| ResNet50 fp16 | 1862 -> 2704 MB/s | 928 -> 1569 MB/s |
+
+Per inference:
+- BERT's `pack.input` + `compact` falls 14.4 -> ~10.6 ms.
+- ResNet50 fp16's falls ~22 -> ~14 ms, which is nearly all of its 9 ms wall
+  gain.
+
+What is left in BERT's pack and compaction, ~10.6 ms at ~2 GB/s, is no longer
+the per-atom call. Lever 3 (row-major int8 output and input) is what removes
+it.
 
 ## How it was measured
 
