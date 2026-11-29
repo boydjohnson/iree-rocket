@@ -54,6 +54,19 @@
 // the one ranges file, whose fingerprint names the body calibration ran at;
 // the int8 weights are shared between bodies, as the float ones are.
 //
+// Sections (agent-docs/device-placement-design.md, contract 2 and Phase 3):
+// with `rocket.quantize_sections` on the module (RocketSections.h), only the
+// ONNX nodes it names are quantized; every other node is planned exactly as
+// `--quantize-exclude` plans it, so a section boundary is where an excluded
+// node meets a quantized one. The scope is in the fingerprint. Each
+// conversion a boundary needs goes on its consumer's side: the
+// QuantizeLinear of a float tensor an int8 op reads carries that reader's
+// location, and an int8 result read from another section is dequantized
+// once per reading section, carrying that section's first reader's
+// location. Locations are what places an op in a section, so the bytes do
+// not depend on pass order. A module with no such attribute is quantized
+// whole, exactly as before.
+//
 // Two behaviours are reproduced on purpose because the gated reference
 // numbers (agent-docs/accuracy-gate-imagenet.md) were measured with them:
 //
@@ -73,13 +86,17 @@
 
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "RocketPasses.h"
+#include "RocketSections.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
@@ -374,6 +391,86 @@ std::optional<float> adjustedTensorWeightScale(ArrayRef<float> bias,
 // The plan: what gets quantized, decided without any range
 //===----------------------------------------------------------------------===//
 
+// The part of the model `rocket.quantize_sections` asks to quantize, or the
+// whole model when the module has no such attribute.
+struct Scope {
+  // Node -> the device of its int8 section; null for the whole model.
+  DictionaryAttr nodes;
+  // `rocket.sections`: node -> device, for every node a rule placed.
+  DictionaryAttr placed;
+
+  bool active() const { return static_cast<bool>(nodes); }
+
+  bool contains(Operation *op) const {
+    if (!nodes) {
+      return true;
+    }
+    std::string name = nodeName(op);
+    return !name.empty() && nodes.get(name);
+  }
+
+  // Which section |op| is in, as far as conversions go: its device and
+  // whether it is int8. Two ops with the same key need no conversion
+  // between them placed on either side.
+  std::string sectionKey(Operation *op) const {
+    if (!op) {
+      return "input";
+    }
+    std::string name = nodeName(op);
+    StringRef device = "default";
+    if (auto inScope = nodes ? dyn_cast_or_null<StringAttr>(nodes.get(name))
+                             : StringAttr()) {
+      return (inScope.getValue() + "/int8").str();
+    }
+    if (placed) {
+      if (auto onDevice = dyn_cast_or_null<StringAttr>(placed.get(name))) {
+        device = onDevice.getValue();
+      }
+    }
+    return (device + "/float").str();
+  }
+};
+
+// The module's scope, refusing a section on a device without int8.
+FailureOr<Scope> readScope(ModuleOp module) {
+  Scope scope;
+  Attribute attr = module->getAttr(kRocketQuantizeSectionsAttrName);
+  if (!attr) {
+    return scope;
+  }
+  auto nodes = dyn_cast<DictionaryAttr>(attr);
+  if (!nodes) {
+    return module.emitError()
+           << "rocket-quantize: " << kRocketQuantizeSectionsAttrName
+           << " must be a dictionary from ONNX node name to device";
+  }
+  for (NamedAttribute entry : nodes) {
+    auto device = dyn_cast<StringAttr>(entry.getValue());
+    if (!device) {
+      return module.emitError()
+             << "rocket-quantize: " << kRocketQuantizeSectionsAttrName
+             << " entry '" << entry.getName().getValue()
+             << "' is not a device name";
+    }
+    if (device.getValue() == "gpu") {
+      return module.emitError()
+             << "rocket-quantize: ONNX node '" << entry.getName().getValue()
+             << "' is in an int8 section on the gpu, and the GPU is "
+                "float-only (device-placement-design.md, contract 2)";
+    }
+    if (device.getValue() != "npu" && device.getValue() != "cpu" &&
+        device.getValue() != "default") {
+      return module.emitError()
+             << "rocket-quantize: ONNX node '" << entry.getName().getValue()
+             << "' is in an int8 section on unknown device '"
+             << device.getValue() << "' (npu, cpu or default)";
+    }
+  }
+  scope.nodes = nodes;
+  scope.placed = module->getAttrOfType<DictionaryAttr>(kRocketSectionsAttrName);
+  return scope;
+}
+
 // One activation quantization (a scale and a zero point).
 struct Param {
   // The tap whose range this is calibrated from.
@@ -407,6 +504,8 @@ struct ReportLine {
   int param = -1;
   std::string verdict;  // "quantized" / "float"
   std::string reason;
+  // The op a "float" line is about.
+  Operation *op = nullptr;
 };
 
 struct Plan {
@@ -426,6 +525,9 @@ struct Plan {
   // QuantizeOptions::perTensor. Not in |optionsKey|: it changes no tap.
   bool perTensor = false;
   func::FuncOp function;
+  Scope scope;
+  // Section mode: MaxPool ops whose output shares its input's quantization.
+  llvm::DenseSet<Operation *> sharedPools;
 };
 
 std::string optionsKey(const QuantizeOptions &options) {
@@ -442,11 +544,13 @@ std::string optionsKey(const QuantizeOptions &options) {
 
 class Planner {
  public:
-  Planner(func::FuncOp function, const QuantizeOptions &options)
-      : function(function), options(options) {}
+  Planner(func::FuncOp function, const QuantizeOptions &options,
+          const Scope &scope)
+      : function(function), options(options), scope(scope) {}
 
   FailureOr<Plan> run() {
     plan.function = function;
+    plan.scope = scope;
     plan.optionsKey = optionsKey(options);
     plan.perTensor = options.perTensor;
     Block &body = function.getBody().front();
@@ -463,14 +567,15 @@ class Planner {
       } else if (kind == "Relu" || kind == "Clip") {
         planActivation(&op);
       } else if (kind == "MaxPool") {
-        if (quantized(op.getOperand(0))) {
+        if (quantized(op.getOperand(0)) && scope.contains(&op)) {
           poolShare[op.getResult(0)] = paramOf(op.getOperand(0));
+          plan.sharedPools.insert(&op);
         }
       } else if (kind == "Add") {
         planAdd(&op);
       } else if (kind == "GlobalAveragePool") {
         if (options.classifier && quantized(op.getOperand(0)) &&
-            !excluded(&op)) {
+            skipReason(&op).empty()) {
           Decision d{Decision::Kind::GlobalAveragePool, &op};
           d.inputs.push_back({op.getOperand(0), 0});
           d.outParam = newParam(newTap(&op, "result0", op.getResult(0)));
@@ -479,7 +584,7 @@ class Planner {
         }
       } else if (kind == "Flatten") {
         if (options.classifier && quantized(op.getOperand(0)) &&
-            !excluded(&op)) {
+            skipReason(&op).empty()) {
           // Direct8BitOp: the codes pass through with the input's
           // quantization.
           Decision d{Decision::Kind::Flatten, &op};
@@ -510,6 +615,18 @@ class Planner {
       }
     }
     return false;
+  }
+
+  // Why |op| is left float before anything else is asked of it: named by
+  // --quantize-exclude, or outside every int8 section. Empty when neither.
+  std::string skipReason(Operation *op) const {
+    if (excluded(op)) {
+      return "--quantize-exclude";
+    }
+    if (!scope.contains(op)) {
+      return "outside the int8 sections (--place)";
+    }
+    return {};
   }
 
   bool quantized(Value v) const {
@@ -560,6 +677,7 @@ class Planner {
     line.name = nodeName(op);
     line.verdict = "float";
     line.reason = reason.str();
+    line.op = op;
     plan.report.push_back(std::move(line));
   }
 
@@ -580,8 +698,8 @@ class Planner {
   // when it can. Mirrors ORT's adjust_tensor_ranges plus the script's
   // unfoldable_activations.
   std::string unfoldable(Operation *act) const {
-    if (excluded(act)) {
-      return "--quantize-exclude";
+    if (std::string reason = skipReason(act); !reason.empty()) {
+      return reason;
     }
     if (!act->getOperand(0).hasOneUse()) {
       return "its input has other consumers";
@@ -628,8 +746,8 @@ class Planner {
   }
 
   void planConv(Operation *op) {
-    if (excluded(op)) {
-      reportFloat(op, "--quantize-exclude");
+    if (std::string reason = skipReason(op); !reason.empty()) {
+      reportFloat(op, reason);
       return;
     }
     auto weightType =
@@ -683,7 +801,7 @@ class Planner {
   }
 
   void planAdd(Operation *op) {
-    if (options.classifier && isPoolAdd(op) && !excluded(op)) {
+    if (options.classifier && isPoolAdd(op) && skipReason(op).empty()) {
       Decision d{Decision::Kind::Add, op};
       d.inputs.push_back(quantizeInput(op, 0));
       d.inputs.push_back(quantizeInput(op, 1));
@@ -691,7 +809,7 @@ class Planner {
       plan.decisions.push_back(std::move(d));
       return;
     }
-    if (!options.residualSkip) {
+    if (!options.residualSkip || !scope.contains(op)) {
       return;
     }
     for (unsigned i = 0; i < op->getNumOperands(); ++i) {
@@ -729,8 +847,8 @@ class Planner {
     if (!options.classifier) {
       return;
     }
-    if (excluded(op)) {
-      reportFloat(op, "--quantize-exclude");
+    if (std::string reason = skipReason(op); !reason.empty()) {
+      reportFloat(op, reason);
       return;
     }
     if (!plainGemm(op)) {
@@ -760,6 +878,15 @@ class Planner {
     };
     mix("rocket-quantize-taps v1");
     mix(plan.optionsKey);
+    // The sections, by node: a ranges file calibrated for other sections is
+    // refused even where the taps happen to agree. Not their devices, which
+    // move no tap, so one file serves an NPU and a CPU build of a section.
+    if (scope.active()) {
+      mix("sections");
+      for (NamedAttribute entry : scope.nodes) {
+        mix(entry.getName().getValue());
+      }
+    }
     for (const QuantTap &tap : plan.taps) {
       mix(tap.op);
       mix(std::to_string(tap.ordinal));
@@ -776,6 +903,7 @@ class Planner {
 
   func::FuncOp function;
   const QuantizeOptions &options;
+  const Scope &scope;
   Plan plan;
   llvm::DenseMap<Operation *, unsigned> ordinals;
   llvm::StringMap<unsigned> counts;
@@ -819,6 +947,10 @@ FailureOr<SmallVector<func::FuncOp>> onnxFunctions(ModuleOp module) {
 // one calibration ran at, so a shape set is refused here: list the taps of
 // that shape's own import (`<stem>.shapes/<tag>/<stem>.mlir`).
 FailureOr<Plan> buildPlan(ModuleOp module, const QuantizeOptions &options) {
+  FailureOr<Scope> scope = readScope(module);
+  if (failed(scope)) {
+    return failure();
+  }
   FailureOr<SmallVector<func::FuncOp>> functions = onnxFunctions(module);
   if (failed(functions)) {
     return failure();
@@ -830,20 +962,24 @@ FailureOr<Plan> buildPlan(ModuleOp module, const QuantizeOptions &options) {
               "single-shape import calibration runs on (import_onnx.py keeps "
               "each one as <stem>.shapes/<tag>/<stem>.mlir)";
   }
-  return Planner(functions->front(), options).run();
+  return Planner(functions->front(), options, *scope).run();
 }
 
 // One plan per body; rocket-quantize quantizes every body of a shape set
 // from the same ranges.
 FailureOr<SmallVector<Plan, 1>> buildPlans(ModuleOp module,
                                            const QuantizeOptions &options) {
+  FailureOr<Scope> scope = readScope(module);
+  if (failed(scope)) {
+    return failure();
+  }
   FailureOr<SmallVector<func::FuncOp>> functions = onnxFunctions(module);
   if (failed(functions)) {
     return failure();
   }
   SmallVector<Plan, 1> plans;
   for (func::FuncOp function : *functions) {
-    FailureOr<Plan> plan = Planner(function, options).run();
+    FailureOr<Plan> plan = Planner(function, options, *scope).run();
     if (failed(plan)) {
       return failure();
     }
@@ -1059,7 +1195,7 @@ class Rewriter {
   LogicalResult run() {
     for (auto [value, param] : plan.quantizers) {
       builder.setInsertionPointAfterValue(value);
-      qOf[value] = quantize(value, param, value.getLoc());
+      qOf[value] = quantize(value, param, quantizerLoc(value, param));
     }
     for (Decision &d : plan.decisions) {
       LogicalResult result = success();
@@ -1098,23 +1234,36 @@ class Rewriter {
       ++skipRewrites;
     }
     // Every float reader of a quantized op's result now reads it back
-    // through one DequantizeLinear.
+    // through one DequantizeLinear; with sections, one per reading section,
+    // on that section's side.
     for (auto [value, param] : plan.produced) {
       Value q = qOf.lookup(value);
-      SmallVector<OpOperand *> floatUses;
+      // (section key, its readers), in first-use order.
+      std::vector<std::pair<std::string, SmallVector<OpOperand *>>> floatUses;
+      std::string own = plan.scope.sectionKey(value.getDefiningOp());
       for (OpOperand &use : value.getUses()) {
         if (use.getOwner() != q.getDefiningOp() &&
             !dead.count(use.getOwner())) {
-          floatUses.push_back(&use);
+          std::string key = plan.scope.active()
+                                ? plan.scope.sectionKey(use.getOwner())
+                                : own;
+          auto it = llvm::find_if(
+              floatUses, [&](const auto &group) { return group.first == key; });
+          if (it == floatUses.end()) {
+            floatUses.push_back({key, {}});
+            it = std::prev(floatUses.end());
+          }
+          it->second.push_back(&use);
         }
       }
-      if (floatUses.empty()) {
-        continue;
-      }
-      builder.setInsertionPointAfterValue(q);
-      Value dq = dequantize(q, param, value.getLoc());
-      for (OpOperand *use : floatUses) {
-        use->set(dq);
+      for (auto &[key, uses] : floatUses) {
+        builder.setInsertionPointAfterValue(q);
+        Location loc =
+            key == own ? value.getLoc() : uses.front()->getOwner()->getLoc();
+        Value dq = dequantize(q, param, loc);
+        for (OpOperand *use : uses) {
+          use->set(dq);
+        }
       }
     }
     for (Operation *op : dead) {
@@ -1249,6 +1398,21 @@ class Rewriter {
   // The codes of a quantized op's input: the QuantizeLinear planned for a
   // float tensor, or the quantized result of an earlier op.
   Value codesOf(Value v) { return qOf.lookup(v); }
+
+  // Where the QuantizeLinear of float tensor |v| goes: with the tensor, or,
+  // across a section boundary, with the first int8 op reading it (the one
+  // its tap belongs to), so the conversion runs on the consumer's side.
+  Location quantizerLoc(Value v, int param) const {
+    if (!plan.scope.active()) {
+      return v.getLoc();
+    }
+    Operation *reader = plan.taps[plan.params[param].tap].owner;
+    if (plan.scope.sectionKey(v.getDefiningOp()) ==
+        plan.scope.sectionKey(reader)) {
+      return v.getLoc();
+    }
+    return reader->getLoc();
+  }
 
   int paramOfInput(Value v) const {
     auto it = plan.produced.find(v);
@@ -1616,6 +1780,65 @@ void writeDecisions(ModuleOp module, const Plan &plan,
   module->setAttr("rocket.quantize_decisions", b.getArrayAttr(entries));
 }
 
+// Section mode: every ONNX node of |plan|'s body and what the pass does with
+// it, "int8" or "float: <why>", read before rewriting erases any of them.
+// The audit prints it beside each node's placement.
+std::map<std::string, std::string> nodeStatus(const Plan &plan) {
+  std::map<std::string, std::string> status;
+  if (!plan.scope.active()) {
+    return status;
+  }
+  llvm::DenseMap<Operation *, std::string> known;
+  for (const Decision &d : plan.decisions) {
+    known[d.op] = "int8";
+    if (d.folded) {
+      known[d.folded] = "int8: folded into its producer's quantization";
+    }
+  }
+  for (Operation *pool : plan.sharedPools) {
+    if (plan.quantizers.count(pool->getResult(0))) {
+      known[pool] = "int8: shares its input's scale and zero point";
+    }
+  }
+  for (const ReportLine &line : plan.report) {
+    if (line.op && !known.count(line.op)) {
+      known[line.op] = "float: " + line.reason;
+    }
+  }
+  for (Operation &op : func::FuncOp(plan.function).getBody().front()) {
+    StringRef kind = onnxKind(&op);
+    std::string name = nodeName(&op);
+    if (kind.empty() || kind == "Constant" || name.empty()) {
+      continue;
+    }
+    std::string text;
+    if (auto it = known.find(&op); it != known.end()) {
+      text = it->second;
+    } else if (!plan.scope.contains(&op)) {
+      text = "float: outside the int8 sections (--place)";
+    } else if (kind == "Relu" || kind == "Clip") {
+      text = "float: its input is float";
+    } else {
+      text = ("float: rocket-quantize has no int8 form for " + kind).str();
+    }
+    status.emplace(name, std::move(text));
+  }
+  return status;
+}
+
+void writeNodes(ModuleOp module,
+                const std::map<std::string, std::string> &status) {
+  if (status.empty()) {
+    return;
+  }
+  Builder b(module.getContext());
+  SmallVector<NamedAttribute> entries;
+  for (const auto &[node, text] : status) {
+    entries.push_back(b.getNamedAttr(node, b.getStringAttr(text)));
+  }
+  module->setAttr("rocket.quantize_nodes", b.getDictionaryAttr(entries));
+}
+
 //===----------------------------------------------------------------------===//
 // Passes
 //===----------------------------------------------------------------------===//
@@ -1747,6 +1970,8 @@ struct RocketQuantizePass
       return signalPassFailure();
     }
     BlobCache blobs;
+    // Before any rewrite: the per-node record names ops the rewrite erases.
+    writeNodes(module, nodeStatus((*plans)[matched]));
     for (auto [i, plan] : llvm::enumerate(*plans)) {
       Rewriter rewriter(plan, *values, blobs);
       if (failed(rewriter.run())) {
@@ -1773,6 +1998,10 @@ struct RocketQuantizePass
                    << (options.perTensor ? " per-tensor weight scale(s)"
                                          : " weight channel scale(s)")
                    << " raised for the int32 bias";
+      if (plan.scope.active()) {
+        llvm::errs() << ", " << plan.scope.nodes.size()
+                     << " node(s) in int8 sections";
+      }
       if (options.perTensor) {
         llvm::errs() << ", " << rewriter.asymmetricQdqConvs
                      << " asymmetric-pad convolution(s) written as DQ -> Conv "

@@ -33,6 +33,8 @@ use serde_json::Value as Json;
 use crate::{
     cli::CalibrateArgs,
     compiler::{Invocation, Library, Session, Source},
+    devices::DeviceSet,
+    numerics, placement,
 };
 
 use self::{
@@ -617,6 +619,42 @@ pub fn taps_pipeline(options: &TapOptions, output: &Path) -> Result<String, Stri
     Ok(text)
 }
 
+/// `--place`: resolves the rules on the import, as `compile` does, and puts
+/// the int8 sections they make on the module before the taps are listed, so
+/// the tap list and its fingerprint are the ones the compile will check.
+fn place_sections(args: &CalibrateArgs, invocation: &Invocation) -> Result<(), Box<dyn Error>> {
+    if args.place.is_empty() {
+        return Ok(());
+    }
+    let set = DeviceSet {
+        npu: args.npu,
+        cpu: args.cpu,
+        gpu: args.gpu,
+    };
+    let set = if set == DeviceSet::default() {
+        DeviceSet::DEFAULT
+    } else {
+        set
+    };
+    let graphs =
+        invocation.edit_module(|api, module| placement::read_graphs(api, module, &[]))??;
+    let rules = placement::load_rules(&args.place)?;
+    let resolution = placement::resolve(&graphs.graph, rules, set)?;
+    numerics::validate(&graphs.graph, &resolution, true)?;
+    match numerics::QuantizeScope::of(&graphs.graph, &resolution) {
+        Some(scope) => {
+            invocation.edit_module(|api, module| scope.write(api, module))?;
+            eprintln!(
+                "calibrate: --place puts {} of {} node(s) in int8 sections",
+                scope.nodes.len(),
+                graphs.graph.nodes.len()
+            );
+        }
+        None => eprintln!("calibrate: --place leaves the whole model to quantize"),
+    }
+    Ok(())
+}
+
 fn tap_lists(args: &CalibrateArgs, variants: &[Variant]) -> Result<Vec<TapList>, Box<dyn Error>> {
     let lib_path = crate::resolve_lib_path(args.iree_compiler_lib.as_deref())?;
     let library = unsafe { Library::load(&lib_path) }?;
@@ -626,6 +664,7 @@ fn tap_lists(args: &CalibrateArgs, variants: &[Variant]) -> Result<Vec<TapList>,
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
     invocation.parse_source(&source)?;
+    place_sections(args, &invocation)?;
     let dir = std::env::temp_dir().join(format!("rocket-calibrate-{}", std::process::id()));
     fs::create_dir_all(&dir)?;
     let mut lists = Vec::new();

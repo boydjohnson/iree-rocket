@@ -22,6 +22,12 @@
 //   rewrites (`rocket-block-diagonal-grouped-conv`,
 //   `rocket-fold-constant-dequant`) stand down, so the CPU baseline is not
 //   charged for work that only pays on the NPU.
+// - `rocket.quantize_sections`: ONNX node name -> the device of the int8
+//   section it is in (`npu`, `cpu`, or `default` for a node no rule placed),
+//   when `--quantize-ranges` quantizes only part of a float model
+//   (`rocket-quantize`, Phase 3 for float sections). Absent, the whole model
+//   is quantized. `rocket-quantize` and `rocket-quantize-taps` read it, and
+//   it is in the ranges file's fingerprint.
 //
 // Without them nothing changes, which keeps every build that asks for none
 // byte-identical.
@@ -43,6 +49,8 @@ namespace mlir::iree_compiler::IREE::HAL {
 inline constexpr llvm::StringLiteral kRocketSectionsAttrName = "rocket.sections";
 inline constexpr llvm::StringLiteral kRocketNumericsAttrName = "rocket.numerics";
 inline constexpr llvm::StringLiteral kRocketNoNpuAttrName = "rocket.no_npu";
+inline constexpr llvm::StringLiteral kRocketQuantizeSectionsAttrName =
+    "rocket.quantize_sections";
 
 inline Operation *rocketTopLevel(Operation *op) {
   Operation *top = op;
