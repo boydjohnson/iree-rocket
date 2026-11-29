@@ -344,42 +344,88 @@ pub fn chain_identity(
 /// `u32` push constant carries it (`Conv2DDef.runtime_layout` and its
 /// twins). COMPILER_ROADMAP.md 6.2, first form.
 ///
-/// The word is `packed_inputs | (packed_readers << 16)`, so zero -- what
-/// every shim passes as a literal, and what an executable built without
-/// `rocket-assign-layout` sees -- is "every input dense, always write the
-/// dense output": exactly the runtime's behaviour before any layout was
-/// declared. `packed_inputs` has bit `i` set when input binding `i` reads
-/// its producer's cube in place ([`chain_identity`] held at compile time);
-/// `packed_readers` is how many Rocket dispatches read this dispatch's
-/// result that way, or zero when any other reader exists. The driver
-/// attempts a chain only on a declared-packed input, and skips the dense
-/// output write only when exactly `packed_readers` consumers chained on the
-/// same command buffer -- a reader on a later command buffer leaves the
-/// tally short and the write happens, which is what "first form" means.
+/// The word is `packed_inputs | (checked_inputs << 8) | (packed_readers <<
+/// 16)`, so zero -- what every shim passes as a literal, and what an
+/// executable built without `rocket-assign-layout` sees -- is "every input
+/// dense, always write the dense output": exactly the runtime's behaviour
+/// before any layout was declared.
+///
+/// - `packed_inputs` has bit `i` set when input binding `i` reads its
+///   producer's cube in place ([`chain_identity`] held at compile time).
+/// - `checked_inputs` has bit `i` set, on top of the packed bit, when the
+///   identity could only be decided at dispatch. A model with symbolic
+///   extents is compared at a placeholder, and the PPU's four-rounded
+///   surface stride equals an exact one only when the pixel count is a
+///   multiple of four. See [`InputDeclaration::PackedIfMatching`].
+/// - `packed_readers` is how many Rocket dispatches read this dispatch's
+///   result that way, or zero when any other reader exists.
+///
+/// The driver attempts a chain only on a declared-packed input, and skips
+/// the dense output write only when exactly `packed_readers` consumers
+/// chained on the same command buffer -- a reader on a later command buffer,
+/// or a checked reader whose geometry did not match, leaves the tally short
+/// and the write happens, which is what "first form" means.
+///
+/// Only bindings 0-7 can be declared; no Rocket kind has more cube inputs
+/// than the conv's four.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DispatchLayout {
-    pub packed_inputs: u16,
+    pub packed_inputs: u8,
+    pub checked_inputs: u8,
     pub packed_readers: u16,
 }
 
+/// How the compiler declared one input binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputDeclaration {
+    /// Read the dense bytes; look for no producer.
+    Dense,
+    /// Read the producer's cube in place. A geometry that disagrees at
+    /// dispatch means the compiler and the runtime disagree about a shape,
+    /// which is an internal error.
+    Packed,
+    /// Read the producer's cube in place when its geometry matches at
+    /// dispatch, else repack the dense bytes. For an identity that depends
+    /// on extents the compiler could not see.
+    PackedIfMatching,
+}
+
 impl DispatchLayout {
+    pub const CHECKED_SHIFT: u32 = 8;
     pub const READERS_SHIFT: u32 = 16;
+    /// Input bindings the word can declare.
+    pub const DECLARABLE_INPUTS: u32 = 8;
 
     pub fn from_word(word: u32) -> DispatchLayout {
         DispatchLayout {
-            packed_inputs: (word & 0xFFFF) as u16,
+            packed_inputs: (word & 0xFF) as u8,
+            checked_inputs: ((word >> Self::CHECKED_SHIFT) & 0xFF) as u8,
             packed_readers: (word >> Self::READERS_SHIFT) as u16,
         }
     }
 
     pub fn to_word(self) -> u32 {
-        u32::from(self.packed_inputs) | (u32::from(self.packed_readers) << Self::READERS_SHIFT)
+        u32::from(self.packed_inputs)
+            | (u32::from(self.checked_inputs) << Self::CHECKED_SHIFT)
+            | (u32::from(self.packed_readers) << Self::READERS_SHIFT)
     }
 
     /// Whether input binding `index` was declared to read its producer's
-    /// cube in place.
+    /// cube in place, checked or not.
     pub fn input_packed(self, index: u32) -> bool {
-        index < 16 && self.packed_inputs & (1 << index) != 0
+        index < Self::DECLARABLE_INPUTS && self.packed_inputs & (1 << index) != 0
+    }
+
+    /// How input binding `index` was declared. A checked bit without its
+    /// packed bit declares nothing.
+    pub fn input(self, index: u32) -> InputDeclaration {
+        if !self.input_packed(index) {
+            InputDeclaration::Dense
+        } else if self.checked_inputs & (1 << index) != 0 {
+            InputDeclaration::PackedIfMatching
+        } else {
+            InputDeclaration::Packed
+        }
     }
 }
 
@@ -393,8 +439,10 @@ mod tests {
         assert_eq!(zero, DispatchLayout::default());
         assert_eq!(zero.packed_readers, 0);
         assert!(!zero.input_packed(0));
+        assert_eq!(zero.input(0), InputDeclaration::Dense);
         let layout = DispatchLayout {
             packed_inputs: 0b1001,
+            checked_inputs: 0,
             packed_readers: 3,
         };
         assert_eq!(layout.to_word(), 0x0003_0009);
@@ -402,16 +450,41 @@ mod tests {
         assert!(layout.input_packed(0));
         assert!(!layout.input_packed(1));
         assert!(layout.input_packed(3));
+        assert!(!layout.input_packed(8));
         assert!(!layout.input_packed(16));
+        assert_eq!(layout.input(3), InputDeclaration::Packed);
         // An older executable's plain reader count decodes as a count with
         // no packed input, which is what it meant.
         assert_eq!(
             DispatchLayout::from_word(2 << DispatchLayout::READERS_SHIFT),
             DispatchLayout {
                 packed_inputs: 0,
+                checked_inputs: 0,
                 packed_readers: 2,
             }
         );
+    }
+
+    #[test]
+    fn a_checked_input_is_packed_if_matching_and_needs_its_packed_bit() {
+        // Input 0 checked, input 1 plainly packed, input 2 checked without
+        // its packed bit (declares nothing), two readers.
+        let word = 0b011 | (0b101 << DispatchLayout::CHECKED_SHIFT) | (2 << 16);
+        let layout = DispatchLayout::from_word(word);
+        assert_eq!(
+            layout,
+            DispatchLayout {
+                packed_inputs: 0b011,
+                checked_inputs: 0b101,
+                packed_readers: 2,
+            }
+        );
+        assert_eq!(layout.to_word(), word);
+        assert_eq!(layout.input(0), InputDeclaration::PackedIfMatching);
+        assert_eq!(layout.input(1), InputDeclaration::Packed);
+        assert_eq!(layout.input(2), InputDeclaration::Dense);
+        assert!(layout.input_packed(0));
+        assert!(!layout.input_packed(2));
     }
 
     fn conv(elem: u32, w: u32, h: u32, c: u32) -> CubeGeometry {

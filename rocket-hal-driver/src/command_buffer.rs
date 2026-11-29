@@ -99,7 +99,9 @@ use iree_rocket_hal::rocket::{
     },
     fc,
     grouped::GroupedConv,
-    layout::{CubeGeometry, CubeKind, DispatchLayout, chain_identity, cube_geometry},
+    layout::{
+        CubeGeometry, CubeKind, DispatchLayout, InputDeclaration, chain_identity, cube_geometry,
+    },
     pooling::{PoolingBuffers, PoolingPlan},
     tensor_layout::{
         nc1hwc2_storage_size, pack_fp16_bias_to_rocket, pack_nhwc_to_nc1hwc2_padded,
@@ -642,8 +644,8 @@ unsafe fn dma_range(
 ///   is zeroed by the repack and holds the producer's padding channels here.
 ///
 /// `consumer` is the cube this dispatch would pack its input to and
-/// `declared` whether the compiler said this input reads its producer's cube
-/// (`DispatchLayout::input_packed`, COMPILER_ROADMAP.md 6.2). The identity
+/// `declared` what the compiler said about this input
+/// (`DispatchLayout::input`, COMPILER_ROADMAP.md 6.2). The identity
 /// itself is `rocket_core::layout::chain_identity`, computed by the compiler
 /// from the same shapes; this function adds only what the runtime alone
 /// knows -- which recorded write produced the bytes, and whether it
@@ -653,6 +655,10 @@ unsafe fn dma_range(
 /// - declared, and the producer is on this command buffer with a cube: the
 ///   geometries must agree, or the compiler and runtime disagree about a
 ///   shape and the dispatch fails `INTERNAL` rather than silently repacking;
+/// - declared packed *if matching* (symbolic extents, where the PPU's
+///   four-rounded stride equals an exact one only for some pixel counts):
+///   a disagreement repacks instead. The caller's `note_dense_read` then
+///   keeps the producer's compaction, so the repack reads real bytes;
 /// - declared, but the producer is on an earlier command buffer, or fanned
 ///   out and published no single cube, or the most recent writer of these
 ///   bytes is not a dispatch: the first form's permitted fallback. The
@@ -668,10 +674,10 @@ fn chainable_cube(
     cb: &mut RocketCommandBuffer,
     binding: &iree_hal_buffer_ref_t,
     consumer: CubeGeometry,
-    declared: bool,
+    declared: InputDeclaration,
     what: &str,
 ) -> Result<Option<OutputCube>, iree_status_t> {
-    if !declared || binding.buffer.is_null() {
+    if declared == InputDeclaration::Dense || binding.buffer.is_null() {
         return Ok(None);
     }
     if let Err(refusal) = consumer.can_chain() {
@@ -739,6 +745,15 @@ fn chainable_cube(
         return Ok(None);
     }
     if let Err(refusal) = chain_identity(&cube.geometry, &consumer) {
+        if declared == InputDeclaration::PackedIfMatching {
+            if layout_debug() {
+                eprintln!(
+                    "rocket: layout ({what}): declared packed if matching, and it does not: \
+                     {refusal}; repacking"
+                );
+            }
+            return Ok(None);
+        }
         eprintln!(
             "rocket: INTERNAL: {what} was declared packed but the producer's cube does not match: \
              {refusal}; producer cube {}x{} (surfaces {} apart) vs consumer {}x{} (surfaces {} apart)",
@@ -2849,13 +2864,7 @@ unsafe fn dispatch_impl(
             // byte-identical.
             let layout = executable.layout(constants);
             let chained_input = if shape.layout() == FeatureLayout::Surfaces {
-                match chainable_cube(
-                    cb,
-                    &refs[0],
-                    input_geometry,
-                    layout.input_packed(0),
-                    "conv input",
-                ) {
+                match chainable_cube(cb, &refs[0], input_geometry, layout.input(0), "conv input") {
                     Ok(chained) => chained,
                     Err(status) => return status,
                 }
@@ -3496,7 +3505,7 @@ unsafe fn dispatch_impl(
                     cb,
                     &refs[3],
                     cube.geometry,
-                    layout.input_packed(3),
+                    layout.input(3),
                     "conv residual skip",
                 ) {
                     Ok(chained) => chained,
@@ -3716,7 +3725,7 @@ unsafe fn dispatch_impl(
                     cb,
                     &refs[0],
                     input_geometry,
-                    layout.input_packed(0),
+                    layout.input(0),
                     "matmul input",
                 ) {
                     Ok(chained) => chained,
@@ -4289,16 +4298,11 @@ unsafe fn dispatch_impl(
             // image whose count is a multiple of four -- and its channels
             // are whole atoms (`chainable_cube`).
             let layout = executable.layout(constants);
-            let chained_input = match chainable_cube(
-                cb,
-                &refs[0],
-                input_geometry,
-                layout.input_packed(0),
-                "pool input",
-            ) {
-                Ok(chained) => chained,
-                Err(status) => return status,
-            };
+            let chained_input =
+                match chainable_cube(cb, &refs[0], input_geometry, layout.input(0), "pool input") {
+                    Ok(chained) => chained,
+                    Err(status) => return status,
+                };
             if chained_input.is_none() {
                 unsafe { note_dense_read(cb, &refs[0]) };
             }
@@ -4447,13 +4451,8 @@ unsafe fn dispatch_impl(
                 return invalid_argument();
             }
             let layout = executable.layout(constants);
-            let input = match elementwise_operand(
-                cb,
-                &refs[0],
-                &cube,
-                layout.input_packed(0),
-                "ew input",
-            ) {
+            let input = match elementwise_operand(cb, &refs[0], &cube, layout.input(0), "ew input")
+            {
                 Ok(Some(operand)) => operand,
                 Ok(None) => return invalid_argument(),
                 Err(status) => return status,
@@ -4540,28 +4539,18 @@ unsafe fn dispatch_impl(
                 return invalid_argument();
             }
             let layout = executable.layout(constants);
-            let input = match elementwise_operand(
-                cb,
-                &refs[0],
-                &cube,
-                layout.input_packed(0),
-                "ew input",
-            ) {
+            let input = match elementwise_operand(cb, &refs[0], &cube, layout.input(0), "ew input")
+            {
                 Ok(Some(operand)) => operand,
                 Ok(None) => return invalid_argument(),
                 Err(status) => return status,
             };
-            let operand = match elementwise_operand(
-                cb,
-                &refs[1],
-                &cube,
-                layout.input_packed(1),
-                "ew operand",
-            ) {
-                Ok(Some(operand)) => operand,
-                Ok(None) => return invalid_argument(),
-                Err(status) => return status,
-            };
+            let operand =
+                match elementwise_operand(cb, &refs[1], &cube, layout.input(1), "ew operand") {
+                    Ok(Some(operand)) => operand,
+                    Ok(None) => return invalid_argument(),
+                    Err(status) => return status,
+                };
             let Some((output_scratch, output_compaction)) =
                 compact_elementwise_output(cb, &refs[2], &cube)
             else {
@@ -4639,13 +4628,8 @@ unsafe fn dispatch_impl(
                 return invalid_argument();
             }
             let layout = executable.layout(constants);
-            let input = match elementwise_operand(
-                cb,
-                &refs[0],
-                &cube,
-                layout.input_packed(0),
-                "ew input",
-            ) {
+            let input = match elementwise_operand(cb, &refs[0], &cube, layout.input(0), "ew input")
+            {
                 Ok(Some(operand)) => operand,
                 Ok(None) => return invalid_argument(),
                 Err(status) => return status,
@@ -4845,7 +4829,7 @@ fn elementwise_operand(
     cb: &mut RocketCommandBuffer,
     binding: &iree_hal_buffer_ref_t,
     cube: &ElementwiseCube,
-    declared: bool,
+    declared: InputDeclaration,
     what: &str,
 ) -> Result<Option<ElementwiseOperand>, iree_status_t> {
     // The EW and LUT cubes are exact in pixels and pad channels to 16 like a

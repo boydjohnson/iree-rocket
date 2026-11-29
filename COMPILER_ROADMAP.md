@@ -808,7 +808,10 @@ left dense.
 
 **Landed 2026-09-10, the first form.** The declaration is
 `rocket_core::layout::DispatchLayout`, one trailing `u32` push constant per
-dispatch -- `packed_inputs | (packed_readers << 16)` -- carried under a
+dispatch -- `packed_inputs | (packed_readers << 16)`, since 2026-11-29
+`packed_inputs | (checked_inputs << 8) | (packed_readers << 16)` (an input
+whose identity only a symbolic extent decides is checked at dispatch and
+repacked on a mismatch; agent-docs/runtime-shapes-design.md) -- carried under a
 `runtime_layout` flag on every def (`runtime_dense_readers` is retired but
 still decoded, as a bare count). Zero means "every input dense, always
 write", which is what every shim passes as a literal and what an executable

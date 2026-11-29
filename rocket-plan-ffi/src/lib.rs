@@ -1315,17 +1315,20 @@ mod tests {
     }
 
     /// The header's dense-ARGB threshold is core's, and the layout word the
-    /// compiler writes (`rocket-assign-layout`, `mask | readers << 16`) is
-    /// what `DispatchLayout` decodes.
+    /// compiler writes (`rocket-assign-layout`, `packed | checked << 8 |
+    /// readers << 16`) is what `DispatchLayout` decodes.
     #[test]
     fn the_header_constants_track_core() {
         assert_eq!(rocket_core::conv::MAX_DENSE_CHANNELS, 4);
         use rocket_core::layout::DispatchLayout;
+        assert_eq!(DispatchLayout::CHECKED_SHIFT, 8);
         assert_eq!(DispatchLayout::READERS_SHIFT, 16);
+        assert_eq!(DispatchLayout::DECLARABLE_INPUTS, 8);
         assert_eq!(
-            DispatchLayout::from_word(0b101 | (7 << 16)),
+            DispatchLayout::from_word(0b101 | (0b100 << 8) | (7 << 16)),
             DispatchLayout {
                 packed_inputs: 0b101,
+                checked_inputs: 0b100,
                 packed_readers: 7,
             }
         );

@@ -3,9 +3,10 @@
 
 // The trailing layout push constant every Rocket target declares with
 // `runtime_layout` is rewritten from the shim's literal 0 to
-// `packed_inputs | (packed_readers << 16)`: bit i of the low half set when
-// input binding i reads its producer's cube in place, the high half the
-// number of Rocket dispatches that read this result that way. Every edge
+// `packed_inputs | (checked_inputs << 8) | (packed_readers << 16)`: bit i of
+// the low byte set when input binding i reads its producer's cube in place,
+// bit i of the next byte when that is decided again at dispatch, the high
+// half the number of Rocket dispatches that read this result that way. Every edge
 // and every reader count also lands in `rocket.layout_decisions` on the
 // function, for the audit. COMPILER_ROADMAP.md 6.2.
 
@@ -172,11 +173,14 @@ module {
 
   // A symbolic max pool feeding a conv: the PPU rounds its surface stride up
   // to four pixels and the conv packs at the exact count, and with symbolic
-  // extents nothing proves the count a multiple of four. Dense, the reason
-  // says why, and the conv's word declares nothing packed.
-  // CHECK-LABEL: util.func public @symbolic_pool_stride_is_not_proven
-  // CHECK-SAME: producer = "pool_exec::pool", reason = "{{.+}}(symbolic extents: compared at 1x1, so a four-rounded PPU stride against an exact one cannot be proven equal)", site = "conv_exec::conv", verdict = "dense"
-  util.func public @symbolic_pool_stride_is_not_proven(%input: tensor<1x?x?x64xf16>, %h: index, %w: index, %ph: index, %pw: index, %f1: tensor<1x1x64x64xf16>, %bias: tensor<64xf16>) -> tensor<1x?x?x64xf16> {
+  // extents nothing proves the count a multiple of four. The two agree
+  // whenever it is one, so the edge is packed *if matching*: the conv's word
+  // sets bit 0 and its checked bit 8 (257), and the pool counts the conv as
+  // a packed reader (1 << 16). The driver compares the real geometries at
+  // dispatch and repacks when they differ.
+  // CHECK-LABEL: util.func public @symbolic_pool_stride_checked_at_dispatch
+  // CHECK-SAME: producer = "pool_exec::pool", reason = "packed if the pixel count is a multiple of four, checked at dispatch (symbolic extents: producer surfaces 4 pixels apart, consumer packs at 1 at 1x1)", site = "conv_exec::conv", verdict = "packed"
+  util.func public @symbolic_pool_stride_checked_at_dispatch(%input: tensor<1x?x?x64xf16>, %h: index, %w: index, %ph: index, %pw: index, %f1: tensor<1x1x64x64xf16>, %bias: tensor<64xf16>) -> tensor<1x?x?x64xf16> {
     %h32 = arith.index_cast %h : index to i32
     %w32 = arith.index_cast %w : index to i32
     %ph32 = arith.index_cast %ph : index to i32
@@ -185,9 +189,10 @@ module {
     %c2 = arith.constant 2 : i32
     %c1 = arith.constant 1 : i32
     %zero = arith.constant 0 : i32
-    // CHECK: flow.dispatch @pool_exec::@v1::@pool(
+    // CHECK: %[[SP_WORD:.+]] = arith.constant 65536 : i32
+    // CHECK: flow.dispatch @pool_exec::@v1::@pool(%{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %[[SP_WORD]],
     %p = flow.dispatch @pool_exec::@v1::@pool(%w32, %h32, %c64, %c2, %c2, %zero, %input) : (i32, i32, i32, i32, i32, i32, tensor<1x?x?x64xf16>{%h, %w}) -> tensor<1x?x?x64xf16>{%ph, %pw}
-    // CHECK: %[[SD_WORD:.+]] = arith.constant 0 : i32
+    // CHECK: %[[SD_WORD:.+]] = arith.constant 257 : i32
     // CHECK: flow.dispatch @conv_exec::@v1::@conv(%{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, %[[SD_WORD]],
     %d = flow.dispatch @conv_exec::@v1::@conv(%pw32, %ph32, %c64, %c64, %c1, %c1, %zero, %p, %f1, %bias) : (i32, i32, i32, i32, i32, i32, i32, tensor<1x?x?x64xf16>{%ph, %pw}, tensor<1x1x64x64xf16>, tensor<64xf16>) -> tensor<1x?x?x64xf16>{%ph, %pw}
     util.return %d : tensor<1x?x?x64xf16>
