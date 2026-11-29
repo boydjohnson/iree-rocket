@@ -654,6 +654,35 @@ pub const MAX_DATA_ENTRIES: u32 = 0x7fff;
 /// tiles. See ISSUES.md C10.
 pub const MAX_ENTRY_SLAB_BASE: u32 = 0x7ff;
 
+/// Widest input row one task may read: `CNA_DATA_SIZE0.datain_width` is 11
+/// bits and holds the tile's input column count itself.
+///
+/// [`MAX_ENTRY_SLAB_BASE`] bounds the same width at two or more slabs, but
+/// says nothing at one slab (a dense row, or `Cin` within one 32-channel
+/// slab), and there the planner used to hand the register program a whole
+/// row: a 4096 x 32 x 32 matmul planned as one 4096-wide tile and panicked
+/// in `Bits::new` when the HAL emitted it (ISSUES.md P11).
+pub const MAX_DATAIN_WIDTH: u32 = 0x7ff;
+
+/// Largest `DPU_DATA_CUBE_NOTCH_ADDR` value: 13 bits.
+///
+/// A column tile writing into the shared full-image output skips the rest
+/// of each output line through this field, so `full_out_width - out_cols`
+/// has to fit it. With column tiles capped at [`MAX_DATAIN_WIDTH`] that
+/// puts a structural ceiling on a column-tiled output row near 10238
+/// pixels; a matmul past it plans at width one instead
+/// (`fc::Plan::try_new`), where every line is one pixel and the notch is
+/// zero (ISSUES.md P11).
+pub const MAX_OUTPUT_NOTCH: u32 = 0x1fff;
+
+/// Most output channels one job can program: `DPU_DATA_CUBE_CHANNEL`
+/// carries the padded count minus one in 13 bits. Past it -- an LLM's
+/// vocabulary-wide `lm_head`, `N` 30524 to 151936 -- a convolution or matmul
+/// needs an output-channel split into several jobs, which the planner does
+/// not do (ISSUES.md P11). `CNA_WEIGHT_SIZE2.weight_kernels` (14 bits) is
+/// the next field out and never binds first.
+pub const MAX_JOB_OUTPUT_CHANNELS: u32 = 0x2000;
+
 /// Largest logical value encodable by the 10-bit
 /// `CNA_CONV_CON2.feature_grains` field.
 pub const MAX_FEATURE_GRAINS: u32 = 0x03ff;
@@ -2866,9 +2895,11 @@ impl Shape {
     /// Widest input row one task may read at this depth.
     ///
     /// The last entry slab's base, `(slabs - 1) * in_cols`, has to fit
-    /// [`MAX_ENTRY_SLAB_BASE`]. Dense rows and a depth of one slab are
-    /// unbounded here and take the tensor width; the row count does not
-    /// enter, because the base is an offset within a line.
+    /// [`MAX_ENTRY_SLAB_BASE`]. Dense rows and a depth of one slab have no
+    /// slab bound and take the tensor width; the row count does not enter,
+    /// because the base is an offset within a line. Every width is also
+    /// capped at [`MAX_DATAIN_WIDTH`], the register field the width itself
+    /// is written to.
     pub fn max_tile_input_width(&self) -> u32 {
         let extra_slabs = match self.layout() {
             FeatureLayout::Dense => 0,
@@ -2877,6 +2908,7 @@ impl Shape {
         MAX_ENTRY_SLAB_BASE
             .checked_div(extra_slabs)
             .map_or(self.width, |bound| bound.min(self.width))
+            .min(MAX_DATAIN_WIDTH)
     }
 
     /// Conservative input-row limit imposed by `feature_grains`.
@@ -3133,9 +3165,16 @@ impl Tile {
         let kernel = shape.kernel_programming(kernels);
         let mut tiles = Vec::new();
         let mut out_first = 0;
+        // A tile's capacity charge is at least `out_rows * stride`, so no
+        // tile taller than `max_input_rows / stride` can fit: start the
+        // search there. Scanning down from `remaining` found the same tile,
+        // but cost O(height) per tile -- 1.3 ms of planning per dispatch for
+        // a 16384-row transposed matmul, every time a command buffer was
+        // recorded (ISSUES.md P11).
+        let tallest = (max_input_rows / shape.stride).max(1);
         while out_first < output_height {
             let remaining = output_height - out_first;
-            let tile = (1..=remaining).rev().find_map(|out_rows| {
+            let tile = (1..=remaining.min(tallest)).rev().find_map(|out_rows| {
                 let tile = Tile::from_bounds(shape, kernels, out_first, out_rows);
 
                 // Once a map needs more than one task, RKNN fixes each
@@ -3557,6 +3596,53 @@ impl ConvPlan {
     }
 
     fn new_with_cbuf_partition(
+        shape: Shape,
+        kernels: Kernels,
+        partition: (u32, u32),
+    ) -> Result<ConvPlan, PlanError> {
+        refuse_unless!(
+            shape.padded_out_channels() <= MAX_JOB_OUTPUT_CHANNELS,
+            PlanErrorCode::HardwareLimit,
+            "{} output channels ({} programmed) in one job: DPU_DATA_CUBE_CHANNEL holds \
+             {MAX_JOB_OUTPUT_CHANNELS}, and the planner has no output-channel split",
+            shape.out_channels,
+            shape.padded_out_channels()
+        );
+        let plan = ConvPlan::plan_with_cbuf_partition(shape, kernels, partition)?;
+        plan.check_output_notch()?;
+        Ok(plan)
+    }
+
+    /// Refuses a plan whose shared-image output notch does not fit
+    /// `DPU_DATA_CUBE_NOTCH_ADDR` ([`MAX_OUTPUT_NOTCH`]).
+    ///
+    /// A column tile's notch is the rest of the output line,
+    /// `full_out_width - out_cols`. Accumulator outputs are exempt: they are
+    /// written as contiguous staged tiles whose notch is zero
+    /// (`ConvPlan::programs_with_staged_accumulator_output` in the HAL).
+    fn check_output_notch(&self) -> Result<(), PlanError> {
+        if matches!(self.shape.precision, Precision::Int8Accumulator(_)) {
+            return Ok(());
+        }
+        let full_out_width = self.shape.output_width(self.kernels);
+        let narrowest = self
+            .tiles
+            .iter()
+            .map(|tile| tile.columns.out_cols)
+            .min()
+            .unwrap_or(full_out_width);
+        refuse_unless!(
+            full_out_width - narrowest <= MAX_OUTPUT_NOTCH,
+            PlanErrorCode::HardwareLimit,
+            "output row of {full_out_width} pixels in column tiles as narrow as {narrowest}: \
+             the shared-image notch {} is past the {MAX_OUTPUT_NOTCH} \
+             DPU_DATA_CUBE_NOTCH_ADDR holds",
+            full_out_width - narrowest
+        );
+        Ok(())
+    }
+
+    fn plan_with_cbuf_partition(
         shape: Shape,
         kernels: Kernels,
         (data_banks, weight_banks): (u32, u32),
@@ -4379,6 +4465,62 @@ mod tests {
     /// bytes): every measured end lies within 64 bytes above this value,
     /// which is the last tile's offset plus `data_entries` dense pixels. A
     /// plan whose input mapping stops short of it hangs the core.
+    #[test]
+    fn one_slab_tiles_stop_at_the_datain_width_field() {
+        // ISSUES.md P11: at one slab the slab-base rule has nothing to
+        // bound, so the 11-bit `CNA_DATA_SIZE0.datain_width` is the limit.
+        let shape = Shape::try_with_precision(4096, 2, 1, 32, 32, Precision::Fp16).unwrap();
+        assert_eq!(shape.max_tile_input_width(), MAX_DATAIN_WIDTH);
+        let plan = ConvPlan::try_new(shape, [3, 3]).unwrap();
+        assert!(
+            plan.tiles()
+                .iter()
+                .all(|tile| tile.columns.in_cols <= MAX_DATAIN_WIDTH)
+        );
+        assert_eq!(
+            plan.output_column_widths().iter().sum::<u32>(),
+            shape.output_width([3, 3])
+        );
+        // Narrower than the field: unchanged.
+        let narrow = Shape::try_with_precision(2000, 2, 1, 32, 32, Precision::Fp16).unwrap();
+        assert_eq!(narrow.max_tile_input_width(), 2000);
+    }
+
+    #[test]
+    fn output_channels_past_one_jobs_field_are_a_hardware_limit() {
+        crate::policy::with_policy(
+            crate::policy::PlanningPolicy {
+                allow_unbacked_channels: true,
+                allow_large_kernel_probing: false,
+            },
+            || {
+                let at = |cout| {
+                    let shape =
+                        Shape::try_with_precision(16, 1, 1, 768, cout, Precision::Fp16).unwrap();
+                    ConvPlan::try_new(shape, [1, 1])
+                };
+                assert!(at(MAX_JOB_OUTPUT_CHANNELS).is_ok());
+                let error = at(MAX_JOB_OUTPUT_CHANNELS + 8).expect_err("past 13 bits");
+                assert_eq!(error.code(), PlanErrorCode::HardwareLimit, "{error}");
+                assert_eq!(at(151936).unwrap_err().code(), PlanErrorCode::HardwareLimit);
+            },
+        );
+    }
+
+    #[test]
+    fn a_shared_image_notch_past_13_bits_is_a_hardware_limit() {
+        let wide = Shape::try_with_precision(16384, 1, 1, 32, 32, Precision::Fp16).unwrap();
+        let error = ConvPlan::try_new(wide, [1, 1]).expect_err("notch 14337 has no field");
+        assert_eq!(error.code(), PlanErrorCode::HardwareLimit, "{error}");
+        assert!(
+            error.message().contains("DPU_DATA_CUBE_NOTCH_ADDR"),
+            "{error}"
+        );
+        // Just inside: five 2000-pixel tiles leave an 8000-pixel notch.
+        let inside = Shape::try_with_precision(10000, 1, 1, 32, 32, Precision::Fp16).unwrap();
+        assert!(ConvPlan::try_new(inside, [1, 1]).is_ok());
+    }
+
     #[test]
     fn dense_input_read_bytes_matches_the_measured_dma_end() {
         // (width, height, kernel, measured end lower bound exclusive, upper bound)

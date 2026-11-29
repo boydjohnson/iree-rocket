@@ -505,6 +505,22 @@ pub fn admit_conv(admission: &ConvAdmission) -> Result<(), PlanError> {
 /// 4096 rather than the 8192 the fp16 ladder reached, because this constant
 /// is precision-independent and 4096 is the widest `M` measured at *every*
 /// rung. Raising it further wants the other rungs measured there first.
+///
+/// **Not raised past 4096 on 2026-11-29 (ISSUES.md P11), on a measurement
+/// of what it is worth rather than of whether it works.** It works: the two
+/// register fields that stood in the way are planner rules now -- a one-slab
+/// tile is narrowed to the 11-bit `datain_width` ([`conv::MAX_DATAIN_WIDTH`])
+/// and a column-tiled row whose shared-image notch passes the 13-bit
+/// `DPU_DATA_CUBE_NOTCH_ADDR` ([`conv::MAX_OUTPUT_NOTCH`]) plans as the
+/// transposed width-1 lowering instead (`fc::Plan::try_new`). With this
+/// constant at 16384 the planner, the HAL read map (to `M` 65536) and the
+/// compiled differential (`M` 16384 alone and chained, fan-out on and off)
+/// were all exact. But the one model it reaches, SegFormer-b0, got slower:
+/// its 13 `M` = 16384 matmuls all have `K` or `N` = 32, the NPU spends
+/// about 72 ms an inference on them against the CPU's fused dispatches,
+/// and the model went from 413 to 483 ms. Raise it for a model whose
+/// matmuls past 4096 rows are compute-heavy (a long LLM prefill), and
+/// measure that model.
 pub const MAX_ADMITTED_MATMUL_M: u64 = 4096;
 
 /// Accepts `admission` if the compiler has evidence for the matmul's class.
@@ -785,11 +801,14 @@ mod tests {
         };
         // M at the raised ceiling, with K and N at theirs.
         assert!(matmul(4096, 4096, 4096).is_ok());
-        // The old ceiling is still inside, and a transformer prefill just
-        // past it -- the shape the raise was for -- is now admitted.
+        // The old ceilings are still inside, and a transformer prefill just
+        // past 2047 -- the shape the first raise was for -- is admitted.
         assert!(matmul(2047, 3584, 3584).is_ok());
         assert!(matmul(2048, 64, 64).is_ok());
+        // Past it stays refused, though it plans (ISSUES.md P11): the one
+        // model that reaches it, SegFormer-b0, is slower with it offloaded.
         assert!(matmul(4097, 64, 64).is_err());
+        assert!(matmul(16384, 32, 256).is_err());
         assert!(matmul(64, 4097, 64).is_err());
         assert!(matmul(64, 64, 4097).is_err());
         assert_eq!(

@@ -50,6 +50,7 @@ pub struct Plan {
     shape: Shape,
     conv: ConvPlan,
     row_major_output: bool,
+    transposed: bool,
 }
 
 impl Plan {
@@ -60,11 +61,16 @@ impl Plan {
     }
 
     /// [`Plan::new`], returning the planner's refusal instead of panicking.
+    /// Past the width-`M` lowering's notch ceiling this is the transposed
+    /// width-1 plan, still writing the NC1HWC2 cube; see
+    /// `rocket_core::fc::Plan::try_new` and [`Plan::transposed`].
     pub fn try_new(shape: Shape) -> Result<Plan, PlanError> {
+        let core = rocket_core::fc::Plan::try_new(shape)?;
         Ok(Plan {
             shape,
-            conv: ConvPlan::try_new(shape.try_as_conv_shape()?, KERNELS)?,
+            conv: ConvPlan::from(core.conv_plan().clone()),
             row_major_output: false,
+            transposed: core.transposed(),
         })
     }
 
@@ -95,7 +101,16 @@ impl Plan {
             shape,
             conv: ConvPlan::from(core.conv_plan().clone()),
             row_major_output: true,
+            transposed: true,
         })
+    }
+
+    /// Whether this is the width-1, height-`M` lowering, whose tiles are
+    /// bands of the matmul's rows: every [`Plan::row_major_output`] plan,
+    /// and a cube-output plan whose `M` the width-`M` lowering cannot
+    /// program. The cube it reads and writes is the width-`M` one's.
+    pub fn transposed(&self) -> bool {
+        self.transposed
     }
 
     /// Whether [`Plan::place_row_major_output`] applies to this plan's
@@ -272,6 +287,57 @@ mod tests {
         },
         conv::{Multiplier, Precision, Quantization},
     };
+
+    #[test]
+    fn wide_m_programs_fit_their_register_fields() {
+        // ISSUES.md P11. `Bits::new` panics on a value its field cannot hold,
+        // so emitting is the check: before the datain_width cap and the
+        // transposed fallback, every one of these panicked (one-slab tiles
+        // past `CNA_DATA_SIZE0.datain_width`, or a shared-image notch past
+        // `DPU_DATA_CUBE_NOTCH_ADDR`).
+        let buffers = Buffers {
+            input: 0x1000_0000,
+            weights: 0x2000_0000,
+            bias: 0x3000_0000,
+            output: 0x4000_0000,
+        };
+        let shapes = [
+            (2048, 32, 32),
+            (4096, 16, 32),
+            (4096, 32, 32),
+            (16384, 64, 64),
+            (65536, 64, 64),
+            // SegFormer-b0 at 512x512.
+            (16384, 32, 32),
+            (16384, 32, 128),
+            (16384, 128, 32),
+            (16384, 32, 256),
+            (16384, 1024, 256),
+            (16384, 256, 150),
+        ];
+        for (m, k, n) in shapes {
+            let shape = Shape::new(m, k, n, Precision::Fp16);
+            let plan = Plan::try_new(shape).unwrap();
+            assert_eq!(
+                plan.programs_with_buffers(buffers).len(),
+                plan.conv_plan().tiles().len()
+            );
+            if let Some(row_major) = Plan::try_new_row_major_output(shape) {
+                assert!(row_major.transposed());
+                assert!(!row_major.programs_with_buffers(buffers).is_empty());
+            }
+        }
+        assert!(
+            Plan::try_new(Shape::new(16384, 32, 32, Precision::Fp16))
+                .unwrap()
+                .transposed()
+        );
+        assert!(
+            !Plan::try_new(Shape::new(4096, 32, 32, Precision::Fp16))
+                .unwrap()
+                .transposed()
+        );
+    }
 
     #[test]
     fn row_major_output_rewrites_only_the_dpu_writer() {

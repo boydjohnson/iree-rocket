@@ -171,6 +171,20 @@ func.func @matmul_m_4096(%lhs: tensor<4096x64xf32>, %rhs: tensor<64x64xf32>, %in
   return %0 : tensor<4096x64xf32>
 }
 
+// One slab (K = 32) on the cube writer, inside the matmul M ceiling. Before P11 the
+// planner never narrowed a one-slab tile to the 11-bit CNA_DATA_SIZE0.datain_width,
+// so the first matmul planned as one 4096-wide tile and its program could not be
+// emitted; it now splits into three column tiles. The cube writer is what reaches
+// it -- a lone matmul takes the row-major writer, which was always transposed.
+func.func @chained_m_4096_k32(%a: tensor<4096x32xf32>, %b: tensor<32x32xf32>, %c: tensor<32x32xf32>) -> tensor<4096x32xf32> {
+  %z = arith.constant 0.0 : f32
+  %e = tensor.empty() : tensor<4096x32xf32>
+  %i = linalg.fill ins(%z : f32) outs(%e : tensor<4096x32xf32>) -> tensor<4096x32xf32>
+  %0 = linalg.matmul ins(%a, %b : tensor<4096x32xf32>, tensor<32x32xf32>) outs(%i : tensor<4096x32xf32>) -> tensor<4096x32xf32>
+  %1 = linalg.matmul ins(%0, %c : tensor<4096x32xf32>, tensor<32x32xf32>) outs(%i : tensor<4096x32xf32>) -> tensor<4096x32xf32>
+  return %1 : tensor<4096x32xf32>
+}
+
 // Both channel ceilings at their 2026-09-09 value, 4096. The 3584 case above is
 // kept rather than moved: it is the extent the previous corpus reached, and a
 // regression that only bites past it should not be able to hide behind the new
@@ -374,6 +388,12 @@ def write_compiled_fixture(work_dir: Path) -> None:
     np.save(work_dir / "m4096_rhs.npy", ternary(rng, 64, 64))
     np.save(work_dir / "m4096_init.npy", zeros(4096, 64))
 
+    # Chained: the intermediate is an integer of magnitude at most K = 32, so
+    # the second contraction's sums stay far inside f16's exact range.
+    np.save(work_dir / "chain4096_a.npy", ternary(rng, 4096, 32))
+    np.save(work_dir / "chain4096_b.npy", ternary(rng, 32, 32))
+    np.save(work_dir / "chain4096_c.npy", ternary(rng, 32, 32))
+
     np.save(work_dir / "ceil4096_lhs.npy", ternary(rng, 8, 4096))
     np.save(work_dir / "ceil4096_rhs.npy", ternary(rng, 4096, 4096))
     np.save(work_dir / "ceil4096_init.npy", zeros(8, 4096))
@@ -409,6 +429,13 @@ ROCKET_DEVICE_FLAGS = [
 # There is only one executable to name here, unlike the pooling gate -- which
 # is the point of raising GEMVs rather than giving them their own.
 EXPECTED_EXECUTABLE = "rocket_matmul_executable"
+# Functions with more than one matmul, and how many must reach the NPU. A
+# chained case whose first matmul fell back to the CPU would still compare
+# equal while gating nothing about the chain.
+EXPECTED_DISPATCHES = {
+    "chained_m_4096_k32": 2,
+    "mixed_matmul_then_matmul": 2,
+}
 EXPECTED_FUNCTIONS = (
     "matmul_vit",
     "matmul_vit_dense",
@@ -417,6 +444,7 @@ EXPECTED_FUNCTIONS = (
     "matmul_vit_mlp",
     "matmul_m_2047",
     "matmul_m_4096",
+    "chained_m_4096_k32",
     "matmul_k_n_4096",
     "matvec",
     "vecmat",
@@ -506,12 +534,16 @@ def compile_modules(
         # the @call_rocket_* wrappers, so `util.call` no longer survives to
         # preprocessing. The dispatch is the better check anyway -- it is the
         # thing that actually reaches the NPU.
-        if match is None or (
-            f"flow.dispatch @{EXPECTED_EXECUTABLE}" not in match.group("body")
-        ):
+        dispatches = (
+            0
+            if match is None
+            else match.group("body").count(f"flow.dispatch @{EXPECTED_EXECUTABLE}")
+        )
+        if dispatches < EXPECTED_DISPATCHES.get(function, 1):
             raise SystemExit(
-                f"{function} no longer reaches {EXPECTED_EXECUTABLE}; refusing to "
-                "run a CPU-versus-CPU differential"
+                f"{function} reaches {EXPECTED_EXECUTABLE} {dispatches} time(s), "
+                f"expected {EXPECTED_DISPATCHES.get(function, 1)}; refusing to "
+                "run a differential that leaves a matmul on the CPU"
             )
     rocket_bytes = (work_dir / "rocket.vmfb").read_bytes()
     if b"rocket-flatbuffer-v1" not in rocket_bytes or b"RKT1" not in rocket_bytes:
@@ -721,6 +753,13 @@ def build_cases(atol: float, rtol: float) -> list[Case]:
             "matmul_m_4096",
             ("m4096_lhs.npy", "m4096_rhs.npy", "m4096_init.npy"),
             ("matmul_m_4096_out.npy",),
+            0.0,
+            0.0,
+        ),
+        Case(
+            "chained_m_4096_k32",
+            ("chain4096_a.npy", "chain4096_b.npy", "chain4096_c.npy"),
+            ("chained_m_4096_k32_out.npy",),
             0.0,
             0.0,
         ),

@@ -80,7 +80,8 @@ convolution *width* rather than a channel axis:
 
 | Axis | Max | Constant | Why |
 |---|---|---|---|
-| matmul `M` | **4096** | `MAX_ADMITTED_MATMUL_M` (`rocket-core/src/admission.rs`) | `CNA_DATA_SIZE0.datain_width` is 11 bits, so a single *tile* stops at 2047; `ConvPlan` column-tiles a wider `M`, and 4096 is the widest measured at every rung. |
+| matmul `M` | **4096** | `MAX_ADMITTED_MATMUL_M` (`rocket-core/src/admission.rs`) | Policy, held on value rather than evidence (ISSUES.md P11). `CNA_DATA_SIZE0.datain_width` is 11 bits, so a single *tile* stops at 2047 (`conv::MAX_DATAIN_WIDTH`) and `ConvPlan` column-tiles a wider `M`. A column-tiled output row stops near 10238 pixels on the 13-bit notch (`conv::MAX_OUTPUT_NOTCH`), and past that `fc::Plan` plans the transposed width-1 lowering. That lowering is exact in the HAL to 65536 and compiled at 16384, but SegFormer-b0's `M` 16384 matmuls were slower offloaded. |
+| one job's output channels | **8192** | `conv::MAX_JOB_OUTPUT_CHANNELS` | Structural: `DPU_DATA_CUBE_CHANNEL` is 13 bits. A wider `N` (an LLM's `lm_head`) needs an output-channel split, which the planner does not do (P11). |
 
 **Every dense ceiling moved to 3584 on 2026-09-06**, from 1792 (fp16 family),
 1344/1792 (int8, int4) and 1024/1792 (tf32). Until then the ceilings differed
@@ -274,7 +275,7 @@ timeouts**, under both the `Selectors` and `Counting` oracle patterns:
 
 | Dimension | Tested range | Bound by |
 |---|---|---|
-| `M` (conv width at height one) | 1..=4096, measured end to end at 4096 by `tools/e2e_matmul_regression.py`'s `matmul_m_4096` (exact); 2047..8192 at fp16 and 4096 at every other rung in the HAL | `MAX_ADMITTED_MATMUL_M`. `CNA_DATA_SIZE0.datain_width` is 11 bits, so one *tile* stops at 2047 and the planner column-tiles a wider `M`. The vendor FC sweep covers 1, 2, 7, 16, 32 (three CBUF splits) -- see below |
+| `M` (conv width at height one) | 1..=4096, measured end to end at 4096 by `tools/e2e_matmul_regression.py`'s `matmul_m_4096` and `chained_m_4096_k32` (exact); 2047..8192 at fp16 and 4096 at every other rung in the HAL; the transposed `1 x M` lowering to 65536 at fp16 in the HAL (P11) | `MAX_ADMITTED_MATMUL_M`. `CNA_DATA_SIZE0.datain_width` is 11 bits, so one *tile* stops at 2047 and the planner column-tiles a wider `M`. The vendor FC sweep covers 1, 2, 7, 16, 32 (three CBUF splits) -- see below |
 | `K` (conv `Cin`) | 1..=4096 | `MAX_INPUT_CHANNELS`; measured 512, 1024, 1344, 1792, 2048, and 2304..4096 in 2026-09-06's sweep, and end to end by `matmul_k_n_4096` |
 | `N` (conv `Cout`) | 1..=4096 | `MAX_OUTPUT_CHANNELS`; measured 64, 512, 1001, 1792, 2048, and 2304..4096 |
 
