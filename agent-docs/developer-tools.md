@@ -756,6 +756,29 @@ resumes and a re-timing costs only the timing. A model that is not in the
 registry brings its own file and its own pinning:
 `--onnx qwen3.onnx --dim batch_size=1 --dim sequence_length=128`.
 
+**A shape set** (agent-docs/runtime-shapes-design.md, Phase 4) is surveyed
+by exporting the varying axes as `dim_param`s and listing one value per
+shape:
+
+```sh
+tools/model_survey.py run --model resnet50 --board orangepi \
+  --dynamic-axis input:2=height --dynamic-axis input:3=width \
+  --dim height=224,160 --dim width=224,192
+tools/model_survey.py run --model bert_base --precision f32 --board orangepi \
+  --dynamic-axis input_ids:1=sequence_length \
+  --dynamic-axis attention_mask:1=sequence_length --dim sequence_length=128,384
+```
+
+- **Arms:** each arm is one module holding every shape.
+- **Correctness and timing** are per shape. Each shape is scored against its
+  own f32 oracle, taken from a dynamic-axis f32 export.
+- **Output:** the table and `summarize` show one row per arm and shape
+  (`npu@160x192`).
+- **Artifacts** go in `<model>.set-<tags>/`, beside the static ones.
+
+Every run and benchmark first waits for anyone else's `iree-*-module` on the
+board to finish.
+
 Three things it is careful about, each of which has cost this repository a
 result before:
 

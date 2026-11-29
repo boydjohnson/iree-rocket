@@ -52,6 +52,17 @@ of the next run failing for reasons of its own (ISSUES.md, the wedge protocol).
     tools/model_survey.py run --model qwen3 --onnx qwen3.onnx \
         --dim batch_size=1 --dim sequence_length=128 --board orangepi
 
+    # A shape set (agent-docs/runtime-shapes-design.md, Phase 4): export the
+    # spatial axes as dim_params, then list one value per shape. Each arm is
+    # one module holding every shape; correctness and timing are per shape,
+    # each against its own f32 oracle.
+    tools/model_survey.py run --model resnet50 \
+        --dynamic-axis input:2=height --dynamic-axis input:3=width \
+        --dim height=224,160 --dim width=224,192 --board orangepi
+
+A shape set's artifacts live in their own directory, `<model>.set-<tags>`
+(`resnet50.set-224x224-160x192`), so they never overwrite the static ones.
+
 Stages are skipped when their outputs already exist, so an interrupted run
 resumes and a re-timing costs nothing but the timing. `--force STAGE` redoes
 one.
@@ -198,6 +209,28 @@ def wait_for_quiet_npu(host: str, budget_seconds: int = 30) -> None:
         )
 
 
+def wait_for_idle_board(host: str) -> None:
+    """Blocks while anyone else's `iree-run-module` / `iree-benchmark-module` runs.
+
+    The board is shared between sessions, and a timing taken while another
+    process drives the NPU or the big cores measures the contention. This
+    survey runs its own commands one at a time, so any such process is
+    someone else's.
+    """
+    probe = "ps -eo args | grep -c '^[^ ]*iree-\\(run\\|benchmark\\)-module' || true"
+    waited = 0
+    while True:
+        busy = capture(["ssh", host, probe], check=False).strip().splitlines()
+        if not busy or busy[-1].strip() in ("", "0"):
+            break
+        if waited % 60 == 0:
+            print(f"  waiting: another iree-*-module is running on {host}", flush=True)
+        subprocess.run(["sleep", "10"], check=False)
+        waited += 10
+    if waited:
+        print(f"  board idle after {waited}s", flush=True)
+
+
 def remote_path(remote_dir: str) -> str:
     """Strips a leading `~/`, because scp will not expand one.
 
@@ -298,7 +331,7 @@ def function_signature(mlir: Path) -> tuple[str, int]:
     raise SystemExit(f"error: no func.func found in {mlir}")
 
 
-def input_flags(work: Path, stem: str, remote: bool) -> list[str]:
+def input_flags(work: Path, stem: str, remote: bool, prefix: str = "") -> list[str]:
     """Builds one `--input=` per graph input, in the graph's own order.
 
     The typed `shapexdtype=@file.bin` form, never a bare `@file.npy`: IREE
@@ -313,7 +346,7 @@ def input_flags(work: Path, stem: str, remote: bool) -> list[str]:
         if dtype is None:
             raise SystemExit(f"error: no IREE element type for {entry['dtype']}")
         shape = "x".join(str(d) for d in entry["shape"])
-        name = entry["file"] if remote else str(work / entry["file"])
+        name = f"{prefix}{entry['file']}" if remote else str(work / entry["file"])
         flags.append(f"--input={shape}x{dtype}=@{name}")
     return flags
 
@@ -349,24 +382,32 @@ def compare(candidate: Path, reference: Path) -> dict[str, object]:
 # stages
 
 
-def stage_export(model: str, work: Path, onnx_path: Path | None, precision: str) -> Path:
+def export_command(model: str, work: Path, precision: str, dynamic_axes: list[str]) -> list[str]:
+    command = [
+        sys.executable,
+        str(ROOT / "tools/export_onnx.py"),
+        model,
+        "--out-dir",
+        str(work),
+        "--precision",
+        precision,
+    ]
+    for axis in dynamic_axes:
+        command += ["--dynamic-axis", axis]
+    return command
+
+
+def stage_export(
+    model: str, work: Path, onnx_path: Path | None, precision: str, dynamic_axes: list[str]
+) -> Path:
     if onnx_path is not None:
         return onnx_path
-    target = work / f"{model}.{precision}.onnx"
+    # export_onnx.py gives a dynamic-axis export a `.dyn` stem of its own.
+    target = work / f"{model}{'.dyn' if dynamic_axes else ''}.{precision}.onnx"
     if target.exists():
         print(f"  {target.name} present, skipping export")
         return target
-    run(
-        [
-            sys.executable,
-            str(ROOT / "tools/export_onnx.py"),
-            model,
-            "--out-dir",
-            str(work),
-            "--precision",
-            precision,
-        ]
-    )
+    run(export_command(model, work, precision, dynamic_axes))
     return target
 
 
@@ -375,7 +416,9 @@ def stage_import(
 ) -> Path:
     stem = onnx_path.stem
     mlir = work / f"{stem}.mlir"
-    if mlir.exists() and (work / f"{stem}.inputs.json").exists():
+    if mlir.exists() and (
+        (work / f"{stem}.inputs.json").exists() or (work / f"{stem}.shapes.json").exists()
+    ):
         print(f"  {mlir.name} present, skipping import")
         return mlir
     command = [
@@ -394,7 +437,12 @@ def stage_import(
 
 
 def build_f32_oracle(
-    model: str, work: Path, stem: str, oracle_onnx: Path | None
+    model: str,
+    work: Path,
+    stem: str,
+    oracle_onnx: Path | None,
+    inputs_dir: Path | None = None,
+    dynamic_axes: list[str] = (),
 ) -> Path:
     """Runs the reference in f32 on the same inputs and saves it as the oracle.
 
@@ -410,28 +458,23 @@ def build_f32_oracle(
     against f32 measures the error the model actually has. Both arms are
     scored against it, so the offload is still judged against the CPU arm on
     identical terms.
+
+    A shape set has one oracle per shape: `inputs_dir` is that shape's import
+    directory, and the reference is the f32 export with the same dynamic
+    axes, which ONNX Runtime runs at any extent.
     """
     import numpy as np
     import onnxruntime as ort
 
+    inputs_dir = inputs_dir or work
     reference = oracle_onnx
     if reference is None:
-        reference = work / f"{model}.f32.onnx"
+        reference = work / f"{model}{'.dyn' if dynamic_axes else ''}.f32.onnx"
         if not reference.exists():
-            run(
-                [
-                    sys.executable,
-                    str(ROOT / "tools/export_onnx.py"),
-                    model,
-                    "--out-dir",
-                    str(work),
-                    "--precision",
-                    "f32",
-                ]
-            )
+            run(export_command(model, work, "f32", list(dynamic_axes)))
     print(f"  oracle from {reference.name}")
 
-    manifest = json.loads((work / f"{stem}.inputs.json").read_text())
+    manifest = json.loads((inputs_dir / f"{stem}.inputs.json").read_text())
     session = ort.InferenceSession(
         str(reference), providers=["CPUExecutionProvider"]
     )
@@ -443,13 +486,13 @@ def build_f32_oracle(
         )
     feed = {}
     for entry, model_input in zip(manifest, session.get_inputs()):
-        sample = np.load(work / entry["file"].replace(".bin", ".npy"))
+        sample = np.load(inputs_dir / entry["file"].replace(".bin", ".npy"))
         if "float" in model_input.type:
             sample = sample.astype(np.float32)
         feed[model_input.name] = sample
     outputs = session.run(None, feed)
     primary = np.asarray(outputs[0], dtype=np.float32)
-    path = work / f"{stem}.oracle.npy"
+    path = inputs_dir / f"{stem}.oracle.npy"
     np.save(path, primary)
     flat = primary.reshape(-1)
     print(
@@ -501,6 +544,14 @@ def stage_compile(
     return reports
 
 
+def case_names(case: dict, stem: str, arm: str) -> tuple[str, str]:
+    """(remote input prefix, output file) for one arm at one shape."""
+    tag = case["tag"]
+    if tag is None:
+        return "", f"{stem}.{arm}.out.npy"
+    return f"{tag}/", f"{stem}.{arm}.{tag}.out.npy"
+
+
 def stage_run(
     host: str,
     remote_dir: str,
@@ -510,64 +561,65 @@ def stage_run(
     runtime: Path,
     function: str,
     results: int,
-) -> dict[str, dict]:
+    cases: list[dict],
+) -> dict[str | None, dict[str, dict]]:
+    """Correctness per shape (one case, `None`, for an ordinary model)."""
     check_binary_is_current(runtime)
-    manifest = json.loads((work / f"{stem}.inputs.json").read_text())
-    payload = [runtime] + [work / e["file"] for e in manifest]
-    payload += [work / f"{stem}.{arm}.vmfb" for arm in arms]
-    sync(host, remote_dir, payload)
+    sync(host, remote_dir, [runtime] + [work / f"{stem}.{arm}.vmfb" for arm in arms])
+    by_case = {}
+    for case in cases:
+        manifest = json.loads((case["dir"] / f"{stem}.inputs.json").read_text())
+        target = remote_dir if case["tag"] is None else f"{remote_dir}/{case['tag']}"
+        sync(host, target, [case["dir"] / e["file"] for e in manifest])
 
-    oracle = work / f"{stem}.oracle.npy"
-    correctness = {}
-    for arm in arms:
-        wait_for_quiet_npu(host)
-        outputs = [f"--output=@{stem}.{arm}.out.npy"] + ["--output="] * (results - 1)
-        remote_command = " && ".join(
-            [
-                f"cd {shlex.quote(remote_dir)}",
-                f"chmod +x {runtime.name}",
-                command_text(
-                    [
-                        f"./{runtime.name}",
-                        f"--module={stem}.{arm}.vmfb",
-                        f"--function={function}",
-                        "--device=rocket",
-                        "--device=local-task",
-                        *input_flags(work, stem, remote=True),
-                        *outputs,
-                    ]
-                ),
-            ]
-        )
-        code, text = capture_both(["ssh", host, remote_command])
-        if code != 0:
-            print(text.strip()[-2000:], flush=True)
-            correctness[arm] = {"ok": False, "detail": "the module did not run"}
-            continue
-        local = work / f"{stem}.{arm}.out.npy"
-        run(
-            [
-                "scp",
-                "-q",
-                f"{host}:{remote_dir}/{stem}.{arm}.out.npy",
-                str(local),
-            ]
-        )
-        correctness[arm] = (
-            compare(local, oracle)
-            if oracle.exists()
-            else {"ok": False, "detail": "no oracle"}
-        )
-
-    # The arm-to-arm comparison separates an offload bug from an import bug:
-    # a difference the CPU arm shares with the NPU arm is not the NPU's.
-    if len(arms) > 1 and all(correctness[a].get("ok") for a in arms):
-        first, *rest = arms
-        for arm in rest:
-            correctness[f"{arm}_vs_{first}"] = compare(
-                work / f"{stem}.{arm}.out.npy", work / f"{stem}.{first}.out.npy"
+        oracle = case["dir"] / f"{stem}.oracle.npy"
+        correctness = {}
+        for arm in arms:
+            prefix, out_name = case_names(case, stem, arm)
+            wait_for_idle_board(host)
+            wait_for_quiet_npu(host)
+            outputs = [f"--output=@{out_name}"] + ["--output="] * (results - 1)
+            remote_command = " && ".join(
+                [
+                    f"cd {shlex.quote(remote_dir)}",
+                    f"chmod +x {runtime.name}",
+                    command_text(
+                        [
+                            f"./{runtime.name}",
+                            f"--module={stem}.{arm}.vmfb",
+                            f"--function={function}",
+                            "--device=rocket",
+                            "--device=local-task",
+                            *input_flags(case["dir"], stem, remote=True, prefix=prefix),
+                            *outputs,
+                        ]
+                    ),
+                ]
             )
-    return correctness
+            code, text = capture_both(["ssh", host, remote_command])
+            if code != 0:
+                print(text.strip()[-2000:], flush=True)
+                correctness[arm] = {"ok": False, "detail": "the module did not run"}
+                continue
+            local = work / out_name
+            run(["scp", "-q", f"{host}:{remote_dir}/{out_name}", str(local)])
+            correctness[arm] = (
+                compare(local, oracle)
+                if oracle.exists()
+                else {"ok": False, "detail": "no oracle"}
+            )
+
+        # The arm-to-arm comparison separates an offload bug from an import bug:
+        # a difference the CPU arm shares with the NPU arm is not the NPU's.
+        if len(arms) > 1 and all(correctness[a].get("ok") for a in arms):
+            first, *rest = arms
+            for arm in rest:
+                correctness[f"{arm}_vs_{first}"] = compare(
+                    work / case_names(case, stem, arm)[1],
+                    work / case_names(case, stem, first)[1],
+                )
+        by_case[case["tag"]] = correctness
+    return by_case
 
 
 BENCH_TIME = re.compile(r"^(\S+)\s+([0-9.]+)\s+ms", re.MULTILINE)
@@ -583,64 +635,71 @@ def stage_bench(
     function: str,
     cpu_ids: list[str],
     repetitions: int,
-) -> dict[str, dict]:
+    cases: list[dict],
+) -> dict[str | None, dict[str, dict]]:
     check_binary_is_current(benchmark)
     sync(host, remote_dir, [benchmark])
-    timings: dict[str, dict] = {arm: {} for arm in arms}
-    for ids in cpu_ids:
-        for arm in arms:
-            wait_for_quiet_npu(host)
-            remote_command = " && ".join(
-                [
-                    f"cd {shlex.quote(remote_dir)}",
-                    f"chmod +x {benchmark.name}",
-                    command_text(
-                        [
-                            f"./{benchmark.name}",
-                            f"--module={stem}.{arm}.vmfb",
-                            f"--function={function}",
-                            "--device=rocket",
-                            "--device=local-task",
-                            f"--task_topology_cpu_ids={ids}",
-                            *input_flags(work, stem, remote=True),
-                            f"--benchmark_repetitions={repetitions + 1}",
-                            "--benchmark_min_time=1x",
-                        ]
-                    ),
+    by_case = {}
+    for case in cases:
+        timings: dict[str, dict] = {arm: {} for arm in arms}
+        label = "" if case["tag"] is None else f" @{case['tag']}"
+        for ids in cpu_ids:
+            for arm in arms:
+                prefix, _ = case_names(case, stem, arm)
+                wait_for_idle_board(host)
+                wait_for_quiet_npu(host)
+                remote_command = " && ".join(
+                    [
+                        f"cd {shlex.quote(remote_dir)}",
+                        f"chmod +x {benchmark.name}",
+                        command_text(
+                            [
+                                f"./{benchmark.name}",
+                                f"--module={stem}.{arm}.vmfb",
+                                f"--function={function}",
+                                "--device=rocket",
+                                "--device=local-task",
+                                f"--task_topology_cpu_ids={ids}",
+                                *input_flags(case["dir"], stem, remote=True, prefix=prefix),
+                                f"--benchmark_repetitions={repetitions + 1}",
+                                "--benchmark_min_time=1x",
+                            ]
+                        ),
+                    ]
+                )
+                code, text = capture_both(["ssh", host, remote_command])
+                samples = [
+                    float(value)
+                    for label_, value in BENCH_TIME.findall(text)
+                    if not label_.endswith(("_mean", "_median", "_stddev", "_cv"))
                 ]
-            )
-            code, text = capture_both(["ssh", host, remote_command])
-            samples = [
-                float(value)
-                for label, value in BENCH_TIME.findall(text)
-                if not label.endswith(("_mean", "_median", "_stddev", "_cv"))
-            ]
-            if code != 0 or len(samples) < 2:
-                print(text.strip()[-2000:], flush=True)
-                timings[arm][ids] = {"median_ms": None, "samples": samples}
-                continue
-            # The first repetition is a warm-up and is discarded, not
-            # averaged in. It is not noise: an offloaded arm pays its weight
-            # packing on the first invocation only (ISSUES.md, `pack.weights`
-            # is cold-start), and it is large enough to swallow the thing
-            # being measured -- 1021 ms against a 124 ms steady state on the
-            # first model run through this script. `--benchmark_repetitions`
-            # is raised by one so the requested number still survives.
-            warm = samples[1:]
-            timings[arm][ids] = {
-                "median_ms": statistics.median(warm),
-                "min_ms": min(warm),
-                "max_ms": max(warm),
-                "warmup_ms": samples[0],
-                "samples": warm,
-            }
-            print(
-                f"  {arm:8s} cpus={ids:16s} {statistics.median(warm):9.1f} ms "
-                f"(min {min(warm):.1f}, max {max(warm):.1f}, "
-                f"warm-up {samples[0]:.1f} discarded)",
-                flush=True,
-            )
-    return timings
+                if code != 0 or len(samples) < 2:
+                    print(text.strip()[-2000:], flush=True)
+                    timings[arm][ids] = {"median_ms": None, "samples": samples}
+                    continue
+                # The first repetition is a warm-up and is discarded, not
+                # averaged in. It is not noise: an offloaded arm pays its weight
+                # packing on the first invocation only (ISSUES.md, `pack.weights`
+                # is cold-start), and it is large enough to swallow the thing
+                # being measured -- 1021 ms against a 124 ms steady state on the
+                # first model run through this script. `--benchmark_repetitions`
+                # is raised by one so the requested number still survives.
+                warm = samples[1:]
+                timings[arm][ids] = {
+                    "median_ms": statistics.median(warm),
+                    "min_ms": min(warm),
+                    "max_ms": max(warm),
+                    "warmup_ms": samples[0],
+                    "samples": warm,
+                }
+                print(
+                    f"  {arm:8s}{label} cpus={ids:16s} {statistics.median(warm):9.1f} ms "
+                    f"(min {min(warm):.1f}, max {max(warm):.1f}, "
+                    f"warm-up {samples[0]:.1f} discarded)",
+                    flush=True,
+                )
+        by_case[case["tag"]] = timings
+    return by_case
 
 
 # --------------------------------------------------------------------------
@@ -660,9 +719,26 @@ def arm_row(report: dict) -> dict[str, int]:
     }
 
 
+def arm_views(result: dict):
+    """(row label, data, the cpu arm's bench) per arm -- per arm *and shape*
+    for a shape set, whose correctness and timing sit under `shapes`."""
+    cpu = result["arms"].get("cpu", {})
+    for arm, data in result["arms"].items():
+        shapes = data.get("shapes")
+        if shapes:
+            for tag, per_shape in shapes.items():
+                baseline = ((cpu.get("shapes") or {}).get(tag) or {}).get("bench") or {}
+                yield f"{arm}@{tag}", arm, per_shape, baseline
+        else:
+            yield arm, arm, data, cpu.get("bench") or {}
+
+
 def print_model_table(result: dict) -> None:
     print()
-    print(f"== {result['model']} ({result['precision']}) ==")
+    title = f"{result['model']} ({result['precision']})"
+    if result.get("shape_set"):
+        title += f", shape set {', '.join(result['shape_set'])}"
+    print(f"== {title} ==")
     for key, value in result["board"].items():
         print(f"  {key}: {value}")
     print()
@@ -672,13 +748,14 @@ def print_model_table(result: dict) -> None:
     )
     for arm, data in result["arms"].items():
         row = data["placement"]
+        size = f"  {data['vmfb_bytes'] / 1e6:8.2f} MB" if data.get("vmfb_bytes") else ""
         print(
             f"  {arm:10s} {row['candidates']:5d} {row['accepted']:5d} "
             f"{row['npu_sites']:5d} {row['cpu_sites']:6d} "
-            f"{row['contraction_cpu_sites']:15d}"
+            f"{row['contraction_cpu_sites']:15d}{size}"
         )
     print()
-    for arm, data in result["arms"].items():
+    for arm, _, data, _ in arm_views(result):
         correctness = data.get("correctness") or {}
         if correctness.get("ok"):
             print(
@@ -690,8 +767,7 @@ def print_model_table(result: dict) -> None:
         elif correctness:
             print(f"  {arm:10s} correctness: {correctness.get('detail')}")
     print()
-    baseline = result["arms"].get("cpu", {}).get("bench") or {}
-    for arm, data in result["arms"].items():
+    for arm, kind, data, baseline in arm_views(result):
         for ids, timing in (data.get("bench") or {}).items():
             median = timing["median_ms"]
             if median is None:
@@ -700,7 +776,7 @@ def print_model_table(result: dict) -> None:
             reference = (baseline.get(ids) or {}).get("median_ms")
             ratio = (
                 f"  {reference / median:6.2f}x vs cpu"
-                if reference and arm != "cpu"
+                if reference and kind != "cpu"
                 else "              "
             )
             spread = (
@@ -726,26 +802,25 @@ def summarize(work_root: Path, limit: int) -> None:
         raise SystemExit(f"error: no *.result.json under {work_root}")
 
     print(
-        f"{'model':22s} {'prec':5s} {'arm':8s} {'npu':>5s} {'cpu':>6s} "
+        f"{'model':22s} {'prec':5s} {'arm':16s} {'npu':>5s} {'cpu':>6s} "
         f"{'ms':>9s} {'vs cpu':>8s}"
     )
     for path in results:
         result = json.loads(path.read_text())
-        baseline = result["arms"].get("cpu", {}).get("bench") or {}
-        for arm, data in result["arms"].items():
-            row = data["placement"]
+        for arm, kind, data, baseline in arm_views(result):
+            row = result["arms"][kind]["placement"]
             timings = data.get("bench") or {}
             ids = next(iter(timings), None)
             median = (timings.get(ids) or {}).get("median_ms") if ids else None
             reference = (baseline.get(ids) or {}).get("median_ms") if ids else None
             ratio = (
                 f"{reference / median:7.2f}x"
-                if reference and median and arm != "cpu"
+                if reference and median and kind != "cpu"
                 else "       -"
             )
             shown = f"{median:9.1f}" if median else "        -"
             print(
-                f"{result['model']:22s} {result['precision']:5s} {arm:8s} "
+                f"{result['model']:22s} {result['precision']:5s} {arm:16s} "
                 f"{row['npu_sites']:5d} {row['cpu_sites']:6d} {shown} {ratio}"
             )
 
@@ -814,7 +889,20 @@ def main() -> None:
         type=Path,
         help="an explicit f32 reference, for a model outside the registry",
     )
-    survey.add_argument("--dim", action="append", default=[], metavar="NAME=VALUE")
+    survey.add_argument(
+        "--dim",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE|NAME=LO:HI|NAME=V1,V2,...",
+        help="passed to tools/import_onnx.py; a comma list is a shape set",
+    )
+    survey.add_argument(
+        "--dynamic-axis",
+        action="append",
+        default=[],
+        metavar="INPUT:DIM=NAME",
+        help="passed to tools/export_onnx.py (and to the f32 oracle's export)",
+    )
     survey.add_argument("--arm", action="append", choices=sorted(ARMS), default=[])
     survey.add_argument("--board", default="orangepi")
     survey.add_argument("--work-root", type=Path, default=ROOT / "survey")
@@ -869,26 +957,43 @@ def main() -> None:
 
     arms = args.arm or list(DEFAULT_ARMS)
     cpu_ids = args.cpu_ids or list(DEFAULT_CPU_IDS)
-    work = args.work_root / args.model
+    sys.path.insert(0, str(ROOT / "tools"))
+    from import_onnx import shape_set_plan
+
+    plan = shape_set_plan(args.dim)
+    tags = [shape["tag"] for shape in plan[1]] if plan else []
+    directory = args.model + (f".set-{'-'.join(tags)}" if tags else "")
+    work = args.work_root / directory
     work.mkdir(parents=True, exist_ok=True)
-    remote_dir = remote_path(f"{args.remote_root}/{args.model}")
+    remote_dir = remote_path(f"{args.remote_root}/{directory}")
 
     print(f"[export] {args.model}")
-    onnx_path = stage_export(args.model, work, args.onnx, args.precision)
+    onnx_path = stage_export(args.model, work, args.onnx, args.precision, args.dynamic_axis)
     stem = onnx_path.stem
 
     print(f"[import] {onnx_path.name}")
     mlir = stage_import(onnx_path, work, args.dim, args.oracle)
     function, results = function_signature(mlir)
+    if tags:
+        # The entry point the shape set's dispatcher gets, not the first
+        # body's name; the manifest lists each body's own directory.
+        manifest = json.loads((work / f"{stem}.shapes.json").read_text())
+        function = manifest[0]["function"].split("$")[0]
+        cases = [{"tag": m["tag"], "dir": work / m["dir"]} for m in manifest]
+    else:
+        cases = [{"tag": None, "dir": work}]
     print(f"  entry function @{function}, {results} result(s)")
 
     if args.oracle == "f32" and args.precision != "f32":
-        oracle_path = work / f"{stem}.oracle.npy"
-        if oracle_path.exists():
-            print(f"[oracle] {oracle_path.name} present, skipping")
-        else:
-            print("[oracle] f32 reference")
-            build_f32_oracle(args.model, work, stem, args.oracle_onnx)
+        for case in cases:
+            oracle_path = case["dir"] / f"{stem}.oracle.npy"
+            if oracle_path.exists():
+                print(f"[oracle] {oracle_path.name} present, skipping")
+            else:
+                print(f"[oracle] f32 reference{'' if case['tag'] is None else ' @' + case['tag']}")
+                build_f32_oracle(
+                    args.model, work, stem, args.oracle_onnx, case["dir"], args.dynamic_axis
+                )
 
     print(f"[compile] {', '.join(arms)}")
     reports = stage_compile(
@@ -913,6 +1018,7 @@ def main() -> None:
     result = {
         "model": args.model,
         "precision": args.precision,
+        **({"shape_set": tags} if tags else {}),
         "onnx": str(onnx_path),
         "oracle": args.oracle,
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -923,10 +1029,11 @@ def main() -> None:
                 "placement": arm_row(reports[arm]),
                 "flags": ARMS[arm],
                 "report": f"{stem}.{arm}.report.json",
+                "vmfb_bytes": (work / f"{stem}.{arm}.vmfb").stat().st_size,
                 **{
                     key: value
                     for key, value in previous.get(arm, {}).items()
-                    if key in ("correctness", "bench")
+                    if key in ("correctness", "bench", "shapes")
                 },
             }
             for arm in arms
@@ -944,12 +1051,19 @@ def main() -> None:
             args.board_runtime,
             function,
             results,
+            cases,
         )
-        for arm in arms:
-            result["arms"][arm]["correctness"] = correctness.get(arm)
-        result["cross_arm"] = {
-            k: v for k, v in correctness.items() if k not in arms
+        for tag, per_case in correctness.items():
+            for arm in arms:
+                slot = result["arms"][arm]
+                if tag is not None:
+                    slot = slot.setdefault("shapes", {}).setdefault(tag, {})
+                slot["correctness"] = per_case.get(arm)
+        cross = {
+            tag: {k: v for k, v in per_case.items() if k not in arms}
+            for tag, per_case in correctness.items()
         }
+        result["cross_arm"] = cross[None] if None in cross else cross
     elif result_path.exists():
         result["cross_arm"] = json.loads(result_path.read_text()).get(
             "cross_arm", {}
@@ -967,9 +1081,14 @@ def main() -> None:
             function,
             cpu_ids,
             args.repetitions,
+            cases,
         )
-        for arm in arms:
-            result["arms"][arm]["bench"] = timings.get(arm)
+        for tag, per_case in timings.items():
+            for arm in arms:
+                slot = result["arms"][arm]
+                if tag is not None:
+                    slot = slot.setdefault("shapes", {}).setdefault(tag, {})
+                slot["bench"] = per_case.get(arm)
 
     result_path.write_text(json.dumps(result, indent=2) + "\n")
     print_model_table(result)
