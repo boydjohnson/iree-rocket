@@ -2083,8 +2083,8 @@ They are the next levers, about 80 ms and 50 ms.
   - The single-use checks skip shape queries, and the pass retires them
     (`RocketShapeQueries.h`).
   - The vision softmax becomes the same reductions static gets.
-- Found here and fixed on #180's branch: a use-after-free in the interval
-  fallback. Ranging over `collapse.getReassociationIndices()[dim]` reads a
+- Found here, and fixed in this change because #180 merged without it: a
+  use-after-free in the interval fallback. Ranging over `collapse.getReassociationIndices()[dim]` reads a
   destroyed temporary. The patch embedding's collapse was the first path to
   reach it, and it crashed the compiler.
 
