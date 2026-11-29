@@ -1606,7 +1606,10 @@ f32 oracle. Six models ran this way:
 - BERT-base (f32 import) at sequence length 128 + 384.
 
 ViT-B/L and BLIP are left out: their position embeddings fix the input
-size.
+size. (For torchvision's ViT that is literal: `_process_input` asserts the
+image size. BLIP's Hugging Face model can interpolate its table, and since
+2026-11-29 a symbolic BLIP export does; see "BLIP at a symbolic resolution"
+below.)
 
 The setup:
 
@@ -1958,6 +1961,107 @@ Latency, `orangepi` at 600 MHz, `--task_topology_cpu_ids=4,5,6,7`, median of
 - The board runs used a runtime and lib built before #169, #171 and #172.
   None of them touches pooling, the stem or the layout word. The byte gate
   above is at `8c0534d`.
+
+## BLIP at a symbolic resolution (2026-11-29, `main` @ `5c295e7`)
+
+BLIP's vision tower adds a learned table of `1 + 24 * 24` positions, one per
+patch at 384x384. By default transformers slices the table to the token
+count, which runs a smaller image with the wrong positions and fails on a
+larger one. With `interpolate_pos_encoding` it resizes the table bicubically
+to the actual patch grid; while tracing it always takes that path, so the
+graph carries one cubic `Resize`, an exact identity at 384.
+
+What it took, three changes:
+
+1. **`tools/export_onnx.py`.** A `pixel_values` dynamic axis turns on
+   `interpolate_pos_encoding` in the BLIP wrapper. A static export is the
+   same graph as before.
+   - In ONNX Runtime, the symbolic f32 export agrees with the static f32
+     export to 2e-5 at 384.
+   - The fp16 exports differ by up to 0.19 in a logit (logit sd 2.0, same
+     argmax). That is `Gemm` against `MatMul` + `Add` accumulation order:
+     ORT's folding forms `Gemm` only at static shapes, as it did for
+     convnext.
+2. **`tools/import_onnx.py`, symbolic imports only.** ONNX's shape inference
+   gives up on BLIP's text cross-attention keys and types them
+   `[?,?,64,?]`, batch and heads included, because their reshape target is
+   computed from the image token count. torch-mlir then lowers the 4-D
+   `MatMul` into invalid IR: `expand_shape` from `?x16x?` to `1x12x16x?`.
+   - After ONNX's pass, a ranged import now also runs ONNX Runtime's
+     symbolic shape inference, which types them
+     `[1, 12, 64, floor(height/16)*floor(width/16) + 1]`.
+   - The ResNet50 int8 and fp16 and MobileNetV2 int8 ranged imports are
+     byte-identical to before.
+   - The symbolic BERT import gains static batch dims (`[1,?,768]` for
+     `[?,?,768]`). Compiled, it is bit-exact against the old import on the
+     board at 128, 384 and 512 tokens, at the same speed (96-97 against
+     97-98 ms at 128).
+3. **`RocketValueBounds.cpp`, an interval fallback.** Every vision matmul has
+   `M = floor(h/16) * floor(w/16) + 1`, and the linear ValueBounds analysis
+   bounds each factor but not their product, so all 72 went to the CPU as
+   "no upper bound".
+   - When the exact analysis fails, `rocketExtentRange` now evaluates the
+     extent as an interval:
+     - through `tensor.empty`, destination-style inits, `tensor.dim`,
+       casts, ties and reshapes, to the index value that sizes it;
+     - then over `affine.apply` and the arith integer ops, with the exact
+       analysis at every leaf.
+   - BLIP's 72 vision matmuls are admitted at `M` in `[197..785]` and
+     deferred.
+   - Lit: `@bounded_token_count_matmul_is_admitted`, and
+     `@half_bounded_token_count_matmul_is_cpu` for the unbounded case.
+   - Byte gate against `main`'s lib: ten CNN builds (static and ranged int8
+     and fp16 ResNet50, MobileNetV2, the survey's fp16 exports) and the
+     symbolic BERT are identical apart from the record's library hash.
+
+Compiled `--dim height=224:448 --dim width=224:448`, fp16:
+
+| | NPU sites | CPU sites | candidates |
+|---|---|---|---|
+| static 384 | 170 | 493 | 97 direct, 73 tiled, 1 cpu (LM head) |
+| symbolic, before the fallback | 97 | 468 | 97 direct, 74 cpu |
+| symbolic | 169 | 468 | 97 direct, 72 deferred, 2 cpu (LM head, patch conv) |
+
+**Board, correctness** (`orangepi`, against the f32 symbolic export in ONNX
+Runtime on the same fp16 inputs):
+
+| size | max abs diff | cosine | argmax | top-5 |
+|---|---|---|---|---|
+| static build, 384 | 0.030 | 0.999997 | 1.000 | 0.988 |
+| symbolic, 384 | 0.036 | 0.999995 | 1.000 | 1.000 |
+| symbolic, 320x320 | 0.029 | 0.999996 | 1.000 | 0.988 |
+| symbolic, 448x448 | 0.028 | 0.999994 | 1.000 | 1.000 |
+| symbolic, 256x384 | 0.029 | 0.999994 | 0.938 | 1.000 |
+| symbolic, 304x288 | 0.034 | 0.999993 | 1.000 | 1.000 |
+| symbolic, 300x300 (not a multiple of 16) | 0.030 | 0.999994 | 0.938 | 1.000 |
+
+The two 0.938 argmax rows are one of 16 tokens swapping between near-tied
+logits, with top-5 unchanged.
+
+**Board, latency** (ms, median of 5 per pass, three interleaved passes,
+`--task_topology_cpu_ids=4,5,6,7`):
+
+| static 384 | symbolic 384 | symbolic 256x384 | symbolic 448x448 |
+|---|---|---|---|
+| 739-750 | 933-941 | 601-604 | 1515-1521 |
+
+**Where the symbolic build's extra ~190 ms at 384 goes.** `ROCKET_PROFILE`:
+the NPU time and every driver phase are equal, and `outside` (IREE's CPU
+dispatches) is +165 ms per inference. `perf`, wall ms per inference, by CPU
+dispatch:
+
+| | static | symbolic |
+|---|---|---|
+| patch embedding, 16x16 stride 16 | on the NPU (`rocket-patchify-conv`) | 80.2 (CPU conv) |
+| vision softmax and its normalization | ~52 (reductions, deferred normalization) | ~104 (`softmax_12xDxD` 59 + `elementwise_broadcast_D` 45) |
+| attention `batch_matmul`s, MLP GELU, LM head | equal | equal |
+
+So two compile-time rewrites are still static-only:
+- `rocket-patchify-conv`, which turns the patch embedding into a matmul;
+- the softmax rewrites, `rocket-defer-softmax-normalization` and whatever
+  splits the softmax into the reductions static gets.
+
+They are the next levers, about 80 ms and 50 ms. Not done here.
 
 ## Phases and gates
 
