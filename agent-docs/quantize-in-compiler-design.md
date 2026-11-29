@@ -1,6 +1,7 @@
 # Quantizing inside rocket-compiler: design note (2026-11-28)
 
-Status: **proposal, nothing built.** This note covers moving the work
+Status: **Phase 0 done (2026-11-29, [results](#phase-0-results-2026-11-29));
+phases 1 and 2 not started.** This note covers moving the work
 `tools/quantize_onnx_int8.py` does today into rocket-compiler. The
 calibration run would use ONNX Runtime's C library, loaded at runtime; the
 scale math and the choice of what to quantize would be a compiler pass. It
@@ -280,6 +281,188 @@ Gates:
 
 Phase 0 isolates placement from calibration. If it isn't bit-exact, the bug
 is in the port, not in the statistics.
+
+### Phase 0 results (2026-11-29)
+
+Bit-exact on every gate. The compiler's quantization of the prepared ONNX
+matches the Python-quantized model op for op, places identically, and gives
+bit-identical board outputs, NPU and `--no-offload`, for all four accuracy
+variants.
+
+**What landed:**
+
+- **`RocketQuantizePass.cpp`.** One planner and two passes over it:
+  - `rocket-quantize-taps{output= residual-skip= classifier= exclude=}`
+    writes the tap list as JSON and changes nothing.
+  - `rocket-quantize{ranges= ...}` reads `ranges.json` back, checks the
+    fingerprint, and rewrites the model.
+  - `collectQuantTaps(module, options)` (`RocketPasses.h`) is the shared
+    entry point.
+  - The planner walks the ops in program order the way ORT's
+    `ONNXQuantizer.quantize_model` walks nodes. It decides everything
+    without a range: what is quantized, which activation folds, what is
+    shared, and what stays float and why. So the tap list and the rewrite
+    cannot disagree.
+- **Taps.** A tap is `(op, ordinal, slot)`. The slot is `input<i>`,
+  `result0`, or `product` for a classifier Gemm. One tap per range the
+  scale math actually reads:
+  - the input of a tensor's first quantized reader;
+  - a quantized op's result, or the folded Relu/Clip's result in its place;
+  - the pool output, still read for the bias quirk below.
+
+  That gives 63, 65, 70 and 73 taps on the four variants, where ORT
+  calibrates 98 to 124 tensors.
+- **The fingerprint** is FNV-1a 64 over the options, each tap's key, the
+  tapped value's type and the tapped op's result types. The options are in
+  it on purpose: a file made without `--quantize-classifier` is refused with
+  it.
+- **`tools/quantize_onnx_int8.py`.** New flags:
+  - `--keep-prepared` saves the `quant_pre_process` output; `--prepare-only`
+    stops after it.
+  - `--calibration-cache` passes through to ORT 1.28's
+    `calibration_cache_path`, the raw `TensorsData` as JSON.
+  - `--quantize-taps T --ranges-output R` maps each tap to its ONNX tensor
+    by ordinal, checks the node name (when the import kept it) and the
+    shape, and writes ORT's float32 min/max per tap. Any tap it can't map
+    is an error.
+
+  With these flags the script still writes byte-identical `.onnx` files:
+  all four variants' md5s equal the accuracy-gate files'. So the reference
+  here is the model the accuracy table measured.
+- **rocket-compiler flags:** `--quantize-ranges`,
+  `--quantize-residual-skip`, `--quantize-classifier` and
+  `--quantize-exclude` (`Op:ordinal` or an ONNX node name). They become
+  `RocketOptions` flags `--iree-rocket-quantize-*`. The input hook adds the
+  pass only when a ranges file is given, and an option without one is
+  refused.
+  - The build record's `ranges` slot holds the file's sha256. The flag is
+    recorded as `<path>`.
+  - The audit gets a `Quantization` section and the JSON report a
+    `"quantization"` array: one line per tap with its scale and zero point
+    (and "shares its input's scale" for a pool), and one per candidate left
+    float with its reason.
+  - The `rocket.quantize_decisions` module attribute that carries the
+    report is removed before codegen. No module carries it.
+
+**Recipe** (what the gate ran; `opt` is `iree-opt` from a build with this
+plugin):
+
+```sh
+quantize_onnx_int8.py --input m.f32.onnx --output m.py.onnx --calibration-npy calib.npy \
+  --keep-prepared m.prepared.onnx --prepare-only
+import_onnx.py m.prepared.onnx --out-dir . --skip-oracle
+opt --pass-pipeline='builtin.module(rocket-quantize-taps{output=m.taps.json classifier=true})' \
+  m.prepared.mlir -o /dev/null
+quantize_onnx_int8.py --input m.f32.onnx --output m.py.onnx --calibration-npy calib.npy \
+  --quantize-classifier --keep-prepared m.prepared.onnx \
+  --quantize-taps m.taps.json --ranges-output m.ranges.json
+rocket-compiler compile --input m.prepared.mlir --quantize-ranges m.ranges.json \
+  --quantize-classifier --output m.vmfb
+```
+
+**Gates.** `main` @ `c573017` plus this change, scratch `libIREECompiler`
+(relinked, patch 0003), ORT 1.28.0, calibration on the accuracy gate's 500
+`calib.npy` images. The board was `orangepi` at 600 MHz, running one
+`iree-run-module` for both arms, on 8 ImageNet validation images spread over
+the eval set.
+
+| model | variant | taps | Q/DQ vs Python import | dispatch sites NPU / CPU (Python = ours) | `--no-offload` sites | board NPU bit-identical | board `--no-offload` bit-identical |
+|---|---|---|---|---|---|---|---|
+| MobileNetV2 | `ours_pc` | 63 | identical | 54 / 23 | 64 | 8 / 8 | 8 / 8 |
+| MobileNetV2 | `ours_cls_pc` | 65 | identical | 53 / 22 | 64 | 8 / 8 | 8 / 8 |
+| ResNet50 | `ours_pc` | 70 | identical | 56 / 27 | 64 | 8 / 8 | 8 / 8 |
+| ResNet50 | `ours_skip_cls_pc` | 73 | identical | 71 / 4 | 57 | 8 / 8 | 8 / 8 |
+
+- **"Q/DQ vs Python import."** The comparator hash-conses every value over
+  (op, attributes, result type, operands), and hashes constants by element
+  type, shape and bytes, so a splat and a resource of zeros are equal. The
+  returned values are hash-equal, so the two graphs are the same modulo CSE.
+  A one-ulp change to one range shows up as 104 differing ops.
+- **Dispatch sites.** Every NPU arm matches entry point for entry point. The
+  two ResNet50 `--no-offload` arms match once the dispatch ordinal is
+  dropped: each downsample block's two independent branches come out in
+  the other order. All 16 eval outputs have the right top-1.
+- **Float builds are unchanged.** Compiled without `--quantize-ranges`, the
+  MobileNetV2 f32 NPU and CPU arms, the ResNet50 f32 NPU arm and the Python
+  QDQ ResNet50 NPU arm are byte-identical to `main`'s driver and library.
+  Two things differ: the record's library hash, and the zip CRC32 of
+  `module.fb`, which covers that hash.
+- **Tests.** One lit test per rule (`rocket_quantize_*.mlir`). Their
+  expected weight, bias and scale bytes were computed with ORT 1.28's own
+  `quantize_data` / `compute_scale_zp`, not read off the pass. Lit 78/78,
+  `cargo test -p rocket-compiler` 112/112, `cargo fmt --check` clean.
+
+**Compile cost** (ResNet50, the largest model gated; 4 compiles at once, so
+the times are rough):
+
+| | wall, NPU arm | peak RSS, NPU arm | wall, `--no-offload` | peak RSS, `--no-offload` |
+|---|---|---|---|---|
+| Python-quantized import | 6.3-6.8 s | 547-588 MB | 8.1-9.1 s | 512-551 MB |
+| prepared import + `--quantize-ranges` | 6.4-7.4 s | 787-807 MB | 8.4-9.6 s | 762-771 MB |
+
+- **The extra ~230 MB and the 0.1-0.6 s are the float input, not the
+  pass.** The prepared
+  `.mlir` is 200 MB of hex against the quantized one's 52 MB, and its f32
+  blobs stay in the context after the pass erases their constants.
+- **The pass alone** on the largest conv model at hand, wide_resnet50_2
+  (69M parameters, 551 MB of `.mlir`, placeholder ranges): 1.45 s and
+  0.99 GB, against 1.72 s and 1.07 GB to parse and print it with no pass.
+  The output is a quarter the size.
+- **ViT-L scale** stays the open risk. The pass reads each weight once and
+  writes int8 resource blobs, so its own cost is linear and small. The
+  memory is the float model's, which compiling the float model pays anyway.
+  But Phase 0 quantizes only Conv and the classifier Gemm, so a ViT's
+  matmuls are not touched. Measure it again once a matmul rule exists.
+
+**What turned out differently from the plan:**
+
+1. **ORT raises weight scales for the int32 bias.**
+   `_adjust_weight_scale_for_int32_bias` raises a channel's weight scale
+   when the int32 bias would overflow, and requantizes that channel. The
+   plan doesn't mention it. It fires on 18 MobileNetV2 channels and 3
+   ResNet50 channels, and without the port neither model is bit-exact. Its
+   arithmetic is float32 until the division by the float64 qrange, as numpy
+   does it.
+2. **The bias next to a shared MaxPool.** ORT quantizes the bias of the conv
+   reading a MaxPool output against that output's own calibrated scale.
+   Then `share_maxpool_quantization` rewrites the scale initializer the
+   Q/DQ read, and the respell dequantizes the bias with the shared scale.
+   The pass reproduces this, which is why the pool output stays a tap; lit
+   tests it with ranges that differ. On ResNet50 it is inert: max pooling a
+   ReLU output keeps both extremes, so the two ranges are equal. It is
+   kept for fidelity. Phase 2 can drop it once the Python reference is
+   retired.
+3. **The classifier needs a tensor the unsplit graph doesn't have.**
+   `split_gemms_for_quantization` turns the Gemm into MatMul + Add, and
+   the `QLinearMatMul` requantizes the pre-bias product with that tensor's
+   range. The tap is `Gemm:k:product`; Python maps it to the
+   `<gemm output>_matmul` tensor its split creates.
+   - Phase 1 `calibrate` has to split the Gemm the same way in its augmented
+     graph, or tap a MatMul it adds.
+   - The pass also emits one op that isn't Q/DQ: `onnx.QLinearMatMul`,
+     with a per-tensor weight on transpose(B). That is what the Python
+     model carries and what Rocket's int8 1x1 path claims.
+   - A QDQ Gemm with an int32 bias would be a different model (one rounding
+     instead of two).
+4. **The fold rule is stated on the plan, not on ORT's two code paths.** An
+   activation folds exactly when its producer took the activation's range.
+   ORT would also delete a Relu whose input was merely quantized for an
+   earlier convolution, without clamping it. That doesn't occur in the
+   gated models.
+   - A conv output that is also a graph output counts as a second consumer
+     here. The script counts only node inputs.
+5. **Not ported.**
+   - Per-tensor conv weights: the `ours`, `ours_cls` and `ours_skip_cls`
+     variants. Phase 0 is per-channel only, the tool's default.
+   - The asymmetric-pad exclusion. Neither model has asymmetric pads, so
+     the risk below is still untested.
+   - Shape sets: the pass refuses a module with more than one ONNX body.
+6. **The tap list depends on the options.** That means one ranges file per
+   option set. Phase 1 could calibrate the union of taps once and write
+   each file from it.
+7. **The taps pass runs through `iree-opt` for now.** There is no
+   `rocket-compiler` subcommand for it in Phase 0. `calibrate` will run it
+   through `ireeCompilerInvocationRunPassPipeline` as planned.
 
 **Phase 1: `rocket-compiler calibrate`.** Run it on the same `.npy` inputs
 the Python calibrator saw (write them out from `load_images` once). Gates:

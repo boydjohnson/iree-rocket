@@ -63,6 +63,15 @@ iree_lit_test_suite(
     "rocket_verify_conv_shapes.mlir"
     "rocket_verify_conv_shapes_invalid.mlir"
     "rocket_verify_conv_shapes_upstream_demote.mlir"
+    "rocket_quantize_bias.mlir"
+    "rocket_quantize_classifier.mlir"
+    "rocket_quantize_clip_fold.mlir"
+    "rocket_quantize_fingerprint_mismatch.mlir"
+    "rocket_quantize_max_pool_share.mlir"
+    "rocket_quantize_per_channel_weight.mlir"
+    "rocket_quantize_relu_fold.mlir"
+    "rocket_quantize_residual_skip.mlir"
+    "rocket_quantize_unfoldable.mlir"
   TOOLS
     FileCheck
     iree-compile

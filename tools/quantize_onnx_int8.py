@@ -663,6 +663,116 @@ def verify_quantized_model(path: Path, per_channel: bool = False) -> int:
     return len(qlinear)
 
 
+def tap_tensor_name(graph: onnx.GraphProto, tap: dict) -> str:
+    """The ONNX tensor a `rocket-quantize-taps` tap names.
+
+    Taps are keyed by program order (agent-docs/quantize-in-compiler-design.md,
+    "One tap list"): the importer emits nodes in graph order, so the k-th
+    `onnx.<Op>` in the MLIR is the k-th `<Op>` node here. `slot` is
+    `input<i>`, `result0`, or, for a classifier `Gemm`, `product`: the
+    `MatMul` result in front of the bias `Add` that
+    `split_gemms_for_quantization` writes, which exists in no unsplit graph and
+    is named here exactly as that function names it.
+    """
+    nodes = [n for n in graph.node if n.op_type == tap["op"]]
+    if tap["ordinal"] >= len(nodes):
+        raise SystemExit(
+            f"tap {tap['index']}: {tap['op']} #{tap['ordinal']} does not exist; the "
+            f"prepared ONNX has {len(nodes)} {tap['op']} node(s). Was the MLIR imported "
+            "from this prepared model?"
+        )
+    node = nodes[tap["ordinal"]]
+    if tap.get("name") and node.name and tap["name"] != node.name:
+        raise SystemExit(
+            f"tap {tap['index']}: {tap['op']} #{tap['ordinal']} is {node.name!r} here but "
+            f"{tap['name']!r} in the MLIR"
+        )
+    slot = tap["slot"]
+    if slot == "result0":
+        return node.output[0]
+    if slot == "product":
+        has_bias = len(node.input) > 2 and bool(node.input[2])
+        return f"{node.output[0]}_matmul" if has_bias else node.output[0]
+    if slot.startswith("input"):
+        return node.input[int(slot[len("input"):])]
+    raise SystemExit(f"tap {tap['index']}: unknown slot {slot!r}")
+
+
+def tensor_shapes(model: onnx.ModelProto) -> dict[str, list[int]]:
+    shapes = {}
+    for value in [*model.graph.input, *model.graph.output, *model.graph.value_info]:
+        dims = value.type.tensor_type.shape.dim
+        shapes[value.name] = [d.dim_value if d.HasField("dim_value") else -1 for d in dims]
+    return shapes
+
+
+def write_ranges(taps_path: Path, prepared: Path, tensors_data_path: Path, out: Path, inputs: int) -> None:
+    """Write `ranges.json` for `rocket-compiler --quantize-ranges` (Phase 0).
+
+    Reads the tap list `rocket-quantize-taps` wrote for the import of
+    |prepared|, maps each tap to its ONNX tensor by ordinal, checks the
+    tensor's shape against the MLIR type the tap recorded, and writes ORT's
+    own calibrated min and max for it, straight out of the `TensorsData` this
+    run calibrated (`calibration_cache_path`). Any tap that cannot be mapped,
+    whose shape disagrees, or that ORT did not calibrate is an error, never a
+    skipped tap.
+    """
+    import json
+
+    import onnxruntime
+    from onnxruntime.quantization.calibrate import load_tensors_data
+
+    taps = json.loads(taps_path.read_text())
+    model = onnx.load(prepared)
+    shapes = tensor_shapes(model)
+    data = load_tensors_data(tensors_data_path)
+    entries = []
+    for tap in taps["taps"]:
+        tensor = tap_tensor_name(model.graph, tap)
+        if tap["slot"] == "product":
+            gemm = [n for n in model.graph.node if n.op_type == "Gemm"][tap["ordinal"]]
+            expected = shapes.get(gemm.output[0])
+        else:
+            expected = shapes.get(tensor)
+        if expected is not None and expected != tap["shape"]:
+            raise SystemExit(
+                f"tap {tap['index']} ({tap['op']} #{tap['ordinal']} {tap['slot']}): ONNX tensor "
+                f"{tensor!r} has shape {expected}, the MLIR operand {tap['shape']}"
+            )
+        if tensor not in data.data:
+            raise SystemExit(
+                f"tap {tap['index']} ({tap['op']} #{tap['ordinal']} {tap['slot']}): onnxruntime "
+                f"did not calibrate {tensor!r}"
+            )
+        low, high = data[tensor].range_value
+        entries.append(
+            {
+                "index": tap["index"],
+                "tensor": tensor,
+                # float(np.float32) is that float32 exactly, and Python prints
+                # the shortest decimal that round-trips it.
+                "min": float(np.asarray(low, np.float32).reshape(())),
+                "max": float(np.asarray(high, np.float32).reshape(())),
+            }
+        )
+    out.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "fingerprint": taps["fingerprint"],
+                "options": taps["options"],
+                "source": f"onnxruntime {onnxruntime.__version__} MinMax TensorsData "
+                "(tools/quantize_onnx_int8.py)",
+                "inputs": inputs,
+                "taps": entries,
+            },
+            indent=1,
+        )
+        + "\n"
+    )
+    print(f"wrote {len(entries)} tap range(s) to {out}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--input", type=Path, required=True, help="fp32 .onnx model")
@@ -764,7 +874,49 @@ def main() -> None:
         "excluded by default because torch-mlir's QLinearConv lowering "
         "segfaults on them; pass this only once that is fixed.",
     )
+    parser.add_argument(
+        "--keep-prepared",
+        type=Path,
+        metavar="PATH",
+        help="also save the model as quant_pre_process left it (batch pinned, before "
+        "any rewrite of this tool's) to PATH: the model `rocket-compiler "
+        "--quantize-ranges` quantizes (agent-docs/quantize-in-compiler-design.md)",
+    )
+    parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="stop after --keep-prepared; calibrate and quantize nothing",
+    )
+    parser.add_argument(
+        "--calibration-cache",
+        type=Path,
+        metavar="PATH",
+        help="onnxruntime's calibration_cache_path: the raw MinMax TensorsData as JSON. "
+        "Reused, not recomputed, when the file exists.",
+    )
+    parser.add_argument(
+        "--quantize-taps",
+        type=Path,
+        metavar="TAPS",
+        help="the tap list `rocket-quantize-taps` wrote for the import of the "
+        "--keep-prepared model, with the same --quantize-* options; with "
+        "--ranges-output, this run's calibrated ranges are written per tap",
+    )
+    parser.add_argument(
+        "--ranges-output",
+        type=Path,
+        metavar="RANGES",
+        help="write ranges.json for `rocket-compiler --quantize-ranges` (needs --quantize-taps)",
+    )
     args = parser.parse_args()
+    if bool(args.quantize_taps) != bool(args.ranges_output):
+        parser.error("--quantize-taps and --ranges-output go together")
+    if args.ranges_output and not args.keep_prepared:
+        # The taps index the model as quant_pre_process left it, and the
+        # --quantize-classifier split rewrites the working copy in place.
+        parser.error("--ranges-output needs --keep-prepared: the taps index that model")
+    if args.prepare_only and not args.keep_prepared:
+        parser.error("--prepare-only needs --keep-prepared")
 
     work = args.output.parent / f".{args.output.stem}.pinned.onnx"
     prepared = args.output.parent / f".{args.output.stem}.prepared.onnx"
@@ -781,6 +933,15 @@ def main() -> None:
     # far fewer quantizable tensors.
     print("running quant_pre_process")
     quant_pre_process(str(work), str(prepared), skip_symbolic_shape=False)
+    if args.keep_prepared:
+        import shutil
+
+        shutil.copyfile(prepared, args.keep_prepared)
+        print(f"kept the prepared model as {args.keep_prepared}")
+    if args.prepare_only:
+        for scratch in (work, prepared):
+            scratch.unlink(missing_ok=True)
+        return
 
     if args.calibration_dir:
         batches = load_images(
@@ -848,6 +1009,11 @@ def main() -> None:
             if op_type not in op_types:
                 op_types.append(op_type)
 
+    cache = args.calibration_cache
+    if args.ranges_output and cache is None:
+        cache = args.output.parent / f".{args.output.stem}.tensors_data.json"
+        cache.unlink(missing_ok=True)
+
     print(f"quantizing -> {args.output}")
     quantize_static(
         str(prepared),
@@ -859,7 +1025,10 @@ def main() -> None:
         weight_type=QuantType.QInt8,
         op_types_to_quantize=op_types,
         nodes_to_exclude=excluded,
+        calibration_cache_path=str(cache) if cache else None,
     )
+    if args.ranges_output:
+        write_ranges(args.quantize_taps, args.keep_prepared, cache, args.ranges_output, len(batches))
 
     if args.quantize_classifier:
         expanded = expand_contrib_qlinear_ops(args.output)
