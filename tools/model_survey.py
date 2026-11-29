@@ -716,6 +716,9 @@ def arm_row(report: dict) -> dict[str, int]:
         "cpu_sites": placement["cpu"]["dispatch_sites"],
         "contraction_cpu_sites": placement["cpu"]["contraction_dispatch_sites"],
         "hardware_jobs": summary["hardware_jobs"],
+        # Contraction-shaped ops that were never candidates (ISSUES.md P12);
+        # absent from reports written before it was recorded.
+        "uncovered": summary.get("uncovered", 0),
     }
 
 
@@ -744,7 +747,7 @@ def print_model_table(result: dict) -> None:
     print()
     print(
         f"  {'arm':10s} {'cand':>5s} {'acc':>5s} {'npu':>5s} {'cpu':>6s} "
-        f"{'conv/mm on cpu':>15s}"
+        f"{'conv/mm on cpu':>15s} {'not cand':>9s}"
     )
     for arm, data in result["arms"].items():
         row = data["placement"]
@@ -752,7 +755,7 @@ def print_model_table(result: dict) -> None:
         print(
             f"  {arm:10s} {row['candidates']:5d} {row['accepted']:5d} "
             f"{row['npu_sites']:5d} {row['cpu_sites']:6d} "
-            f"{row['contraction_cpu_sites']:15d}{size}"
+            f"{row['contraction_cpu_sites']:15d} {row.get('uncovered', 0):9d}{size}"
         )
     print()
     for arm, _, data, _ in arm_views(result):
@@ -832,7 +835,10 @@ def summarize(work_root: Path, limit: int) -> None:
         if not npu or "report" not in npu:
             continue
         report = json.loads((path.parent / npu["report"]).read_text())
-        for candidate in report["candidates"]:
+        # A contraction no matcher reads is the same question as a declined
+        # candidate -- why is this work on the CPU -- so it is pooled with
+        # them, under its own `no_matcher` status.
+        for candidate in report["candidates"] + report.get("uncovered", []):
             if candidate["decision"] != "cpu":
                 continue
             key = (candidate["status"], candidate["limit"], candidate["kind"])
@@ -843,12 +849,12 @@ def summarize(work_root: Path, limit: int) -> None:
             bucket["models"].add(model)
             if len(bucket["examples"]) < 2:
                 bucket["examples"].append(
-                    f"{model}: {candidate['shape']} [{candidate['precision']}] "
+                    f"{model}: {candidate['shape']} [{candidate.get('precision', '')}] "
                     f"{candidate['detail'][:90]}"
                 )
 
     print()
-    print("Why candidates stayed on the CPU, every model pooled:")
+    print("Why candidates (and contractions no matcher reads) stayed on the CPU, every model pooled:")
     print()
     ordered = sorted(buckets.items(), key=lambda kv: -kv[1]["count"])
     for (status, limit_class, kind), bucket in ordered[:limit]:

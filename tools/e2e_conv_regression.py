@@ -1816,7 +1816,9 @@ def write_compiled_fixture(work_dir: Path) -> None:
         + shift_lane_fixtures()
         + fc_fixture()
         + bert_ffn_fixtures()
+        + conv1d_fixtures()
     )
+    write_conv1d_fixtures(work_dir)
     rng = np.random.default_rng(20260830)
     weights = rng.uniform(-0.5, 0.5, size=(3, 3, 512, 512)).astype(np.float16)
     np.save(work_dir / "kernel.npy", weights)
@@ -2324,6 +2326,10 @@ def compile_modules(
         ("fp16_conv_pool_conv_chain", "rocket_pooling_max_executable_s2"),
         ("fp16_matmul_chain", "rocket_matmul_executable"),
         ("fp16_patchify_conv", "rocket_matmul_executable"),
+        # Both stem convolutions on the pad-1 executables, so the CNA pads.
+        ("conv1d_whisper_stem", "rocket_dynamic_pad1_executable"),
+        ("conv1d_whisper_stem_s2", "rocket_dynamic_pad1_executable_s2"),
+        ("conv1d_whisper_stem_s2_normal", "rocket_dynamic_pad1_executable_s2"),
         ("fp16_stem_space_to_depth", "rocket_pooling_max_pad1_executable_s2"),
         ("fp16_grouped_conv", "rocket_dynamic_executable"),
         ("fp16_depthwise_7x7", "rocket_dynamic_depthwise_executable"),
@@ -2847,6 +2853,68 @@ func.func @depthwise_fp16_packed_weights(%input: tensor<1x16x16x576xf16>, %init:
 # Grouped convolutions and the clone rocket-pack-weights must retarget them
 # at -- 8 groups of 8 channels.
 GROUPED_CASES = (("fp16_grouped_conv", "rocket_dynamic_executable_packed_g8"),)
+
+# Whisper-tiny's two stem convolutions (ISSUES.md P12), at their real
+# extents and in the form the ONNX import writes them: NCW f16 data widened
+# to f32, a "same" pad of 1 on the width, the bias broadcast into the init.
+# `rocket-expand-conv1d-to-conv2d` makes each a 3x3 convolution of unit
+# height whose top and bottom filter rows are zero, and the pad-1 path
+# claims it with the CNA padding both axes. (name, Cin, W, stride, data).
+CONV1D_CASES = (
+    ("conv1d_whisper_stem", 80, 3000, 1, "ternary"),
+    ("conv1d_whisper_stem_s2", 384, 3000, 2, "ternary"),
+    ("conv1d_whisper_stem_s2_normal", 384, 3000, 2, "normal"),
+)
+CONV1D_COUT = 384
+
+
+def conv1d_fixtures() -> str:
+    out = []
+    for name, cin, width, stride, _ in CONV1D_CASES:
+        cout = CONV1D_COUT
+        out_width = (width + 2 - 3) // stride + 1
+        out.append(
+            f"""
+func.func @{name}(%x: tensor<1x{cin}x{width}xf16>, %w: tensor<{cout}x{cin}x3xf16>, %b: tensor<{cout}xf16>) -> tensor<1x{cout}x{out_width}xf32> {{
+  %zero = arith.constant 0.000000e+00 : f32
+  %xe = arith.extf %x : tensor<1x{cin}x{width}xf16> to tensor<1x{cin}x{width}xf32>
+  %we = arith.extf %w : tensor<{cout}x{cin}x3xf16> to tensor<{cout}x{cin}x3xf32>
+  %be = arith.extf %b : tensor<{cout}xf16> to tensor<{cout}xf32>
+  %padded = tensor.pad %xe low[0, 0, 1] high[0, 0, 1] {{
+  ^bb0(%i: index, %j: index, %k: index):
+    tensor.yield %zero : f32
+  }} : tensor<1x{cin}x{width}xf32> to tensor<1x{cin}x{width + 2}xf32>
+  %empty = tensor.empty() : tensor<1x{cout}x{out_width}xf32>
+  %bias = linalg.broadcast ins(%be : tensor<{cout}xf32>) outs(%empty : tensor<1x{cout}x{out_width}xf32>) dimensions = [0, 2]
+  %0 = linalg.conv_1d_ncw_fcw {{dilations = dense<1> : vector<1xi64>, strides = dense<{stride}> : vector<1xi64>}}
+      ins(%padded, %we : tensor<1x{cin}x{width + 2}xf32>, tensor<{cout}x{cin}x3xf32>)
+      outs(%bias : tensor<1x{cout}x{out_width}xf32>) -> tensor<1x{cout}x{out_width}xf32>
+  return %0 : tensor<1x{cout}x{out_width}xf32>
+}}
+"""
+        )
+    return "".join(out)
+
+
+def write_conv1d_fixtures(work_dir: Path) -> None:
+    """Ternary data for the exact cases (every product and sum, at most
+    3 x 384 + 4, is exact in f16 inputs and either accumulator), and one
+    realistic-magnitude case for the tolerance check ternary data cannot
+    make: it never rounds."""
+    rng = np.random.default_rng(20261129)
+    for name, cin, width, _, data in CONV1D_CASES:
+        cout = CONV1D_COUT
+        if data == "ternary":
+            x = rng.integers(-1, 2, size=(1, cin, width)).astype(np.float16)
+            w = rng.integers(-1, 2, size=(cout, cin, 3)).astype(np.float16)
+            b = rng.integers(-4, 5, size=(cout,)).astype(np.float16)
+        else:
+            x = rng.normal(0.0, 1.0, size=(1, cin, width)).astype(np.float16)
+            w = rng.uniform(-0.05, 0.05, size=(cout, cin, 3)).astype(np.float16)
+            b = rng.uniform(-0.5, 0.5, size=(cout,)).astype(np.float16)
+        np.save(work_dir / f"{name}_input.npy", x)
+        np.save(work_dir / f"{name}_kernel.npy", w)
+        np.save(work_dir / f"{name}_bias.npy", b)
 
 
 def grouped_conv_fixture() -> str:
@@ -3529,6 +3597,18 @@ def run_compiled_gate(
             ("mixed_int8_then_depthwise_dense.npy", "mixed_int8_then_depthwise_dw.npy"),
             (0.0, 1e-2),
             (0.0, 1e-2),
+        ),
+        # ISSUES.md P12: ternary data compares exactly, the realistic case
+        # under the fp16 tolerance.
+        *(
+            Case(
+                name,
+                (f"{name}_input.npy", f"{name}_kernel.npy", f"{name}_bias.npy"),
+                (f"{name}_out_rocket.npy",),
+                0.0 if data == "ternary" else atol,
+                0.0 if data == "ternary" else rtol,
+            )
+            for name, _, _, _, data in CONV1D_CASES
         ),
     ]
     if only:
