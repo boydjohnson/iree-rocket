@@ -513,6 +513,19 @@ deliberately not raised -- it reduces to a scalar, and a dispatch plus a weight
 pack plus an output compaction to produce one number is not a trade worth
 making.
 
+A linear layer over an image-shaped activation -- ONNX `MatMul` of
+`[1,H,W,C]` by `[C,N]`, ConvNeXt's MLP -- imports as a `linalg.batch_matmul`
+over batch H whose right operand is the weight broadcast H times.
+`rocket-fold-broadcast-batch-matmul` folds that batch into the rows of one
+`[H*W,C] x [C,N]` `linalg.matmul`, which is exact because every batch element
+multiplies by the same matrix. A symbolic H or W folds the same way. A static
+export never shows the batched form, because onnxruntime fuses MatMul+Add
+into Reshape/Gemm/Reshape when every extent is known. A dynamic-H/W export
+keeps it, and before the fold ConvNeXt-Tiny's 36 MLP matmuls stayed on the
+CPU. A static unit batch (a transformer's `[1,T,C] x [C,C]`) is left to the
+spec's unit-batch fold. A right operand that differs per batch element
+(attention) is not a broadcast and is left alone.
+
 Stride-3 and stride-4 *dense* fp16 matchers exist in the spec but are **not** in
 the `foreach_match` list. Depthwise NCHW carries strides 3 and 4; depthwise NHWC
 fp16 has no strided matcher at all.

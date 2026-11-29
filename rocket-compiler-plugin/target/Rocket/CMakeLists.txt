@@ -85,6 +85,7 @@ set(_ROCKET_SRCS
   "RocketDemoteConvInputsPass.cpp"
   "RocketDropUnitChannelScalesPass.cpp"
   "RocketExpandGemvToMatmulPass.cpp"
+  "RocketFoldBroadcastBatchMatmulPass.cpp"
   "RocketBlockDiagonalGroupedConvPass.cpp"
   "RocketPatchifyConvPass.cpp"
   "RocketSpaceToDepthStemPass.cpp"
