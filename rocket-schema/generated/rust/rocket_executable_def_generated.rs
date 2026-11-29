@@ -1319,6 +1319,184 @@ impl<'a> flatbuffers::Verifiable for KernelDef {
 impl flatbuffers::SimpleToVerifyInSlice for KernelDef {}
 pub struct KernelDefUnionTableOffset {}
 
+// struct PackedFilter, aligned to 4
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq)]
+pub struct PackedFilter(pub [u8; 16]);
+impl Default for PackedFilter { 
+  fn default() -> Self { 
+    Self([0; 16])
+  }
+}
+impl core::fmt::Debug for PackedFilter {
+  fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+    f.debug_struct("PackedFilter")
+      .field("input_channels", &self.input_channels())
+      .field("output_channels", &self.output_channels())
+      .field("weights_height", &self.weights_height())
+      .field("weights_width", &self.weights_width())
+      .finish()
+  }
+}
+
+impl flatbuffers::SimpleToVerifyInSlice for PackedFilter {}
+impl flatbuffers::SafeSliceAccess for PackedFilter {}
+impl<'a> flatbuffers::Follow<'a> for PackedFilter {
+  type Inner = &'a PackedFilter;
+  #[inline]
+  fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    <&'a PackedFilter>::follow(buf, loc)
+  }
+}
+impl<'a> flatbuffers::Follow<'a> for &'a PackedFilter {
+  type Inner = &'a PackedFilter;
+  #[inline]
+  fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    flatbuffers::follow_cast_ref::<PackedFilter>(buf, loc)
+  }
+}
+impl<'b> flatbuffers::Push for PackedFilter {
+    type Output = PackedFilter;
+    #[inline]
+    fn push(&self, dst: &mut [u8], _rest: &[u8]) {
+        let src = unsafe {
+            ::core::slice::from_raw_parts(self as *const PackedFilter as *const u8, Self::size())
+        };
+        dst.copy_from_slice(src);
+    }
+}
+impl<'b> flatbuffers::Push for &'b PackedFilter {
+    type Output = PackedFilter;
+
+    #[inline]
+    fn push(&self, dst: &mut [u8], _rest: &[u8]) {
+        let src = unsafe {
+            ::core::slice::from_raw_parts(*self as *const PackedFilter as *const u8, Self::size())
+        };
+        dst.copy_from_slice(src);
+    }
+}
+
+impl<'a> flatbuffers::Verifiable for PackedFilter {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    v.in_buffer::<Self>(pos)
+  }
+}
+
+impl<'a> PackedFilter {
+  #[allow(clippy::too_many_arguments)]
+  pub fn new(
+    input_channels: u32,
+    output_channels: u32,
+    weights_height: u32,
+    weights_width: u32,
+  ) -> Self {
+    let mut s = Self([0; 16]);
+    s.set_input_channels(input_channels);
+    s.set_output_channels(output_channels);
+    s.set_weights_height(weights_height);
+    s.set_weights_width(weights_width);
+    s
+  }
+
+  pub fn input_channels(&self) -> u32 {
+    let mut mem = core::mem::MaybeUninit::<u32>::uninit();
+    unsafe {
+      core::ptr::copy_nonoverlapping(
+        self.0[0..].as_ptr(),
+        mem.as_mut_ptr() as *mut u8,
+        core::mem::size_of::<u32>(),
+      );
+      mem.assume_init()
+    }.from_little_endian()
+  }
+
+  pub fn set_input_channels(&mut self, x: u32) {
+    let x_le = x.to_little_endian();
+    unsafe {
+      core::ptr::copy_nonoverlapping(
+        &x_le as *const u32 as *const u8,
+        self.0[0..].as_mut_ptr(),
+        core::mem::size_of::<u32>(),
+      );
+    }
+  }
+
+  pub fn output_channels(&self) -> u32 {
+    let mut mem = core::mem::MaybeUninit::<u32>::uninit();
+    unsafe {
+      core::ptr::copy_nonoverlapping(
+        self.0[4..].as_ptr(),
+        mem.as_mut_ptr() as *mut u8,
+        core::mem::size_of::<u32>(),
+      );
+      mem.assume_init()
+    }.from_little_endian()
+  }
+
+  pub fn set_output_channels(&mut self, x: u32) {
+    let x_le = x.to_little_endian();
+    unsafe {
+      core::ptr::copy_nonoverlapping(
+        &x_le as *const u32 as *const u8,
+        self.0[4..].as_mut_ptr(),
+        core::mem::size_of::<u32>(),
+      );
+    }
+  }
+
+  pub fn weights_height(&self) -> u32 {
+    let mut mem = core::mem::MaybeUninit::<u32>::uninit();
+    unsafe {
+      core::ptr::copy_nonoverlapping(
+        self.0[8..].as_ptr(),
+        mem.as_mut_ptr() as *mut u8,
+        core::mem::size_of::<u32>(),
+      );
+      mem.assume_init()
+    }.from_little_endian()
+  }
+
+  pub fn set_weights_height(&mut self, x: u32) {
+    let x_le = x.to_little_endian();
+    unsafe {
+      core::ptr::copy_nonoverlapping(
+        &x_le as *const u32 as *const u8,
+        self.0[8..].as_mut_ptr(),
+        core::mem::size_of::<u32>(),
+      );
+    }
+  }
+
+  pub fn weights_width(&self) -> u32 {
+    let mut mem = core::mem::MaybeUninit::<u32>::uninit();
+    unsafe {
+      core::ptr::copy_nonoverlapping(
+        self.0[12..].as_ptr(),
+        mem.as_mut_ptr() as *mut u8,
+        core::mem::size_of::<u32>(),
+      );
+      mem.assume_init()
+    }.from_little_endian()
+  }
+
+  pub fn set_weights_width(&mut self, x: u32) {
+    let x_le = x.to_little_endian();
+    unsafe {
+      core::ptr::copy_nonoverlapping(
+        &x_le as *const u32 as *const u8,
+        self.0[12..].as_mut_ptr(),
+        core::mem::size_of::<u32>(),
+      );
+    }
+  }
+
+}
+
 pub enum Conv2DDefOffset {}
 #[derive(Copy, Clone, PartialEq)]
 
@@ -1366,6 +1544,7 @@ impl<'a> Conv2DDef<'a> {
   pub const VT_RUNTIME_LAYOUT: flatbuffers::VOffsetT = 60;
   pub const VT_GROUPS: flatbuffers::VOffsetT = 62;
   pub const VT_PER_CHANNEL_SCALE: flatbuffers::VOffsetT = 64;
+  pub const VT_PACKED_FILTER: flatbuffers::VOffsetT = 66;
 
   #[inline]
   pub fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -1377,6 +1556,7 @@ impl<'a> Conv2DDef<'a> {
     args: &'args Conv2DDefArgs<'args>
   ) -> flatbuffers::WIPOffset<Conv2DDef<'bldr>> {
     let mut builder = Conv2DDefBuilder::new(_fbb);
+    if let Some(x) = args.packed_filter { builder.add_packed_filter(x); }
     builder.add_groups(args.groups);
     if let Some(x) = args.runtime_quantization { builder.add_runtime_quantization(x); }
     builder.add_pad_left(args.pad_left);
@@ -1536,6 +1716,10 @@ impl<'a> Conv2DDef<'a> {
   pub fn per_channel_scale(&self) -> bool {
     self._tab.get::<bool>(Conv2DDef::VT_PER_CHANNEL_SCALE, Some(false)).unwrap()
   }
+  #[inline]
+  pub fn packed_filter(&self) -> Option<&'a PackedFilter> {
+    self._tab.get::<PackedFilter>(Conv2DDef::VT_PACKED_FILTER, None)
+  }
 }
 
 impl flatbuffers::Verifiable for Conv2DDef<'_> {
@@ -1576,6 +1760,7 @@ impl flatbuffers::Verifiable for Conv2DDef<'_> {
      .visit_field::<bool>("runtime_layout", Self::VT_RUNTIME_LAYOUT, false)?
      .visit_field::<u32>("groups", Self::VT_GROUPS, false)?
      .visit_field::<bool>("per_channel_scale", Self::VT_PER_CHANNEL_SCALE, false)?
+     .visit_field::<PackedFilter>("packed_filter", Self::VT_PACKED_FILTER, false)?
      .finish();
     Ok(())
   }
@@ -1612,6 +1797,7 @@ pub struct Conv2DDefArgs<'a> {
     pub runtime_layout: bool,
     pub groups: u32,
     pub per_channel_scale: bool,
+    pub packed_filter: Option<&'a PackedFilter>,
 }
 impl<'a> Default for Conv2DDefArgs<'a> {
   #[inline]
@@ -1648,6 +1834,7 @@ impl<'a> Default for Conv2DDefArgs<'a> {
       runtime_layout: false,
       groups: 1,
       per_channel_scale: false,
+      packed_filter: None,
     }
   }
 }
@@ -1782,6 +1969,10 @@ impl<'a: 'b, 'b> Conv2DDefBuilder<'a, 'b> {
     self.fbb_.push_slot::<bool>(Conv2DDef::VT_PER_CHANNEL_SCALE, per_channel_scale, false);
   }
   #[inline]
+  pub fn add_packed_filter(&mut self, packed_filter: &PackedFilter) {
+    self.fbb_.push_slot_always::<&PackedFilter>(Conv2DDef::VT_PACKED_FILTER, packed_filter);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a>) -> Conv2DDefBuilder<'a, 'b> {
     let start = _fbb.start_table();
     Conv2DDefBuilder {
@@ -1830,6 +2021,7 @@ impl core::fmt::Debug for Conv2DDef<'_> {
       ds.field("runtime_layout", &self.runtime_layout());
       ds.field("groups", &self.groups());
       ds.field("per_channel_scale", &self.per_channel_scale());
+      ds.field("packed_filter", &self.packed_filter());
       ds.finish()
   }
 }
@@ -2460,6 +2652,7 @@ impl<'a> MatmulDef<'a> {
   pub const VT_RUNTIME_DENSE_READERS: flatbuffers::VOffsetT = 32;
   pub const VT_WEIGHTS_PACKED: flatbuffers::VOffsetT = 34;
   pub const VT_RUNTIME_LAYOUT: flatbuffers::VOffsetT = 36;
+  pub const VT_PACKED_FILTER: flatbuffers::VOffsetT = 38;
 
   #[inline]
   pub fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -2471,6 +2664,7 @@ impl<'a> MatmulDef<'a> {
     args: &'args MatmulDefArgs<'args>
   ) -> flatbuffers::WIPOffset<MatmulDef<'bldr>> {
     let mut builder = MatmulDefBuilder::new(_fbb);
+    if let Some(x) = args.packed_filter { builder.add_packed_filter(x); }
     if let Some(x) = args.runtime_dimensions { builder.add_runtime_dimensions(x); }
     builder.add_activation_cmp(args.activation_cmp);
     builder.add_truncate_bits(args.truncate_bits);
@@ -2560,6 +2754,10 @@ impl<'a> MatmulDef<'a> {
   pub fn runtime_layout(&self) -> bool {
     self._tab.get::<bool>(MatmulDef::VT_RUNTIME_LAYOUT, Some(false)).unwrap()
   }
+  #[inline]
+  pub fn packed_filter(&self) -> Option<&'a PackedFilter> {
+    self._tab.get::<PackedFilter>(MatmulDef::VT_PACKED_FILTER, None)
+  }
 }
 
 impl flatbuffers::Verifiable for MatmulDef<'_> {
@@ -2586,6 +2784,7 @@ impl flatbuffers::Verifiable for MatmulDef<'_> {
      .visit_field::<bool>("runtime_dense_readers", Self::VT_RUNTIME_DENSE_READERS, false)?
      .visit_field::<bool>("weights_packed", Self::VT_WEIGHTS_PACKED, false)?
      .visit_field::<bool>("runtime_layout", Self::VT_RUNTIME_LAYOUT, false)?
+     .visit_field::<PackedFilter>("packed_filter", Self::VT_PACKED_FILTER, false)?
      .finish();
     Ok(())
   }
@@ -2608,6 +2807,7 @@ pub struct MatmulDefArgs<'a> {
     pub runtime_dense_readers: bool,
     pub weights_packed: bool,
     pub runtime_layout: bool,
+    pub packed_filter: Option<&'a PackedFilter>,
 }
 impl<'a> Default for MatmulDefArgs<'a> {
   #[inline]
@@ -2630,6 +2830,7 @@ impl<'a> Default for MatmulDefArgs<'a> {
       runtime_dense_readers: false,
       weights_packed: false,
       runtime_layout: false,
+      packed_filter: None,
     }
   }
 }
@@ -2708,6 +2909,10 @@ impl<'a: 'b, 'b> MatmulDefBuilder<'a, 'b> {
     self.fbb_.push_slot::<bool>(MatmulDef::VT_RUNTIME_LAYOUT, runtime_layout, false);
   }
   #[inline]
+  pub fn add_packed_filter(&mut self, packed_filter: &PackedFilter) {
+    self.fbb_.push_slot_always::<&PackedFilter>(MatmulDef::VT_PACKED_FILTER, packed_filter);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a>) -> MatmulDefBuilder<'a, 'b> {
     let start = _fbb.start_table();
     MatmulDefBuilder {
@@ -2742,6 +2947,7 @@ impl core::fmt::Debug for MatmulDef<'_> {
       ds.field("runtime_dense_readers", &self.runtime_dense_readers());
       ds.field("weights_packed", &self.weights_packed());
       ds.field("runtime_layout", &self.runtime_layout());
+      ds.field("packed_filter", &self.packed_filter());
       ds.finish()
   }
 }

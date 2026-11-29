@@ -226,6 +226,9 @@ struct RocketConv2dConfig {
   // the BS plane's multiplier lanes. Requantized int8 with a runtime output
   // scale only.
   bool perChannelScale = false;
+  // Conv2DDef.packed_filter: [Cin, Cout, KH, KW] the packed stream was
+  // packed for, set by rocket-pack-weights beside weights_packed.
+  std::optional<std::array<uint32_t, 4>> packedFilter;
 };
 
 struct RocketFullyConnectedConfig {
@@ -340,6 +343,8 @@ struct RocketMatmulConfig {
   bool runtimeLayout = false;
   // See RocketConv2dConfig::weightsPacked (MatmulDef.weights_packed).
   bool weightsPacked = false;
+  // See RocketConv2dConfig::packedFilter: [K, N, 1, 1].
+  std::optional<std::array<uint32_t, 4>> packedFilter;
 };
 
 LogicalResult
@@ -401,6 +406,37 @@ bool parseOptionalBool(DictionaryAttr config, StringRef key, bool &flag,
     return false;
   }
   flag = boolAttr.getValue();
+  return true;
+}
+
+// `packed_filter = array<i32: Cin, Cout, KH, KW>`: the filter
+// rocket-pack-weights packed the weights binding for (*Def.packed_filter).
+// Only meaningful beside `weights_packed`, and every extent is positive.
+template <typename DiagFn>
+bool parsePackedFilter(DictionaryAttr config, bool weightsPacked,
+                       std::optional<std::array<uint32_t, 4>> &filter,
+                       DiagFn &&diagFn) {
+  Attribute attr = config.get("packed_filter");
+  if (!attr) {
+    return true;
+  }
+  auto array = llvm::dyn_cast<DenseI32ArrayAttr>(attr);
+  if (!array || array.size() != 4 ||
+      llvm::any_of(array.asArrayRef(), [](int32_t v) { return v <= 0; })) {
+    diagFn() << "rocket backend: optional 'packed_filter' config value must "
+                "be four positive i32 extents [Cin, Cout, KH, KW]";
+    return false;
+  }
+  if (!weightsPacked) {
+    diagFn() << "rocket backend: 'packed_filter' is only meaningful with "
+                "'weights_packed'";
+    return false;
+  }
+  std::array<uint32_t, 4> extents;
+  for (unsigned i = 0; i < 4; ++i) {
+    extents[i] = static_cast<uint32_t>(array[i]);
+  }
+  filter = extents;
   return true;
 }
 
@@ -482,6 +518,10 @@ std::optional<RocketConv2dConfig> buildRocketConv2dConfigFromTarget(
     return std::nullopt;
   }
   if (!parseOptionalBool(config, "weights_packed", shape.weightsPacked,
+                         diagFn)) {
+    return std::nullopt;
+  }
+  if (!parsePackedFilter(config, shape.weightsPacked, shape.packedFilter,
                          diagFn)) {
     return std::nullopt;
   }
@@ -1522,6 +1562,16 @@ std::optional<RocketMatmulConfig> buildRocketMatmulConfigFromTarget(
                          diagFn)) {
     return std::nullopt;
   }
+  if (!parsePackedFilter(config, shape.weightsPacked, shape.packedFilter,
+                         diagFn)) {
+    return std::nullopt;
+  }
+  if (shape.packedFilter && ((*shape.packedFilter)[2] != 1 ||
+                             (*shape.packedFilter)[3] != 1)) {
+    diagFn() << "rocket backend: a matmul's 'packed_filter' is its 1x1 "
+                "lowering, [K, N, 1, 1]";
+    return std::nullopt;
+  }
   return shape;
 }
 
@@ -1815,7 +1865,11 @@ public:
           iree_hal_rocket_MatmulDef_runtime_layout_add(
               builder, matmulShape->runtimeLayout) ||
           iree_hal_rocket_MatmulDef_weights_packed_add(
-              builder, matmulShape->weightsPacked)) {
+              builder, matmulShape->weightsPacked) ||
+          (matmulShape->packedFilter &&
+           iree_hal_rocket_MatmulDef_packed_filter_create(
+               builder, (*matmulShape->packedFilter)[0], (*matmulShape->packedFilter)[1],
+               (*matmulShape->packedFilter)[2], (*matmulShape->packedFilter)[3]))) {
         return variantOp.emitOpError()
                << "failed to build Rocket matmul definition";
       }
@@ -2046,7 +2100,11 @@ public:
               builder, convShape->weightsPacked) ||
           iree_hal_rocket_Conv2DDef_groups_add(builder, convShape->groups) ||
           iree_hal_rocket_Conv2DDef_per_channel_scale_add(
-              builder, convShape->perChannelScale)) {
+              builder, convShape->perChannelScale) ||
+          (convShape->packedFilter &&
+           iree_hal_rocket_Conv2DDef_packed_filter_create(
+               builder, (*convShape->packedFilter)[0], (*convShape->packedFilter)[1],
+               (*convShape->packedFilter)[2], (*convShape->packedFilter)[3]))) {
         return variantOp.emitOpError()
                << "failed to populate Rocket convolution definition";
       }

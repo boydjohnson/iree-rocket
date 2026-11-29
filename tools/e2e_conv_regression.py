@@ -2235,6 +2235,8 @@ def compile_modules(
     # The packed-weight cases exist to run the driver's direct-bind path. If
     # rocket-pack-weights stopped packing one it would still pass, through
     # the runtime packer, so each must dispatch at its `_packed` clone here.
+    # A clone records the one filter it was packed for (`packed_filter`), so
+    # each further filter shape of an executable gets a uniqued `_packed_<n>`.
     pinned_text = pinned.read_text()
     for function, executable in PACKED_WEIGHT_CASES:
         match = re.search(
@@ -2244,7 +2246,8 @@ def compile_modules(
             re.DOTALL,
         )
         if match is None or not re.search(
-            r"flow\.dispatch @" + re.escape(executable) + r"_packed::", match.group("body")
+            r"flow\.dispatch @" + re.escape(executable) + r"_packed(?:_\d+)?::",
+            match.group("body"),
         ):
             raise SystemExit(
                 f"{function} was not packed by rocket-pack-weights; the differential "
@@ -2252,7 +2255,8 @@ def compile_modules(
             )
     # The grouped convolution must reach the per-slice lowering, not just the
     # block-diagonal dense one: rocket-pack-weights retargets it at the
-    # `_packed_g<groups>` clone (Conv2DDef.groups).
+    # `_packed_g<groups>` clone (Conv2DDef.groups), uniqued like the dense
+    # clones when the executable has more than one grouped filter shape.
     for function, executable in GROUPED_CASES:
         match = re.search(
             rf"util\.func public @{re.escape(function)}\b(?P<body>.*?)"
@@ -2261,7 +2265,7 @@ def compile_modules(
             re.DOTALL,
         )
         if match is None or not re.search(
-            r"flow\.dispatch @" + re.escape(executable) + r"::", match.group("body")
+            r"flow\.dispatch @" + re.escape(executable) + r"(?:_\d+)?::", match.group("body")
         ):
             raise SystemExit(
                 f"{function} was not packed as a grouped convolution; the differential "

@@ -37,14 +37,17 @@
 ]>
 
 module {
-  // The clone's target attr is the original's plus the flag; it prints
+  // The clone's target attr is the original's plus the flag and the filter
+  // it was packed for, `packed_filter = [Cin, Cout, KH, KW]`; it prints
   // first, as an alias, and the clone follows its source.
   // The grouped clone's target additionally carries `groups`. Each clone
-  // goes straight after its source, so the later-made grouped one prints
-  // first.
-  // CHECK: #hal.executable.target<"rocket", "rocket-flatbuffer-v1", {{{.*}}groups = 2 : i32{{.*}}weights_packed = true
-  // CHECK: #hal.executable.target<"rocket", "rocket-flatbuffer-v1", {{{.*}}weights_packed = true
+  // goes straight after its source, so the later-made ones print first: the
+  // second dense geometry's, then the grouped one, then the first.
+  // CHECK: #hal.executable.target<"rocket", "rocket-flatbuffer-v1", {{{.*}}packed_filter = array<i32: 24, 40, 1, 1>{{.*}}weights_packed = true
+  // CHECK: #hal.executable.target<"rocket", "rocket-flatbuffer-v1", {{{.*}}groups = 2 : i32{{.*}}packed_filter = array<i32: 64, 64, 1, 1>{{.*}}weights_packed = true
+  // CHECK: #hal.executable.target<"rocket", "rocket-flatbuffer-v1", {{{.*}}packed_filter = array<i32: 24, 40, 3, 3>{{.*}}weights_packed = true
   // CHECK: hal.executable private @rocket_dynamic_executable {
+  // CHECK: hal.executable private @rocket_dynamic_executable_packed_0 {
   // CHECK: hal.executable private @rocket_dynamic_executable_packed_g2 {
   // CHECK: hal.executable private @rocket_dynamic_executable_packed {
   hal.executable private @rocket_dynamic_executable {
@@ -164,6 +167,26 @@ module {
     %dynamic = flow.tensor.reshape %filter : tensor<1x1x64x64xf16> -> tensor<?x?x?x?xf16>{%c1_idx, %c1_idx, %c64_idx, %c64_idx}
     %out = flow.dispatch @rocket_dynamic_executable::@rocket_dynamic_conv2d_v1::@rocket_dynamic_conv2d(%c8, %c8, %c64, %c64, %c1, %c1, %zero, %input, %dynamic, %bias) : (i32, i32, i32, i32, i32, i32, i32, tensor<1x8x8x64xf16>, tensor<?x?x?x?xf16>{%c1_idx, %c1_idx, %c64_idx, %c64_idx}, tensor<64xf16>) -> tensor<1x8x8x64xf16>
     util.return %out : tensor<1x8x8x64xf16>
+  }
+
+  // A second filter shape on the same executable: a clone records one
+  // `packed_filter` (Cin, Cout, KH, KW), because the executable leaves all
+  // four to push constants and the runtime refuses a dispatch that resolves
+  // to another (runtime-shapes-design.md D2). So a 1x1 24 -> 40 filter gets
+  // its own clone, while the two 3x3 24 -> 40 dispatches above share theirs.
+  // Cin pads to 32: 1 * 1 * 32 * 40 * 2 = 2560 bytes.
+  util.global private @__constant_pointwise <inlining_policy = #util.inline.never> = dense<0.500000e+00> : tensor<1x1x24x40xf16>
+  // CHECK-LABEL: util.func public @second_geometry
+  // CHECK: flow.dispatch @rocket_dynamic_executable_packed_0::@rocket_dynamic_conv2d_v1::@rocket_dynamic_conv2d({{.*}}) : ({{.*}}tensor<2560xi8>
+  util.func public @second_geometry(%input: tensor<1x8x8x24xf16>, %bias: tensor<40xf16>) -> tensor<1x8x8x40xf16> {
+    %c8 = arith.constant 8 : i32
+    %c24 = arith.constant 24 : i32
+    %c40 = arith.constant 40 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant 0 : i32
+    %filter = util.global.load immutable @__constant_pointwise : tensor<1x1x24x40xf16>
+    %out = flow.dispatch @rocket_dynamic_executable::@rocket_dynamic_conv2d_v1::@rocket_dynamic_conv2d(%c8, %c8, %c24, %c40, %c1, %c1, %zero, %input, %filter, %bias) : (i32, i32, i32, i32, i32, i32, i32, tensor<1x8x8x24xf16>, tensor<1x1x24x40xf16>, tensor<40xf16>) -> tensor<1x8x8x40xf16>
+    util.return %out : tensor<1x8x8x40xf16>
   }
 
 }
