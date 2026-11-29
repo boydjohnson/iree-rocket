@@ -28,8 +28,11 @@ runs it started on an idle board, but they have not been repeated.
 
 Max |err| against the f32 oracle, NPU arm / CPU arm: bge_small 0.0042 / 0.0000078
 (reference sd 0.47), whisper 0.30 / 0.76 (sd 1.38), segformer 0.091 / 0.091
-(sd 3.0), smollm2 0.157 / 0.020 (sd 2.5). The Whisper CPU arm is the *less*
-accurate one; that is not explained yet (see below).
+(sd 3.0), smollm2 0.157 / 0.020 (sd 2.5). Whisper's CPU arm only *looks* less
+accurate: both arms' worst element is the same ill-conditioned one, whose fp16
+error moves between 0.015 and 0.57 when the input moves by one f16 ulp, and
+their mean |err| is the same (0.00182 / 0.00181). See C18 in
+[issues-resolved.md](issues-resolved.md).
 
 ## What stayed on the CPU, and why
 
@@ -53,9 +56,9 @@ Op kinds by site (NPU / CPU):
 
 ## Findings
 
-Findings 1, 2 and 3 and the Whisper CPU-arm error are tracked as open issues
-in [ISSUES.md](../ISSUES.md): P12 (Conv1d), P11 (the M and N ceilings), P13
-(SmolLM2 against Qwen3) and C18 (Whisper's CPU arm).
+Findings 1, 2 and 3 are tracked as open issues in [ISSUES.md](../ISSUES.md):
+P12 (Conv1d), P11 (the M and N ceilings) and P13 (SmolLM2 against Qwen3). The
+Whisper CPU-arm error was C18, closed as not a defect.
 
 1. **Whisper's two `Conv1d`s are not candidates at all.** The report counts 24
    candidates, which is exactly the 4 layers x 6 projections; the stem convs
@@ -104,7 +107,7 @@ in [ISSUES.md](../ISSUES.md): P12 (Conv1d), P11 (the M and N ceilings), P13
 
 ## Not done
 
-Open: P11, P12, P13 and C18 in [ISSUES.md](../ISSUES.md) carry the next steps
+Open: P11, P12 and P13 in [ISSUES.md](../ISSUES.md) carry the next steps
 for the items below that are about the stack rather than about the survey.
 
 - No Whisper decoder (cross-attention), no decode step for SmolLM2, no Llama-3.2-1B
@@ -112,7 +115,8 @@ for the items below that are about the stack rather than about the survey.
   writes), no int8 arms.
 - Single runs; the SmolLM2 and Whisper numbers want a paired repeat before being
   quoted as ratios.
-- The Whisper CPU arm's larger error against the f32 oracle was not investigated.
+- The Whisper CPU arm's larger max error was investigated later (C18): one
+  element's fp16 noise, not the arm.
 
 ## Reproducing
 

@@ -1780,6 +1780,71 @@ What was settled and how, newest first, in place of the narratives — those are
 in this file's git history (`git log -p ISSUES.md`). Everything cited below is
 something that still exists: a commit, a file, or a memory.
 
+**C18 (S2): Whisper-tiny's CPU arm was not less accurate than its NPU arm —
+2026-11-29. Not a defect: every fp16 arm's max |err| is the same one
+ill-conditioned element, and where that element lands is fp16 rounding
+noise.** The survey scored the encoder's fp16 arms against the f32 ORT oracle
+at max |err| 0.76 (CPU, `--no-offload`) and 0.30 (NPU; 0.0956 once P12 moved
+the stem `Conv1d`s to the NPU), which read as the CPU arm being worse.
+Measured on the host (x86, IREE llvm-cpu) and on the board's A76
+(`rocket-compiler --no-offload`, aarch64), against the survey's own
+artifacts (`survey/p12/{base,new}/whisper_tiny_encoder` in the P12
+worktree).
+
+- **The CPU codegen is exact at f32 [verified].** The f32 import on the CPU
+  arm is 1e-4 from ORT f32 on the host and 3e-4 on the board; every
+  intermediate is within 3.4e-3 (layer 3's 488-magnitude `fc1` and `fc2`
+  outputs) and within 2.2e-4 everywhere before them.
+- **It is one element [verified].** Every fp16 arm's worst element is token
+  534, channel 354 (the residual stream's outlier channel). Away from that
+  token, every IREE arm is within 0.023-0.049. Mean |err| is 0.00180-0.00183
+  in all of them: board CPU, host CPU, NPU before and after P12.
+- **Where it lands is noise [verified].** With one module on the host,
+  moving 1% of the input elements by one f16 ulp (and recomputing the
+  oracle) moves that element's error between 0.015 and 0.57; the mean does
+  not move (0.00178-0.00183). ORT's own fp16 run of the same graph lands
+  between 0.015 and 1.39 there over the same inputs. Its answer also moves
+  with its thread count: its max |err| on the surveyed input is 0.59 at
+  one thread and 1.36 at eight. Exposing 45 intermediates as outputs
+  moved the board CPU arm from 0.76 to 0.045, and left the host's 0.258
+  bit-identical. So 0.76, 0.30 and 0.0956 are three draws from one
+  distribution, and their order means nothing.
+- **What makes the element sensitive [verified].** The error is born in
+  layer 3's self-attention. On the host it is all in head 2's query for
+  token 534 (0.236 of the 0.253 that reaches the output). Head 2 attends
+  that token to keys 526, 524 and 1499, two of which are outlier tokens. A
+  ~1-ulp error in the token's `self_attn_layer_norm` row (max 0.0087) tilts
+  those weights. The board's row has a slightly *larger* error (0.0114) and
+  carries only −0.017. `fc1` unit 1430 at that token is a condition-23
+  contraction (terms of ±10 summing to 13.8). It turns the attention
+  output's error into ±1 there, and `fc2`'s largest weight in column 354
+  (−0.38) carries it to the output. Random half-ulp noise on that same row
+  gives an output sd of only 0.011, so what decides the size is the
+  *direction* of the arm's rounding error, set by everything upstream. None
+  of the operators is wrong: the `LayerNormalization` statistics are good to
+  4e-5 relative (f32 stash, as `stash_type=1` asks), and `fc2` given the
+  same input is condition 1.
+- **The stem convolutions were never the suspect they looked like.** The
+  exporter's ORT BASIC constant fold (`ort_constant_fold` in
+  `tools/export_onnx.py`) saves the graph after ORT's CPU provider has
+  inserted its `InsertedPrecisionFreeCast_` regions, so the fp16 export
+  already runs the whole stem (both `Conv1d`s, both GELUs, the transpose and
+  the position add) in f32 with f32 copies of the f16 weights. That is the
+  `conv_3000x384x3x80_f32xf16xf32` dispatch. On both CPU arms `conv1`
+  matches ORT f32 to 3e-6. `conv2` is off by 4e-4, and so is ORT's own fp16
+  run: that is the f16-rounded weights, not the conv. P12's 0.299 -> 0.0956
+  was a redraw.
+- **Reproducer and gate**: `tools/fixtures/c18_whisper_fp16_spread.py
+  --survey-dir <whisper work dir>` (host only, about five minutes). It gates
+  what should hold (the f32 import is exact; the fp16 mean |err| is the same
+  on every nudged input) and prints the max |err| spread without gating it.
+  At the defaults: max 0.025-0.568, mean within 2.8%.
+- **Lesson for the survey**: on an fp16 arm, max |err| measures how noisy
+  the worst element is, not the arm. Compare arms on mean |err| or on the
+  arm-to-arm diff, and read a max-error gap only after checking it is not
+  one element. `result.json` already carries `mean_abs_err`; it said
+  0.00182 vs 0.00181 from the start.
+
 **C14 (S2): the HuggingFace float16-converter ViT was not computable in f16
 as written; ONNX Runtime only ever ran it in f32 — 2026-11-29. Fixed at
 import: IREE fp16 max|diff| 6.02 -> 0.0098 against the f32 oracle (ORT's own

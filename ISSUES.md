@@ -27,10 +27,11 @@ is which MLIR operations the hardware could run but no compiled model reaches
 yet.
 
 Reordered and re-ranked 2026-11-29 at main `7f8fbc6`; C11 (it did not
-reproduce) and C14 (root-caused, fixed at import) closed the same day and the
-ranks below were renumbered. The old "Suggested
-order" (last revised 2026-11-25) is kept in the archive, because its history of
-overturned verdicts is the context for several entries below.
+reproduce), C14 (root-caused, fixed at import) and C18 (not a defect: fp16
+noise at one element) closed the same day and the ranks below were
+renumbered. The old "Suggested order" (last revised 2026-11-25) is kept in the
+archive, because its history of overturned verdicts is the context for several
+entries below.
 
 **Denominator warning.** The NPU has run at 600 MHz, not 200, since 2026-09-09.
 Any board number in an open entry taken before that date has an inflated
@@ -49,14 +50,13 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 | 2 | [P10](#p10-s3--iree-compiles-the-cpu-softmax-with-a-4-wide-vector-tile-a-16-wide-tile-is-bit-identical-and-139x-faster-and-nothing-in-this-stack-can-set-it) | S3 | CPU softmax 4-wide tile; 16-wide is bit-identical and 1.39x on the kernel | First CPU lowering hook (a tuning spec); must apply to both arms |
 | 3 | [P12](#p12-s3--rank-3-convolutions-conv1d-never-reach-a-matcher-and-the-placement-report-cannot-show-it) | S3 | Conv1d never reaches a matcher, and the placement report cannot see it | **Fixed on `claude/p12-conv1d-lowering-e85554`, not merged**: both Whisper stem convs on the NPU, exact; the report names every non-candidate contraction. Move to Closed on merge |
 | 4 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | Rewrite constant-index `Gather` to `Slice` at import |
-| 5 | [C18](#c18-s2--whisper-tiny-encoders-cpu-arm-is-less-accurate-than-its-npu-arm-against-the-f32-oracle-and-nobody-knows-why) | S2 | Whisper-tiny CPU arm is the *less* accurate one (0.76 vs 0.30) | Run the CPU arm at f32 and layer-diff against ORT |
-| 6 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
-| 7 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
-| 8 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
-| 9 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
-| 10 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
-| 11 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
-| 12 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
+| 5 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
+| 6 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
+| 7 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
+| 8 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
+| 9 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
+| 10 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
+| 11 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
 
 **What the ranking assumes.** The offload now beats a fair `--no-offload` arm
 on every surveyed model, so a new offload's bar is "does this op do more work
@@ -91,6 +91,7 @@ means the same-named section of that file.
 | C15 | S3 | Attention offloads correctly and is **slower** on every arm measured; implemented, off by default | see entry |
 | C16 | S2 | A pooling program with an unread trailing row poisoned the core | 2026-11-23 |
 | C17 | S1 | Dense (`Cin <= 4`) feature DMA reads past its input; the int8 stem hang | 2026-11-23 |
+| C18 | S2 | Whisper-tiny's CPU arm was not less accurate: every fp16 arm's max\|err\| is one ill-conditioned element (token 534) whose error moves 0.015-0.57 when the input moves by one f16 ulp; mean error is the same in every arm and the f32 import is exact | 2026-11-29 |
 | P2 | S3 | Cross-op chaining proven for fp16; ResNet50 169 -> 114 ms bit-identically | 2026-09-08 |
 | P5 | S3 | A pool submit does not cost 507 ms on this board | 2026-09-04 |
 | P6 | S3 | Constant-weight repacking (30% of MobileNetV2 fp16) closed itself | 2026-09-07 |
@@ -771,7 +772,11 @@ now writes f16 instead of f32. The CPU site count stays at 65 because the
 GELU after each convolution is now its own CPU dispatch instead of being
 fused into the convolution's. The NPU arm is about 33 ms (5%) faster. The
 CPU time of the two convolutions was not profiled, so this run does not say
-how the 33 ms splits. The error drop is a lead for C18.
+how the 33 ms splits. The error drop is **not** evidence about the stem
+convolutions: C18 showed that every fp16 arm's max|err| on this model is the
+same one element, which moves between 0.015 and 0.57 when the input moves
+by one f16 ulp, and that the stem convolutions match ORT f32 to 4e-4 on the
+CPU arm.
 
 Gates:
 
@@ -824,46 +829,6 @@ The note records that this removes the divides and would help static models
 too. It changes every model with such
 a gather, so it needs the full byte gate (twelve builds identical apart from
 the library hash) before it lands.
-
----
-
-## C18 (S2) — Whisper-tiny encoder's CPU arm is less accurate than its NPU arm against the f32 oracle, and nobody knows why
-
-Found 2026-11-29 ([survey-multimodal.md](agent-docs/survey-multimodal.md),
-"Not done"). Max |err| against the f32 ONNX Runtime oracle, reference sd 1.38:
-**NPU arm 0.30, CPU arm 0.76**. In the pilot's other models the CPU arm is at least as
-accurate as the NPU arm (bge_small 0.0000078 against 0.0042; SmolLM2 0.020
-against 0.157; SegFormer equal), which is what you expect: the CPU arm computes in higher
-precision than the fp16 NPU. Whisper reverses it.
-
-**Why this matters beyond Whisper.** The CPU arm is the baseline every
-speedup in the survey is measured against and the thing a model's correctness
-is judged by. If it is wrong here, the cause is either the import (the same
-class as C14: fp16 that ONNX Runtime quietly computes in f32 and IREE
-computes as written) or IREE's CPU codegen, and either could be live in other models without a visible symptom.
-[hypothesis] The Whisper encoder was run at fp16, so its CPU arm is
-IREE's fp16 CPU codegen, which this repo has measured as slow (1.76x worse
-than f32 on an A76); nothing says its accuracy has been checked on this
-model.
-
-**Next step.** Run the CPU arm from an f32 import of the same model, then
-diff layer by layer against ORT. It is **not** C14's mechanism: that was a
-decomposed f16 LayerNorm overflowing, and this export uses native
-`LayerNormalization` (9 of them, no f16 `ReduceMean`), which IREE computes
-correctly in f16 even at a row std of 50 [verified 2026-11-29, host CPU]. The
-C14 method still applies -- expose intermediates as ORT outputs, and read
-ORT's optimized graph (`SessionOptions.optimized_model_filepath`) for
-`InsertedPrecisionFreeCast_` nodes, which mark ops ORT silently ran in f32.
-
-**Lead (2026-11-29, P12) [measured].** Moving only the two stem
-convolutions from the CPU to the NPU took the NPU arm's error from 0.299 to
-**0.0956**, with top-5 now matching the oracle. The NPU computes those
-convolutions with f16 inputs. The CPU dispatch they replaced
-(`conv_3000x384x3x80_f32xf16xf32`) read an f32 input. So most of the NPU
-arm's old error came from the CPU-compiled stem convolutions, not from the
-fp16 NPU. The CPU arm still runs them, which makes them the first suspect
-for its 0.76: diff the first conv's output against ORT before the
-layer-wise diff.
 
 ---
 
