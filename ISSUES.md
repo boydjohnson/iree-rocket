@@ -47,7 +47,7 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
 | 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs 2026-11-29, exact; Qwen3 prefill 1314 -> 721 ms, BLIP flat, decode +3 ms. Next: fan a split's slices across the 3 cores (decode head 28 ms on one core) |
-| 2 | [P10](#p10-s3--iree-compiles-the-cpu-softmax-with-a-4-wide-vector-tile-a-16-wide-tile-is-bit-identical-and-139x-faster-and-nothing-in-this-stack-can-set-it) | S3 | CPU softmax 4-wide tile; 16-wide is bit-identical and 1.39x on the kernel | First CPU lowering hook (a tuning spec); must apply to both arms |
+| 2 | [P10](#p10-s3--iree-compiles-the-cpu-softmax-with-a-4-wide-vector-tile-a-16-wide-tile-is-bit-identical-and-139x-faster-and-nothing-in-this-stack-can-set-it) | S3 | CPU softmax 4-wide tile; 16-wide is bit-identical and 1.39x on the kernel | **Superseded by #130/#134 (re-measured 2026-11-29)**: no `linalg.softmax` is left in any surveyed attention but BLIP's 16-token text one; the best bit-identical tile on the new max+exp/sum dispatches saves ~3 ms per BLIP. Close; `def2` (blip-attention-cpu-ops.md D1) is the remaining lever |
 | 3 | [P12](#p12-s3--rank-3-convolutions-conv1d-never-reach-a-matcher-and-the-placement-report-cannot-show-it) | S3 | Conv1d never reaches a matcher, and the placement report cannot see it | **Fixed on `claude/p12-conv1d-lowering-e85554`, not merged**: both Whisper stem convs on the NPU, exact; the report names every non-candidate contraction. Move to Closed on merge |
 | 4 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | Rewrite constant-index `Gather` to `Slice` at import |
 | 5 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
@@ -468,6 +468,109 @@ so they must disagree somewhere.
 ---
 
 ## P10 (S3) — IREE compiles the CPU softmax with a 4-wide vector tile; a 16-wide tile is bit-identical and 1.39x faster, and nothing in this stack can set it
+
+**Re-measured 2026-11-29 at `main` `a0e5ebd`: superseded by #130/#134. The
+dispatch this entry measured no longer exists, and the tile lever left in
+its replacement is ~3 ms per BLIP inference, not 33.** Everything below
+the line is the 2026-11-24 finding, kept as found.
+
+**The `linalg.softmax` is gone from every surveyed attention.**
+**[verified]** `rocket-defer-softmax-normalization` (#130; f32 and BERT's NaN
+guard #134; first in the spec, both arms) rewrites `truncf(exp(x - max) / l) · V` into
+`(exp(x - max) · V) / l` before dispatch formation, so IREE never raises a
+`linalg.softmax` there. The 10 survey models were compiled at main, both
+arms, with `--iree-hal-dump-executable-configurations-to`. Exactly one
+dispatch in all 20 builds still has a softmax root: BLIP's 16-token text
+self-attention, `softmax_12x16x16xf32` (192 rows of 16). Every vision,
+ViT and BERT attention softmax is now three CPU dispatches. In BLIP's
+vision layer they are:
+
+| dispatch | work | IREE's config |
+|---|---|---|
+| `reduction_6924x577_f32` (d21) | row max of `x/8`, then `exp(x/8 - max)` stored as f32 | `vector_common_parallel = [4, 0]`, `vector_reduction = [0, 8]`, exp `vector_inner_parallel = [0, 4]` |
+| `elementwise_3995148_f32xf16` (d22) | `truncf` of E for the AV matmul | `vector_common_parallel = [4]` |
+| `reduction_12x577x577_f32` (d25) | row sum of the f32 E, then the deferred divide of the AV output | `vector_common_parallel = [1, 1, 0]`, `vector_reduction = [0, 0, 4]` |
+
+ViT-B/16 (`2364x197`), ViT-L/16 (`3152x197`) and BERT at 128 and 384
+(`1536x128`, `4608x384`) get the same d21 form and config.
+
+The 2026-11-24 diagnosis was one 4-wide vector per iteration, so every
+iteration was a single dependent `exp` chain. d21 no longer has that
+problem: its exp pass tiles **4 rows × 4 columns**, i.e. four independent
+chains, the same ILP the 16-wide tile bought.
+
+**Standalone kernels, tile variants.** **[verified]** The three dispatches
+were written out as standalone `linalg.generic` functions. Compiled with
+plain `iree-compile` (llvm-cpu, `aarch64-linux-gnu`, `generic`,
+`+dotprod`, the main-exact library), each gets exactly the lowering config
+the BLIP build gives it. The lowering config was edited between
+`--compile-to=executable-configurations` and `--compile-from=...`. Runs:
+orangepi, governor `performance`, `iree-benchmark-module` built from this
+tree, 15 repetitions × 20 iterations, median ms. Inputs are synthetic
+(scores N(0, 3) after the 1/8 scale). **Every variant's output is
+byte-identical to the default's** (md5 per kernel).
+
+| kernel, variant | 4×A76 | 1×A76 |
+|---|---|---|
+| d21 default (4 rows, exp 4 wide, max 8 wide) | **3.69** | 13.5 |
+| d21, exp 16 wide | 3.98 | 14.1 |
+| d21, exp and max 16 wide | 4.26 | 14.0 |
+| d21, 8 rows | 3.61 | 12.7 |
+| d21, 1 row, exp and max 16 wide | **3.45** | 12.8 |
+| d25 default (1 row, sum 4 wide) | **1.62** | 4.51 |
+| d25, sum 16 wide | 1.64 | 4.51 |
+| d25, 4 rows (distribution 12×4) | 1.58 | 4.01 |
+| d25, 8 rows (distribution 12×8) | **1.58** | 3.35 |
+| d25, distribution 12×4 only | 1.58 | 4.47 |
+| d22 (`truncf`, memory-bound) | 1.72 | 1.75 |
+
+The best variants save 0.24 ms (d21) + 0.04 ms (d25) per vision layer:
+**about 3.4 ms per BLIP inference, ~0.4% of 745 ms.** The 16-wide exp tile
+that won 1.39x on the old dispatch is now *slower* (3.98 vs 3.69): with
+four rows already in flight, a wider row adds register pressure, not ILP.
+The whole vision softmax chain is 7.0 ms a layer at 4×A76 (3.69 + 1.72 +
+1.62), against 9.96 ms for the old `softmax` dispatch alone.
+
+**Landing option 1 was not built.** **[hypothesis, from IREE `5332c68`]**
+Both of its routes end in the same mechanism. A tuning spec
+(`--iree-codegen-tuning-spec-path`, read by `MaterializeTuningSpecs` in
+the llvm-cpu configuration pipeline) and a pre-configuration
+`compilation_info` both reach `MaterializeUserConfigs`. That pass runs
+after `DecomposeSoftmax`, so it sees the decomposed generics, not a
+`linalg.softmax`. A user config sets the dispatch's `translation_info`,
+and `initCPULaunchConfig` then returns early for the whole dispatch. So
+the hook would have to spell a complete config, distribution tiles
+included, for every op in the dispatch, as fixed attributes. A transform
+script cannot compute those from the shape. A hook that matches by
+structure, not by shape, would therefore pin one distribution for
+192-row and 6924-row reductions alike. That is the first CPU lowering
+hook in the stack, with that fragility, for ~0.4%. Not worth it unless a
+bigger CPU-codegen lever comes along that needs the same plumbing.
+
+**What is left on this path is a dispatch-formation lever, not a tile.**
+The chain writes E as f32 (16 MB per layer) and reads it twice: once
+for the `truncf` (d22, 1.72 ms of pure memory traffic) and once for the
+f32 row sum (d25). The `def2` form in
+[agent-docs/blip-attention-cpu-ops.md](agent-docs/blip-attention-cpu-ops.md)
+§D1 sums the f16 E inside the max+exp dispatch. It measured 6.0 ms a
+layer against `def`'s 6.4 there. It is not bit-identical to today's
+output; its accuracy against f64 was equal. That doc already lists it as
+D1's open refinement. Today's chain at 7.0 ms against `def2`'s 6.0
+suggests ~1 ms a layer, ~12 ms per BLIP inference [hypothesis: different
+methods, kernel wall here vs `perf` cycles there]. The rest of the old
+entry's ~33 ms was taken by #130 itself (783 -> 745 ms).
+
+**Recommendation: close P10 as superseded by #130/#134**, and track `def2` under
+D1, where it already lives.
+
+**To reproduce the re-measure:** dump configs with `rocket-compiler compile
+... --iree-flag=--iree-hal-dump-executable-configurations-to=<dir>` (both
+arms; `--iree-hal-dump-executable-benchmarks-to` refuses a multi-device
+module). Then write the three dispatches as standalone functions in the
+dumped source's op form, and edit configs between the two
+`executable-configurations` phases, as before.
+
+---
 
 Found 2026-11-24 profiling BLIP fp16 at `main` `74787f0` on `orangepi`
 (governor `performance`, NPU 600 MHz, `--task_topology_cpu_ids=4,5,6,7`).
