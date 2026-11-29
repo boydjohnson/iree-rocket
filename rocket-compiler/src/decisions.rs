@@ -149,6 +149,32 @@ impl DecisionRecord {
         self.decisions.iter().map(|d| d.jobs).sum()
     }
 
+    /// The functions the candidates were recorded on, each once, in walk
+    /// order. More than one for a shape set (`shapeset.rs`): its bodies are
+    /// one ONNX file pinned at different shapes, so they share every
+    /// location, and the function is what tells their candidates apart.
+    pub fn functions(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for decision in &self.decisions {
+            if !out.contains(&decision.function.as_str()) {
+                out.push(decision.function.as_str());
+            }
+        }
+        out
+    }
+
+    /// Counts over the candidates of one function.
+    pub fn of_function(&self, function: &str) -> DecisionRecord {
+        DecisionRecord {
+            decisions: self
+                .decisions
+                .iter()
+                .filter(|d| d.function == function)
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// The candidates the compiler does not expect on the NPU, which is what
     /// a placement question is usually about.
     pub fn not_accepted(&self) -> impl Iterator<Item = &Decision> {
