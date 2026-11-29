@@ -40,13 +40,17 @@
 // input one short of the padded kernel's reach is zero-padded.
 //
 // Symbolic height and width (agent-docs/runtime-shapes-design.md) need no
-// divisibility proof. The padded kernel reaches `need = 2 * out + 6` rows,
-// which is even whatever `out` is, so the 2x2 fold always divides it, and a
-// convolution whose output is `out` rows reads at least `need - 1` of them.
-// So the symbolic form pads one zero row and column at the high end and
-// slices to `need` -- covering the one-short, exact and longer inputs the
-// static form tells apart -- and folds into `out + 3` rows, with every size a
-// value. The static form is unchanged.
+// divisibility proof. The 2x2 fold needs an even extent, so the symbolic
+// form zero-pads each spatial extent `H` by `H mod 2` at the high end and
+// folds the result into `ceil(H / 2)` rows, every size a value. The padded
+// row is read only by the padded kernel's zero weight. A floor-mode
+// convolution whose output is `out` rows has `H` = `2 * out + 5` or
+// `2 * out + 6`, so the fold holds exactly the `out + 3` rows the 4x4
+// convolution reads; a longer input only adds rows it never reads. One pad
+// and nothing else, so IREE fuses it into the fold's transpose as it does
+// the static form's. (It used to pad one row and slice to `2 * out + 6`,
+// which IREE materialized as a CPU copy of the padded image, ~0.2 ms on
+// ResNet50.) The static form is unchanged.
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -120,9 +124,8 @@ static Value foldFilter(PatternRewriter &rewriter, Location loc, Value filter,
   return foldedFilter;
 }
 
-/// The stem with symbolic height and width; see the file comment. Every
-/// extent derives from the output's, which the init carries as a value:
-/// `need = 2 * out + 6` input rows, `out + 3` folded ones.
+/// The stem with symbolic height and width; see the file comment. Each
+/// spatial extent `H` pads by `H mod 2` and folds into `ceil(H / 2)` rows.
 static void rewriteSymbolic(PatternRewriter &rewriter,
                             linalg::Conv2DNhwcHwcfOp conv, Value input,
                             Value filter, Value init, int64_t channels,
@@ -132,54 +135,35 @@ static void rewriteSymbolic(PatternRewriter &rewriter,
   auto initType = cast<RankedTensorType>(init.getType());
   Type inputElement = inputType.getElementType();
   int64_t batch = inputType.getDimSize(0);
-  SmallVector<OpFoldResult> outSizes = tensor::getMixedSizes(rewriter, loc, init);
-  auto extent = [&](OpFoldResult out, int64_t scale, int64_t offset) -> OpFoldResult {
-    if (auto attr = dyn_cast<Attribute>(out)) {
-      return rewriter.getIndexAttr(cast<IntegerAttr>(attr).getInt() * scale + offset);
+  SmallVector<OpFoldResult> inSizes = tensor::getMixedSizes(rewriter, loc, input);
+  // The folded extent `(H + 1) floordiv 2` and the high pad
+  // `2 * folded - H` (that is, `H mod 2`) of one spatial dim, as constants
+  // when `H` is one. Spelled with the ops ValueBounds models (add, floordiv,
+  // mul, sub), so the folded convolution's extent keeps the bound admission
+  // reads.
+  auto padAndFold = [&](OpFoldResult size) -> std::pair<OpFoldResult, OpFoldResult> {
+    if (auto attr = dyn_cast<Attribute>(size)) {
+      int64_t extent = cast<IntegerAttr>(attr).getInt();
+      return {rewriter.getIndexAttr(extent % kStride),
+              rewriter.getIndexAttr((extent + kStride - 1) / kStride)};
     }
-    Value value = cast<Value>(out);
-    if (scale != 1) {
-      value = arith::MulIOp::create(
-          rewriter, loc, value, arith::ConstantIndexOp::create(rewriter, loc, scale));
-    }
-    return arith::AddIOp::create(rewriter, loc, value,
-                                 arith::ConstantIndexOp::create(rewriter, loc, offset))
-        .getResult();
+    Value extent = cast<Value>(size);
+    Value stride = arith::ConstantIndexOp::create(rewriter, loc, kStride);
+    Value rounded = arith::AddIOp::create(
+        rewriter, loc, extent, arith::ConstantIndexOp::create(rewriter, loc, kStride - 1));
+    Value folded = arith::FloorDivSIOp::create(rewriter, loc, rounded, stride);
+    Value even = arith::MulIOp::create(rewriter, loc, folded, stride);
+    Value pad = arith::SubIOp::create(rewriter, loc, even, extent);
+    return {pad, folded};
   };
-  constexpr int64_t kPadded = kKernel + 1;
-  constexpr int64_t kFoldedReach = kPadded / kStride - 1;
-  // need = 2 * (out - 1) + 8, and its half.
-  OpFoldResult needHeight = extent(outSizes[1], kStride, kPadded - kStride);
-  OpFoldResult needWidth = extent(outSizes[2], kStride, kPadded - kStride);
-  OpFoldResult foldedHeight = extent(outSizes[1], 1, kFoldedReach);
-  OpFoldResult foldedWidth = extent(outSizes[2], 1, kFoldedReach);
+  auto [padHeight, foldedHeight] = padAndFold(inSizes[1]);
+  auto [padWidth, foldedWidth] = padAndFold(inSizes[2]);
 
-  // One zero row and column at the high end, then exactly `need` of each:
-  // the input is at least `need - 1` long, so this covers every case the
-  // static form crops or pads.
   Value zero = arith::ConstantOp::create(rewriter, loc,
                                          rewriter.getZeroAttr(inputElement));
   SmallVector<OpFoldResult> low(4, rewriter.getIndexAttr(0));
-  SmallVector<OpFoldResult> high = {rewriter.getIndexAttr(0), rewriter.getIndexAttr(1),
-                                    rewriter.getIndexAttr(1), rewriter.getIndexAttr(0)};
-  SmallVector<int64_t> paddedShape(inputType.getShape());
-  for (int64_t dim : {1, 2}) {
-    if (!ShapedType::isDynamic(paddedShape[dim])) {
-      paddedShape[dim] += 1;
-    }
-  }
-  Value padded = tensor::PadOp::create(
-      rewriter, loc, RankedTensorType::get(paddedShape, inputElement), input,
-      low, high, zero);
-  SmallVector<OpFoldResult> offsets(4, rewriter.getIndexAttr(0));
-  SmallVector<OpFoldResult> sizes = {rewriter.getIndexAttr(batch), needHeight,
-                                     needWidth, rewriter.getIndexAttr(channels)};
-  SmallVector<OpFoldResult> unit(4, rewriter.getIndexAttr(1));
-  Value cropped =
-      tensor::ExtractSliceOp::create(rewriter, loc, padded, offsets, sizes, unit);
-
-  // [N, 2 * FH, 2 * FW, C] -> [N, FH, 2, FW, 2, C] -> [N, FH, FW, 2, 2, C]
-  //                       -> [N, FH, FW, 4C]
+  SmallVector<OpFoldResult> high = {rewriter.getIndexAttr(0), padHeight, padWidth,
+                                    rewriter.getIndexAttr(0)};
   auto staticOrDynamic = [](OpFoldResult size) {
     if (auto attr = dyn_cast<Attribute>(size)) {
       return cast<IntegerAttr>(attr).getInt();
@@ -187,13 +171,22 @@ static void rewriteSymbolic(PatternRewriter &rewriter,
     return ShapedType::kDynamic;
   };
   int64_t fh = staticOrDynamic(foldedHeight), fw = staticOrDynamic(foldedWidth);
+  SmallVector<int64_t> paddedShape = {
+      batch, fh == ShapedType::kDynamic ? fh : fh * kStride,
+      fw == ShapedType::kDynamic ? fw : fw * kStride, channels};
+  Value padded = tensor::PadOp::create(
+      rewriter, loc, RankedTensorType::get(paddedShape, inputElement), input,
+      low, high, zero);
+
+  // [N, 2 * FH, 2 * FW, C] -> [N, FH, 2, FW, 2, C] -> [N, FH, FW, 2, 2, C]
+  //                       -> [N, FH, FW, 4C]
   SmallVector<OpFoldResult> splitShape = {
       rewriter.getIndexAttr(batch), foldedHeight, rewriter.getIndexAttr(kStride),
       foldedWidth, rewriter.getIndexAttr(kStride), rewriter.getIndexAttr(channels)};
   Value split = tensor::ExpandShapeOp::create(
       rewriter, loc,
       RankedTensorType::get({batch, fh, kStride, fw, kStride, channels}, inputElement),
-      cropped, SmallVector<ReassociationIndices>{{0}, {1, 2}, {3, 4}, {5}}, splitShape);
+      padded, SmallVector<ReassociationIndices>{{0}, {1, 2}, {3, 4}, {5}}, splitShape);
   SmallVector<OpFoldResult> groupedShape = {
       rewriter.getIndexAttr(batch), foldedHeight, foldedWidth,
       rewriter.getIndexAttr(kStride), rewriter.getIndexAttr(kStride),
