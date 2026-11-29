@@ -378,16 +378,10 @@ fn compile_flags(common: &cli::CommonArgs, transform_spec: &Path) -> Vec<String>
         common.cpu_device_name
     ));
     // The Rocket HAL builds its register program when a dispatch is recorded,
-    // so it needs every binding's buffer then: no binding tables. A `--gpu
-    // --cpu` module has no NPU, and it needs them: local-task maps a direct
-    // binding once, persistently, at record time, which a Vulkan buffer
-    // refuses (no MAPPING_PERSISTENT) and which would skip the
-    // invalidate/flush around each execution that non-coherent Mali memory
-    // needs. A binding-table binding is mapped for the execution and unmapped
-    // before it signals (patch 0001).
-    if !(common.gpu_section_device.is_some() && common.no_offload) {
-        flags.push("--iree-hal-indirect-command-buffers=false".to_string());
-    }
+    // so it needs every binding's buffer then: no binding tables. local-task
+    // binds a Vulkan buffer late (patch 0004), so a module with a GPU section
+    // needs nothing else.
+    flags.push("--iree-hal-indirect-command-buffers=false".to_string());
     // Only meaningful for IREE's `local` device, which is the only backend
     // that fans out to llvm-cpu. Setting them for, say, a Vulkan device
     // would be inert at best -- and `--iree-llvmcpu-target-triple` on a

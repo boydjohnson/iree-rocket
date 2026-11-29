@@ -13,7 +13,8 @@
 //! | `--gpu` | `--no-offload --cpu-device-backend=vulkan --cpu-device-name=gpu_device --iree-flag=--iree-vulkan-target=valhall3` |
 //! | `--npu` | (none) the default pipeline, then a refusal naming every dispatch left for a CPU |
 //! | `--npu --gpu` | `--cpu-device-backend=vulkan --cpu-device-name=gpu_device --iree-flag=--iree-vulkan-target=valhall3` |
-//! | `--gpu --cpu` | `--no-offload --iree-flag=--iree-vulkan-target=valhall3`, plus a third target device, `gpu_device=vulkan`, and binding-table command buffers (Phase 4) |
+//! | `--gpu --cpu` | `--no-offload --iree-flag=--iree-vulkan-target=valhall3`, plus a third target device, `gpu_device=vulkan` (Phase 4) |
+//! | `--npu --gpu --cpu` | the default, plus `gpu_device=vulkan` and `--iree-flag=--iree-vulkan-target=valhall3` (Phase 4) |
 //!
 //! `--gpu --cpu` is the one set with no older spelling: the GPU is a section
 //! device beside the CPU fallback, so the module has two devices off the NPU.
@@ -90,26 +91,20 @@ impl DeviceSet {
     /// missing. Kept as one match so a row is changed in one place, when its
     /// board gate passes.
     pub fn runtime_contract(self) -> Result<(), String> {
-        let missing = match (self.npu, self.gpu, self.cpu) {
-            (true, false, true) | (false, false, true) | (true, false, false) => return Ok(()),
-            (false, true, false) => return Ok(()),
+        match (self.npu, self.gpu, self.cpu) {
+            (true, false, true) | (false, false, true) | (true, false, false) => Ok(()),
+            (false, true, false) => Ok(()),
             // Phase 4: the Rocket HAL stages the Vulkan buffers IREE hands it
             // (tools/mixed_device_gate.py, both cases, on the board).
-            (true, true, false) => return Ok(()),
-            // Phase 4: GPU sections beside the CPU (tools/gpu_cpu_section_gate.py,
-            // on the board), once patch 0001 flushes local-task's mappings.
-            (false, true, true) => return Ok(()),
-            (true, true, true) => {
-                "three devices in one module have no board gate yet, and one known conflict: \
-                 the Rocket HAL needs direct command-buffer bindings, while local-task needs \
-                 binding tables to map a Vulkan buffer (contract 3)"
-            }
+            (true, true, false) => Ok(()),
+            // Phase 4: GPU sections beside the CPU, once patch 0001 flushes
+            // local-task's mappings and patch 0004 has local-task take Vulkan
+            // buffers (tools/gpu_cpu_section_gate.py, on the board).
+            (false, true, true) => Ok(()),
+            // Phase 4: all three (the same gate's NPU arms).
+            (true, true, true) => Ok(()),
             (false, false, false) => unreachable!("an empty set is the default set"),
-        };
-        Err(format!(
-            "device set `{}` is not supported: {missing}",
-            self.spelling()
-        ))
+        }
     }
 }
 
@@ -230,13 +225,12 @@ mod tests {
             set(true, false, false),
             set(true, true, false),
             set(false, true, true),
+            set(true, true, true),
         ] {
             allowed
                 .runtime_contract()
                 .unwrap_or_else(|e| panic!("{allowed:?}: {e}"));
         }
-        let err = set(true, true, true).runtime_contract().unwrap_err();
-        assert!(err.contains("three devices"), "{err}");
     }
 
     fn parse(extra: &[&str]) -> CommonArgs {

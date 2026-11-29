@@ -42,8 +42,7 @@ nightly's job.
   so the parser fills in file positions), each on both arms. Then
   `tools/check_device_forms.sh` checks Phase 1 on the fixture: `--npu --cpu`
   builds the default's bytes and `--cpu` builds `--no-offload`'s, `--npu`
-  alone refuses by naming its leftover dispatches, and `--npu --gpu --cpu`
-  is refused. Its `--gpu` and `--npu --gpu` rows need a
+  alone refuses by naming its leftover dispatches. Its `--gpu` and `--npu --gpu` rows need a
   `vulkan-spirv` compiler, which no shipped build has, so it runs locally (`--gpu-row`). Then
   `rocket-compiler audit` on the fixture must name the ONNX nodes, and with
   three `--place` rules (`nodes:`, `op:`, `between:`) it must place each node

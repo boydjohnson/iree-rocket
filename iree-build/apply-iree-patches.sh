@@ -44,13 +44,15 @@
 #     L >= 128 and segfaulted on the NPU at 384.
 #     agent-docs/runtime-shapes-design.md, "Two bugs in the symbolic QDQ BERT".
 #
-#   0004-local-task-map-foreign-transient-backing.patch
+#   0004-local-task-foreign-buffers.patch
 #     Vulkan's queue_alloca returns IREE's local transient wrapper, and marks
 #     it dealloca-queued as soon as it accepts the dealloca: before a CPU
 #     dispatch in the same GPU + CPU module has used it. local-task's map of
 #     the wrapper then fails ("transient buffer has been queued for
 #     deallocation"). It maps the staged backing instead, as the Vulkan HAL
-#     resolves its own wrappers.
+#     resolves its own wrappers. And a direct binding to a buffer that
+#     cannot be mapped persistently (a Vulkan one) is bound late, mapped
+#     only while the queue executes, rather than failing at record time.
 #     agent-docs/device-placement-design.md, Phase 4, GPU + CPU.
 #
 #   third_party/llvm-project/0001-linalg-push-unpack-through-pad-dynamic-dims.patch

@@ -68,7 +68,8 @@ pub struct CommonArgs {
     /// `--gpu --cpu` runs on the CPU except what `--place 'gpu ...'` rules
     /// put on the GPU; run it with the GPU as the lead device
     /// (`--device=vulkan://... --device=local-task`). `--npu --gpu --cpu` is
-    /// refused until a board gate measures it.
+    /// the default plus GPU sections; run it with `--device=vulkan://...
+    /// --device=rocket --device=local-task`.
     #[arg(long)]
     pub npu: bool,
 

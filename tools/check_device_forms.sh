@@ -9,9 +9,9 @@
 #   --cpu-device-backend=vulkan --cpu-device-name=gpu_device
 #     --iree-flag=--iree-vulkan-target=valhall3 == --npu --gpu (with --gpu-row)
 #
-# and `--npu` alone must refuse, naming at least one leftover dispatch, and
-# `--npu --gpu --cpu` must be refused by contract 3. `--gpu --cpu` has no older
-# spelling to match: tools/gpu_cpu_section_gate.py gates it on the board.
+# and `--npu` alone must refuse, naming at least one leftover dispatch.
+# `--gpu --cpu` and `--npu --gpu --cpu` have no older spelling to match:
+# tools/gpu_cpu_section_gate.py gates them on the board.
 #
 # usage: tools/check_device_forms.sh [--gpu-row] ROCKET_COMPILER INPUT.mlir [-- EXTRA_FLAGS...]
 #
@@ -90,14 +90,4 @@ else
   status=1
 fi
 
-for refused in "--npu --gpu --cpu"; do
-  # shellcheck disable=SC2086 # the device flags are meant to split
-  if "$compiler" compile --input "$input" --output "$work/refused.vmfb" "${extra[@]}" $refused \
-    >"$work/refused.log" 2>&1; then
-    echo "error $refused compiled; contract 3 refuses it"
-    status=1
-  else
-    echo "ok    $refused refused: $(grep -m1 'not supported' "$work/refused.log" | cut -c1-80)..."
-  fi
-done
 exit $status

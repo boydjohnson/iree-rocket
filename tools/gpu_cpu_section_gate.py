@@ -12,6 +12,12 @@ board:
     gpu_softmax    the softmax in the middle on the GPU      --gpu --cpu --place 'gpu op: Softmax'
     gpu_tail       the last convolution (the graph output)   --gpu --cpu --place 'gpu nodes: /conv2/*'
                    on the GPU
+    npu_cpu        conv1 on the NPU, the rest on the CPU     --npu --cpu --place 'cpu nodes: /conv2/*'
+    npu_gpu_cpu    conv1 on the NPU, the softmax on the GPU, --npu --gpu --cpu
+                   conv2 on the CPU                          --place 'gpu op: Softmax' --place 'cpu nodes: /conv2/*'
+
+`npu_gpu_cpu` is held to `npu_cpu`, which differs from it only by where the
+softmax runs.
 
 The model is Conv 3x3 -> Softmax over channels -> Conv 1x1, in f32, so a GPU
 section has a CPU producer, a CPU consumer, or the graph output on either
@@ -75,16 +81,30 @@ CONV2 = "/conv2/Conv"
 class Arm:
     name: str
     flags: tuple[str, ...]
-    # Nodes that must run on the GPU; every other computing node on the CPU.
-    on_gpu: tuple[str, ...]
-    devices: str  # "cpu", "gpu" or "both"
+    # The device each node must run on, read off the audit's per-node table
+    # (only printed with rules); empty for the single-device arms, which the
+    # executable summary checks instead.
+    expect: dict[str, str]
+    devices: str  # "cpu", "gpu", "gpu+cpu", "npu+cpu" or "npu+gpu+cpu"
+    # The arm whose output it must match tightly: the same placement but for
+    # the GPU section. The NPU arms run their convolutions in fp16, so against
+    # ONNX Runtime they get the NPU tolerance; against each other they share
+    # the NPU half and differ only by the GPU's softmax.
+    reference: str = "cpu"
 
 
 ARMS = (
-    Arm("cpu", ("--cpu",), (), "cpu"),
-    Arm("gpu", ("--gpu",), (CONV1, SOFTMAX, CONV2), "gpu"),
-    Arm("gpu_softmax", ("--gpu", "--cpu", "--place", "gpu op: Softmax"), (SOFTMAX,), "both"),
-    Arm("gpu_tail", ("--gpu", "--cpu", "--place", "gpu nodes: /conv2/*"), (CONV2,), "both"),
+    Arm("cpu", ("--cpu",), {}, "cpu"),
+    Arm("gpu", ("--gpu",), {}, "gpu"),
+    Arm("gpu_softmax", ("--gpu", "--cpu", "--place", "gpu op: Softmax"),
+        {CONV1: "cpu", SOFTMAX: "gpu", CONV2: "cpu"}, "gpu+cpu"),
+    Arm("gpu_tail", ("--gpu", "--cpu", "--place", "gpu nodes: /conv2/*"),
+        {CONV1: "cpu", SOFTMAX: "cpu", CONV2: "gpu"}, "gpu+cpu"),
+    Arm("npu_cpu", ("--npu", "--cpu", "--place", "cpu nodes: /conv2/*"),
+        {CONV1: "npu", SOFTMAX: "cpu", CONV2: "cpu"}, "npu+cpu", reference=""),
+    Arm("npu_gpu_cpu",
+        ("--npu", "--gpu", "--cpu", "--place", "gpu op: Softmax", "--place", "cpu nodes: /conv2/*"),
+        {CONV1: "npu", SOFTMAX: "gpu", CONV2: "cpu"}, "npu+gpu+cpu", reference="npu_cpu"),
 )
 
 
@@ -151,18 +171,30 @@ def sites(report: str) -> dict[str, int]:
     return out
 
 
+SITE_LABELS = {
+    "cpu": {"cpu"},
+    "gpu": {"vulkan-spirv"},
+    "gpu+cpu": {"llvm-cpu+vulkan-spirv"},
+    "npu+cpu": {"rocket", "cpu"},
+    "npu+gpu+cpu": {"rocket", "llvm-cpu+vulkan-spirv"},
+}
+
+
+def boundaries(report: str) -> str:
+    """The audit's boundary summary: tensors that cross and bytes per inference."""
+    for line in report.splitlines():
+        if line.startswith("Device boundaries"):
+            return line.split("(", 1)[1].split(";", 1)[0]
+    return "none (no rules)"
+
+
 def check_placement(arm: Arm, report: str) -> str | None:
     found = sites(report)
-    if arm.devices == "cpu" and set(found) != {"cpu"}:
-        return f"expected CPU dispatches only, the audit has {found}"
-    if arm.devices == "gpu" and set(found) != {"vulkan-spirv"}:
-        return f"expected GPU dispatches only, the audit has {found}"
-    if arm.devices == "both":
-        if set(found) != {"llvm-cpu+vulkan-spirv"}:
-            return f"expected CPU and GPU dispatches, the audit has {found}"
-        ran = placement(report)
-        if sorted(ran.get("gpu", [])) != sorted(arm.on_gpu):
-            return f"expected {list(arm.on_gpu)} on the GPU, the audit says {ran}"
+    if set(found) != SITE_LABELS[arm.devices]:
+        return f"expected dispatches on {sorted(SITE_LABELS[arm.devices])}, the audit has {found}"
+    ran = {node: device for device, nodes in placement(report).items() for node in nodes}
+    if arm.expect and ran != arm.expect:
+        return f"expected {arm.expect}, the audit says {ran}"
     return None
 
 
@@ -202,6 +234,10 @@ def parse_args() -> argparse.Namespace:
     # f32 throughout: the GPU and CPU differ in summation order and exp().
     parser.add_argument("--atol", type=float, default=1e-4)
     parser.add_argument("--rtol", type=float, default=1e-3)
+    # The NPU arms' convolutions run in fp16, against an f32 oracle; the same
+    # bound tools/mixed_device_gate.py uses.
+    parser.add_argument("--npu-atol", type=float, default=2e-3)
+    parser.add_argument("--npu-rtol", type=float, default=2e-2)
     args = parser.parse_args()
     if not args.compiler_lib:
         raise SystemExit("--compiler-lib (or IREE_COMPILER_LIB) is required")
@@ -228,6 +264,7 @@ def main() -> None:
     linker = [f"--iree-flag=--iree-llvmcpu-embedded-linker-path={args.linker}"] if args.linker else []
     failures: list[str] = []
     built: list[Arm] = []
+    crossings: dict[str, str] = {}
     for arm in ARMS:
         vmfb = work / f"{STEM}_{arm.name}.vmfb"
         # Every arm: constant evaluation JIT-compiles host code even when the
@@ -243,6 +280,7 @@ def main() -> None:
             env=env,
         )
         (work / f"{arm.name}.audit.txt").write_text(report)
+        crossings[arm.name] = boundaries(report)
         problem = check_placement(arm, report)
         if problem:
             failures.append(f"{arm.name}: {problem}")
@@ -266,11 +304,16 @@ def main() -> None:
 
     def devices(arm: Arm) -> list[str]:
         topology = [f"--task_topology_cpu_ids={args.cpu_ids}"]
-        if arm.devices == "cpu":
-            return ["--device=local-task", *topology]
-        if arm.devices == "gpu":
-            return [f"--device={gpu_uri}"]
-        return [f"--device={gpu_uri}", "--device=local-task", *topology]
+        # The GPU leads whenever it is there: the Vulkan HAL refuses another
+        # driver's buffers, and the Rocket HAL and local-task take Vulkan's.
+        return {
+            "cpu": ["--device=local-task", *topology],
+            "gpu": [f"--device={gpu_uri}"],
+            "gpu+cpu": [f"--device={gpu_uri}", "--device=local-task", *topology],
+            "npu+cpu": ["--device=rocket", "--device=local-task", *topology],
+            "npu+gpu+cpu": [f"--device={gpu_uri}", "--device=rocket", "--device=local-task",
+                            *topology],
+        }[arm.devices]
 
     outputs: dict[str, np.ndarray] = {}
     walls: dict[str, list[float]] = {}
@@ -296,20 +339,28 @@ def main() -> None:
             times.append((time.monotonic() - start) * 1000)
         walls[arm.name] = times
 
-    def compare(a: str, b: str, reference: np.ndarray, other: np.ndarray) -> None:
+    def compare(a: str, b: str, reference: np.ndarray, other: np.ndarray, npu: bool) -> None:
+        atol, rtol = (args.npu_atol, args.npu_rtol) if npu else (args.atol, args.rtol)
         err = float(np.abs(other.astype(np.float64) - reference).max())
-        bad = int((~np.isclose(other, reference, atol=args.atol, rtol=args.rtol)).sum())
+        bad = int((~np.isclose(other, reference, atol=atol, rtol=rtol)).sum())
         verdict = "ok" if bad == 0 else "FAIL"
-        print(f"  {a:12s} vs {b:12s} max|err| {err:.3g}  mismatches {bad}  {verdict}")
+        print(f"  {a:12s} vs {b:12s} max|err| {err:.3g}  mismatches {bad}  "
+              f"(atol {atol} rtol {rtol})  {verdict}")
         if bad:
             failures.append(f"{a} vs {b}: {bad} mismatches, max|err| {err:.3g}")
 
-    print("\nresults (atol {} rtol {}):".format(args.atol, args.rtol))
-    for name, out in outputs.items():
-        compare(name, "ort", oracle, out)
-    for mixed, single in (("gpu_softmax", "cpu"), ("gpu_tail", "cpu")):
-        if mixed in outputs and single in outputs:
-            compare(mixed, single, outputs[single], outputs[mixed])
+    print("\nresults:")
+    for arm in built:
+        if arm.name in outputs:
+            compare(arm.name, "ort", oracle, outputs[arm.name], "npu" in arm.devices)
+    for arm in built:
+        if arm.devices in ("cpu", "gpu") or not arm.reference:
+            continue
+        if arm.name in outputs and arm.reference in outputs:
+            compare(arm.name, arm.reference, outputs[arm.reference], outputs[arm.name], False)
+    print("\ndevice boundaries, from the audit:")
+    for name, text in crossings.items():
+        print(f"  {name:12s} {text}")
     print("\nrough wall time per process (ms, unpinned, ssh round trip included):")
     for name, times in walls.items():
         print(f"  {name:12s} {' '.join(f'{t:.0f}' for t in times)}")
