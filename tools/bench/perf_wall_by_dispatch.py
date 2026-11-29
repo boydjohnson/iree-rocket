@@ -36,6 +36,10 @@ import re
 
 LINE = re.compile(r"^\s*(\d+)\s+([\d.]+):\s+(\d+)\s+(\S+):\s+\S+\s+(.*?)\s+\((.*)\)\s*$")
 DISPATCH = re.compile(r"\$async_dispatch_(\d+)_(.*)")
+# The pack dispatches data tiling adds are executables of their own,
+# `_encoding_<N>_encode_<shape>`, outside the `$async_dispatch_` numbering.
+ENCODING = re.compile(r"^_encoding_(\d+)_(encode_.*)")
+ENCODING_ORDINAL_BASE = 1_000_000
 
 
 def main():
@@ -57,8 +61,12 @@ def main():
                 continue
             _tid, t, period, _ev, sym, dso = m.groups()
             d = DISPATCH.search(sym)
+            e = None if d else ENCODING.match(sym)
             if d:
                 ordinal, label = int(d.group(1)), rename.get(d.group(2), d.group(2))
+            elif e:
+                ordinal = ENCODING_ORDINAL_BASE + int(e.group(1))
+                label = rename.get(e.group(2), e.group(2))
             else:
                 ordinal = -1
                 label = "host:" + dso.rsplit("/", 1)[-1]

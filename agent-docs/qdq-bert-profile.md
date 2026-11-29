@@ -252,10 +252,10 @@ cosine of the CPU arm (0.9878).
 
 | # | lever | est. ms | basis | cost / risk |
 |---|---|---|---|---|
-| 1 | Attention matmuls on IREE's data-tiled int8 ukernel (`+dotprod`) | **-11 to -13** | 3.9x standalone [measured] on 18.4 ms | Find why data tiling does not fire in this module [hypothesis: the multi-device module, or the generalized form the batch-matmul fold leaves]; ship `cortex-a76` or `+dotprod` |
+| 1 | Attention matmuls on IREE's data-tiled int8 ukernel (`+dotprod`) | **-11 to -13** | 3.9x standalone [measured] on 18.4 ms | **Done: -14.4 ms measured, bit-identical** (see "Lever 1, measured" below). Data tiling was off, and `generic` has no int8 tile |
 | 2 | GELU as an int8 lookup table (CPU) | -9 to -10 | LUT dispatch 0.195 vs 1.04 ms per call [measured] | **Done, per-channel table: -8.9 ms measured** (see "Lever 2, measured" below) |
 | 2b | ...or GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18 | 12.5 + FFN-up `compact` 3.2 + FFN-down `pack.input` 3.0 + 12 crossings [projection] | The int8 requant-path LUT is uncharacterized [hypothesis]. Needs the bias fold and int8 NPU->NPU chaining. |
-| 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | Port `try_new_row_major_output` and the dense input to int8 atoms. Needs `padded_out_channels == N`, which holds for 768 and 3072. |
+| 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | **Done: -9.0 ms measured, bit-identical** (see "Lever 3, measured" below) |
 | 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | **Done: -3.3 to -4.2 ms measured, bit-identical** (see "Lever 3a, measured" below) |
 | 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | A spec or pass rewrite; the numerics are table-exact |
 | 5 | Fold the Q/K/V bias into the NPU requant; the head split becomes layout only | -3 to -3.5 | 36 dispatches, 3.5 ms [measured] | One rounding fewer, so the cosine gate applies |
@@ -268,8 +268,13 @@ cosine of the CPU arm (0.9878).
   jobs overlap 4% of the time. Every dispatch here is serial, so the fan-out
   buys nothing.
 - **`cortex-a76` alone** is -2.6 ms (3%), bit-identical. It is cheap but
-  small, and it is a prerequisite of lever 1.
+  small, and it is a prerequisite of lever 1. *Re-measured with lever 1*
+  *(2026-11-29): 77.4, 77.1, 77.8 ms against 77.8 x3, so in the noise. Lever 1*
+  *needs only `+dotprod`, not `cortex-a76`.*
 - **Int8 attention on the NPU** loses, per "The questions" above.
+- **Projections on the CPU's int8 ukernel** lose for every family: +2.2 to
+  +6.7 ms per family moved, +15.7 ms for the whole FFN (see "Projection
+  placement, measured" below).
 
 **Combined**, levers 1, 2, 3, 4, 5 and 6 project to roughly -40 ms, from
 about 90 to about 50 ms [projection]. They do not overlap much:
@@ -283,7 +288,8 @@ do the NPU-side levers matter (FFN down's 3-tile rate, the clock).
 **Suggested order:** 3a, then 2 (per-channel table), then 1. 3a is a small,
 bit-identical driver change, and it is done (next section). 2 is the single
 biggest CPU dispatch and needs no numerics decision. 1 has the most ms but
-needs an IREE-side investigation first.
+needs an IREE-side investigation first. *All three are done (2026-11-29), and 3 as
+well: QDQ BERT 128 is about 55.5 ms, from 89.8.*
 
 ## Lever 3a, measured (2026-11-28)
 
@@ -469,3 +475,531 @@ Wall time on the shared board could not resolve it. Before: 683-699 ms;
 after: 674-699 ms. The other session's runs contaminated two further pairs
 (752 and 983 ms).
 
+## Lever 3, measured (2026-11-29)
+
+**The change.** The driver's conv arm now gives a pointwise requantized int8
+convolution the fp16 matmul's row-major lowering (#70, #71). A pointwise
+convolution is a 1x1, stride-1, unpadded, dense one reading NC1HWC2 surfaces.
+It is the matmul `[H*W, Cin] x [Cin, Cout]` over its own NHWC tensors, and
+QDQ BERT's 72 projections are such convolutions on a `1 x 128` line.
+
+- `rocket_core::fc::Shape::from_pointwise_conv` maps the convolution to its
+  FC shape. Precision, quantization and activation carry over unchanged.
+- `fc::Shape::supports_row_major_output` now admits `Precision::Int8`, the
+  requantized writer, beside fp16 (`row_major_writer_measured`). It does not
+  admit the int8 accumulator, whose 128-byte blocks are a different writer.
+- `fc::Plan::try_new_row_major_output` plans width 1, height `H*W`.
+  `place_row_major_output` and `place_row_major_input` set the same registers
+  as for fp16, at 16-channel atoms. The notch is `N / 16 - 1`,
+  `DPU_SURFACE_ADD` is 2 and the CNA line stride is `K / 16`.
+- The conv arm takes it only where the declared layout word says no Rocket
+  dispatch reads the result's cube (`packed_readers == 0`). It also needs
+  height 1 (the matmul line, see the CNN result below), no residual epilogue
+  and no grouped convolution. A chained input stays the
+  producer's cube; the width-1 lowering reads those bytes unchanged.
+- The matmul arm stays fp16-only: its int8 path was never measured.
+- The matmul arm's A/B switches now apply here too:
+  `ROCKET_MATMUL_OUTPUT=cube` and `ROCKET_MATMUL_INPUT=packed`. Profile labels
+  get ` rm out` or ` rm in+out`.
+
+**Hardware gate.** `iree-rocket-hal/tests/int8_row_major_matmul_hw.rs` runs
+each case three ways, every tile of a plan as one task of one job:
+- the shipping width-`M` cube, packed and compacted;
+- `rm out`;
+- `rm in+out`.
+
+The data is a hash, not a counting pattern: 254-256 distinct output codes,
+under 3% saturated, within one code of a float reference. The cases are BERT's
+`128 x 768 -> 768`, `-> 3072` and `128 x 3072 -> 768`, `77 x 768 -> 768` and
+`77 x 3072 -> 768` (partial M), `197 x 768 -> 3072`, `384 x 3072 -> 768` and
+`1 x 768 -> 768`, each per-tensor and with per-channel BS multiplier and shift
+lanes. All 32 row-major runs are **byte-identical to the cube**, and none
+writes a byte past `[M, N]`.
+
+The gate can fail: `DPU_SURFACE_ADD` 1 or 4 misplaces channel group 1 in
+97-99% of the elements, and 4 also writes past the extent.
+
+FFN down's three column tiles (the C10 slab bound at width 128) become two
+row tiles at width 1. On the NPU alone that is 0.78 -> 0.64 ms in the probe.
+
+**Board timings** (orangepi, 600 MHz, cpu 4-7, the board shared with the
+lever 1 session; every run waited for an idle board). Base is main's runtime
+(6c71355; #181 is compiler-only). New is this branch's runtime. Both ran the
+same modules, built by `rocket-compiler` against a main-exact
+`libIREECompiler.so` (ef75796 plugin + patch 0003). `iree-benchmark-module`
+medians, interleaved:
+
+| model | base | new | output |
+|---|---|---|---|
+| QDQ BERT-base 128, static | 77.4, 77.7, 77.6 ms | **68.4, 68.6, 68.7 ms** | byte-identical |
+| QDQ BERT-base, symbolic 1:512, at 128 | 85.5, 85.5 ms | **76.2, 76.8 ms** | byte-identical |
+| ...at 384 | 388, 386 ms | **357, 359 ms** | byte-identical |
+| ResNet50 QDQ per-channel (`acc-gate` `ort_qdq_pc`) | 17.5, 16.8 ms | 17.4, 17.3 ms | byte-identical |
+| ResNet50 QDQ per-tensor (`ort_qdq`) | 17.2, 16.5 ms | 17.5, 17.0 ms | byte-identical |
+| MobileNetV2 int8 QDQ per-channel (`ort_qdq_pc`), first build | 9.67, 8.63, 9.00, 9.14, 9.02 ms | 9.87, 9.80, 9.07, 8.48, 10.6 ms | byte-identical |
+| MobileNetV2 int8, our quantizer (`ours`), first build | 9.66, 9.45, 9.89, 9.54, 10.7 ms | 9.57, 9.53, 9.67, 9.89, 9.42 ms | byte-identical |
+
+ResNet50 QDQ chains every reader, so no site takes the new path: the same
+runtime path either way, and its spread is the known bimodality. **The CNN images are why the shipped path is height 1 only.** The first build
+took any pointwise conv, so each MobileNetV2 int8 module had 9 row-major sites:
+the pointwise convs whose result a CPU op reads (`7x7x320 -> 1280`,
+`28x28x144 -> 32`, ...). All of them were byte-identical, but the trade does not
+pay at these sizes. `ROCKET_PROFILE` per site on `ort_qdq_pc`:
+- the width-1 lowering adds NPU time, 47 us per inference in all
+  (`28x28x144 -> 32`: 51 -> 63 us per call; `28x28x192 -> 32`: 55 -> 62);
+- it removes 125 us of compaction per inference.
+
+The net is about -0.08 ms on a 9 ms model. The board could not resolve it:
+the medians above span 8.5-10.7 ms on both runtimes, with another session's
+runs and a 58 C board in the window. Rather than ship an unresolved CNN change
+under a BERT lever, the conv arm requires height 1. The CNNs then run main's
+exact path: none of their convolutions is a height-1 pointwise conv with
+whole-atom `Cout` (the classifier's 1000 is not). Extending to images, perhaps
+only past some `Cin`/`H*W`, is a follow-up with these numbers as its start.
+
+The shipped (height-1) runtime was re-checked against all seven outputs, which
+keep the base hashes. Both MobileNetV2 modules show 0 row-major sites, BERT
+keeps its 3 (` rm in+out`), and a fresh static-128 pair measured 78.0 -> 68.7 ms.
+
+**Also checked:**
+- the Rocket HAL CTS on the board, at the #112 baseline: core 28,
+  buffer 20 (2 skipped), command_buffer 37, conv_schema_harness 10, queue 41
+  (5 skipped), 0 failures;
+- `cargo test --workspace` and `cargo fmt --check`;
+- lit: 83 of 84 against the main-exact library. The one failure,
+  `rocket_channels_last_symbolic_pad.mlir`, is in IREE's
+  `convert-conv-to-channels-last`, whose objects came from the relink's
+  2026-11-25 build directory. This branch changes no compiler source.
+
+**A trap met on the way.** A `libIREECompiler.so` relinked by another session
+carried an older, partial `FoldUniformOperands` fix rather than patch 0003.
+Its symbolic BERT segfaulted in a CPU worker at 384 on both runtimes. Diff a
+borrowed library's patched sources against `iree-build/patches/` before trusting
+a symbolic build.
+
+`ROCKET_PROFILE`, per inference, static 128 (71 and 108 inferences):
+
+| phase | base | rm out only (`ROCKET_MATMUL_INPUT=packed`) | rm in+out (shipped) |
+|---|---|---|---|
+| `pack.input` | 4.84 ms | 4.90 | **1.56** |
+| `compact` | 5.24 ms | 1.14 | **1.14** |
+| `wait.npu` | 21.47 ms | 19.75 | 21.74 |
+| profiled wall | 79.3 ms | 72.8 | **71.5** |
+
+At 384 tokens, symbolic, `pack.input` falls 18.1 -> 7.7 ms, `compact`
+19.4 -> 6.0 and `wait.npu` 72.3 -> 68.1.
+
+NPU time per call, static 128:
+
+| op | cube | rm out | rm in+out |
+|---|---|---|---|
+| `768 -> 768` (x48) | 0.151 ms | 0.162 | 0.181 |
+| `768 -> 3072` (x12) | 0.429 ms | 0.436 | 0.456 |
+| `3072 -> 768` (x12) | 0.758 ms | **0.561** | 0.633 |
+
+The two halves pull differently:
+- **Output.** The row-major write takes `compact` from 5.2 to 1.1 ms. The
+  remaining 1.1 ms is a whole-row copy at ~9 GB/s. FFN down's two row tiles
+  save 2.4 ms of NPU time; the `768`-wide shapes give back 0.6.
+- **Input.** The in-place read takes `pack.input` from 4.9 to 1.6 ms. The CNA's
+  row-major read (grouped line fetch off) costs 2.0 ms of NPU time, which
+  matches fp16's measured 1-8%. Per shape the input side still nets -9 to
+  -59 us per call, so it ships on all three.
+
+What is left of the host pack and compaction, ~2.7 ms per inference, is two
+plain copies:
+- the dense input into scratch;
+- the scratch rows into IREE's buffer.
+
+Both could go if the NPU read and wrote the bindings directly. That needs the
+whole-BO `FINI_BO` / `PREP_BO` cost measured first (see #71).
+
+## Lever 1, measured (2026-11-29)
+
+**Why data tiling did not fire.** Two conditions, and both have to hold.
+Neither is the multi-device module, and neither is the batch-matmul fold's
+generalized form:
+
+1. **IREE's data tiling is off by default** in this tree
+   (`Pipelines/Options.h`: `dataTiling = false`).
+2. **The `generic` CPU has no int8 tile.** Its features are
+   `+reserve-x18` alone. `enumerateMatmulTileArm64`
+   (`CPUEncodingExternalModels.cpp`) returns an `8x8x4` tile for
+   i8 x i8 -> i32 only with `+dotprod` (or `8x8x8` with `+i8mm`). Without
+   either it returns none, and the encodings resolve to the identity layout.
+
+Evidence: one `linalg.batch_matmul` of the `Q·Kᵀ` shape, compiled with plain
+`iree-compile`, single device, and with the codegen IR dumped:
+
+| `--iree-llvmcpu-target-cpu` | `--iree-opt-data-tiling` | `mmt4d` in codegen | `sdot` in the object |
+|---|---|---|---|
+| `generic` | off | 0 | 0 |
+| `generic` | on | 0 | 0 |
+| `cortex-a76` | off | 0 | 0 |
+| `cortex-a76` | on | 2 | 16 |
+| `generic` + `+dotprod` | on | 2 | 16 |
+
+The whole module behaves the same way. With `cortex-a76` and data tiling on:
+- the multi-device module's CPU target carries `#iree_cpu.cpu_encoding_resolver`;
+- the attention dispatches load `#iree_encoding.layout` operands with
+  `innerTileSizes = [8, 4]`;
+- the object calls `iree_uk_mmt4d` and contains `sdot`.
+
+With `generic` and data tiling on, the same dispatches get
+`innerTileSizes = []`. The 48 pack dispatches IREE adds then buy nothing:
+88.8 to 95.3 ms against 77.8. The earlier "no mmt4d" observation was most
+likely this case. The executable sources are dumped before codegen, and `mmt4d` only
+appears after encoding materialization, in codegen.
+
+**Why it could not simply be switched on.** `--iree-opt-data-tiling=true`
+data-tiles every matmul in the module. Two models then fail to compile:
+
+| module | what fails |
+|---|---|
+| QDQ BERT, symbolic length (1:512) | its `P·V` is an f32 `batch_matmul` here. With dynamic dims, the encoded transpose that feeds it hits `affine.delinearize_index` with a non-positive static basis, then "operand #0 does not dominate this use" (24 dispatches) |
+| ResNet50 int8, `--no-offload` | four `1024x196x256` 1x1 convolutions lowered to matmuls. The fused residual is stored both encoded and plain, which puts a 100928-byte tile on the stack (limit 32768) |
+
+The other data-tiling paths don't help:
+- `--iree-global-opt-data-tiling` data-tiles nothing in this module;
+- `--iree-opt-experimental-early-data-tiling` fails on the symbolic module
+  too (49 errors).
+
+**The change.**
+- **IREE patch 0005**
+  (`iree-build/patches/0005-dispatch-creation-data-tiling-integer-batch-filters.patch`).
+  It adds two filters to `AnnotateDataTilingHints`:
+  - `--iree-dispatch-creation-experimental-data-tiling-integer-only`: every
+    operand and result has an integer element type;
+  - `--iree-dispatch-creation-experimental-data-tiling-batch-only`: the
+    contraction has a batch dimension.
+
+  Both default off, so a library with the patch compiles everything
+  byte-identically until they are passed. Its lit test covers both.
+- **rocket-compiler** (`src/cpu_target.rs`) gets two options, both written
+  into the build record (`llvmcpu_target_cpu_features`, `int8_data_tiling`):
+  - `--llvmcpu-target-cpu-features`, default `auto`: `+dotprod` on an
+    aarch64 triple, nothing elsewhere. The RK3588's A76 and A55 cores both
+    have it.
+  - `--int8-data-tiling`, default `auto`: `attention` on aarch64 (both
+    filters), `off` elsewhere. `all` is integer-only, for measurements.
+
+  A library without patch 0005 turns `auto` into `off` with a warning, and
+  refuses an explicit `attention` or `all`.
+- **`--llvmcpu-target-cpu` stays `generic`.** See "The target-CPU
+  question" below.
+
+**Where it fires.**
+- **QDQ BERT, static 128.** All 24 attention matmuls are data-tiled, and
+  IREE adds 48 pack dispatches (`_encoding_*`), 4 per layer: Q, Kᵀ, P, V.
+  Each operand also feeds a zero-point row or column sum, so its
+  `set_encoding` cannot fuse into its producer. IREE's
+  `--iree-dispatch-creation-experimental-multi-use-encoding-fusion` fuses
+  two of the four but measured no faster (65.2 / 64.9 against 64.8 / 65.1 ms).
+- **QDQ BERT, symbolic 1:512.** 12 int8 `Q·Kᵀ` are data-tiled, with 24 pack
+  dispatches. Its `P·V` is an f32 `batch_matmul` (`DxDx64xD`) on this import
+  rather than int8, so the integer filter leaves it alone.
+- **Nowhere else measured.** Under the new defaults the CPU code (every
+  embedded ELF, byte for byte) is identical to `main` in both arms of:
+  - MobileNetV2, ResNet50, ViT-B/16, BLIP and BERT-base f32 (the survey
+    imports);
+  - MobileNetV2 int8 and ResNet50 int8 (`survey/boardset`).
+
+  Their dispatch-site counts are unchanged (NPU/CPU sites: 54/4, 56/21,
+  50/199, 170/493, 72/137; int8 54/65, 56/63). `+dotprod` alone changes no
+  instruction there: IREE's int8 convolution codegen does not use `sdot`
+  without data tiling.
+
+**Exactness.** The int8 accumulation is exact integer arithmetic in both
+kernels. Output is byte-identical to `main` in every arm and shape checked:
+
+| module | arm | shapes | vs `main` |
+|---|---|---|---|
+| QDQ BERT static | NPU, `--no-offload` | 128 | identical |
+| QDQ BERT symbolic 1:512 | NPU, `--no-offload` | 128, 384 | identical |
+| QDQ BERT static, `--int8-data-tiling all` | `--no-offload` | 128 | identical |
+
+Accuracy against ORT is therefore unchanged: cos 0.988 between the NPU and
+`--no-offload` arms at 128, 0.972 at 384 (symbolic).
+
+**Timings** (orangepi, 600 MHz, cpus 4-7). The runtime is one frozen
+build of 2026-11-29 for every arm (`iree-benchmark-module` sha256
+b471df78...). Medians of 10, interleaved, and every run checked for overlap
+with another process and rerun if it overlapped:
+
+| module | `main` | lever 1 | |
+|---|---|---|---|
+| QDQ BERT static 128, NPU | 77.0, 78.1, 78.2 ms | **63.7, 63.7, 64.3 ms** | **-14.4 ms (-18%)** |
+| QDQ BERT symbolic 1:512 at 128, NPU | 86.4, 86.1 ms | **78.6, 79.7 ms** | -7.1 ms (only `Q·Kᵀ` is int8) |
+| QDQ BERT symbolic 1:512 at 384, NPU | 389, 388 ms | **308, 306 ms** | -81 ms (-21%) |
+| QDQ BERT static 128, `--no-offload` (3 reps) | 707, 690 ms | 661, 701 ms | noise |
+| QDQ BERT symbolic at 128 / 384, `--no-offload` | 679, 676 / 2490 ms | 710, 683 / 2466 ms | noise |
+
+**With lever 3** (#182, driver-side). Same two modules, on lever 3's base
+and shipped (`new2`) runtimes, interleaved. All four outputs share one md5:
+
+| runtime | `main` compiler | lever 1 compiler |
+|---|---|---|
+| before lever 3 | 77.2, 78.2 ms | 64.2, 64.3 ms |
+| lever 3 | 68.7, 69.2 ms | **55.6, 55.4 ms** |
+
+The two levers add: -13.9 and -9.2 ms apart, -22.2 ms together. Main with
+both merged runs QDQ BERT-base 128 in about 55.5 ms.
+
+In the `--no-offload` arm the attention matmuls should cost the same ~60
+CPU-ms as in the NPU arm, out of about 2700 CPU-ms (690 ms on four workers)
+[projection]. The gain there is below the run-to-run spread.
+
+In-model wall time per inference, from `perf` and the wall-time tool. The
+tool now counts the `_encoding_*` pack executables as dispatches; before,
+they fell into "host":
+
+| family | `main` wall ms (CPU-ms) | lever 1 wall ms (CPU-ms) |
+|---|---|---|
+| `Q·Kᵀ` `matmul_like_12x128x128x64_i8xi8xi32` | 9.03 (29.8) | **2.02** (6.5) |
+| `P·V` `matmul_like_12x128x64x128_i8xi8xi32` | 9.50 (30.9) | **1.90** (5.5) |
+| pack dispatches, `encode_*` (3 families) | none | 1.57 (4.8) |
+| **attention total** | **18.5** | **5.5** |
+| whole inference (profiling build) | 81.2 | 67.2 |
+
+`Q·Kᵀ` went from 2.1 to 9.6 MAC/cycle summed over the four workers. The
+remaining CPU wall is softmax 5.9 ms, the GELU table 4.1, LayerNorm 3.5 and
+the head splits 3.5; those are levers 4, 5 and 7.
+
+**The `--no-offload` arm with every int8 matmul data-tiled.**
+`--int8-data-tiling all` also puts the 72 projections of a `--no-offload`
+QDQ BERT on the ukernel:
+
+| arm | ms | output |
+|---|---|---|
+| `--no-offload`, `main` | 670, 699 | |
+| `--no-offload`, `--int8-data-tiling all` | **70.1, 70.2, 71.2** | byte-identical |
+| NPU, lever 1 | 63.7-64.3 | |
+
+So the like-for-like CPU baseline this note quoted (7.5x) measured IREE's
+slow int8 generic as much as the NPU. Against a CPU arm on the ukernel, the
+NPU build of QDQ BERT is only about 1.1x faster. `all` is not the default,
+because ResNet50 int8's `--no-offload` arm does not compile with it (the
+stack-limit failure above). But it is the right CPU arm for an
+NPU-against-CPU claim on an int8 transformer, and it raises a placement
+question: which of the 72 projections are now cheaper on the CPU's ukernel
+than on the NPU with its pack and compaction. "Projection placement,
+measured" below answers it: none.
+
+**The target-CPU question.** Lever 1 needs `+dotprod`, not `cortex-a76`, so
+the default stays `--llvmcpu-target-cpu generic` and gains `+dotprod` as a
+feature. That keeps every model but the int8 attention ones byte-identical.
+
+`cortex-a76` was measured as the alternative. It changes every model's CPU
+code, and through `+fullfp16` the fp16 rounding too: BLIP's max|err|
+against f32 moves from 0.0296 to 0.0290. Survey arms
+(`tools/model_survey.py`, 5 repetitions, cpus 4-7, one run each,
+interleaved per model). `new` has CPU code byte-identical to `main`, so the
+`main`/`new` gap is the board's noise:
+
+| model | NPU arm, `main` / `new` / `cortex-a76` (ms) | `--no-offload`, `main` / `new` / `cortex-a76` (ms) |
+|---|---|---|
+| MobileNetV2 fp16 | 9.0 / 10.1 / 9.8 | 42.2 / 42.2 / 41.0 |
+| ResNet50 fp16 | 43.3 / 42.3 / 45.6 | 834 / 834 / 797 |
+| ViT-B/16 fp16 | 187 / 188 / 178 | 1666 / 1675 / 1628 |
+| BLIP fp16 | 742 / 743 / 737 | 4556 / 4763 / 4769 |
+| BERT-base f32 | 100 / 102 / 97.8 | 1236 / 1338 / 1538 |
+| MobileNetV2 int8 (`b.sh`, 20 reps, 2 runs) | 24.0, 24.4 / = / 24.5, 24.4 | 47.4 / = / 48.2 |
+| ResNet50 int8 (`b.sh`, 20 reps, 2 runs) | 42.7, 42.9 / = / 43.0, 43.0 | 397 / = / 399 |
+| QDQ BERT 128 (`b.sh`, 3 runs) | 77.8 x3 / 63.7-64.3 / 64.7-65.1 | |
+
+`=` is byte-identical CPU code to `main`, not re-timed. QDQ BERT's
+`cortex-a76` figures are `cortex-a76` with data tiling on, which in its NPU
+module data-tiles the same 24 matmuls.
+
+Every arm of every model keeps its argmax against the f32 oracle, and the
+max|err| figures are unchanged except BLIP's under `cortex-a76`. Where the
+code is identical the two runs differ by up to 8% (BERT f32's CPU arm) and
+11% (MobileNetV2's NPU arm). Against that spread `cortex-a76` is:
+- 2.5-4.4% faster on three CPU arms;
+- 5% faster on ViT's NPU arm;
+- 5% slower on ResNet50's NPU arm;
+- 15% slower on BERT f32's CPU arm.
+
+It does not clear the bar for changing every model's bytes. It stays an
+option (`--llvmcpu-target-cpu cortex-a76`, recorded as before), and a
+repeated, interleaved A/B is what would settle it.
+
+**Reproducing.** Board directory `orangepi:~/lever1-2026-11-29/`:
+- `b.sh` waits for an idle board and reruns a bench that another process
+  overlapped;
+- `gates.sh` is the whole gate run above;
+- `v2.*.vmfb` are the QDQ BERT arms, `i8.*.vmfb` the int8 board set;
+- `ps.v2.npu.{base,new}.prof.txt.gz` are the `perf` scripts.
+
+The survey work roots are `survey/2026-11-29-lever1-{base,new,a76}` in the
+main checkout (not committed). The library for both arms was a relink of a
+scratch build with this tree's plugin, plus patches 0003, 0005 and LLVM 0001
+(`separate-compiler-build` recipe), and the `main` arm used
+`--llvmcpu-target-cpu-features "" --int8-data-tiling off`. With those two
+flags the CPU code is byte-identical to a build without patch 0005.
+
+## Projection placement, measured (2026-11-29)
+
+**The question.** With `--int8-data-tiling all`, the `--no-offload` arm runs
+the 72 projections on IREE's int8 `mmt4d` ukernel. It is then 70 ms against
+the NPU build's 55 ms, not 676. Is any projection family now cheaper on the
+CPU than on the NPU, once the NPU's host work and the boundary crossings it
+causes are counted?
+
+**Answer: no.** Each family is slower on the CPU, both per call and end to
+end. Every `--place 'cpu int8 ...'` arm is slower than the default. The
+default placement stays: all 72 projections on the NPU.
+
+**Setup.**
+- `main` at `d4cfa52` (#183, which includes #182).
+- `libIREECompiler.so` is lever 1's relink, with patches 0003 and 0005 and
+  LLVM 0001 (md5 `b70f3ca1...`).
+- The board runtime is built from this tree.
+- orangepi, 600 MHz, cpus 4-7. The board was idle throughout and stayed at
+  40-56 C.
+
+At `main` the two whole-model arms are:
+- NPU: 55.4, 55.4, 55.2 ms;
+- `--no-offload --int8-data-tiling all`: 70.1, 70.1 ms.
+
+The second arm's output is byte-identical to lever 1's.
+
+### Per family, per call [measured]
+
+The CPU column is wall time per dispatch, from `perf` on a profiling build of
+the `--no-offload --int8-data-tiling all` arm
+(`tools/bench/perf_wall_by_dispatch.py`, 31 inferences). That dispatch
+includes everything IREE fused into it: dequant, bias, requant, and for
+FFN up the GELU table.
+
+The NPU column is `ROCKET_PROFILE` on the default build (368 inferences),
+NPU hardware plus driver host time.
+
+| family (calls per inference) | CPU, ukernel | NPU total | NPU hw | NPU host | CPU work the NPU arm adds, per layer |
+|---|---|---|---|---|---|
+| `128x768 -> 768`: Q, K, V, attention out (48) | 0.416 ms | **0.258 ms** | 0.179 | 0.079 | K's dequant + bias + transpose, 0.18 ms (fused into the K matmul on the CPU) |
+| FFN up `128x768 -> 3072` (12) | 1.60 ms (GELU fused) | **0.614 ms** | 0.454 | 0.159 | the GELU table dispatch, 0.39 ms |
+| FFN down `128x3072 -> 768` (12) | 1.27 ms | **0.770 ms** | 0.630 | 0.140 | |
+
+The NPU arm adds two more costs:
+- **Heavier LayerNorm dispatches.** The first LayerNorm dispatch dequantizes
+  the NPU's output, so the 24 LayerNorms cost 3.53 ms against 2.74 on the
+  CPU arm.
+- **A wake-up per submission.** `outside` (28.0 ms per inference) minus the
+  CPU-dispatch wall (23.7 ms) leaves about 4.3 ms of runtime and wake-up
+  gaps. That is about 0.09 ms per submission, over 48 submissions.
+
+The weight `encode_*` dispatches run once, in a single 23 ms burst at module
+load, and are not an inference cost.
+
+**On the CPU the ukernel reaches 181 GMAC/s on the 768-wide projections
+(4 workers).** The NPU reaches 422 GMAC/s on hardware time alone and 293
+including host time.
+
+FFN down is the NPU's weakest family. It takes 0.630 ms of hardware for the
+same MACs that FFN up does in 0.454 ms, because of the 3 column tiles.
+
+Projected per layer (CPU against NPU + its CPU glue + one submission):
+
+| family | CPU | NPU | NPU ahead by |
+|---|---|---|---|
+| Q, K, V | 1.25 ms | 0.77 + 0.18 + 0.09 = 1.04 ms | 0.21 ms |
+| attention out | 0.42 ms | 0.26 + 0.09 = 0.35 ms | 0.07 ms |
+| FFN up | 1.60 ms | 0.61 + 0.39 + 0.09 = 1.09 ms | 0.51 ms |
+| FFN down | 1.27 ms | 0.77 + 0.09 = 0.86 ms | 0.41 ms |
+
+### End to end [measured]
+
+Each arm is the default build plus `--int8-data-tiling all` plus one
+`--place` rule. The globs are over the ONNX node names, for example
+`cpu int8 nodes: /inner/encoder/layer.*/attention/output/dense/MatMul`.
+
+FFN down needs `layer.?/output/dense/MatMul` and `layer.??/...`, because
+`layer.*/output/dense/MatMul` also matches attention out (`*` crosses `/`).
+
+Timings are `iree-benchmark-module` medians of 10, 3 interleaved rounds,
+none overlapped by another process. "vs default" is the median round
+against 55.4 ms.
+
+| arm: on the CPU | projections moved | ms (3 rounds) | vs default | per moved call | NPU submissions per inference |
+|---|---|---|---|---|---|
+| none (default) | 0 | **55.4, 55.4, 55.2** | | | 48 |
+| attention out | 12 | 57.7, 57.6, 57.5 | +2.2 ms | +0.18 ms | 36 |
+| V | 12 | 58.0, 58.2, 58.2 | +2.8 ms | +0.23 ms | 48 |
+| Q, K, V | 36 | 58.7, 59.3, 59.2 | +3.8 ms | +0.11 ms | 36 [measured] |
+| Q, K, V, attention out | 48 | 62.4, 62.4, 62.4 | +7.0 ms | +0.15 ms | 24 [measured] |
+| FFN up | 12 | 62.2, 61.7, 61.8 | +6.4 ms | +0.53 ms | 36 |
+| FFN down | 12 | 62.1, 62.4, 62.1 | +6.7 ms | +0.56 ms | 36 |
+| FFN up and down | 24 | 70.9, 71.1, 71.4 | +15.7 ms | +0.65 ms | 24 [measured] |
+| all (`--no-offload`) | 72 | 70.1, 70.1 | +14.7 ms | +0.20 ms | 0 |
+
+The submissions marked [measured] are `ROCKET_PROFILE`'s `queue` calls
+per inference. The others follow from which projections share a
+submission: Q, K and V share one, and each of the other three families has
+its own.
+
+Every mixed arm's output lies between the two pure arms: cosine 0.989-0.990
+against each. The NPU and CPU arms are 0.988 apart, from their different
+requant rounding. The default arm with `--int8-data-tiling all` has the
+default's output md5. It data-tiles nothing extra, because there are no CPU
+projections left to tile.
+
+**What the table says:**
+- **Nothing wins.** The closest is attention out, +2.2 ms. It is the
+  smallest per-call gap (0.07 ms projected), and moving it deletes a
+  submission per layer.
+- **No CPU/NPU overlap.** V on the CPU could in principle run alongside Q
+  and K on the NPU. It is the most expensive of the 768-wide moves instead
+  (+0.23 ms per call, about the CPU-minus-NPU-hardware gap). Q, K and V
+  stay in one serial chain, and moving V deletes no submission.
+- **The FFN costs more than projected.**
+  - FFN up was projected at 6.1 ms over the 12 layers and measured +6.4.
+  - FFN down was projected at 4.9 and measured +6.7.
+  - Both together cost +15.7, which is more than the CPU-only arm.
+
+**Why "FFN on the CPU" is slower than all-CPU** [measured,
+`ROCKET_PROFILE` and `perf` of that arm]. The 48 attention projections it
+leaves on the NPU take 14.3 ms of driver time, against 20.0 ms on the CPU.
+That saves 5.7 ms, but the arm pays for:
+- K's transpose dispatch (2.1 ms) and the heavier LayerNorms (+0.5 ms);
+- about 4.0 ms of gaps over its 24 submissions. That is about 0.17 ms per
+  submission, against 0.09 ms in the default arm.
+- slower NPU calls: 0.298 ms each (0.204 hardware), against 0.258 (0.179)
+  in the default arm.
+
+So the NPU's per-call lead only pays if the NPU segments are long. Short NPU
+islands between long CPU runs pay a fixed wake-up and lose their CPU-side
+fusions. That makes all-NPU the right policy for this model, not a mix of
+devices.
+
+**Recommendation.**
+- **Placement:** keep all 72 QDQ BERT projections on the NPU, and add no
+  `cpu` rules. No placement or default change was made.
+- **`--int8-data-tiling`:** keep `attention` as the default.
+  - `all` changes nothing in the NPU arm.
+  - In the CPU arm it is the baseline, but it breaks ResNet50 int8's
+    `--no-offload` compile (the stack-limit failure in "Lever 1, measured").
+  - A narrower 0005 filter is only worth writing if a placement needs CPU
+    projections, and none does.
+- **Baseline:** the fair NPU-against-CPU figure for QDQ BERT-base 128 is
+  **1.27x** (55.4 ms against 70.1 ms, `--no-offload --int8-data-tiling all`).
+  The 7.5x figure was against the CPU without the ukernel.
+- **What would change the answer:** the NPU's own host cost. Of its 0.079 ms
+  of host time per 768-wide call, `pack.bias` is 0.019 ms. That is 2.0 ms per
+  inference, rebuilding a constant (lever 6).
+
+Lever 6 widens the NPU's lead. Nothing measured here narrows it except a
+faster CPU kernel, and the A76 has no i8mm.
+
+**Reproducing.** Board directory `orangepi:~/place-2026-11-29/`:
+- `b.sh` is lever 1's bench, perf and run wrapper;
+- `rounds.sh N arm...` runs N interleaved rounds;
+- `p.{ao,v,qkv,att,up,dn,ffn}.vmfb` are the placement arms;
+- `npu`, `npu.all` and `cpuall` are the pure arms, and `*.prof.vmfb` the
+  profiling builds;
+- `prof.*.128` holds the `ROCKET_PROFILE` tables, `ps.*.txt.gz` the
+  `perf` scripts.
+
+Arms were compiled with `rocket-compiler compile ... --int8-data-tiling all
+--place 'cpu int8 nodes: <globs>'`. The profiling builds add the three
+`--iree-flag`s of "How it was measured".

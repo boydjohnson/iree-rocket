@@ -78,12 +78,12 @@ impl Shape {
     /// Whether the DPU can write this matmul's result straight into a
     /// row-major `[M, N]` buffer ([`Shape::try_as_row_major_output_conv_shape`]).
     ///
-    /// fp16 only -- `DPU_SURFACE_ADD`'s value at a one-atom surface stride is
-    /// measured for the 2-byte float writer and nothing else -- `K` at least
-    /// 32 (the narrowest measured), `N` already a whole number of the
-    /// planner's output-channel granule (no padded channels), and `N` a
-    /// whole number of 16-byte atoms, so a row's last atom does not spill
-    /// into the next row. The row pitch rides in the 13-bit notch field.
+    /// The precision must be one whose writer was measured at a one-atom
+    /// surface stride ([`row_major_writer_measured`]), `K` at least 32 (the
+    /// narrowest measured), `N` already a whole number of the planner's
+    /// output-channel granule (no padded channels), and `N` a whole number
+    /// of 16-byte atoms, so a row's last atom does not spill into the next
+    /// row. The row pitch rides in the 13-bit notch field.
     pub fn supports_row_major_output(self) -> bool {
         let row_bytes = self.n * self.precision.element_bytes();
         // The DPU writes every *programmed* channel, padding included, so the
@@ -94,7 +94,7 @@ impl Shape {
         let unpadded = self
             .try_as_row_major_output_conv_shape()
             .is_ok_and(|conv| conv.padded_out_channels() == self.n);
-        self.precision == Precision::Fp16
+        row_major_writer_measured(self.precision)
             // Measured from K 32 up; a narrower input switches the CNA to its
             // dense image-input regime, which this lowering never ran.
             && self.k >= 32
@@ -133,6 +133,33 @@ impl Shape {
             .try_with_activation(self.activation)
     }
 
+    /// The matmul a pointwise convolution is: a 1x1, stride-1, unpadded,
+    /// dense (not depthwise) convolution reading NC1HWC2 surfaces is an
+    /// `[H*W, Cin] x [Cin, Cout]` matmul whose `[M, K]` and `[M, N]` are the
+    /// NHWC tensors themselves, pixel `(y, x)` being row `y * W + x`. `None`
+    /// for anything else.
+    ///
+    /// Every field the convolution's own DPU pass reads -- precision with its
+    /// quantization, activation -- carries over unchanged, so
+    /// [`Shape::try_as_row_major_output_conv_shape`] of the result is the
+    /// same convolution at width 1 and height `H*W`.
+    pub fn from_pointwise_conv(conv: conv::Shape, kernels: [usize; 2]) -> Option<Shape> {
+        let unpadded = conv.padding.is_none_or(|padding| padding == [0, 0]);
+        (kernels == KERNELS
+            && conv.stride == 1
+            && unpadded
+            && !conv.depthwise
+            && conv.layout() == conv::FeatureLayout::Surfaces)
+            .then_some(())?;
+        Some(Shape {
+            m: conv.width.checked_mul(conv.height)?,
+            k: conv.in_channels,
+            n: conv.out_channels,
+            precision: conv.precision,
+            activation: conv.activation,
+        })
+    }
+
     /// Returns the physical convolution shape observed in the vendor sweep.
     pub fn as_conv_shape(self) -> conv::Shape {
         self.try_as_conv_shape()
@@ -147,6 +174,24 @@ impl Shape {
             .try_with_padding([0, 0])?
             .try_with_activation(self.activation)
     }
+}
+
+/// Whether the DPU's output writer at a one-atom surface stride, and the
+/// CNA's feature read at a one-row line stride, were measured for this
+/// precision -- the two row-major lowerings' common precondition.
+///
+/// - **fp16**: 2026-11-24, `matmul_dense_output_probe_hw.rs`, BLIP's seven
+///   matmul shapes; `DPU_SURFACE_ADD` 2.
+/// - **requantized int8** ([`Precision::Int8`]): the same writer rule --
+///   `DPU_SURFACE_ADD` is byte-identical across every fp16/int8 capture
+///   pair -- measured bit-identical to the NC1HWC2 lowering on QDQ BERT's
+///   projections, per-tensor and per-channel
+///   (`int8_row_major_matmul_hw.rs`).
+///
+/// Not the int8 accumulator ([`Precision::Int8Accumulator`]), whose
+/// 128-byte native blocks are a different writer, nor any other rung.
+pub fn row_major_writer_measured(precision: Precision) -> bool {
+    matches!(precision, Precision::Fp16 | Precision::Int8(_))
 }
 
 /// Standalone-job plan for a fully-connected operation: the FC shape and
@@ -288,6 +333,117 @@ mod tests {
                 .supports_row_major_input()
         );
         assert!(!Plan::try_new(fp16(577, 768)).unwrap().row_major_output());
+    }
+
+    fn requant(per_channel_shift: bool) -> Precision {
+        Precision::Int8(conv::Quantization {
+            input_zero_point: 0,
+            output_zero_point: 3,
+            weight_zero_point: 0,
+            input_scale: 1.0,
+            weights_scale: 1.0,
+            multiplier: conv::Multiplier::from_ratio(1.0 / 4096.0),
+            per_channel_shift,
+        })
+    }
+
+    #[test]
+    fn row_major_output_takes_requantized_int8_but_not_the_accumulator() {
+        for per_channel in [false, true] {
+            let int8 = |m, k, n| Shape::try_new(m, k, n, requant(per_channel)).unwrap();
+            // QDQ BERT's three projection shapes, and a partial M.
+            for (m, k, n) in [
+                (128, 768, 768),
+                (128, 768, 3072),
+                (128, 3072, 768),
+                (77, 768, 768),
+            ] {
+                let shape = int8(m, k, n);
+                assert!(shape.supports_row_major_output(), "{shape:?}");
+                assert!(shape.supports_row_major_input(), "{shape:?}");
+                let plan = Plan::try_new_row_major_output(shape).unwrap();
+                let conv = plan.conv_plan().shape();
+                assert_eq!((conv.width, conv.height), (1, m));
+                assert_eq!(conv.precision, shape.precision);
+            }
+            // An int8 atom is 16 channels: N 8 is a padded half atom, N 24
+            // a row and a half.
+            assert!(!int8(16, 768, 8).supports_row_major_output());
+            assert!(!int8(16, 768, 24).supports_row_major_output());
+            // K 40 is not whole int8 atoms (fp16's 40 is five).
+            assert!(int8(16, 40, 64).supports_row_major_output());
+            assert!(!int8(16, 40, 64).supports_row_major_input());
+        }
+        let accumulator = Precision::Int8Accumulator(match requant(false) {
+            Precision::Int8(q) => conv::Quantization {
+                output_zero_point: 0,
+                ..q
+            },
+            _ => unreachable!(),
+        });
+        assert!(
+            !Shape::try_new(128, 768, 768, accumulator)
+                .unwrap()
+                .supports_row_major_output()
+        );
+    }
+
+    #[test]
+    fn a_pointwise_convolution_is_its_nhwc_matmul() {
+        let conv = conv::Shape::try_with_precision(1, 128, 1, 768, 3072, requant(true))
+            .unwrap()
+            .try_with_activation(Activation::Relu)
+            .unwrap();
+        // BERT's `1 x 128` line, and the same pixels as an 8 x 16 image.
+        for (width, height) in [(128, 1), (16, 8)] {
+            let conv = conv::Shape {
+                width,
+                height,
+                ..conv
+            };
+            let fc = Shape::from_pointwise_conv(conv, KERNELS).unwrap();
+            assert_eq!((fc.m, fc.k, fc.n), (128, 768, 3072));
+            assert_eq!(fc.precision, conv.precision);
+            assert_eq!(fc.activation, Activation::Relu);
+            let tall = fc.try_as_row_major_output_conv_shape().unwrap();
+            assert_eq!(
+                tall,
+                conv::Shape {
+                    width: 1,
+                    height: 128,
+                    padding: Some([0, 0]),
+                    ..conv
+                }
+            );
+        }
+        let refuse = |conv: conv::Shape, kernels| Shape::from_pointwise_conv(conv, kernels);
+        assert!(refuse(conv, [3, 3]).is_none());
+        assert!(refuse(conv::Shape { stride: 2, ..conv }, KERNELS).is_none());
+        assert!(
+            refuse(
+                conv::Shape {
+                    padding: Some([1, 0]),
+                    ..conv
+                },
+                KERNELS
+            )
+            .is_none()
+        );
+        // Cin 4 reads the dense ARGB layout, not surfaces.
+        assert!(
+            refuse(
+                conv::Shape {
+                    in_channels: 4,
+                    ..conv
+                },
+                KERNELS
+            )
+            .is_none()
+        );
+        let depthwise = conv::Shape::try_with_precision(16, 8, 1, 64, 64, requant(false))
+            .unwrap()
+            .with_depthwise();
+        assert!(refuse(depthwise, KERNELS).is_none());
     }
 
     fn code<T: std::fmt::Debug>(result: Result<T, PlanError>) -> PlanErrorCode {
