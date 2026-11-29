@@ -36,10 +36,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# A git worktree has an empty iree-src submodule; point these at a checked-out
+# (and patched) tree to build from one without initialising the submodule.
+IREE_SRC_DIR="${IREE_SRC_DIR:-${ROOT}/iree-src}"
+BUILD_DIR="${IREE_BUILD_DIR:-${ROOT}/build-vulkan}"
 
-"${ROOT}/apply-iree-patches.sh" "${ROOT}/iree-src"
+"${ROOT}/apply-iree-patches.sh" "${IREE_SRC_DIR}"
 
-cmake -S "${ROOT}/iree-src" -B "${ROOT}/build-vulkan" -G Ninja \
+cmake -S "${IREE_SRC_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DIREE_BUILD_COMPILER=ON \
   -DIREE_BUILD_SAMPLES=OFF \

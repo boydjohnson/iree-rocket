@@ -45,10 +45,10 @@ refused before any import runs. List the narrower shape first.
 **Build the oracle before importing, not after.** Without a reference from the
 model's own runtime, a difference measured later cannot be attributed to the
 NPU rather than to the import. ISSUES.md C14 is exactly that case: a
-float16-converted ViT that ONNX Runtime runs correctly and that IREE
-mis-imports, found only because the f32 arm of the same model was exact
+float16-converted ViT that ONNX Runtime ran correctly and that IREE
+mis-imported, found only because the f32 arm of the same model was exact
 against its oracle while the fp16 arm was not -- on the host CPU, with no NPU
-in the picture.
+in the picture (the cause, and the rewrite that fixes it, are below).
 
 **Keep the ONNX node names.** Each op in the `.mlir` carries its node's name
 as a location (`loc("/features/features.0/features.0.0/Conv")`), which is what
@@ -66,6 +66,23 @@ module as it reads it.
 **Write the input as raw `.bin` as well as `.npy`.** `iree-run-module` reads
 `--input=@file` as raw bytes, so handing it a `.npy` silently shifts the tensor
 by the header. Outputs *are* real npy files.
+
+**Run half-precision LayerNorm statistics in f32, the way ONNX Runtime does.**
+A float16-converted graph can leave LayerNorm decomposed in f16
+(`ReduceMean`, `Sub`, `Pow(d, 2)`, `ReduceMean`, `Add eps`, `Sqrt`, `Div`), and
+that is not computable in f16: `Pow` overflows once |x - mean| passes 256 and
+the variance sum once it passes 65504. ONNX Runtime still gets the right
+answer only because its CPU provider has no f16 kernel for those ops and runs
+the whole chain in f32; IREE computes the f16 graph as written and gets INF.
+That was ISSUES.md C14, the HuggingFace float16-converter ViT.
+`widen_half_layernorm` casts the chain (and its `* gamma + beta`) to f32 and
+back, and `widen_half_reduce_mean` does the same for any other f16
+`ReduceMean`, which torch-mlir sums in f16; `tools/fixtures/c14_half_layernorm.py`
+reproduces both. The oracle is still built from `<stem>.pinned.onnx`, the
+model as shipped; the rewrite goes to `<stem>.widened.onnx`, written only when
+something was widened, and that is what gets imported. Native
+`LayerNormalization` is not affected, and no model the survey imports has
+either pattern, so neither rewrite changes their `.mlir`.
 
 ## ONNX Runtime *optimized* exports (com.microsoft contrib ops)
 
@@ -435,6 +452,260 @@ def wrap_rank3_rotary_embedding(model, onnx, shapes) -> int:
         del model.graph.node[:]
         model.graph.node.extend(rewritten)
     return count
+
+
+HALF_TYPES = (10, 16)  # TensorProto.FLOAT16, TensorProto.BFLOAT16
+FLOAT = 1  # TensorProto.FLOAT
+
+
+class _Widener:
+    """Shared bookkeeping for the f16 -> f32 rewrites below: element types,
+    and `value_info` for every new f32 edge, copied from the f16 edge it
+    shadows so the contrib path (which cannot re-run inference) still types it.
+    """
+
+    def __init__(self, model):
+        graph = model.graph
+        self.model = model
+        self.values = {
+            v.name: v
+            for v in [*graph.input, *graph.value_info, *graph.output]
+            if v.type.HasField("tensor_type")
+        }
+        self.types = {name: v.type.tensor_type.elem_type for name, v in self.values.items()}
+        self.constants = {}
+        for initializer in graph.initializer:
+            self.types[initializer.name] = initializer.data_type
+            self.constants[initializer.name] = initializer
+        for node in graph.node:
+            if node.op_type == "Constant" and node.output:
+                for attribute in node.attribute:
+                    if attribute.name == "value":
+                        self.types[node.output[0]] = attribute.t.data_type
+                        self.constants[node.output[0]] = attribute.t
+
+    def declare(self, name: str, wide: str) -> None:
+        if name in self.values:
+            info = type(self.values[name])()
+            info.CopyFrom(self.values[name])
+            info.name = wide
+            info.type.tensor_type.elem_type = FLOAT
+            self.model.graph.value_info.append(info)
+
+    def is_scalar(self, name: str, value: float) -> bool:
+        from onnx import numpy_helper
+
+        tensor = self.constants.get(name)
+        if tensor is None:
+            return False
+        array = numpy_helper.to_array(tensor)
+        return array.size == 1 and float(array.reshape(-1)[0]) == value
+
+
+def widen_half_layernorm(model) -> int:
+    """Runs a decomposed f16/bf16 LayerNorm's statistics in f32, as ONNX Runtime does.
+
+    ISSUES.md C14. The HuggingFace float16 converter leaves LayerNorm
+    decomposed, all in f16:
+
+        m = ReduceMean(x); d = x - m; v = ReduceMean(Pow(d, 2))
+        n = d / Sqrt(v + eps)        # then n * gamma + beta
+
+    That graph is **not computable in f16**. `Pow(d, 2)` overflows once
+    |x - mean| passes 256, and the variance sum overflows once a row's sum of
+    squares passes 65504. On `vit-base-patch16-224-ONNX`'s `model_fp16.onnx`
+    both happen from layer 5 on: the residual stream reaches 304 at layer 4's
+    output and 1500 by layer 8, and the variance is INF on 5 of 197 tokens at
+    layer 5, 13 at layer 6, and all 197 at layer 11. `d / INF` is 0, the outlier
+    tokens normalize to the bias, and the logits come out wrong (max|diff| 6.0
+    against the f32 oracle, top-1 600 instead of 767). ONNX Runtime gets it
+    right only by accident of coverage: its CPU provider has no f16 kernel for
+    `Pow`, `Sqrt` or `ReduceMean`, so `InsertCastTransformer` wraps them in
+    `Cast` and its duplicate-cast removal leaves the whole chain, input `Cast`
+    through the final `Add`, in f32. IREE computes the f16 graph as written,
+    and the f16 answer is INF.
+
+    This does what ONNX Runtime does: `Cast` `x` to f32, compute `m` through
+    `n` in f32 -- and the `* gamma + beta` after it, when there is one --
+    then `Cast` the last result back. Op for op that is ORT's own f32 region.
+    The chain's f16 constants get f32 initializer copies. Any intermediate
+    something else reads is cast back under its own name. On the ViT: 25
+    LayerNorms, and IREE's fp16 logits go from max|diff| 6.02 to 0.0098
+    against the f32 oracle (ORT's own fp16 run is 0.034 from it), top-5
+    identical.
+
+    The result is for the importer, not for ORT: ORT's LayerNormFusion fuses
+    the widened chain, absorbs its input `Cast`, and then refuses the graph
+    for mixing f16 and f32. `main` builds the oracle from the unwidened
+    `<stem>.pinned.onnx` and imports `<stem>.widened.onnx`. A chain that does not match exactly is
+    left alone (and its `ReduceMean`s still go through `widen_half_reduce_mean`).
+
+    Needs element types, so call it after shape inference (or with
+    `value_info` pinned). Returns the number of LayerNorms rewritten.
+    """
+    from onnx import helper, numpy_helper
+
+    w = _Widener(model)
+    graph = model.graph
+    producer = {out: node for node in graph.node for out in node.output}
+    readers: dict[str, list] = {}
+    for node in graph.node:
+        for name in node.input:
+            readers.setdefault(name, []).append(node)
+    graph_outputs = {o.name for o in graph.output}
+
+    def made_by(name: str, op: str):
+        node = producer.get(name)
+        if node is not None and node.op_type == op and node.domain in ("", "ai.onnx"):
+            return node
+        return None
+
+    def only_reader(name: str, op: str):
+        nodes = readers.get(name, [])
+        if len(nodes) == 1 and nodes[0].op_type == op and name not in graph_outputs:
+            return nodes[0]
+        return None
+
+    chains = []
+    claimed: set[int] = set()
+    for variance in graph.node:
+        if variance.op_type != "ReduceMean" or variance.domain not in ("", "ai.onnx"):
+            continue
+        power = made_by(variance.input[0], "Pow")
+        if power is None or not w.is_scalar(power.input[1], 2.0):
+            continue
+        centred = made_by(power.input[0], "Sub")
+        if centred is None:
+            continue
+        mean = made_by(centred.input[1], "ReduceMean")
+        x = centred.input[0]
+        if mean is None or mean.input[0] != x or w.types.get(x) not in HALF_TYPES:
+            continue
+        if list(mean.attribute) != list(variance.attribute) or mean.input[1:] != variance.input[1:]:
+            continue  # the two reductions must be over the same axes
+        plus_eps = only_reader(variance.output[0], "Add")
+        if plus_eps is None:
+            continue
+        eps = [n for n in plus_eps.input if n != variance.output[0]]
+        if len(eps) != 1 or eps[0] not in w.constants:
+            continue
+        root = only_reader(plus_eps.output[0], "Sqrt")
+        if root is None:
+            continue
+        divide = only_reader(root.output[0], "Div")
+        if divide is None or list(divide.input) != [centred.output[0], root.output[0]]:
+            continue
+        chain = [mean, centred, power, variance, plus_eps, root, divide]
+        # The affine tail, when there is one: ONNX Runtime runs it in f32 too.
+        # Left f16 it costs a few ulps (the reproducer's LayerNorm: 0.0039
+        # against ORT, 0.00049 with it widened).
+        scale = only_reader(divide.output[0], "Mul")
+        if scale is not None and any(n in w.constants for n in scale.input if n != divide.output[0]):
+            chain.append(scale)
+            shift = only_reader(scale.output[0], "Add")
+            if shift is not None and any(n in w.constants for n in shift.input if n != scale.output[0]):
+                chain.append(shift)
+        if any(id(n) in claimed for n in chain):
+            continue
+        claimed.update(id(n) for n in chain)
+        chains.append((x, w.types[x], chain))
+
+    if not chains:
+        return 0
+
+    replace: dict[int, list] = {}
+    # f32 copies of the chain's f16 constants (exponent, epsilon, gamma, beta).
+    wide_constants: dict[str, str] = {}
+    for x, half, chain in chains:
+        # Named after the chain, in case one tensor feeds two LayerNorms.
+        wide = {x: f"{chain[0].output[0]}_x_f32"}
+        w.declare(x, wide[x])
+        members = {id(n) for n in chain}
+        for index, node in enumerate(chain):
+            block = []
+            if index == 0:
+                block.append(helper.make_node("Cast", [x], [wide[x]], to=FLOAT))
+            clone = type(node)()
+            clone.CopyFrom(node)
+            for slot, name in enumerate(node.input):
+                if name in wide:
+                    clone.input[slot] = wide[name]
+                elif name in w.constants and w.types.get(name) in HALF_TYPES:
+                    if name not in wide_constants:
+                        wide_constants[name] = f"{name}_f32"
+                        array = numpy_helper.to_array(w.constants[name]).astype("float32")
+                        graph.initializer.append(numpy_helper.from_array(array, wide_constants[name]))
+                    clone.input[slot] = wide_constants[name]
+            out = node.output[0]
+            wide[out] = f"{out}_f32"
+            clone.output[0] = wide[out]
+            w.declare(out, wide[out])
+            block.append(clone)
+            outside = [r for r in readers.get(out, []) if id(r) not in members]
+            if node is chain[-1] or outside or out in graph_outputs:
+                block.append(helper.make_node("Cast", [wide[out]], [out], to=half))
+            replace[id(node)] = block
+
+    rewritten = []
+    for node in graph.node:
+        rewritten.extend(replace.get(id(node), [node]))
+    del graph.node[:]
+    graph.node.extend(rewritten)
+    return len(chains)
+
+
+def widen_half_reduce_mean(model) -> int:
+    """Runs each remaining f16/bf16 `ReduceMean` in f32: `Cast` up, reduce, `Cast` back.
+
+    torch-mlir lowers `onnx.ReduceMean` to `aten.mean.dim`, and
+    `DecomposeAtenMeanDimOp` turns that into `aten.sum.dim_IntList` in the
+    *result* dtype followed by a divide, so an f16 mean accumulates its sum in
+    f16 and overflows to INF once the sum passes 65504 -- even though the mean
+    itself is small (PyTorch eager accumulates a half sum in f32). The mean of
+    768 values of 100.0 comes back INF; `tools/fixtures/c14_half_layernorm.py`
+    is the reproducer. ONNX Runtime has no f16 `ReduceMean` on its CPU provider
+    and computes it in f32, which is what this matches (the reproducer has ORT
+    bit-identical on the rewritten graph, though the oracle is built from the
+    unwidened one regardless).
+
+    Run after `widen_half_layernorm`, whose reductions are already f32. Upstream
+    torch-mlir behaviour, worked around here: a real fix accumulates half sums
+    in f32 and needs a rebuilt libIREECompiler.so.
+
+    Needs the input's element type, so call it after shape inference (or with
+    `value_info` pinned). Returns the number of nodes rewritten.
+    """
+    from onnx import helper
+
+    w = _Widener(model)
+    rewritten = []
+    count = 0
+    for node in model.graph.node:
+        half = w.types.get(node.input[0]) if node.input else None
+        if node.op_type != "ReduceMean" or node.domain not in ("", "ai.onnx") or half not in HALF_TYPES:
+            rewritten.append(node)
+            continue
+        count += 1
+        source, result = node.input[0], node.output[0]
+        wide_in, wide_out = f"{result}_f32_in", f"{result}_f32"
+        rewritten.append(helper.make_node("Cast", [source], [wide_in], to=FLOAT))
+        wide = type(node)()
+        wide.CopyFrom(node)
+        wide.input[0] = wide_in
+        wide.output[0] = wide_out
+        rewritten.append(wide)
+        rewritten.append(helper.make_node("Cast", [wide_out], [result], to=half))
+        w.declare(source, wide_in)
+        w.declare(result, wide_out)
+    if count:
+        del model.graph.node[:]
+        model.graph.node.extend(rewritten)
+    return count
+
+
+def widen_half_precision(model) -> tuple[int, int]:
+    """Both rewrites, in the order they must run: (LayerNorms, ReduceMeans)."""
+    return widen_half_layernorm(model), widen_half_reduce_mean(model)
 
 
 def infer_symbolic_shapes(model):
@@ -1034,6 +1305,33 @@ def main() -> None:
         location=f"{stem}.pinned.onnx_data" if contrib else None,
     )
 
+    # After the pinned model is saved, because the oracle is built from that
+    # one: it should be ONNX Runtime on the model as shipped, not on this
+    # rewrite of it (and ORT cannot load the rewrite anyway -- its
+    # LayerNormFusion fuses the widened chain and mistypes the input Cast).
+    widened = widen_half_precision(model)
+    imported = pinned
+    if any(widened):
+        print(
+            f"    widened {widened[0]} decomposed f16 LayerNorm(s) and {widened[1]} other "
+            "f16 ReduceMean(s) to f32 (ISSUES.md C14)"
+        )
+        if not contrib:
+            # Re-derive the new edges rather than trust the copied value_info.
+            del model.graph.value_info[:]
+            model = shape_inference.infer_shapes(model, strict_mode=True)
+            if ranges:
+                model = infer_symbolic_shapes(model)
+            onnx.checker.check_model(model)
+        imported = args.out_dir / f"{stem}.widened.onnx"
+        onnx.save(
+            model,
+            str(imported),
+            save_as_external_data=contrib,
+            all_tensors_to_one_file=True,
+            location=f"{stem}.widened.onnx_data" if contrib else None,
+        )
+
     samples = {
         value.name: sample_for(value, samples_at, overrides, np, onnx)
         for value in model.graph.input
@@ -1089,7 +1387,7 @@ def main() -> None:
     command = [
         iree_import_python(),
         str(Path(__file__).resolve().with_name("import_onnx_named.py")),
-        str(pinned),
+        str(imported),
         "-o",
         str(mlir),
     ]

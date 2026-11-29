@@ -564,9 +564,14 @@ script with the evidence behind it.
 
 Build an ONNX Runtime oracle *before* importing. Without a reference from the
 model's own runtime, a later difference cannot be attributed to the NPU rather
-than to the import -- and at least one shipped model is mis-imported today
-(ISSUES.md C14: a float16-converted ViT that ONNX Runtime runs correctly and
-that IREE gets wrong on the host CPU with no NPU involved). Prefer the f32
+than to the import. ISSUES.md C14 was that case: a float16-converted ViT
+that ONNX Runtime ran correctly and IREE got wrong on the host CPU, because
+the converter's decomposed f16 LayerNorm overflows and ORT, lacking f16
+kernels for those ops, had quietly run them in f32. `import_onnx.py` now does
+the same (`widen_half_layernorm`). The lesson generalizes: when ORT is right
+and IREE is not, save ORT's optimized graph
+(`SessionOptions.optimized_model_filepath`) and look for
+`InsertedPrecisionFreeCast_` tensors, the ops ORT ran in f32. Prefer the f32
 file when a model ships both: the transform spec demotes convolutions and
 matmuls to f16 itself and restores f32 on whatever the match loop leaves
 behind, so the f32 import chooses precision per operation rather than for the
