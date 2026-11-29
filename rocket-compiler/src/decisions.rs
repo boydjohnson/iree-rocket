@@ -158,9 +158,11 @@ impl DecisionRecord {
 
 const DECISIONS_ATTR: &str = "rocket.plan_decisions = ";
 
-/// Collects `#loc12 = loc("f.mlir":3:4)` alias definitions. MLIR prints a
-/// location inline the first time and as an alias when it is reused, so a
-/// record whose ops share a location would otherwise read as `#loc7`.
+/// Collects `#loc12 = loc("f.mlir":3:4)` alias definitions, unformatted:
+/// alias name -> the text after ` = `. MLIR prints a location inline the
+/// first time and as an alias when it is reused, and an alias can refer to
+/// others (`#loc9 = loc(callsite(#loc3 at #loc8))`), so
+/// [`describe_location`] resolves them as it reads.
 pub(crate) fn location_aliases(ir_text: &str) -> BTreeMap<String, String> {
     let mut aliases = BTreeMap::new();
     for line in ir_text.lines() {
@@ -174,7 +176,7 @@ pub(crate) fn location_aliases(ir_text: &str) -> BTreeMap<String, String> {
         if !name.starts_with("loc") || !body.starts_with("loc(") {
             continue;
         }
-        aliases.insert(format!("#{name}"), format_location(body));
+        aliases.insert(format!("#{name}"), body.trim_end().to_string());
     }
     aliases
 }
@@ -200,49 +202,156 @@ fn parse_decision(function: &str, entry: &str, aliases: &BTreeMap<String, String
             "detail" => decision.detail = unquote(value),
             "jobs" => decision.jobs = leading_integer(value),
             "columns" => decision.columns = leading_integer(value),
-            "loc" => {
-                decision.location = if value.starts_with('#') {
-                    aliases
-                        .get(value)
-                        .cloned()
-                        .unwrap_or_else(|| value.to_string())
-                } else {
-                    format_location(value)
-                }
-            }
+            "loc" => decision.location = describe_location(value, aliases),
             _ => {}
         }
     }
     decision
 }
 
-/// `loc("model.mlir":42:7)` -> `model.mlir:42:7`, and a name location --
-/// what `tools/import_onnx.py` gives every op, the ONNX node's name --
-/// `loc("/features/features.0/Conv")` -> `/features/features.0/Conv`, with
-/// or without a child location. A fused or callsite location keeps its first
-/// name or file/line/column, which is the one a reader wants; anything else
-/// reads as `unknown`.
-pub(crate) fn format_location(text: &str) -> String {
-    let Some(open) = text.find('"') else {
-        return "unknown".to_string();
-    };
-    let rest = &text[open + 1..];
-    let Some(close) = rest.find('"') else {
-        return "unknown".to_string();
-    };
-    let file = &rest[..close];
-    let after = rest[close + 1..].trim_start();
-    let Some(numbers) = after.strip_prefix(':') else {
-        return file.to_string();
-    };
-    let digits: String = numbers
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == ':')
-        .collect();
-    if digits.is_empty() {
-        return file.to_string();
+/// The one location a reader wants, from MLIR's printed location syntax:
+/// the first ONNX node name in it, else the first file position, else
+/// `unknown`.
+///
+/// - `loc("/features/features.0/Conv")`, with or without a child location
+///   (`"name"(#loc2)`): the name. That is what `tools/import_onnx.py` gives
+///   every op.
+/// - `loc("model.mlir":42:7)`: `model.mlir:42:7`.
+/// - `loc(callsite(CALLEE at CALLER))`: the caller first. A dispatch the
+///   transform spec builds is inlined from a template, so its callee is the
+///   template's line in the spec and its caller is the matched op -- the node.
+/// - `loc(fused[A, B])`, with or without `<metadata>`: each member in order.
+/// - `#locN`: resolved through `aliases` (nested aliases too).
+pub(crate) fn describe_location(text: &str, aliases: &BTreeMap<String, String>) -> String {
+    let mut names = Vec::new();
+    let mut positions = Vec::new();
+    read_location(text.trim(), aliases, &mut names, &mut positions, 0);
+    names
+        .into_iter()
+        .next()
+        .or_else(|| positions.into_iter().next())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn read_location(
+    text: &str,
+    aliases: &BTreeMap<String, String>,
+    names: &mut Vec<String>,
+    positions: &mut Vec<String>,
+    depth: usize,
+) {
+    // Aliases can chain; a cycle is malformed, and this stops on it.
+    if depth > 64 {
+        return;
     }
-    format!("{file}:{digits}")
+    let text = text.trim();
+    if let Some(inner) = text.strip_prefix("loc(").and_then(|t| t.strip_suffix(')')) {
+        return read_location(inner, aliases, names, positions, depth + 1);
+    }
+    if let Some(rest) = text.strip_prefix('#') {
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if let Some(body) = aliases.get(&text[..end + 1]) {
+            read_location(body, aliases, names, positions, depth + 1);
+        }
+        return;
+    }
+    if let Some(inner) = text
+        .strip_prefix("callsite(")
+        .and_then(|t| t.strip_suffix(')'))
+    {
+        if let Some((callee, caller)) = split_top_level_at(inner) {
+            read_location(caller, aliases, names, positions, depth + 1);
+            read_location(callee, aliases, names, positions, depth + 1);
+        }
+        return;
+    }
+    if let Some(rest) = text.strip_prefix("fused") {
+        let rest = rest.trim_start();
+        let rest = if rest.starts_with('<') {
+            match balanced(rest, '<', '>') {
+                Some(meta) => rest[meta.len() + 2..].trim_start(),
+                None => return,
+            }
+        } else {
+            rest
+        };
+        if let Some(members) = balanced(rest, '[', ']') {
+            for member in top_level_split(members, ',') {
+                read_location(member, aliases, names, positions, depth + 1);
+            }
+        }
+        return;
+    }
+    if let Some(quoted) = text.strip_prefix('"') {
+        let Some(close) = closing_quote(quoted) else {
+            return;
+        };
+        let string = quoted[..close].replace("\\\"", "\"");
+        let after = quoted[close + 1..].trim_start();
+        if let Some(numbers) = after.strip_prefix(':') {
+            let digits: String = numbers
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == ':')
+                .collect();
+            positions.push(if digits.is_empty() {
+                string
+            } else {
+                format!("{string}:{digits}")
+            });
+        } else {
+            if !string.is_empty() && !names.contains(&string) {
+                names.push(string);
+            }
+            if let Some(child) = after.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+                read_location(child, aliases, names, positions, depth + 1);
+            }
+        }
+    }
+}
+
+/// The index of the `"` closing a string whose opening quote was already
+/// consumed, honouring `\"`.
+fn closing_quote(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Splits `CALLEE at CALLER` at the ` at ` outside any quotes or brackets.
+fn split_top_level_at(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let (mut depth, mut in_string, mut i) = (0i32, false, 0usize);
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_string {
+            if c == b'\\' {
+                i += 1;
+            } else if c == b'"' {
+                in_string = false;
+            }
+        } else {
+            match c {
+                b'"' => in_string = true,
+                b'(' | b'[' | b'<' | b'{' => depth += 1,
+                b')' | b']' | b'>' | b'}' => depth -= 1,
+                b' ' if depth == 0 && text[i..].starts_with(" at ") => {
+                    return Some((&text[..i], &text[i + 4..]));
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The first `@name` or `@"name"` in `text`, without the `@` or quotes.
@@ -495,6 +604,82 @@ mod tests {
         assert_eq!(
             record.decisions[1].location,
             "/features/features.1/conv/conv.0/conv.0.0/Conv"
+        );
+    }
+
+    fn describe(text: &str, aliases: &[(&str, &str)]) -> String {
+        let aliases = aliases
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        describe_location(text, &aliases)
+    }
+
+    /// The shape of a dispatch the transform spec builds: inlined from a
+    /// template, so a call site whose callee is the spec's line and whose
+    /// caller is the matched op's node name, each behind an alias.
+    #[test]
+    fn a_call_site_names_its_caller_not_the_template() {
+        let aliases = [
+            (
+                "#loc3",
+                r#"loc("/tmp/rocket_conv2d_transform_spec.mlir":6236:18)"#,
+            ),
+            (
+                "#loc7",
+                r#"loc("/features/features.3/conv/conv.0/conv.0.0/Conv_quant")"#,
+            ),
+            ("#loc8", "loc(callsite(#loc3 at #loc7))"),
+        ];
+        assert_eq!(
+            describe("#loc8", &aliases),
+            "/features/features.3/conv/conv.0/conv.0.0/Conv_quant"
+        );
+        assert_eq!(
+            describe("loc(callsite(#loc3 at #loc7))", &aliases),
+            "/features/features.3/conv/conv.0/conv.0.0/Conv_quant"
+        );
+        // Inline, no aliases.
+        assert_eq!(
+            describe(r#"loc(callsite("spec.mlir":1:2 at "/proj/Conv"))"#, &[]),
+            "/proj/Conv"
+        );
+        // A caller with no name falls back to the first file position.
+        assert_eq!(
+            describe(r#"loc(callsite("spec.mlir":1:2 at "m.mlir":9:4))"#, &[]),
+            "m.mlir:9:4"
+        );
+    }
+
+    #[test]
+    fn names_fused_locations_and_positions_read_as_before() {
+        assert_eq!(describe(r#"loc("m.mlir":42:7)"#, &[]), "m.mlir:42:7");
+        assert_eq!(
+            describe(r#"loc("/a/Conv"(#loc2))"#, &[("#loc2", "loc(unknown)")]),
+            "/a/Conv"
+        );
+        assert_eq!(
+            describe(r#"loc(fused["m.mlir":1:1, "/a/Relu"])"#, &[]),
+            "/a/Relu",
+            "a name anywhere in a fused location beats a position"
+        );
+        assert_eq!(
+            describe(
+                r#"loc(fused<"meta">[#loc4, "/b/Add"])"#,
+                &[("#loc4", r#"loc("/a/Conv")"#)]
+            ),
+            "/a/Conv"
+        );
+        assert_eq!(describe("loc(unknown)", &[]), "unknown");
+        assert_eq!(describe("#loc404", &[]), "unknown");
+        assert_eq!(describe(r#"loc("odd \"name\"")"#, &[]), r#"odd "name""#);
+    }
+
+    #[test]
+    fn a_cycle_of_aliases_ends() {
+        assert_eq!(
+            describe("#loc1", &[("#loc1", "loc(#loc2)"), ("#loc2", "loc(#loc1)")]),
+            "unknown"
         );
     }
 

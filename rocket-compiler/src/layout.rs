@@ -16,7 +16,7 @@
 use std::{collections::BTreeMap, fmt};
 
 use crate::decisions::{
-    balanced, format_location, leading_integer, location_aliases, symbol_name, top_level_groups,
+    balanced, describe_location, leading_integer, location_aliases, symbol_name, top_level_groups,
     top_level_split, unquote,
 };
 
@@ -96,16 +96,7 @@ impl LayoutRecord {
                 let text = |key: &str| fields.get(key).map(|v| unquote(v)).unwrap_or_default();
                 let location = fields
                     .get("loc")
-                    .map(|value| {
-                        if value.starts_with('#') {
-                            aliases
-                                .get(*value)
-                                .cloned()
-                                .unwrap_or_else(|| value.to_string())
-                        } else {
-                            format_location(value)
-                        }
-                    })
+                    .map(|value| describe_location(value, &aliases))
                     .unwrap_or_default();
                 match fields.get("edge").copied() {
                     Some("\"input\"") => record.edges.push(LayoutEdge {
