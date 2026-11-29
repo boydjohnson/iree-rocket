@@ -218,17 +218,18 @@ IREE's CPU backend is **2.8x slower** on NCHW MobileNetV2. Every NPU-vs-CPU
 number this repo quoted before 2026-09-04 was measured against that slower
 build; see ISSUES.md M4 for the bisection.
 
-`--no-offload` builds the baseline correctly. It rewrites every matcher in
-the loop so it declines: the convolution and matmul matchers get a
-`no_offload` attribute on their `transform.rocket.match.admitted` line --
-written into the op's property dict, `<{precision = "...", no_offload}>`,
-since IREE 3.14 made transform-op properties strict -- and
-the pooling and element-wise ones -- which have no planner to ask, so they
-still carry bounds -- get `transform.iree.match.dim_bounds` set to
-`umin = umax = 999999`, a bound no real dimension meets. The passes around
-the loop, the device topology and the placement pin stay exactly as the
-offload arm sees them. A matcher carrying neither hook fails the build
-rather than quietly offloading:
+`--no-offload` (the same as `--cpu`, see the device-set flags below) builds
+the baseline correctly. The module carries the `rocket.no_npu` attribute
+(`NO_NPU_ATTR` in `rocket-compiler/src/sections.rs`), and every matcher in
+the loop declines through `transform.rocket.match.admitted` or
+`transform.rocket.match.npu_section`, which `cargo test` checks every matcher
+calls. The offload-only rewrites stand down too. The spec text is not
+rewritten: the older `no_offload` property and the `umin = umax = 999999`
+bound (`spec::neutralize`) were retired with PR #151 (2026-11-28). The passes
+around the loop, the device topology and the placement pin stay exactly as the
+offload arm sees them. A module that still has a Rocket executable is refused
+rather than written, and a `libIREECompiler.so` built before `rocket.no_npu`
+existed is refused, since its plugin would offload regardless:
 
 ```sh
 # The arm under test, and its like-for-like baseline.
@@ -244,10 +245,8 @@ that is 54 Rocket dispatch sites against 0, and 91 CPU sites against 72 --
 the offload's own overhead, visible in `audit` before anything runs. Confirm it with `audit --no-offload`, which must report
 `0 dispatch site(s) -> rocket`.
 
-The flag refuses to produce a spec it cannot vouch for: if a matcher in the
-`foreach_match` list constrains no dimension, rewriting the bounds would not
-stop it, so the build fails rather than hand back a "baseline" that quietly
-offloads part of the model.
+The flag refuses to produce a module it cannot vouch for: a baseline that
+still holds a Rocket executable is an error, not a quiet partial offload.
 
 Two things this does not fix, both of which still invalidate a comparison:
 run both arms at the same core allocation, and do not use `taskset -c 4,5` --
@@ -748,12 +747,20 @@ and the `--cpu-device-name` rename is what keeps a GPU from being called
 hardcodes (`spec::rename_device`); before that it was rejected, since the
 spec's `#hal.device.affinity<@cpu_device>` would have dangled.
 
-Such a module **compiles with both backends in it and does not run**: IREE
-3.14 allocates each cross-device buffer from one device's allocator and hands
-it to the other unchanged, and neither HAL driver can use the other's
-buffers. `tools/mixed_device_gate.py` builds that arm, asserts its placement,
-and records how its run fails, alongside three arms that do run -- the whole
-model on the NPU, on the Mali, and on the CPU:
+Such a module **compiles and runs** since Phase 4 of the placement work
+(#165, #169): IREE 3.14 still allocates a cross-device buffer from one
+device's allocator and hands it to the other unchanged, but the Rocket HAL now
+stages a foreign buffer (`stage_foreign_bindings` in
+`rocket-hal-driver/src/command_buffer.rs`), at the cost of a copy at every
+boundary. Vulkan still refuses a Rocket buffer, so run it with the GPU as the
+lead device (`--device=vulkan://... --device=rocket`).
+`agent-docs/device-placement-design.md` has the full contract table. The
+`--npu`/`--cpu`/`--gpu` flags and `--place` rules are the way to ask for a
+device set today; `--cpu-device-backend=vulkan` is the older spelling of
+"everything not claimed goes to the GPU".
+`tools/mixed_device_gate.py` builds the mixed arm, asserts its placement and
+checks it against the CPU and NPU arms, alongside the three single-device arms
+-- the whole model on the NPU, on the Mali, and on the CPU:
 
 ```sh
 python3 tools/mixed_device_gate.py --board orangepi

@@ -500,15 +500,11 @@ Both were measured clean at fp16 and stop at 4096 only because that is the
 widest extent measured at every rung. Should ceilings be per rung instead of
 precision-independent? [LIMITS, COMPILER_ROADMAP 5]
 
-~~4.9.2 Should requantized int8 dense `Cin` stay at 1344?~~ **Answered in the
-tree, 2026-11-24: it is 2048.** Raised on ResNet50-224 int8, whose layer4
-`7x7 Cin 2048 -> 512` bottleneck inputs were its last convolutions on the
-accumulator path and the only `conv -> conv` edges left that could not chain.
-Gated by `int8_requant_cin2048_matches_oracle` and by the model against its
-`--no-offload` arm; `Cout` went to 2048 the day before on the same model.
-`admission.rs` carries the full rationale. Not deleted yet only because
-LIMITS.md has no requantized-dense ceiling table to move it into -- that
-table is the actual outstanding work here. [`admission.rs`, ISSUES Resolved]
+*(4.9.2, whether requantized int8 dense `Cin` should stay at 1344, was
+answered and removed 2026-11-29: it went to 2048 on 2026-11-24 for
+ResNet50-224's `7x7 Cin 2048 -> 512` layer4 inputs, and has since been raised
+to 4096 (`MAX_INT8_INPUT_CHANNELS`, `rocket-core/src/conv.rs`). The ceiling
+table is in LIMITS.md, "Convolution channel limits".)*
 
 ---
 
@@ -540,9 +536,12 @@ checked on a second RK3588 (or RK3588S) board? [LIMITS ViT-B/16 note,
 `planck-measurement-environment` memory]
 
 Still one board, but now two kernels. Since 2026-11-23, `planck` runs Armbian
-`7.3.5-edge-rockchip64` and is reached as `ssh orangepi`. The full
-`iree-rocket-hal` hardware gate passes 400/400 there, in both debug and
-`--release`, with the PPU patch in place (see 2.6).
+`7.3.5-edge-rockchip64` and is reached as `ssh orangepi`; since 2026-11-27 it
+runs `7.3.6-edge-rockchip64` with the same three patches
+([board-setup.md](board-setup.md)). The full `iree-rocket-hal` hardware gate
+passed 400/400 on 7.3.5, in both debug and `--release`, with the PPU patch in
+place (see 2.6), and 514/514 on the IREE 3.14 bump
+([iree-3.14-bump.md](iree-3.14-bump.md)).
 
 Two corrections to the sentence that used to end this paragraph (2026-11-25).
 **Model-level numbers have been re-taken on the new OS**: the 2026-11-24

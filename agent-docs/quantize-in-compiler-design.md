@@ -13,7 +13,8 @@ switches over.
 
 ## Why bother
 
-The script is 895 lines, plus 354 in `qoperator_expand.py`. About half of it
+The script is 1087 lines (895 when this was written), plus 354 in
+`qoperator_expand.py`. About half of it
 does no quantizing. It works around two pieces of code we don't own: the
 QOperator form ORT emits, and the way torch-mlir lowers that form:
 
@@ -986,9 +987,10 @@ their numbers stay as recorded.
 - `calibrate` has run only on x86_64.
 - `quant_pre_process` still runs in Python (the risks section's open
   question).
-- `rocket-compiler/src/numerics.rs` still tells a user to quantize an
-  `int8` placement rule's section "with tools/quantize_onnx_int8.py". It is
-  left for the per-section quantization work that owns that file.
+- ~~`rocket-compiler/src/numerics.rs` still tells a user to quantize an
+  `int8` placement rule's section "with tools/quantize_onnx_int8.py".~~
+  Closed by #179: `--place ... int8` on a float section now quantizes it
+  through `rocket-quantize`, and `numerics.rs` no longer names the script.
 
 ## Risks and open questions
 
