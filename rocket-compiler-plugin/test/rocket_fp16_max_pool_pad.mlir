@@ -161,3 +161,31 @@ util.func public @stem_pool_unbounded_symbolic(%x: tensor<1x?x?x64xf32>) -> tens
   %r = linalg.pooling_nchw_max {dilations = dense<1> : vector<2xi64>, strides = dense<2> : vector<2xi64>} ins(%t, %win : tensor<1x64x?x?xf32>, tensor<3x3xf32>) outs(%init : tensor<1x64x?x?xf32>) -> tensor<1x64x?x?xf32>
   util.return %r : tensor<1x64x?x?xf32>
 }
+
+// The same stem pool from a model imported in f16 (the fp16 ONNX exports):
+// @match_pooling_nhwc_max_s2_pad1_f16 claims it. The tensor is already the
+// PPU's precision, so the dispatch reads the unpadded f16 input with no
+// narrowing in front of it and no widening after it.
+// CHECK-LABEL: util.func public @stem_pool_f16
+// CHECK-NOT: tensor.pad
+// CHECK-NOT: arith.truncf
+// CHECK: flow.dispatch @rocket_pooling_max_pad1_executable_s2::{{.*}}(%c112_i32, %c112_i32, %c64_i32, %c3_i32, %c3_i32, %c0_i32, %{{.+}}) {{.*}} tensor<1x?x?x?xf16>{%c112, %c112, %c64}) -> tensor<1x?x?x?xf16>
+// CHECK-NOT: arith.extf
+// CHECK-NOT: tensor.pad
+// CHECK: util.return
+util.func public @stem_pool_f16(%x: tensor<1x112x112x64xf16>) -> tensor<1x64x56x56xf16> {
+  %neg_inf = arith.constant 0xFC00 : f16
+  %e = tensor.expand_shape %x [[0], [1, 2], [3], [4]] output_shape [1, 1, 112, 112, 64] : tensor<1x112x112x64xf16> into tensor<1x1x112x112x64xf16>
+  %p = tensor.pad %e low[0, 0, 1, 1, 0] high[0, 0, 1, 1, 0] {
+  ^bb0(%a: index, %b: index, %c: index, %d: index, %f: index):
+    tensor.yield %neg_inf : f16
+  } : tensor<1x1x112x112x64xf16> to tensor<1x1x114x114x64xf16>
+  %c = tensor.collapse_shape %p [[0], [1, 2], [3], [4]] : tensor<1x1x114x114x64xf16> into tensor<1x114x114x64xf16>
+  %t_empty = tensor.empty() : tensor<1x64x114x114xf16>
+  %t = linalg.transpose ins(%c : tensor<1x114x114x64xf16>) outs(%t_empty : tensor<1x64x114x114xf16>) permutation = [0, 3, 1, 2]
+  %empty = tensor.empty() : tensor<1x64x56x56xf16>
+  %init = linalg.fill ins(%neg_inf : f16) outs(%empty : tensor<1x64x56x56xf16>) -> tensor<1x64x56x56xf16>
+  %w = tensor.empty() : tensor<3x3xf16>
+  %r = linalg.pooling_nchw_max {dilations = dense<1> : vector<2xi64>, strides = dense<2> : vector<2xi64>} ins(%t, %w : tensor<1x64x114x114xf16>, tensor<3x3xf16>) outs(%init : tensor<1x64x56x56xf16>) -> tensor<1x64x56x56xf16>
+  util.return %r : tensor<1x64x56x56xf16>
+}
