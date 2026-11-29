@@ -50,7 +50,7 @@ use crate::{
     executable::{
         Conv2dExecutable, ElementwiseBinaryExecutable, ElementwiseGeometry,
         ElementwiseLutExecutable, ElementwiseUnaryExecutable, LutFunction, MatmulExecutable,
-        PoolingExecutable, RuntimeConv2dDimension, RuntimeConv2dQuantParam,
+        PackedFilter, PoolingExecutable, RuntimeConv2dDimension, RuntimeConv2dQuantParam,
         RuntimeElementwiseDimension, RuntimeElementwiseQuantParam, RuntimeMatmulDimension,
         RuntimePoolingDimension, UkernelShape,
     },
@@ -68,6 +68,20 @@ use rocket_schema::rocket as schema;
 const FLATBUFFER_FORMAT: &[u8] = b"rocket-flatbuffer-v1";
 const LEGACY_FORMAT: &[u8] = b"rocket-conv2d-v1";
 const IREE_FLATBUFFER_HEADER_SIZE: usize = 64;
+
+/// `*Def.packed_filter`, in the runtime's own type. Extents are not checked
+/// here: a zero one can never equal a resolved (nonzero) dimension, so the
+/// dispatch is refused at record time like any other mismatch.
+fn decode_packed_filter(filter: &schema::PackedFilter) -> PackedFilter {
+    PackedFilter {
+        input_channels: filter.input_channels(),
+        output_channels: filter.output_channels(),
+        kernels: [
+            filter.weights_height() as usize,
+            filter.weights_width() as usize,
+        ],
+    }
+}
 
 fn decode_activation(
     activation: schema::Activation,
@@ -296,6 +310,7 @@ fn decode_flatbuffer_shape(data: &[u8]) -> Result<UkernelShape, ()> {
                 weights_packed: conv_def.weights_packed(),
                 groups: conv_def.groups(),
                 per_channel_scale: conv_def.per_channel_scale(),
+                packed_filter: conv_def.packed_filter().map(decode_packed_filter),
             };
             executable.validate_template().map_err(|_| ())?;
             Ok(UkernelShape::Conv2d(executable))
@@ -358,6 +373,7 @@ fn decode_flatbuffer_shape(data: &[u8]) -> Result<UkernelShape, ()> {
 
                 runtime_layout: matmul_def.runtime_layout(),
                 weights_packed: matmul_def.weights_packed(),
+                packed_filter: matmul_def.packed_filter().map(decode_packed_filter),
             };
             executable.validate_template().map_err(|_| ())?;
             Ok(UkernelShape::Matmul(executable))
@@ -1032,6 +1048,66 @@ mod tests {
                 panic!("expected Conv2d");
             };
             assert_eq!(executable.groups, expected);
+        }
+    }
+
+    /// `Conv2DDef.packed_filter` and `MatmulDef.packed_filter` reach the
+    /// executable; one built before the field decodes with none.
+    #[test]
+    fn decodes_the_packed_filter() {
+        for filter in [None, Some(schema::PackedFilter::new(512, 256, 3, 3))] {
+            let mut builder = flatbuffers::FlatBufferBuilder::new();
+            let name = builder.create_string("rocket_packed_conv");
+            let conv = schema::Conv2DDef::create(
+                &mut builder,
+                &schema::Conv2DDefArgs {
+                    input_width: 14,
+                    input_height: 14,
+                    input_channels: 512,
+                    output_width: 12,
+                    output_height: 12,
+                    output_channels: 256,
+                    weights_width: 3,
+                    weights_height: 3,
+                    stride: 1,
+                    precision: schema::Precision::FP16,
+                    weights_packed: true,
+                    packed_filter: filter.as_ref(),
+                    ..Default::default()
+                },
+            );
+            let export = schema::ExportDef::create(
+                &mut builder,
+                &schema::ExportDefArgs {
+                    name: Some(name),
+                    kernel_type: schema::KernelDef::Conv2DDef,
+                    kernel: Some(conv.as_union_value()),
+                },
+            );
+            let exports = builder.create_vector(&[export]);
+            let executable = schema::ExecutableDef::create(
+                &mut builder,
+                &schema::ExecutableDefArgs {
+                    exports: Some(exports),
+                },
+            );
+            schema::finish_executable_def_buffer(&mut builder, executable);
+            let flatbuffer = builder.finished_data();
+            let mut data = vec![0u8; IREE_FLATBUFFER_HEADER_SIZE];
+            data[0..4].copy_from_slice(b"RKT1");
+            data[8..16].copy_from_slice(&(flatbuffer.len() as u64).to_le_bytes());
+            data.extend_from_slice(flatbuffer);
+            let UkernelShape::Conv2d(executable) = decode_flatbuffer_shape(&data).unwrap() else {
+                panic!("expected Conv2d");
+            };
+            assert_eq!(
+                executable.packed_filter,
+                filter.map(|_| PackedFilter {
+                    input_channels: 512,
+                    output_channels: 256,
+                    kernels: [3, 3],
+                })
+            );
         }
     }
 

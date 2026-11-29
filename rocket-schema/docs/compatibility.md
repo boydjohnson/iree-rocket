@@ -75,6 +75,19 @@ reader refuses a grouped executable it cannot slice (not fp16, depthwise, a
 residual epilogue, or channels that do not split into whole atoms) rather
 than running it dense against a stream packed for slices.
 
+`Conv2DDef.packed_filter` and `MatmulDef.packed_filter` (struct
+`PackedFilter`: input channels, output channels, kernel height and width)
+were added compatibly as optional trailing fields. With `weights_packed`
+they name the filter the stream was packed for; a matmul's is `[K, N, 1, 1]`.
+The executable lists those extents as runtime dimensions, so a reader that
+has the field refuses a dispatch resolving to any other filter
+(`INVALID_ARGUMENT`). A reader also refuses the field without
+`weights_packed`, and on a matmul any kernel but 1x1. An older executable
+omits the field, and the reader then checks only that the weights binding is
+exactly the stream the dispatch's shape packs to. An older reader ignores the
+field. A producer gives each packed filter shape its own executable, so one
+value holds for every dispatch of it.
+
 `ElementwiseUnaryDef`, `ElementwiseLutDef` and `ElementwiseBinaryDef` were
 appended to `KernelDef` as union tags 5, 6 and 7. Same rule as tags 3 and 4:
 the members must never be reordered, and `kernel_union_tags_are_stable` says

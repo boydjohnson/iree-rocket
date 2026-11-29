@@ -183,6 +183,19 @@ enum Conv2DQuantParam : ubyte {
   OUTPUT_ZERO_POINT = 2,
 }
 
+// The filter a compile-time packed coefficient stream (`weights_packed`) was
+// packed for. The stream's layout depends on exactly these four extents --
+// not on the spatial extent, stride or padding -- and the executable lists
+// them as runtime dimensions, so without this the runtime cannot tell which
+// filter a binding holds. A matmul's is its 1x1 lowering: K input channels,
+// N output channels, a 1x1 kernel.
+struct PackedFilter {
+  input_channels:uint32;
+  output_channels:uint32;
+  weights_height:uint32;
+  weights_width:uint32;
+}
+
 // Describes one NHWC/HWCF 2-D convolution.
 //
 // Version 1 has one stride because the current Rocket ConvShape and register
@@ -312,6 +325,14 @@ table Conv2DDef {
   // lane. False (or absent, in an older executable) is m[c] = 1 for every
   // channel. Appended last, for the vtable reason above.
   per_channel_scale:bool = false;
+
+  // With `weights_packed`: the filter the stream was packed for. The runtime
+  // refuses a dispatch whose resolved input/output channels or kernel differ
+  // (runtime-shapes-design.md D2). `rocket-pack-weights` gives each packed
+  // filter geometry its own executable clone, so one value covers every
+  // dispatch of the executable. Absent (an older executable) leaves only the
+  // binding-length check. Appended last, for the vtable reason above.
+  packed_filter:PackedFilter;
 }
 
 // DEPRECATED: superseded by MatmulDef. Retained because union tags are
@@ -449,6 +470,10 @@ table MatmulDef {
 
   // See Conv2DDef.runtime_layout.
   runtime_layout:bool = false;
+
+  // See Conv2DDef.packed_filter: K as input_channels, N as output_channels,
+  // and a 1x1 kernel.
+  packed_filter:PackedFilter;
 }
 
 // Describes one standalone unary element-wise operation on the EW ALU.

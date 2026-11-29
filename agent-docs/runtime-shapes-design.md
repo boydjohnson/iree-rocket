@@ -1,7 +1,7 @@
 # Runtime shapes: survey and design (2026-11-28)
 
 Status: **Phases 0, 1, 2, 3 and 4 done**, plus the QDQ matmul on a symbolic M
-and the runtime hardening D1 (D2 in part).
+and the runtime hardening D1/D2.
 - [Phase 0](#phase-0-results-2026-11-28): symbolic-H/W ResNet50 and
   MobileNetV2 compile with the shipped spec and match `--no-offload` on the
   board at three resolutions; static builds are byte-identical.
@@ -25,8 +25,8 @@ and the runtime hardening D1 (D2 in part).
   `--strict` per body.
 - [D1 and D2](#d-runtime), the runtime hardening (2026-11-29). An
   element-wise extent past 8192 is refused with `INVALID_ARGUMENT`, and so is
-  a packed weights binding that is not exactly this dispatch's stream. D2's
-  full form, comparing the packed geometry, needs a compiler change.
+  a dispatch whose filter differs from the one its packed weights were packed
+  for, which the compiler now records (`packed_filter`).
 
 This updates
 [DYNAMIC_SHAPES.md](../DYNAMIC_SHAPES.md) (2026-09). That file read the
@@ -235,33 +235,54 @@ note.
      `elementwise_static_extent_past_envelope_is_refused_at_decode`,
      `residual_epilogue_past_envelope_is_refused`, and
      `elementwise_builder_still_asserts_past_envelope`.
-2. **Packed weights with runtime Cin/Cout/kernel: hardened 2026-11-29, not
-   closed.** This item's premise was wrong. "Refuse the combination" would
-   refuse every packed model.
+2. **Done 2026-11-29: packed weights are checked against the filter they
+   were packed for.** The item's first premise was wrong: "refuse packed
+   weights with runtime Cin/Cout/kernel" would refuse every packed model.
    - Every conv executable comes from `#rocket_dynamic_target`, which lists
      all six dims, Cin, Cout and the kernel included, in
      `runtime_dimensions`. `rocket-pack-weights` packs a dispatch only when
-     its push constants are constants, and retargets every packed dispatch
-     of an executable at one `_packed` clone. So one packed executable
-     serves sites with different constant Cin/Cout/kernel.
-   - The runtime cannot tell at decode which geometry a stream was packed
-     for. A first cut that refused it at decode failed ResNet50 fp16 at
-     `hal.executable.create`.
-   - What landed is in the record path (`packed_weights_match` in
-     `command_buffer.rs`, the conv/grouped and matmul `weights_packed`
-     arms). The binding must be *exactly* the stream this dispatch's
-     resolved shape packs to (`WeightPlan::packed_bytes`, or
-     `GroupedConv::packed_bytes`). Before, it only had to be at least that
-     long, so a stream packed for a larger filter could be read as a smaller
-     one. A refusal is `INVALID_ARGUMENT`, with both sizes on stderr.
-   - Exact equality holds for what the compiler emits today. ResNet50 and
-     ResNeXt50 fp16 (packed and grouped convs) and BERT (packed matmuls) run
-     bit-identical to before on the board.
-   - Still open: a same-size stream of a different geometry passes. Closing
-     that needs the compiler to record the packed geometry: key the packed
-     clone by geometry and serialize it, or bake Cin/Cout/kernel static into
-     the clone. Then the runtime compares it against the resolved shape.
-   - Gate: `packed_binding_must_be_exactly_this_dispatchs_stream`.
+     its push constants are constants. A first cut that refused the
+     combination at decode failed ResNet50 fp16 at `hal.executable.create`.
+   - What closes it is recording the geometry:
+     - **Schema.** A `PackedFilter { input_channels, output_channels,
+       weights_height, weights_width }` struct, appended as the optional
+       `Conv2DDef.packed_filter` and `MatmulDef.packed_filter` (a matmul's
+       is `[K, N, 1, 1]`). See `rocket-schema/docs/compatibility.md`.
+     - **Compiler.** `rocket-pack-weights` used to give an executable one
+       `_packed` clone for every packed dispatch. It now makes one clone per
+       (executable, groups, packed filter), and each records `packed_filter
+       = array<i32: Cin, Cout, KH, KW>` in its target config. RocketTarget
+       serializes it, and refuses it without `weights_packed` or, on a
+       matmul, with a kernel other than 1x1. The first clone keeps the plain
+       `_packed` / `_packed_g<G>` name; later filter shapes of the same
+       executable get the symbol table's `_<n>` suffix.
+     - **Runtime.** `Conv2dExecutable::check_packed_filter` and the matmul
+       twin compare the resolved Cin/Cout/kernel (K/N) with the recorded
+       filter in `resolve_shape`, and in `validate_template` for a static
+       template. A mismatch is `INVALID_ARGUMENT`, with both filters on
+       stderr. The field without `weights_packed` is refused at decode.
+   - The record path also requires the binding to be *exactly* this
+     dispatch's packed stream (`packed_weights_match`, `command_buffer.rs`).
+     Before, it only had to be at least that long. This is the only check an
+     executable built before `packed_filter` gets.
+   - Cost, from ResNet50 fp16 compiled with and without this change:
+     - Rocket executables 8 -> 26, because there are 21 distinct packed
+       filters.
+     - `.vmfb` +16.8 KB (0.03%).
+     - Placement summary identical.
+     - ResNeXt50 goes from 8 to 27 executables (+17.7 KB), BERT from 1 to 3
+       (+1.8 KB).
+   - Gates:
+     - unit tests `packed_filter_mismatch_is_refused`,
+       `packed_filter_without_packed_weights_is_refused_at_decode`,
+       `static_template_must_match_its_packed_filter`,
+       `packed_matmul_filter_mismatch_is_refused`,
+       `decodes_the_packed_filter` and
+       `packed_binding_must_be_exactly_this_dispatchs_stream`;
+     - lit `rocket_pack_weights.mlir`: a second filter shape gets its own
+       clone, and each clone carries its filter;
+     - every packed executable in the three rebuilt models carries the field
+       (decoded with `flatc --json`).
 3. **Out-of-envelope is still a hard `INVALID_ARGUMENT` with no CPU
    fallback.** That is fine if the compile-time range is checked against the
    envelope (E below); then this is a backstop only.
@@ -358,8 +379,7 @@ makes that specialization a symbolic body.
 ### 4. Runtime
 
 D1 (the EW envelope) and D2 (the packed-weights refusal) are small, needed
-regardless, and come first. D1 done 2026-11-29, and D2 hardened; see
-[D](#d-runtime). Nothing else changes: the runtime contract has
+regardless, and come first. Both done 2026-11-29; see [D](#d-runtime). Nothing else changes: the runtime contract has
 been dynamic since the wire format was written.
 
 ### 5. Shape sets: static specializations
