@@ -201,6 +201,144 @@ def bert_encoder_recipe(checkpoint: str, tokens: int):
     return build
 
 
+def whisper_encoder_recipe(checkpoint: str):
+    """Whisper's audio encoder: a log-mel spectrogram in, hidden states out.
+
+    **Audio's convolutions, and nothing else the vision models lack.** The
+    encoder opens with two `Conv1d`s over 3000 mel frames (the second at stride
+    2), then a plain pre-LayerNorm transformer over the 1500 positions that
+    leaves. Each Conv1d reaches the stack as a rank-3 `Conv`, so this is the
+    survey's first model whose convolutions have no height -- the question it
+    asks is whether a 1-D conv lowers to the NPU's 2-D path at all.
+
+    **The encoder, not the model.** The decoder is autoregressive with
+    cross-attention over these states; one forward step of it is a separate
+    export (and a separate question). **The mel front end stays outside the
+    graph**: the STFT is host work in every deployment of this model, and
+    `input_features` is what the encoder is specified to take.
+
+    The input is a sample from a normal distribution, which is not what a mel
+    spectrogram looks like but is what every other recipe here feeds its
+    model. A real clip would change nothing about which dispatches offload.
+    """
+
+    def build(dtype):
+        import torch
+        from transformers import WhisperModel
+
+        encoder = WhisperModel.from_pretrained(checkpoint).encoder.eval()
+        if dtype is torch.float16:
+            encoder = encoder.half()
+
+        class Encoder(torch.nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, input_features):
+                return self.inner(input_features).last_hidden_state
+
+        example = (torch.randn(1, 80, 3000, dtype=dtype),)
+        return Encoder(encoder).eval(), example, ["input_features"], ["last_hidden_state"]
+
+    return build
+
+
+def causal_lm_prefill_recipe(checkpoint: str, tokens: int):
+    """A decoder-only language model's prefill step: ids in, logits out.
+
+    One teacher-forced forward over `tokens` positions with no KV cache, which
+    is what a serving stack runs once per prompt. The Rocket ABI has no
+    autoregressive loop, so decode is a separate pinned export (see
+    agent-docs/survey-multimodal.md), as it is for Qwen3.
+
+    **Eager attention**, because the survey wants the explicit
+    matmul/softmax/matmul that the transform spec already knows, not
+    whichever fused form `sdpa` exports this month. **`use_cache=False`**,
+    which also keeps the exporter from emitting `past_key_values` outputs it
+    would then have to name.
+
+    The vocabulary projection is the one matmul that never offloads here
+    (N > the 4096 Cout cap), and its width differs per family -- SmolLM2's is
+    49152, Qwen3's 151936 -- which is part of why more than one decoder is in
+    the survey.
+    """
+
+    def build(dtype):
+        import torch
+        from transformers import AutoModelForCausalLM
+
+        from transformers import masking_utils
+
+        # transformers' mask builder looks for packed sequences with
+        # `torch.diff`, which the legacy ONNX exporter has no symbolic for
+        # (`aten::diff` is unsupported at opset 17). Batch 1 with a single
+        # prompt is never packed, so the answer is always "no".
+        masking_utils.find_packed_sequence_indices = lambda position_ids: None
+
+        # `dtype` explicitly: checkpoints published in bf16 otherwise load as
+        # bf16 whatever the export precision asks for, and the "f32" oracle
+        # export comes out as a bf16 graph.
+        model = AutoModelForCausalLM.from_pretrained(
+            checkpoint,
+            attn_implementation="eager",
+            use_cache=False,
+            dtype=torch.float32,
+        ).eval()
+        if dtype is torch.float16:
+            model = model.half()
+
+        class Prefill(torch.nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, input_ids):
+                return self.inner(input_ids=input_ids, use_cache=False).logits
+
+        example = (torch.randint(0, 30000, (1, tokens), dtype=torch.int64),)
+        return Prefill(model).eval(), example, ["input_ids"], ["logits"]
+
+    return build
+
+
+def segformer_recipe(checkpoint: str, resolution: int):
+    """SegFormer semantic segmentation: pixels in, per-class logits at 1/4 scale.
+
+    A hierarchical transformer whose attention is *spatially reduced* by a
+    strided convolution on K and V, with a depthwise 3x3 inside every MLP
+    (Mix-FFN) and a multi-scale all-MLP decoder that upsamples four feature
+    maps to a common size. So it mixes the three op families the survey has
+    only seen apart: transformer matmuls, strided and depthwise convolutions,
+    and `resize`.
+
+    The logits are at 1/4 resolution, as the model emits them; the bilinear
+    upsample to the input size is post-processing in transformers and is left
+    out for the same reason the mel front end is left out of Whisper.
+    """
+
+    def build(dtype):
+        import torch
+        from transformers import SegformerForSemanticSegmentation
+
+        model = SegformerForSemanticSegmentation.from_pretrained(checkpoint).eval()
+        if dtype is torch.float16:
+            model = model.half()
+
+        class Segment(torch.nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, pixel_values):
+                return self.inner(pixel_values=pixel_values).logits
+
+        example = (torch.randn(1, 3, resolution, resolution, dtype=dtype),)
+        return Segment(model).eval(), example, ["pixel_values"], ["logits"]
+
+    return build
+
+
 # Every model the survey can export, by name. A recipe is a callable taking the
 # torch dtype and returning (module, example inputs, input names, output names),
 # so a model that needs a wrapper is not a special case in `export` below.
@@ -247,6 +385,13 @@ REGISTRY = {
     # that moved to 4096 on 2026-09-09.
     "bert_base": bert_encoder_recipe("google-bert/bert-base-uncased", 128),
     "bert_base_384": bert_encoder_recipe("google-bert/bert-base-uncased", 384),
+    # The multimodal pilot (agent-docs/survey-multimodal.md): one model per
+    # modality the survey did not cover, chosen for ops the ten above lack.
+    # A sentence embedder: BERT's op set at hidden size 384, below every cap.
+    "bge_small": bert_encoder_recipe("BAAI/bge-small-en-v1.5", 128),
+    "whisper_tiny_encoder": whisper_encoder_recipe("openai/whisper-tiny.en"),
+    "smollm2_360m": causal_lm_prefill_recipe("HuggingFaceTB/SmolLM2-360M", 128),
+    "segformer_b0": segformer_recipe("nvidia/segformer-b0-finetuned-ade-512-512", 512),
 }
 
 
