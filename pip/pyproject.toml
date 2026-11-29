@@ -1,0 +1,72 @@
+# The rocket-compiler wheel: the compiler-host build (rocket-compiler,
+# libIREECompiler.so with the Rocket plugin, iree-lld, the transform spec)
+# plus the ONNX import tools, with the Python packages those tools need.
+#
+# Never built from source by pip: the native half is hours of LLVM. Build it
+# with tools/build_wheel.py, which stages a finished compiler build into
+# src/rocket_compiler/_native/ and sets the platform tag; hatch_build.py
+# refuses to build without that stage. There is deliberately no sdist.
+
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rocket-compiler"
+dynamic = ["version"]
+description = "IREE model compiler with the Rockchip RK3588 NPU (Rocket) target"
+readme = "README.md"
+license = "Apache-2.0 WITH LLVM-exception"
+# Copied from the repository root by tools/build_wheel.py. IREE, LLVM and
+# torch-mlir, bundled in libIREECompiler.so, are under the same license.
+license-files = ["LICENSE", "LLVM-exception.txt"]
+# The wheel itself is py3-none: nothing in it is an extension module, so the
+# range comes from the dependencies. iree-base-compiler 3.14.0 ships cp310,
+# cp311 and a cp312-abi3 wheel that covers 3.12 and later. onnxruntime
+# dropped 3.10 after 1.23.2, which the resolver picks there. The nightly
+# smoke-tests both ends (iree-build.yml); widen or raise this with them.
+requires-python = ">=3.10"
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Compilers",
+]
+dependencies = [
+    # The importer (`iree-import-onnx`, `iree.compiler`) that
+    # rocket-import-onnx runs. It must be the IREE release the bundled
+    # libIREECompiler.so was built from: MLIR written by one IREE version is
+    # not promised to parse in another. tools/build_wheel.py checks this pin
+    # against the iree-src submodule when it can.
+    "iree-base-compiler==3.14.0",
+    # rocket-import-onnx pins dims and expands QOperator nodes with onnx, and
+    # builds its reference outputs with onnxruntime. Calibration
+    # (`rocket-compiler calibrate`, planned) will load this wheel's
+    # libonnxruntime.so as well.
+    "onnx>=1.17",
+    "onnxruntime>=1.20",
+    "numpy>=1.26",
+]
+
+[project.urls]
+Homepage = "https://github.com/boydjohnson/iree-rocket"
+
+[project.scripts]
+rocket-compiler = "rocket_compiler._launch:rocket_compiler"
+rocket-import-onnx = "rocket_compiler._launch:import_onnx"
+rocket-qoperator-expand = "rocket_compiler._launch:qoperator_expand"
+
+[tool.hatch.version]
+# Written by tools/build_wheel.py.
+path = "src/rocket_compiler/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rocket_compiler"]
+# Staged, untracked files hatch would otherwise skip as gitignored.
+artifacts = [
+    "src/rocket_compiler/_native/",
+    "src/rocket_compiler/_tools/",
+    "src/rocket_compiler/_version.py",
+]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"

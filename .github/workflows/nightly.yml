@@ -7,7 +7,7 @@ name: Nightly artifacts
 # themselves, and the board test binaries -- and attaches them to the run.
 #
 # Artifacts (each a single .tar.gz, so executable bits survive, except the
-# .debs, which carry their own permissions):
+# .debs and the wheel, which carry their own permissions):
 #   iree-compile-x86_64        bin/rocket-compiler, bin/iree-compile,
 #                              bin/iree-lld, lib/libIREECompiler.so,
 #                              share/rocket/<transform spec>; unpack anywhere
@@ -21,6 +21,9 @@ name: Nightly artifacts
 #   rocket-rust-tests-aarch64  the crates' libtest binaries.
 #   rocket-compiler-deb-amd64  the rocket-compiler .deb, from compiler-host's
 #                              IREE build.
+#   rocket-compiler-wheel-x86_64  the same compiler as a pip wheel, with the
+#                              ONNX import tools and iree-base-compiler pinned
+#                              to the matching IREE release (pip/).
 #   iree-rocket-runtime-debs-arm64  libiree-rocket-runtime<N>, -dev and
 #                              iree-rocket-tools (see debian/README.source).
 # All are built on a pinned runner image and need glibc 2.39 at most (the
