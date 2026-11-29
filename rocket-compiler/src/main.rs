@@ -277,10 +277,16 @@ fn resolve_transform_spec(
 }
 
 /// `--cpu` (through `rocket.no_npu`) and `--place` keep ops off the NPU only
-/// through matchers that read placement. A spec given with `--transform-spec`
-/// may have one that does not; refuse it before compiling rather than build a
-/// "CPU-only" module that quietly offloads. This is the refusal
-/// `spec::neutralize` used to make; `cargo test` holds the shipped spec to it.
+/// through matchers that read placement, and a spec given with
+/// `--transform-spec` may have one that does not.
+///
+/// For `--cpu` that is an error before compiling: a "CPU-only" module that
+/// quietly offloads is the failure the baseline exists to prevent (this was
+/// `spec::neutralize`'s refusal; `cargo test` holds the shipped spec to it).
+/// For `--place` it is a warning: the check after the pin
+/// (`sections::check`) is what decides, node by node, and a spec that
+/// predates `npu_section` (the nightly a CI job borrows) still holds every
+/// rule whose nodes no unchecked matcher would claim.
 fn check_spec_reads_placement(
     common: &cli::CommonArgs,
     transform_spec: &Path,
@@ -299,20 +305,27 @@ fn check_spec_reads_placement(
     if unchecked.is_empty() {
         return Ok(());
     }
-    Err(format!(
-        "transform spec {} has matcher(s) that read no placement: {}. They call neither \
-         `transform.rocket.match.admitted` nor `transform.rocket.match.npu_section`, so \
-         {} could not keep their ops off the NPU. Add `transform.rocket.match.npu_section \
-         %root : !transform.any_op` to each.",
+    let names = unchecked
+        .iter()
+        .map(|name| format!("@{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message = format!(
+        "transform spec {} has {} matcher(s) that read no placement: {names}. They call \
+         neither `transform.rocket.match.admitted` nor `transform.rocket.match.npu_section`, \
+         so they can claim an op whatever its placement",
         transform_spec.display(),
-        unchecked
-            .iter()
-            .map(|name| format!("@{name}"))
-            .collect::<Vec<_>>()
-            .join(", "),
-        if no_npu { "--cpu" } else { "--place" }
-    )
-    .into())
+        unchecked.len()
+    );
+    if no_npu {
+        return Err(format!(
+            "{message}, and --cpu would quietly offload. Add `transform.rocket.match.npu_section \
+             %root : !transform.any_op` to each."
+        )
+        .into());
+    }
+    eprintln!("warning: {message}; a --place rule they break fails after placement, by node.");
+    Ok(())
 }
 
 /// The device-global renames this invocation's `--*-device-name` flags ask

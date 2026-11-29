@@ -830,11 +830,16 @@ What changed:
 
   The spec is no longer copied to a temporary file for `--no-offload`, `--cpu`
   or `--gpu`.
-- **A spec that can't honour placement is refused up front.** With `--cpu`
-  (through `rocket.no_npu`) or `--place`, the driver checks the spec it is
-  about to use, including one given with `--transform-spec`, and names every
-  matcher that calls neither predicate. That is the refusal `neutralize`
-  made, now on the real path.
+- **The spec is checked up front.** The driver checks the spec it is about
+  to use, including one given with `--transform-spec`, and names every
+  matcher that calls neither predicate.
+  - Under `--cpu` (through `rocket.no_npu`) that is an error, the refusal
+    `neutralize` made, now on the real path.
+  - Under `--place` it is a warning, because the check after the pin decides
+    node by node. A spec that predates `npu_section`, like the nightly's,
+    still holds every rule whose nodes no unchecked matcher claims. The
+    first CI run of this PR caught that: an error there refused the CI job's
+    rules, which hold.
 - **`neutralize`'s own safety check is now a test.** It refused to build a
   baseline from a spec with a matcher that carried no predicate it could
   defeat. Now `cargo test`, which runs in CI where lit does not, requires
