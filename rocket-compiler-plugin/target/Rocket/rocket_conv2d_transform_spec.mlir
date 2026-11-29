@@ -2943,6 +2943,63 @@ module attributes {transform.with_named_sequence} {
     util.return %final_nhwc : tensor<1x?x?x?xf32>
   }
 
+  // The f16 twin of @call_rocket_pooling_max_nhwc_s2_pad1, for a model
+  // imported in f16 (the fp16 ONNX exports): the tensor is already the PPU's
+  // precision, so there is nothing to narrow or widen. The init still folds
+  // in with a max, which rocket-fold-neutral-init drops for the -inf fill,
+  // so the next Rocket dispatch reads this one's cube in place.
+  util.func private @call_rocket_pooling_max_nhwc_s2_pad1_f16(
+      %input_5d: tensor<1x1x?x?x?xf16>,
+      %window: tensor<?x?xf16>,
+      %init: tensor<1x?x?x?xf16>) -> tensor<1x?x?x?xf16> {
+    // The unpadded channels-last `1x1xHxWxC` tensor the matched pad read;
+    // the PPU pads it (pad 1, the executable's own fields).
+    %input = tensor.collapse_shape %input_5d [[0], [1, 2], [3], [4]]
+        : tensor<1x1x?x?x?xf16> into tensor<1x?x?x?xf16>
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c3 = arith.constant 3 : index
+    %input_height = tensor.dim %input, %c1 : tensor<1x?x?x?xf16>
+    %input_width = tensor.dim %input, %c2 : tensor<1x?x?x?xf16>
+    %channels = tensor.dim %input, %c3 : tensor<1x?x?x?xf16>
+    %kernel_height = tensor.dim %window, %c0 : tensor<?x?xf16>
+    %kernel_width = tensor.dim %window, %c1 : tensor<?x?xf16>
+    %output_height = tensor.dim %init, %c1 : tensor<1x?x?x?xf16>
+    %output_width = tensor.dim %init, %c2 : tensor<1x?x?x?xf16>
+    %input_width_i32 = arith.index_cast %input_width : index to i32
+    %input_height_i32 = arith.index_cast %input_height : index to i32
+    %channels_i32 = arith.index_cast %channels : index to i32
+    %kernel_width_i32 = arith.index_cast %kernel_width : index to i32
+    %kernel_height_i32 = arith.index_cast %kernel_height : index to i32
+    %layout_i32 = arith.constant 0 : i32
+    %pooled = flow.dispatch
+        @rocket_pooling_max_pad1_executable_s2::@rocket_pooling_max_v1::@rocket_pooling_max(
+          %input_width_i32, %input_height_i32, %channels_i32,
+          %kernel_width_i32, %kernel_height_i32, %layout_i32,
+          %input)
+        {stream.affinity = #hal.device.affinity<@rocket_device>}
+        : (i32, i32, i32, i32, i32, i32,
+           tensor<1x?x?x?xf16>{%input_height, %input_width, %channels})
+        -> tensor<1x?x?x?xf16>{%output_height, %output_width, %channels}
+    %final_empty = tensor.empty(%output_height, %output_width, %channels)
+        : tensor<1x?x?x?xf16>
+    %final = linalg.generic {
+        indexing_maps = [
+          affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+          affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+          affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+        ],
+        iterator_types = ["parallel", "parallel", "parallel", "parallel"]
+      } ins(%pooled, %init : tensor<1x?x?x?xf16>, tensor<1x?x?x?xf16>)
+        outs(%final_empty : tensor<1x?x?x?xf16>) {
+      ^bb0(%pooled_value: f16, %initial: f16, %out: f16):
+        %accumulated = arith.maximumf %pooled_value, %initial : f16
+        linalg.yield %accumulated : f16
+    } -> tensor<1x?x?x?xf16>
+    util.return %final : tensor<1x?x?x?xf16>
+  }
+
   // Max pool, NCHW, stride 1. ONNX imports max pools NCHW, and
   // iree-preprocessing-convert-conv-to-channels-last does not touch pooling
   // ops -- verified here: a linalg.pooling_nchw_max survives the spec's
@@ -8385,6 +8442,75 @@ module attributes {transform.with_named_sequence} {
     transform.yield
   }
 
+  // The f16 twin of @match_pooling_nhwc_max_s2_pad1: the same pad and pool,
+  // from a model imported in f16. The PPU pools in fp16 either way, so the
+  // hardware answer is the f32 path's, without the narrow and widen.
+  transform.named_sequence @match_pooling_nhwc_max_s2_pad1_f16(
+      %root: !transform.any_op {transform.readonly})
+      -> (!transform.any_value, !transform.any_value) {
+    transform.match.operation_name %root ["linalg.pooling_nhwc_max"] : !transform.any_op
+    // A placement rule can keep this op on the CPU (--place); pooling and
+    // element-wise matchers check it here, since they carry no `admitted`.
+    transform.rocket.match.npu_section %root : !transform.any_op
+    %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
+        transform.iree.match.convolution %root,
+          lhs_type = f16, rhs_type = f16, output_type = f16
+          : !transform.any_op -> !transform.param<i64>
+    transform.iree.match.dims_equal %batch, [1, -1] : !transform.param<i64>
+    transform.iree.match.dims_equal %out_img, [-1, -1] : !transform.param<i64>
+    transform.iree.match.dims_equal %out_ch, [] : !transform.param<i64>
+    transform.iree.match.dims_equal %in_ch, [] : !transform.param<i64>
+    transform.iree.match.dims_equal %depth, [] : !transform.param<i64>
+    transform.iree.match.dims_equal %filter, [-1, -1] : !transform.param<i64>
+    transform.iree.match.dims_equal %strides, [2, 2] : !transform.param<i64>
+    transform.iree.match.dims_equal %dilations, [1, 1] : !transform.param<i64>
+
+    %input_value = transform.get_operand %root[0] : (!transform.any_op) -> !transform.any_value
+    %window_value = transform.get_operand %root[1] : (!transform.any_op) -> !transform.any_value
+    transform.rocket.match.dim_bounds %input_value[1], umin = 1, umax = 8192 : !transform.any_value
+    transform.rocket.match.dim_bounds %input_value[2], umin = 1, umax = 8192 : !transform.any_value
+    transform.rocket.match.dim_bounds %input_value[3], umin = 1, umax = 8192 : !transform.any_value
+    transform.rocket.match.dim_bounds %window_value[0], umin = 2, umax = 8 : !transform.any_value
+    transform.rocket.match.dim_bounds %window_value[1], umin = 2, umax = 8 : !transform.any_value
+
+    %ins, %outs = transform.iree.match.cast_compatible_dag_from_root %root {
+      ^bb0(%input: tensor<1x1x?x?x?xf16>, %window: tensor<?x?xf16>,
+           %init: tensor<1x?x?x?xf16>):
+        // Self-contained by construction: `rocket-fold-conv-pad` sinks the
+        // fill into the region. The inline constant pins it to -inf.
+        %padded = tensor.pad %input low[0, 0, 1, 1, 0] high[0, 0, 1, 1, 0] {
+          ^bb1(%i0: index, %i1: index, %i2: index, %i3: index, %i4: index):
+            %fill = arith.constant 0xFC00 : f16
+            tensor.yield %fill : f16
+        } : tensor<1x1x?x?x?xf16> to tensor<1x1x?x?x?xf16>
+        %collapsed = tensor.collapse_shape %padded [[0], [1, 2], [3], [4]]
+            : tensor<1x1x?x?x?xf16> into tensor<1x?x?x?xf16>
+        %pooled = linalg.pooling_nhwc_max
+            {dilations = dense<1> : vector<2xi64>, rocket.pad_left = 1 : i64, rocket.pad_top = 1 : i64, strides = dense<2> : vector<2xi64>}
+            ins(%collapsed, %window : tensor<1x?x?x?xf16>, tensor<?x?xf16>)
+            outs(%init : tensor<1x?x?x?xf16>) -> tensor<1x?x?x?xf16>
+    } : (!transform.any_op) -> (!transform.any_value, !transform.any_value)
+    transform.yield %ins, %outs : !transform.any_value, !transform.any_value
+  }
+
+  transform.named_sequence @cast_and_call_pooling_max_nhwc_s2_pad1_f16(
+      %ins: !transform.any_value {transform.readonly},
+      %out: !transform.any_value {transform.readonly}) {
+    %root = transform.get_defining_op %out : (!transform.any_value) -> !transform.any_op
+    %module = transform.util.get_nearest_symbol_table %root : (!transform.any_op) -> !transform.any_op
+    %topology_attr = transform.param.constant #hal.device.topology<links = [
+        (@rocket_device -> @cpu_device = {transparent_access = true, unified_memory = true}),
+        (@cpu_device -> @rocket_device = {transparent_access = true, unified_memory = true})
+      ]> -> !transform.any_param
+    transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
+    %executable = transform.util.import_symbol @rocket_pooling_max_pad1_executable_s2 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %func = transform.util.import_symbol @call_rocket_pooling_max_nhwc_s2_pad1_f16 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    transform.util.cast_and_call %func(%ins) -> %out after %root {
+          transform.type_conversion.tensor.cast_shape_dynamic_dims
+      } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+
   transform.named_sequence @cast_and_call_pooling_max_nchw(%root: !transform.any_op {transform.readonly}) {
     %ins = transform.get_operand %root[all] : (!transform.any_op) -> !transform.any_value
     %out = transform.get_result %root[all] : (!transform.any_op) -> !transform.any_value
@@ -13427,6 +13553,7 @@ module attributes {transform.with_named_sequence} {
             @match_pooling_nchw_sum_avg_f16 -> @cast_and_call_pooling_avg_nchw_f16,
             @match_pooling_nhwc_sum_avg -> @cast_and_call_pooling_avg_nhwc,
             @match_pooling_nhwc_max -> @cast_and_call_pooling_max_nhwc,
+            @match_pooling_nhwc_max_s2_pad1_f16 -> @cast_and_call_pooling_max_nhwc_s2_pad1_f16,
             @match_pooling_nhwc_max_s2_pad1 -> @cast_and_call_pooling_max_nhwc_s2_pad1,
             @match_pooling_nhwc_max_s2 -> @cast_and_call_pooling_max_nhwc_s2,
             @match_pooling_nhwc_max_s2_i8_pad1 -> @cast_and_call_pooling_max_nhwc_s2_i8_pad1,
