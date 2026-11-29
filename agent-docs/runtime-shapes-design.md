@@ -804,21 +804,38 @@ Gates:
   - The candidate report prints `int8_accumulator` for every QDQ conv, the
     planner's pre-match view. ResNet50 QDQ shows the same. The claimed
     executable is the truth.
-- **Board** (`orangepi`, 600 MHz; median of 12 on the NPU, 4 on the CPU):
+- **Board** (`orangepi`, 600 MHz; median of 12 on the NPU, 4 on the CPU).
+  The last column was re-measured on `main` at 903ff40, with patch 0003
+  (next section) in the compiler library. The modules were re-imported with
+  `main`'s `tools/import_onnx.py`; the board runtime was unchanged, since
+  #149 and #150 touch no runtime code.
 
-  | QDQ BERT | before | now |
-  |---|---|---|
-  | static 128, NPU | 377 ms | **107 ms** |
-  | static 128, `--no-offload` | 733 ms | 677 ms |
-  | symbolic, NPU, at 64 | 336 ms | **69.3 ms** |
-  | symbolic, NPU, at 128 | 434 ms | **160 ms** |
+  | QDQ BERT | old library | this change | + patch 0003 (main) |
+  |---|---|---|---|
+  | static 128, NPU | 377 ms | **107 ms** | **107 ms** |
+  | static 128, `--no-offload` | 733 ms | 677 ms | 688 ms |
+  | symbolic, NPU, at 64 | 336 ms | 69.3 ms | **62.8 ms** |
+  | symbolic, NPU, at 128 | 434 ms | 160 ms | **107 ms** |
+  | symbolic, NPU, at 384 | SIGSEGV | SIGSEGV | 450 ms |
+  | symbolic, `--no-offload`, at 64 | | | 385 ms |
+  | symbolic, `--no-offload`, at 128 | wrong | wrong | 698 ms |
 
   - The `--no-offload` arm changes too, since the rewrite runs in both
     specs: its projections become integer convolutions on the CPU. Against
-    that arm, NPU static goes from 1.9x to 6.3x.
-  - The symbolic build is slower than static by the same amount before and
-    after (+57 ms, +53 ms), so the extra time is in the CPU part of the
-    graph, not this rewrite. Not profiled.
+    that arm, NPU static goes from 1.9x to 6.4x. Symbolic NPU is 6.5x its
+    own `--no-offload` arm at 128 and 6.1x at 64.
+  - **The symbolic-vs-static gap is gone.** It was +57 ms with the old
+    library and +53 ms after this change; with patch 0003 symbolic equals
+    static at 128 (107 ms both) and is 6.5 ms faster than before at 64. The
+    gap was the NPU arm's over-dispatch from the Stream ordinal bug: 48
+    dispatches (attention times V and the Q/K/V quantize-transposes) sized
+    their workgroup count from L instead of H = 12. That cause is inferred
+    from the A/B, since 0003 is the only change that touches these modules,
+    and static NPU did not move. It was not profiled.
+  - Static `--no-offload` at 688 ms is board drift, not the build. In one
+    session the #148 module ran at 689 ms and the main one at 688 ms. A
+    first run of the main module had read 720 ms.
+  - No static 384 module was built, so 450 ms has no static comparison.
 - **Accuracy, not bit-exactness, is this model's gate.**
   - The static and symbolic NPU modules are not bit-identical at 128, and
     never were: max|d| 0.24 with the old library, 0.32 now, nearly every
@@ -832,11 +849,31 @@ Gates:
     ORT-QDQ at 128: static NPU 0.9895, symbolic NPU 0.9896, static CPU
     0.9899. Cosine against f32: about 0.98 for all of them, and 0.981 for
     ORT-QDQ itself.
+  - **On main with patch 0003, every arm runs at every length and sits at
+    ORT-QDQ's level.** That includes the symbolic `--no-offload` arm at 128
+    and 384, and the NPU arm at 384. The table below is cosine against
+    ORT-QDQ, with max|d| in brackets, on the board's `ids_*.bin` tokens:
+
+    | QDQ BERT | 64 | 128 | 384 |
+    |---|---|---|---|
+    | ORT-QDQ vs ORT f32 | 0.9854 (0.54) | 0.9810 (0.77) | 0.9740 (0.88) |
+    | static, NPU | | 0.9895 (0.50) | |
+    | static, `--no-offload` | | 0.9899 (0.41) | |
+    | symbolic, NPU | 0.9775 (0.72) | 0.9896 (0.42) | 0.9771 (1.32) |
+    | symbolic, `--no-offload` | 0.9807 (1.16) | 0.9898 (0.59) | 0.9830 (0.62) |
+
+    - Against f32, every build scores 0.966-0.981, beside ORT-QDQ's own
+      0.974-0.985.
+    - 64 and 384 sit lower against ORT-QDQ than 128 does. The calibration
+      ran at 128, and ORT-QDQ's own error against f32 grows at 384.
+    - Static and symbolic still differ at 128 by the same max|d| as before,
+      0.32 on both arms, for the requantization reason above.
 
 Found here, both pre-existing (they reproduced with the old library): the
 symbolic QDQ BERT was wrong on the CPU at lengths >= 128, and its NPU module
 segfaulted at 384. Both were one IREE bug, fixed by patch 0003; see the next
-section.
+section. Both are confirmed fixed on main, and the symbolic slowdown at 128
+went with them (the table above). Nothing found here is still open.
 
 ### Two bugs in the symbolic QDQ BERT (2026-11-28)
 
