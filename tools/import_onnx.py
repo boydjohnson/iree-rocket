@@ -26,6 +26,20 @@ bound, and anything that needs one stays on the CPU. Batch is still pinned:
 the Rocket ABI has no batch. The oracle samples a ranged dim at HI unless
 `--sample NAME=VALUE` says otherwise; `NAME=?` needs one.
 
+**Or a shape set.** `--dim height=224,160 --dim width=224,192` is one static
+specialization per position. The lists are zipped, so this is 224x224 and
+160x192, not four shapes, and a name given one value applies to every shape.
+Each shape is this script run once (`<stem>.shapes/<tag>/` holds its pinned
+ONNX, inputs, oracle and `.mlir`). The bodies are then spliced into one
+`<stem>.mlir`: `@main_graph$224x224`, `@main_graph$160x192`, one shared
+`dense_resource` block, and a `rocket.shape_set` attribute saying which input
+dims select each body. `rocket-compiler compile` turns that into one
+`main_graph` that dispatches on the input's dims and fails with
+`INVALID_ARGUMENT` naming the set when nothing matches. A list element may be
+a range, `--dim height=224,128:256`, which makes that specialization the
+symbolic body for any extent in it (agent-docs/runtime-shapes-design.md,
+Phase 4).
+
 **Build the oracle before importing, not after.** Without a reference from the
 model's own runtime, a difference measured later cannot be attributed to the
 NPU rather than to the import. ISSUES.md C14 is exactly that case: a
@@ -573,6 +587,244 @@ def bind_symbolic_dims(
     return text[: match.end()] + "\n".join(lines) + "\n" + text[match.end():], bound
 
 
+SHAPE_SET_ATTR = "rocket.shape_set"
+
+
+def parse_dim_value(entry: str, value: str):
+    """One `--dim` value: an int, `(lo, hi)` for `LO:HI`, or `(1, None)` for `?`."""
+    if value == "?":
+        return (1, None)
+    if ":" in value:
+        lo, _, hi = value.partition(":")
+        if not (lo.isdigit() and hi.isdigit()) or not 1 <= int(lo) <= int(hi):
+            raise SystemExit(f"error: --dim wants NAME=LO:HI with 1 <= LO <= HI, got {entry!r}")
+        return (int(lo), int(hi))
+    if value.lstrip("-").isdigit():
+        return int(value)
+    raise SystemExit(f"error: --dim wants NAME=VALUE, NAME=LO:HI or NAME=?, got {entry!r}")
+
+
+def dim_text(value) -> str:
+    if isinstance(value, int):
+        return str(value)
+    lo, hi = value
+    return "?" if hi is None else f"{lo}:{hi}"
+
+
+def tag_text(value) -> str:
+    """A shape's piece of the specialization's symbol: `224`, `128_256`, `any`."""
+    if isinstance(value, int):
+        return str(value)
+    lo, hi = value
+    return "any" if hi is None else f"{lo}_{hi}"
+
+
+def shape_set_plan(dims: list[str]):
+    """`--dim NAME=V1,V2,...` -> one `--dim` list per specialization, or None.
+
+    Set-valued names are zipped position by position, so `--dim height=224,160
+    --dim width=224,192` is two shapes, 224x224 and 160x192, not their four
+    combinations. Each set-valued name lists the same number of values, and a
+    name given one value applies to every shape. A value can be `LO:HI` or `?`
+    like any `--dim`: that specialization is then the symbolic body for that
+    name, and the dispatcher sends it any extent in the range.
+    """
+    parsed = []
+    for entry in dims:
+        name, _, value = entry.partition("=")
+        values = [parse_dim_value(entry, v) for v in value.split(",")]
+        parsed.append((name, values))
+    lengths = {len(values) for _, values in parsed if len(values) > 1}
+    if not lengths:
+        return None
+    if len(lengths) > 1:
+        raise SystemExit(
+            "error: set-valued --dim lists differ in length "
+            f"({', '.join(f'{n}={len(v)}' for n, v in parsed if len(v) > 1)}); they are zipped "
+            "position by position, one specialization per position"
+        )
+    count = lengths.pop()
+    varying = [name for name, values in parsed if len(values) > 1]
+    shapes = []
+    for i in range(count):
+        values = {name: (vs[i] if len(vs) > 1 else vs[0]) for name, vs in parsed}
+        tag = "x".join(tag_text(values[name]) for name in varying)
+        shapes.append(
+            {
+                "tag": tag,
+                "values": values,
+                "dims": [f"{name}={dim_text(values[name])}" for name, _ in parsed],
+            }
+        )
+    tags = [s["tag"] for s in shapes]
+    if len(set(tags)) != len(tags):
+        raise SystemExit(f"error: the shape set names one shape twice: {', '.join(tags)}")
+    return varying, shapes
+
+
+def module_parts(text: str, path) -> dict:
+    """Splits one importer module into the pieces a splice moves separately."""
+    lines = text.rstrip("\n").split("\n")
+    try:
+        i_mod = next(i for i, l in enumerate(lines) if l.startswith("module"))
+        i_end = next(i for i, l in enumerate(lines) if l.startswith("}"))
+    except StopIteration:
+        raise SystemExit(f"error: {path}: not one top-level module")
+    i_res = next((i for i, l in enumerate(lines) if l.startswith("{-#")), len(lines))
+    body = lines[i_mod + 1 : i_end]
+    funcs = [i for i, l in enumerate(body) if l.startswith("  func.func ")]
+    if len(funcs) != 1:
+        raise SystemExit(f"error: {path}: {len(funcs)} top-level functions, expected the one entry")
+    match = re.match(r"  func\.func @([\w$.]+)\(", body[funcs[0]])
+    if not match:
+        raise SystemExit(f"error: {path}: cannot read the entry function's name")
+    return {
+        "pre": lines[:i_mod],
+        "module": lines[i_mod],
+        "body": body,
+        "end": lines[i_end],
+        "post": lines[i_end + 1 : i_res],
+        "resources": "\n".join(lines[i_res:]),
+        "entry": match.group(1),
+        "func_line": funcs[0],
+    }
+
+
+def rename_aliases(lines: list[str], prefix: str) -> list[str]:
+    """Gives every top-level `#alias` defined in `lines` a per-module prefix."""
+    defined = set()
+    for line in lines:
+        m = re.match(r"#([\w$.]+) = ", line)
+        if m:
+            defined.add(m.group(1))
+    if not defined:
+        return lines
+    pattern = re.compile(r"#([\w$.]+)(?![\w$.])")
+    swap = lambda m: f"#{prefix}{m.group(1)}" if m.group(1) in defined else m.group(0)
+    return [pattern.sub(swap, line) for line in lines]
+
+
+def splice_shape_set(parts: list[dict], tags: list[str], bodies_attr: str) -> str:
+    """One module from N single-shape imports of the same model.
+
+    Each entry function becomes `@<entry>$<tag>`, public, so IREE's input
+    conversion gives each its own ABI stubs; rocket-compiler replaces those
+    with one dispatching `@<entry>` after the `abi` phase. The weights are one
+    `dense_resource` block, which both bodies name -- and which has to be
+    byte-identical across the imports, since the pins only change extents.
+    """
+    first = parts[0]
+    for tag, p in zip(tags, parts):
+        if p["resources"] != first["resources"]:
+            raise SystemExit(
+                f"error: the {tag} import's dense_resource block differs from the {tags[0]} "
+                "one; a shape set needs the same weights in every specialization"
+            )
+        if p["module"] != first["module"] or p["entry"] != first["entry"]:
+            raise SystemExit(f"error: the {tag} import's module header differs from the {tags[0]} one")
+    entry = first["entry"]
+    pre, body, post = [], [], []
+    end = None
+    for k, (tag, p) in enumerate(zip(tags, parts)):
+        renamed = rename_aliases(p["pre"] + p["body"] + [p["end"]] + p["post"], f"s{k}_")
+        n_pre, n_body = len(p["pre"]), len(p["body"])
+        func = renamed[n_pre : n_pre + n_body]
+        line = func[p["func_line"]]
+        func[p["func_line"]] = line.replace(f"func.func @{entry}(", f"func.func @{entry}${tag}(", 1)
+        pre += renamed[:n_pre]
+        body += func
+        if end is None:
+            end = renamed[n_pre + n_body]
+        post += [l for l in renamed[n_pre + n_body + 1 :] if l.strip()]
+    module = first["module"]
+    attr = f"{SHAPE_SET_ATTR} = {{entry = \"{entry}\", bodies = {bodies_attr}}}"
+    if module.startswith("module attributes {"):
+        module = module.replace("module attributes {", f"module attributes {{{attr}, ", 1)
+    elif module.rstrip() == "module {":
+        module = f"module attributes {{{attr}}} {{"
+    else:
+        raise SystemExit(f"error: unexpected module header: {module[:80]!r}")
+    return "\n".join(pre + [module] + body + [end] + post + [first["resources"]]) + "\n"
+
+
+def import_shape_set(args, varying, shapes) -> None:
+    """`--dim NAME=V1,V2,...`: one import per shape, spliced into one module.
+
+    Each shape is this script run on its own (`<stem>.shapes/<tag>/`: pinned
+    ONNX, inputs, oracle, `.mlir`), so a specialization is exactly the
+    single-shape import. The spliced `<stem>.mlir` holds every body and a
+    `rocket.shape_set` attribute saying which input dims select each one;
+    `rocket-compiler compile` builds the dispatching entry point from it
+    (agent-docs/runtime-shapes-design.md, Phase 4).
+    """
+    import onnx
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    stem = args.model.stem
+    samples = {}
+    for entry in args.sample:
+        name, _, _ = entry.partition("=")
+        if all(isinstance(s["values"].get(name, 0), int) for s in shapes):
+            raise SystemExit(f"error: --sample {entry!r}: {name} is not a range in any shape of the set")
+        samples[name] = entry
+    print(f"shape set: {len(shapes)} specialization(s) over {', '.join(varying)}")
+    parts, manifest = [], []
+    for shape in shapes:
+        sub = args.out_dir / f"{stem}.shapes" / shape["tag"]
+        command = [sys.executable, str(Path(__file__).resolve()), str(args.model), "--out-dir", str(sub)]
+        for d in shape["dims"]:
+            command += ["--dim", d]
+        for name, entry in samples.items():
+            if not isinstance(shape["values"].get(name), int):
+                command += ["--sample", entry]
+        for entry in args.input:
+            command += ["--input", entry]
+        if args.opset_version:
+            command += ["--opset-version", str(args.opset_version)]
+        if args.skip_oracle:
+            command.append("--skip-oracle")
+        print(f"\n== {shape['tag']}: {' '.join(shape['dims'])}", flush=True)
+        subprocess.run(command, check=True)
+        mlir = sub / f"{stem}.mlir"
+        parts.append(module_parts(mlir.read_text(), mlir))
+        manifest.append({"tag": shape["tag"], "dims": shape["dims"], "dir": str(sub.relative_to(args.out_dir))})
+
+    # Which input dims each varying name sits on, from the graph's own inputs.
+    model = onnx.load(str(args.model), load_external_data=False)
+    initializers = {i.name for i in model.graph.initializer}
+    inputs = [v for v in model.graph.input if v.name not in initializers]
+    where = []
+    for a, value in enumerate(inputs):
+        for d, dim in enumerate(value.type.tensor_type.shape.dim):
+            if dim.HasField("dim_param") and dim.dim_param in varying:
+                where.append((dim.dim_param, a, d))
+    missing = set(varying) - {name for name, _, _ in where}
+    if missing:
+        raise SystemExit(f"error: no graph input has dim_param {', '.join(sorted(missing))}")
+
+    entry = parts[0]["entry"]
+    bodies = []
+    for shape, m in zip(shapes, manifest):
+        matches = []
+        for name, a, d in where:
+            value = shape["values"][name]
+            lo, hi = (value, value) if isinstance(value, int) else (value[0], value[1] if value[1] is not None else -1)
+            matches.append(f"[{a}, {d}, {lo}, {hi}]")
+        described = " ".join(f"{name}={dim_text(shape['values'][name])}" for name in varying)
+        m["function"] = f"{entry}${shape['tag']}"
+        bodies.append(
+            f"{{function = \"{entry}${shape['tag']}\", shape = \"{described}\", "
+            f"match = [{', '.join(matches)}]}}"
+        )
+    mlir = args.out_dir / f"{stem}.mlir"
+    mlir.write_text(splice_shape_set(parts, [s["tag"] for s in shapes], f"[{', '.join(bodies)}]"))
+    (args.out_dir / f"{stem}.shapes.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"\nspliced {len(shapes)} specialization(s) -> {mlir} ({mlir.stat().st_size / 1e6:.0f} MB)")
+    for m in manifest:
+        print(f"    @{m['function']}: inputs and oracle in {m['dir']}/")
+    print(f"\nnext: rocket-compiler compile --input {mlir} --output {stem}.vmfb")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
@@ -581,8 +833,10 @@ def main() -> None:
         "--dim",
         action="append",
         default=[],
-        metavar="NAME=VALUE|NAME=LO:HI|NAME=?",
-        help="value, or range, for one dim_param; repeatable, and every one must be given",
+        metavar="NAME=VALUE|NAME=LO:HI|NAME=?|NAME=V1,V2,...",
+        help="value, or range, for one dim_param; repeatable, and every one must be given. "
+        "A comma list makes a shape set: one static specialization per position, the "
+        "lists zipped, behind one entry point that dispatches on the input dims",
     )
     parser.add_argument(
         "--sample",
@@ -606,6 +860,11 @@ def main() -> None:
     )
     parser.add_argument("--skip-oracle", action="store_true")
     args = parser.parse_args()
+
+    plan = shape_set_plan(args.dim)
+    if plan is not None:
+        import_shape_set(args, *plan)
+        return
 
     import numpy as np
     import onnx

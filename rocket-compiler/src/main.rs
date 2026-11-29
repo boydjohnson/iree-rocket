@@ -9,6 +9,7 @@ mod layout;
 mod placement;
 mod report;
 mod sections;
+mod shapeset;
 mod spec;
 
 use std::{
@@ -520,6 +521,51 @@ fn parse_with_identity(
     Ok(graph)
 }
 
+/// Phase 4 shape sets (`shapeset`): a module `tools/import_onnx.py` wrote
+/// with a set-valued `--dim` holds one entry function per shape. Runs it to
+/// the `abi` phase, puts one dispatching entry point in front of the bodies,
+/// records the set, and leaves the invocation set to resume. `None`, and
+/// nothing run, for any other module.
+fn install_shape_set(
+    invocation: &Invocation,
+    common: &cli::CommonArgs,
+) -> Result<Option<shapeset::ShapeSet>, Box<dyn Error>> {
+    let Some(set) = invocation.edit_module(shapeset::read)?? else {
+        return Ok(None);
+    };
+    if !common.place.is_empty() || common.strict {
+        return Err(format!(
+            "--place and --strict do not take a shape set yet: this module holds {} \
+             specializations, so every ONNX node appears once per body, and placement \
+             reads one graph (agent-docs/runtime-shapes-design.md, Phase 4)",
+            set.bodies.len()
+        )
+        .into());
+    }
+    invocation.set_compile_to_phase(shapeset::PHASE);
+    invocation.run_pipeline(Pipeline::Std)?;
+    let installed = invocation.edit_module(|api, module| {
+        let installed = shapeset::install(api, module, &set)?;
+        let mut record = identity::BuildRecord::default();
+        record.push("shape_set", set.record());
+        identity::set_module_identity(api, module, &common.module_name, &record);
+        Ok::<_, String>(installed)
+    })??;
+    invocation.set_compile_from_phase(shapeset::PHASE);
+    eprintln!(
+        "shape set: @{} dispatches on {} input dim(s) to {} specialization(s): {}",
+        set.entry,
+        installed.dims,
+        installed.bodies,
+        set.bodies
+            .iter()
+            .map(|b| format!("@{} ({})", b.function, b.shape))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(Some(set))
+}
+
 /// Loads and resolves `--place` against the graph; `None` without rules.
 fn resolve_placement(
     common: &cli::CommonArgs,
@@ -988,6 +1034,7 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
     let graph = parse_with_identity(&invocation, &source, common, &record, common.no_offload)?;
+    install_shape_set(&invocation, common)?;
     let rules = resolve_placement(common, &graph, resolved.set)?;
     if let Some(resolution) = &rules {
         apply_placement(&invocation, common, &graph, resolution)?;
@@ -1093,6 +1140,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     // a compile would build; the audit keeps file locations, since it prints
     // them and writes no module.
     let graph = parse_with_identity(&invocation, &source, common, &record, common.no_offload)?;
+    install_shape_set(&invocation, common)?;
     let rules = resolve_placement(common, &graph, resolved.set)?;
     if let Some(resolution) = &rules {
         apply_placement(&invocation, common, &graph, resolution)?;
