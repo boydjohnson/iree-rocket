@@ -175,13 +175,18 @@ typedef struct rocket_plan_conv_plan_t {
   uint32_t struct_size;
   uint32_t data_banks;
   uint32_t weight_banks;
-  /* Standalone hardware jobs the dispatch runs; 1 is a direct plan. */
+  /* Standalone hardware jobs the dispatch runs; 1 is a direct plan. A plan
+   * split into output-channel slices runs every spatial tile once per slice,
+   * so this is tiles x channel_slice_count. */
   uint32_t tile_count;
   /* Column tiles across the output row; 1 means no horizontal split. */
   uint32_t column_count;
   uint32_t output_width;
   uint32_t output_height;
-  uint32_t reserved_;
+  /* Output-channel ranges the jobs cover; 1 unless the output channels are
+   * past one job's limit (4096 at fp16 and int8), when each slice is a job
+   * of at most that many channels (ISSUES.md P11). Was reserved, always 0. */
+  uint32_t channel_slice_count;
   uint64_t weight_bytes;
   uint64_t output_scratch_bytes;
 } rocket_plan_conv_plan_t;

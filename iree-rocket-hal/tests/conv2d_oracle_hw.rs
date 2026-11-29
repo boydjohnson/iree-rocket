@@ -2101,12 +2101,17 @@ fn dense_coefficient_vgg_blocks_match_oracle() {
 ///
 /// Channel ceilings are lifted for the duration, so a sweep can walk past a
 /// precision's constant to find out whether the constant is where the
-/// hardware stops.
+/// hardware stops. `ROCKET_DTYPE_SWEEP_BACKED=1` keeps them: a `Cout` past
+/// one job then plans as the shipped split does, in channel slices of at
+/// most the precision's measured 4096 (ISSUES.md P11), where the lifted
+/// ceiling slices at the 8192 register field.
 #[cfg(feature = "hardware-characterization")]
 #[test]
 #[ignore = "needs /dev/accel/accel0 -- env-driven, see the doc comment"]
 fn dtype_boundary_probe() {
-    unsafe { std::env::set_var("ROCKET_ALLOW_UNBACKED_CHANNELS", "1") };
+    if std::env::var_os("ROCKET_DTYPE_SWEEP_BACKED").is_none() {
+        unsafe { std::env::set_var("ROCKET_ALLOW_UNBACKED_CHANNELS", "1") };
+    }
     // Nothing to sweep unless the caller says what to sweep. Returning
     // rather than failing keeps a whole-binary `--include-ignored` run
     // green: this is an instrument, not a regression.

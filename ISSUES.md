@@ -46,7 +46,7 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
-| 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N is structural per job at 8192: an output-channel split, measured on an LM head's decode step first |
+| 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs 2026-11-29, exact; Qwen3 prefill 1314 -> 721 ms, BLIP flat, decode +3 ms. Next: fan a split's slices across the 3 cores (decode head 28 ms on one core) |
 | 2 | [P10](#p10-s3--iree-compiles-the-cpu-softmax-with-a-4-wide-vector-tile-a-16-wide-tile-is-bit-identical-and-139x-faster-and-nothing-in-this-stack-can-set-it) | S3 | CPU softmax 4-wide tile; 16-wide is bit-identical and 1.39x on the kernel | First CPU lowering hook (a tuning spec); must apply to both arms |
 | 3 | [P12](#p12-s3--rank-3-convolutions-conv1d-never-reach-a-matcher-and-the-placement-report-cannot-show-it) | S3 | Conv1d never reaches a matcher, and the placement report cannot see it | **Fixed on `claude/p12-conv1d-lowering-e85554`, not merged**: both Whisper stem convs on the NPU, exact; the report names every non-candidate contraction. Move to Closed on merge |
 | 4 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | Rewrite constant-index `Gather` to `Slice` at import |
@@ -663,10 +663,91 @@ which used to overflow.
   not do. `find_structural_limits` now says `HardwareLimit` for them rather than
   "ok". N from 4097 to 8192 is policy, but no surveyed model sits in that range.
 
-**Next step.** For N: an output-channel split in `ConvPlan` (weights offset by
-`c0 * K`, output by surface group, bias by channel), gated with the read map,
-then measured on Qwen3's decode step. At M = 1 the LM head is about 155 M
-MAC of weight streaming, the case the NPU is most likely to win. For M: nothing,
+**Done 2026-11-29: N splits into output-channel jobs, and every LM head
+offloads.** `rocket_core::conv::ConvPlan` now carries `channel_slices`
+(`Shape::output_channel_slices`). Past one job's limit, which is the
+precision's measured 4096 rather than the 8192 field, so every job sits in an
+already-gated class, dense fp16 and requantized int8 plan as balanced slices
+aligned to 32 channels. Qwen3's 151936 is 37 x 4000 + 3936; BLIP's 30524 is
+7 x 3840 + 3644. Each slice is planned exactly as a standalone shape of its
+width, and the narrower slice must land on the same CBUF split and tile grid,
+or the plan is refused. A job is (slice, spatial tile).
+`ConvPlan::channel_slice_offsets` moves the job's operands:
+
+- coefficients, by whole output blocks. The 16-kernel fp16 or 32-kernel int8
+  block is outermost in the packed stream, so a slice's bytes are exactly the
+  packing of its own kernels (tested against the packer at fp16, affine and
+  symmetric int8, 1x1 and 3x3, and tails that end mid-block), and
+  `rocket-pack-weights` output is unchanged;
+- BS entries, by 4 bytes a channel at fp16 and by whole 64- or 80-byte blocks
+  at int8;
+- output, by whole NC1HWC2 surfaces. On the row-major writer it moves
+  `first * elem` bytes into each row, and the notch stays the whole row's,
+  so that writer caps a row-major `N` at 65536 fp16. Qwen3's 151936 takes
+  the cube.
+
+The HAL adds those offsets to each job's tile offsets
+(`ConvPlan::job_program`), so the driver's relocation, packing and
+compaction did not change: it is still one dispatch, one pack and one
+compact. The driver's matmul arm indexes programs by job, and a split
+matmul stays on the home context: fan-out would copy the whole coefficient
+stream to each replica. The FFI's `tile_count` is now the job count, and the
+reserved word is `channel_slice_count`. Depthwise, the int8 accumulator and
+the other rungs refuse a split. The conv executable refuses a split plan,
+because only the matmul arm runs one. `MAX_ADMITTED_MATMUL_N` is the split's
+own ceiling, 262144. `matmul_field_probe` emits every head with no field
+overflow.
+
+Gates on orangepi, at atol = rtol = 0:
+
+- **HAL `onehot` read map**, one shape per process, default policy (4096-wide
+  jobs). Exact at fp16 `N` 4096 (control), 4097, 8192, 30524 (`M` 1 and 16),
+  49152 (`M` 1 and 128, 2 tiles x 12 slices), 151936 (`K` 256 and 1024),
+  262144, a 3x3 `Cout` 9000 convolution, and int8 30524 and 9001. Under the
+  unbacked policy (8192-wide jobs), exact at 8200, 30524 and 151936.
+- **Negative control.** A build that dropped the weight offset failed 192 to
+  143936 channels a case. Dropping the output and bias offsets failed every
+  channel, and a 32-byte weight skew failed every channel too. **Trap:** the
+  map's selector is `c * 17 mod K`, so at K 768 with 3840-wide slices a
+  whole-slice weight error aliases and only the tail slice fails. Use K 1024
+  for slice read maps.
+- **Compiled differential** (`tools/e2e_matmul_regression.py`): new
+  `matmul_n_4097`, `matmul_lm_head_blip` (16x768x30524),
+  `matmul_lm_head_smollm2` (128x960x49152, row-major) and
+  `matmul_lm_head_qwen3` (1x256x151936). All 17 outputs were bit-exact, with
+  fan-out off and with `ROCKET_NPU_CORES=3`. Plugin lit was 84/84.
+
+**Measured** (orangepi, 600 MHz, performance governor, NPU IRQs on cpu6).
+Before and after use the same runtime, and the same compiler relinked at the
+pre-split commit; `survey/qwen3-lmhead-split-2026-11-29/`:
+
+| model | head | before (head on CPU) | after (head on NPU) | `--no-offload` | correctness |
+|---|---|---|---|---|---|
+| Qwen3-0.6B prefill-128 | 128x1024x151936 | 1314 / 1317 ms | **734 / 708 ms (1.8x)** | 8805 ms (2026-11-29 Mali session) | max\|err\| 0.047 both, argmax == |
+| Qwen3-0.6B decode, P = 127 | 1x1024x151936 | 143 ms (148 on 8 cores) | 146 ms (155 on 8 cores) | 447 ms (478) | max\|err\| 0.023 both, argmax and top5 == |
+| BLIP fp16 | 16x768x30524 | 743 ms (689) | 740 ms (673) | 4475 ms (4106) | max\|err\| 0.030, argmax and top5 == |
+
+Times are medians on cpus 4-7, with 8 cores in parentheses. BLIP now
+offloads 171 of 171 candidates (CPU sites 493 both ways). Qwen3 decode is
+197 of 197 (CPU sites 989 -> 988).
+
+**The decode step is 2-5% slower, and the profile says why.** On one NPU
+core the head is 28 ms a step: 311 MB of fp16 weights at about 11 GB/s
+across its 38 jobs. On the four A76s it took about 22 ms of wall time
+(`ROCKET_PROFILE` "outside" fell from 48.9 to 26.8 ms a step). Moving it
+roughly halves the step's CPU time (213 -> 114 ms of process CPU), but at
+M = 1 the CPU cluster streams weights faster than one NPU core does. Prefill
+is the opposite case: the CPU's 0.6 s 20 GMAC head becomes NPU compute.
+Admission stays raised for all three models: prefill gains 1.8x, BLIP is
+flat, and decode loses 3 ms.
+
+**Next step.** Fan a split matmul's slices out across the three NPU cores.
+The slices are independent and need no reduction, so each replica needs
+only its own slices' coefficients. That needs per-context resident weights
+(the replica path today copies the whole stream, every dispatch for a
+compile-time-packed operand) and channel-ranged compaction rects. At the
+3.0x three opens measure on three cores ([P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core)),
+the decode head would be about 10 ms and the step about 128 ms [projection]. For M: nothing,
 until a model with compute-heavy matmuls past 4096 rows is surveyed.
 
 ---
@@ -846,10 +927,11 @@ was isolated:
 - 128 `slow_memcpy` sites (4 per layer, probably the grouped-query head
   expansion);
 - the 49152-wide `lm_head` (about 6 GMAC at M = 128) on the CPU, past the N
-  ceiling (P11).
+  ceiling (P11). P11 now offloads it as 12 channel-slice jobs; this model
+  has not been re-measured with it on the NPU.
 
 **Next step.** Export SmolLM2 with the same attention path as Qwen3 and
-re-measure, then move the `lm_head` (after P11). Single runs; the numbers want
+re-measure; the `lm_head` now offloads (P11), so a re-run measures both. Single runs; the numbers want
 a paired repeat before being quoted as a ratio.
 
 ---

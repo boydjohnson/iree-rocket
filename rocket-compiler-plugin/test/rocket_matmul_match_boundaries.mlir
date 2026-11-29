@@ -78,18 +78,33 @@ util.func public @k_past_the_ceiling_falls_back(
   util.return %result : tensor<1x64xf32>
 }
 
-// N is the output-channel count, bounded by MAX_OUTPUT_CHANNELS at the same
-// 3584.
+// N is the output-channel count. Past one job's 4096 channels the planner
+// splits it into output-channel slices (ISSUES.md P11), so an LM head's
+// vocabulary-wide N matches; the matmul admission stops at the split's own
+// ceiling, 262144.
+// CHECK-LABEL: util.func public @n_past_one_job_matches
+// CHECK-NOT: linalg.matmul
+// CHECK: flow.dispatch @rocket_matmul_executable
+util.func public @n_past_one_job_matches(
+    %lhs: tensor<1x64xf32>,
+    %rhs: tensor<64x151936xf32>,
+    %init: tensor<1x151936xf32>) -> tensor<1x151936xf32> {
+  %result = linalg.matmul
+      ins(%lhs, %rhs : tensor<1x64xf32>, tensor<64x151936xf32>)
+      outs(%init : tensor<1x151936xf32>) -> tensor<1x151936xf32>
+  util.return %result : tensor<1x151936xf32>
+}
+
 // CHECK-LABEL: util.func public @n_past_the_ceiling_falls_back
 // CHECK: linalg.matmul
 util.func public @n_past_the_ceiling_falls_back(
     %lhs: tensor<1x64xf32>,
-    %rhs: tensor<64x4097xf32>,
-    %init: tensor<1x4097xf32>) -> tensor<1x4097xf32> {
+    %rhs: tensor<64x262145xf32>,
+    %init: tensor<1x262145xf32>) -> tensor<1x262145xf32> {
   %result = linalg.matmul
-      ins(%lhs, %rhs : tensor<1x64xf32>, tensor<64x4097xf32>)
-      outs(%init : tensor<1x4097xf32>) -> tensor<1x4097xf32>
-  util.return %result : tensor<1x4097xf32>
+      ins(%lhs, %rhs : tensor<1x64xf32>, tensor<64x262145xf32>)
+      outs(%init : tensor<1x262145xf32>) -> tensor<1x262145xf32>
+  util.return %result : tensor<1x262145xf32>
 }
 
 // M becomes the convolution's width, and what bounds it is the 11-bit

@@ -158,7 +158,7 @@ pub struct rocket_plan_conv_plan_t {
     pub column_count: u32,
     pub output_width: u32,
     pub output_height: u32,
-    pub reserved_: u32,
+    pub channel_slice_count: u32,
     pub weight_bytes: u64,
     pub output_scratch_bytes: u64,
 }
@@ -326,11 +326,13 @@ fn summarize(plan: &ConvPlan) -> Result<rocket_plan_conv_plan_t, Refusal> {
         struct_size: std::mem::size_of::<rocket_plan_conv_plan_t>() as u32,
         data_banks: plan.data_banks(),
         weight_banks: plan.weight_banks(),
-        tile_count: plan.tiles().len() as u32,
+        // Jobs, not spatial tiles: a plan split past one job's output
+        // channels runs every tile once per channel slice (ISSUES.md P11).
+        tile_count: plan.job_count() as u32,
         column_count: plan.output_column_widths().len() as u32,
         output_width: shape.output_width(kernels),
         output_height: shape.output_height(kernels),
-        reserved_: 0,
+        channel_slice_count: plan.channel_slices().len() as u32,
         weight_bytes: u64::from(shape.try_weight_bytes(kernels)?),
         output_scratch_bytes: shape.output_scratch_bytes(kernels) as u64,
     })
@@ -1743,8 +1745,11 @@ mod tests {
             call(&desc(4097, 64, 64)),
             ROCKET_PLAN_UNVALIDATED_CONFIGURATION
         );
+        // N past one job splits into channel slices (ISSUES.md P11), up to
+        // the split's own ceiling.
+        assert_eq!(call(&desc(1, 1024, 151936)), ROCKET_PLAN_OK);
         assert_eq!(
-            call(&desc(64, 64, 4097)),
+            call(&desc(64, 64, 262145)),
             ROCKET_PLAN_UNVALIDATED_CONFIGURATION
         );
     }
@@ -1806,6 +1811,43 @@ mod tests {
         assert_eq!(
             plan.tile_count as usize,
             reference.conv_plan().tiles().len()
+        );
+        assert_eq!(plan.channel_slice_count, 1);
+    }
+
+    #[test]
+    fn an_lm_head_reports_its_channel_slices_as_jobs() {
+        // ISSUES.md P11: Qwen3's decode-step head, N 151936, plans as 38
+        // jobs of at most 4096 channels; the extents and byte counts are
+        // the whole matmul's.
+        let desc = rocket_plan_matmul_desc_t {
+            struct_size: size_of::<rocket_plan_matmul_desc_t>() as u32,
+            precision: 0,
+            m: 1,
+            k: 1024,
+            n: 151936,
+            activation: 0,
+            activation_ceiling: 0.0,
+            quantization: rocket_plan_quantization_t::default(),
+        };
+        let mut plan = rocket_plan_conv_plan_t {
+            struct_size: size_of::<rocket_plan_conv_plan_t>() as u32,
+            ..Default::default()
+        };
+        let status = unsafe {
+            rocket_plan_matmul(&desc, std::ptr::null(), &mut plan, std::ptr::null_mut(), 0)
+        };
+        assert_eq!(status, ROCKET_PLAN_OK);
+        let reference = fc::Plan::new(fc::Shape::new(1, 1024, 151936, Precision::Fp16));
+        let core = reference.conv_plan();
+        assert_eq!(plan.channel_slice_count, 38);
+        assert_eq!(plan.tile_count as usize, core.job_count());
+        assert_eq!(plan.tile_count as usize, 38 * core.tiles().len());
+        assert_eq!((plan.output_width, plan.output_height), (1, 1));
+        assert_eq!(plan.weight_bytes, 1024 * 151936 * 2);
+        assert_eq!(
+            plan.output_scratch_bytes as usize,
+            core.shape().output_scratch_bytes(fc::KERNELS)
         );
     }
 }

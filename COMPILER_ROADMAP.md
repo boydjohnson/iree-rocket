@@ -511,6 +511,7 @@ and for `M` it overflowed `datain_width` at one CBUF entry and the output notch 
 Those are planner refusals now. `M` plans to 65536 again through a
 transposed width-1 lowering, but `N` past 8192 is a real wall for one job,
 so step 2 below (output-channel splits) is needed for an LLM's `lm_head`.
+**Step 2 is done for matmuls (2026-11-29, P11):** see its entry below.
 `iree-rocket-hal/examples/matmul_field_probe.rs` is the check to run
 before reading a planner "ok" as headroom.
 
@@ -574,6 +575,23 @@ Implement in this order:
    For grouped/depthwise convolution, preserve each output group's input
    association. No reduction is needed, but layout and epilogue handling still
    need implementation and hardware validation.
+
+   **Done in the runtime plan executor, not as compiler slices (2026-11-29,
+   ISSUES.md P11).** `rocket_core::conv::ConvPlan` carries
+   `channel_slices`: past one job's limit (the precision's measured 4096, so
+   every job sits in an already-gated class -- motivation 1 above) dense fp16
+   and requantized int8 plan as balanced, 32-channel-aligned slices, each
+   planned exactly as a standalone shape of its width. A job is
+   (slice, spatial tile). `ConvPlan::channel_slice_offsets` moves its
+   coefficients by whole output blocks (the block is outermost in the packed
+   stream, so the compiler's `rocket-pack-weights` output is unchanged), its
+   BS entries by channel and its output by whole NC1HWC2 surfaces, or by
+   `first * elem` bytes on the row-major writer with the whole row's notch.
+   The HAL bakes those into each job's tile offsets, so the driver's
+   relocation, packing and compaction are unchanged: still one dispatch,
+   one pack, one compact. Depthwise, the int8 accumulator and the other rungs
+   refuse a split; the conv executable refuses a split plan (only the matmul
+   arm runs one), and a split matmul does not fan out across cores yet.
 3. **Input-channel/K reduction splits.** Defer until accumulation semantics
    are implemented. Partial dot products must combine at the required precision;
    bias, activation, clamping, and requantization happen once after reduction.

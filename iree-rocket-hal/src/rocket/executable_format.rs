@@ -372,7 +372,23 @@ pub fn validate_conv_shape(shape: &conv::Shape, kernels: Kernels) -> Result<(), 
         let programmed = rebuilt
             .parity_padded_shape(kernels)
             .map_err(|reason| PlanError::new(PlanErrorCode::UnsupportedSemantics, reason))?;
-        conv::ConvPlan::try_new(programmed, kernels).map(|_| ())
+        let plan = conv::ConvPlan::try_new(programmed, kernels)?;
+        // The planner splits a `Cout` past one job into channel slices
+        // (ISSUES.md P11), but only the matmul arm runs and gates them; the
+        // convolution arm's fan-out and compaction assume one slice.
+        if plan.splits_output_channels() {
+            return Err(PlanError::new(
+                PlanErrorCode::UnvalidatedConfiguration,
+                format!(
+                    "{} output channels plan as {} channel slices, which only the matmul \
+                     arm runs; a convolution is one job of at most {}",
+                    programmed.out_channels,
+                    plan.channel_slices().len(),
+                    programmed.job_output_channel_limit()
+                ),
+            ));
+        }
+        Ok(())
     });
     match planned {
         Ok(result) => result,

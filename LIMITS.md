@@ -81,7 +81,8 @@ convolution *width* rather than a channel axis:
 | Axis | Max | Constant | Why |
 |---|---|---|---|
 | matmul `M` | **4096** | `MAX_ADMITTED_MATMUL_M` (`rocket-core/src/admission.rs`) | Policy, held on value rather than evidence (ISSUES.md P11). `CNA_DATA_SIZE0.datain_width` is 11 bits, so a single *tile* stops at 2047 (`conv::MAX_DATAIN_WIDTH`) and `ConvPlan` column-tiles a wider `M`. A column-tiled output row stops near 10238 pixels on the 13-bit notch (`conv::MAX_OUTPUT_NOTCH`), and past that `fc::Plan` plans the transposed width-1 lowering. That lowering is exact in the HAL to 65536 and compiled at 16384, but SegFormer-b0's `M` 16384 matmuls were slower offloaded. |
-| one job's output channels | **8192** | `conv::MAX_JOB_OUTPUT_CHANNELS` | Structural: `DPU_DATA_CUBE_CHANNEL` is 13 bits. A wider `N` (an LLM's `lm_head`) needs an output-channel split, which the planner does not do (P11). |
+| one job's output channels | **8192** | `conv::MAX_JOB_OUTPUT_CHANNELS` | Structural: `DPU_DATA_CUBE_CHANNEL` is 13 bits. Past one job's channels (4096, the measured ceiling; 8192 under the unbacked policy) dense fp16 and requantized int8 plan as output-channel slices, one job each (`conv::Shape::output_channel_slices`, P11). |
+| matmul `N` | **262144** | `MAX_ADMITTED_MATMUL_N` = `conv::MAX_SPLIT_OUTPUT_CHANNELS` | Policy: the split's job count and whole-tensor byte counts. Every job is inside the 4096-channel class. Exact on orangepi 2026-11-29 in the HAL read map to 262144 and compiled at the LM heads' own `N` (BLIP 30524, SmolLM2 49152, Qwen3 151936). A convolution past 4096 channels plans but is refused by the conv executable, so only the matmul arm runs slices. |
 
 **Every dense ceiling moved to 3584 on 2026-09-06**, from 1792 (fp16 family),
 1344/1792 (int8, int4) and 1024/1792 (tf32). Until then the ceilings differed
@@ -277,7 +278,7 @@ timeouts**, under both the `Selectors` and `Counting` oracle patterns:
 |---|---|---|
 | `M` (conv width at height one) | 1..=4096, measured end to end at 4096 by `tools/e2e_matmul_regression.py`'s `matmul_m_4096` and `chained_m_4096_k32` (exact); 2047..8192 at fp16 and 4096 at every other rung in the HAL; the transposed `1 x M` lowering to 65536 at fp16 in the HAL (P11) | `MAX_ADMITTED_MATMUL_M`. `CNA_DATA_SIZE0.datain_width` is 11 bits, so one *tile* stops at 2047 and the planner column-tiles a wider `M`. The vendor FC sweep covers 1, 2, 7, 16, 32 (three CBUF splits) -- see below |
 | `K` (conv `Cin`) | 1..=4096 | `MAX_INPUT_CHANNELS`; measured 512, 1024, 1344, 1792, 2048, and 2304..4096 in 2026-09-06's sweep, and end to end by `matmul_k_n_4096` |
-| `N` (conv `Cout`) | 1..=4096 | `MAX_OUTPUT_CHANNELS`; measured 64, 512, 1001, 1792, 2048, and 2304..4096 |
+| `N` (conv `Cout`) | 1..=4096 in one job; 4097..=262144 as output-channel slices of at most 4096 (P11) | `MAX_OUTPUT_CHANNELS` per job, measured 64, 512, 1001, 1792, 2048, and 2304..4096; `MAX_ADMITTED_MATMUL_N` across jobs, measured exact in the HAL `onehot` read map at 4097, 8192, 30524, 49152, 151936 and 262144 (fp16, `K` 64 to 1024, `M` 1, 16 and 128) and at int8 30524 and 9001, and end to end by `matmul_n_4097` and the three `matmul_lm_head_*` cases |
 
 MobileNetV2's classifier, `M=1 K=1792 N=1001`, is exact under both patterns and
 again with the fp32 accumulator kept. `K = 1792` is why `MAX_INPUT_CHANNELS` was
@@ -472,9 +473,9 @@ narrowed to f16 for the Conv2D ABI's bias binding.
 | depthwise | NCHW CHW | f16/f16/f32 | 1x1, 3x3 | 1, 2, 3, 4 | 1..=1536 | = `Cin` |
 | depthwise | NCHW CHW | f16/f16/f32 | 7x7 | 1 | 1..=768 | = `Cin` |
 | depthwise | NHWC HWC | i8/i8/i32 | 1x1, 3x3 | 1, 2 | 1..=1344 | = `Cin` |
-| matmul | -- | f16/f16/f32 | -- | -- | `M` 1..=4096, `K` 1..=4096 | `N` 1..=4096 |
+| matmul | -- | f16/f16/f32 | -- | -- | `M` 1..=4096, `K` 1..=4096 | `N` 1..=262144 (past 4096 as channel slices) |
 | matvec | -- | f16/f16/f32 | -- | -- | `M` 1..=4096, `K` 1..=4096 | `N` = 1 |
-| vecmat | -- | f16/f16/f32 | -- | -- | `M` = 1, `K` 1..=4096 | `N` 1..=4096 |
+| vecmat | -- | f16/f16/f32 | -- | -- | `M` = 1, `K` 1..=4096 | `N` 1..=262144 (past 4096 as channel slices) |
 | avg pool | NCHW sum | f32 | 2x2..=8x8 | 1 | H/W/C 1..=8192 | -- |
 | avg pool | NCHW sum | f16 | 2x2..=8x8 | 1 | H/W/C 1..=8192 | -- |
 | avg pool | NHWC sum | f32 | 2x2..=8x8 | 1 | H/W/C 1..=8192 | -- |
