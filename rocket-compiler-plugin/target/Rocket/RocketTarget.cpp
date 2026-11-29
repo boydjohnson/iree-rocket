@@ -74,6 +74,7 @@ struct RocketOptions {
   std::string quantizeRanges;
   bool quantizeResidualSkip = false;
   bool quantizeClassifier = false;
+  bool quantizePerTensor = false;
   std::vector<std::string> quantizeExclude;
 
   void bindOptions(OptionsBinder &binder) {
@@ -92,6 +93,12 @@ struct RocketOptions {
         "iree-rocket-quantize-classifier", quantizeClassifier,
         llvm::cl::desc("With --iree-rocket-quantize-ranges: quantize the "
                        "classifier tail (pool, Flatten, Gemm)."),
+        llvm::cl::cat(category));
+    binder.opt<bool>(
+        "iree-rocket-quantize-per-tensor", quantizePerTensor,
+        llvm::cl::desc("With --iree-rocket-quantize-ranges: one int8 weight "
+                       "scale per convolution (onnx.QLinearConv) instead of "
+                       "one per output channel."),
         llvm::cl::cat(category));
     binder.list<std::string>(
         "iree-rocket-quantize-exclude", quantizeExclude,
@@ -2225,6 +2232,7 @@ struct RocketSession final
       QuantizeOptions quantize;
       quantize.residualSkip = options.quantizeResidualSkip;
       quantize.classifier = options.quantizeClassifier;
+      quantize.perTensor = options.quantizePerTensor;
       quantize.exclude.assign(options.quantizeExclude.begin(),
                               options.quantizeExclude.end());
       passManager.addPass(

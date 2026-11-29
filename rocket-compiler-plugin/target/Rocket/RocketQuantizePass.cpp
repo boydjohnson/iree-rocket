@@ -13,8 +13,10 @@
 //                          calibrated range (the "taps") as JSON and changes
 //                          nothing;
 //   rocket-quantize        reads those ranges back (`ranges.json`) and
-//                          rewrites the model into the QDQ form
-//                          `tools/quantize_onnx_int8.py --per-channel` writes.
+//                          rewrites the model into the form
+//                          `tools/quantize_onnx_int8.py` writes: QDQ convs
+//                          for `--per-channel` (the default), QLinearConv
+//                          for `--no-per-channel` (`per-tensor=true`).
 //
 // Both run on `torch.operator "onnx.*"` IR, before torch-mlir's onnx->torch
 // conversion (RocketTarget.cpp's input-conversion preprocessing hook, the
@@ -31,6 +33,9 @@
 //     weights in [-127, 127], an int32 bias at x_scale * w_scale[c]. The
 //     conv's input is quantized by its first quantized reader; the output
 //     takes a following Relu/Clip's range when that activation folds.
+//     With per-tensor=true, one weight scale per conv and the conv written
+//     as `onnx.QLinearConv` (QOperator's own form, which the script leaves
+//     unrespelled), the bias at x_scale * w_scale.
 //   * Relu / Clip fold into the quantized op in front of them (the uint8
 //     saturation is the clamp) when that op's result has no other reader and,
 //     for Clip, the bounds are constants that include 0. Otherwise they stay
@@ -45,6 +50,10 @@
 //     QLinearGlobalAveragePool, Flatten on codes, and the Gemm as a
 //     per-tensor QLinearMatMul plus a float bias Add).
 //
+// A shape set (one body per specialization) is quantized body by body from
+// the one ranges file, whose fingerprint names the body calibration ran at;
+// the int8 weights are shared between bodies, as the float ones are.
+//
 // Two behaviours are reproduced on purpose because the gated reference
 // numbers (agent-docs/accuracy-gate-imagenet.md) were measured with them:
 //
@@ -53,7 +62,9 @@
 //     dequantized with the shared one. ORT computes the bias before the
 //     script rewrites the pool's scale initializer in place.
 //   * ORT raises a weight channel's scale when the int32 bias would overflow
-//     (`_adjust_weight_scale_for_int32_bias`) and requantizes that channel.
+//     (`_adjust_weight_scale_for_int32_bias`) and requantizes that channel;
+//     per-tensor, it raises the one scale against the bias's absmax and
+//     requantizes the whole weight.
 //
 // The scale math is ORT's `compute_scale_zp` / `quantize_nparray` /
 // `quantize_bias_static_impl`, dtypes included: ranges and weight codes in
@@ -63,6 +74,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -211,6 +223,28 @@ int64_t intAttrOr(Operation *op, StringRef name, int64_t fallback) {
   return fallback;
 }
 
+// A conv whose ONNX `pads` differ between the begin and end of an axis
+// (TF-style SAME padding at stride 2, or an even kernel). torch-mlir's
+// QLinearConv lowering segfaults on these: its padding helper picks the pad
+// value by `isa<IntegerType>` / `isa<FloatType>` on a quantized dtype, which
+// is neither, and builds an aten.pad with a null operand (still so on IREE
+// 3.14). The QDQ spelling imports as a float onnx.Conv and is unaffected.
+bool hasAsymmetricPads(Operation *conv) {
+  auto pads = conv->getAttrOfType<ArrayAttr>("torch.onnx.pads");
+  if (!pads || pads.size() % 2 != 0) {
+    return false;
+  }
+  size_t half = pads.size() / 2;
+  for (size_t i = 0; i < half; ++i) {
+    auto begin = dyn_cast<IntegerAttr>(pads[i]);
+    auto end = dyn_cast<IntegerAttr>(pads[i + half]);
+    if (!begin || !end || begin.getValue() != end.getValue()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 double floatAttrOr(Operation *op, StringRef name, double fallback) {
   if (auto attr = op->getAttrOfType<FloatAttr>(name)) {
     return attr.getValueAsDouble();
@@ -305,6 +339,37 @@ std::optional<float> adjustedWeightScale(float bias, float inputScale,
   return std::nullopt;
 }
 
+// The per-tensor branch of _adjust_weight_scale_for_int32_bias: the one
+// weight scale that keeps every int32 bias code in range, or nullopt when
+// |weightScale| already does. Unlike the per-channel branch this is float64
+// from the start: `np.minimum(bias.min(), np.array(0, dtype=np.float64))`
+// widens the range before the epsilon is applied.
+std::optional<float> adjustedTensorWeightScale(ArrayRef<float> bias,
+                                               float inputScale,
+                                               float weightScale) {
+  if (bias.empty()) {
+    return std::nullopt;
+  }
+  float low = bias.front();
+  float high = bias.front();
+  for (float v : bias) {
+    low = std::min(low, v);
+    high = std::max(high, v);
+  }
+  double rmin = std::min(static_cast<double>(low), 0.0);
+  double rmax = std::max(static_cast<double>(high), 0.0);
+  double absmax = std::max(std::fabs(rmin), std::fabs(rmax));
+  double qrange = 2147483647.0 - (-2147483647.0);
+  double smallest = 1.0001 * (2.0 * absmax) / qrange;
+  double candidate =
+      static_cast<double>(inputScale) * static_cast<double>(weightScale);
+  if (candidate < smallest && candidate > 0.0) {
+    double ratio = smallest / candidate;
+    return static_cast<float>(static_cast<double>(weightScale) * ratio);
+  }
+  return std::nullopt;
+}
+
 //===----------------------------------------------------------------------===//
 // The plan: what gets quantized, decided without any range
 //===----------------------------------------------------------------------===//
@@ -358,6 +423,8 @@ struct Plan {
   SmallVector<ReportLine> report;
   std::string fingerprint;
   std::string optionsKey;
+  // QuantizeOptions::perTensor. Not in |optionsKey|: it changes no tap.
+  bool perTensor = false;
   func::FuncOp function;
 };
 
@@ -381,6 +448,7 @@ class Planner {
   FailureOr<Plan> run() {
     plan.function = function;
     plan.optionsKey = optionsKey(options);
+    plan.perTensor = options.perTensor;
     Block &body = function.getBody().front();
     for (Operation &op : body) {
       StringRef kind = onnxKind(&op);
@@ -714,9 +782,11 @@ class Planner {
   llvm::DenseMap<Value, int> poolShare;
 };
 
-// The one function holding ONNX ops. Phase 0 does not take shape sets.
-FailureOr<func::FuncOp> onnxFunction(ModuleOp module) {
-  func::FuncOp found;
+// The functions holding ONNX ops: one for a plain import, one per body for
+// a shape set (`import_onnx.py --dim NAME=V1,V2`, one `@main_graph$<tag>`
+// per specialization).
+FailureOr<SmallVector<func::FuncOp>> onnxFunctions(ModuleOp module) {
+  SmallVector<func::FuncOp> found;
   for (auto function : module.getOps<func::FuncOp>()) {
     if (function.isExternal()) {
       continue;
@@ -732,30 +802,54 @@ FailureOr<func::FuncOp> onnxFunction(ModuleOp module) {
     if (!hasOnnx) {
       continue;
     }
-    if (found) {
-      return module.emitError()
-             << "rocket-quantize: more than one function holds ONNX ops (a "
-                "shape set?); --quantize-ranges takes a single-body module";
+    if (!function.getBody().hasOneBlock()) {
+      return function.emitError() << "rocket-quantize: expected a single block";
     }
-    found = function;
+    found.push_back(function);
   }
-  if (!found) {
+  if (found.empty()) {
     return module.emitError()
            << "rocket-quantize: no torch.operator \"onnx.*\" ops in the "
               "module; quantize the import of an ONNX model";
   }
-  if (!found.getBody().hasOneBlock()) {
-    return found.emitError() << "rocket-quantize: expected a single block";
-  }
   return found;
 }
 
+// The plan for a single-body module. The tap list belongs to one shape, the
+// one calibration ran at, so a shape set is refused here: list the taps of
+// that shape's own import (`<stem>.shapes/<tag>/<stem>.mlir`).
 FailureOr<Plan> buildPlan(ModuleOp module, const QuantizeOptions &options) {
-  FailureOr<func::FuncOp> function = onnxFunction(module);
-  if (failed(function)) {
+  FailureOr<SmallVector<func::FuncOp>> functions = onnxFunctions(module);
+  if (failed(functions)) {
     return failure();
   }
-  return Planner(*function, options).run();
+  if (functions->size() != 1) {
+    return module.emitError()
+           << "rocket-quantize-taps: " << functions->size()
+           << " functions hold ONNX ops (a shape set); list the taps of the "
+              "single-shape import calibration runs on (import_onnx.py keeps "
+              "each one as <stem>.shapes/<tag>/<stem>.mlir)";
+  }
+  return Planner(functions->front(), options).run();
+}
+
+// One plan per body; rocket-quantize quantizes every body of a shape set
+// from the same ranges.
+FailureOr<SmallVector<Plan, 1>> buildPlans(ModuleOp module,
+                                           const QuantizeOptions &options) {
+  FailureOr<SmallVector<func::FuncOp>> functions = onnxFunctions(module);
+  if (failed(functions)) {
+    return failure();
+  }
+  SmallVector<Plan, 1> plans;
+  for (func::FuncOp function : *functions) {
+    FailureOr<Plan> plan = Planner(function, options).run();
+    if (failed(plan)) {
+      return failure();
+    }
+    plans.push_back(std::move(*plan));
+  }
+  return plans;
 }
 
 llvm::json::Value tapsJson(const Plan &plan, const QuantizeOptions &options) {
@@ -806,8 +900,70 @@ struct Range {
   float max = 0.0f;
 };
 
+// The element type of a tapped value: what must agree between the bodies of
+// a shape set, whose extents differ.
+std::string tapDtype(const QuantTap &tap) {
+  auto type = dyn_cast<Torch::ValueTensorType>(tap.value.getType());
+  return type && type.hasDtype() ? typeString(type.getDtype()) : std::string();
+}
+
+StringRef bodyName(const Plan &plan) {
+  return func::FuncOp(plan.function).getSymName();
+}
+
+// The plan |path|'s fingerprint names, as an index into |plans|. For a shape
+// set that is the body of the shape calibration ran at; every other body must
+// have the same taps (op, ordinal, slot and element type; extents differ), and
+// is quantized with the same ranges.
+FailureOr<unsigned> matchPlan(ModuleOp module, StringRef path,
+                              StringRef fingerprint, ArrayRef<Plan> plans) {
+  std::optional<unsigned> matched;
+  for (auto [i, plan] : llvm::enumerate(plans)) {
+    if (plan.fingerprint == fingerprint) {
+      matched = i;
+      break;
+    }
+  }
+  if (!matched) {
+    InFlightDiagnostic diag = module.emitError();
+    diag << "rocket-quantize: '" << path << "' was made for tap list "
+         << (fingerprint.empty() ? StringRef("<none>") : fingerprint)
+         << ", but this module and these options give ";
+    for (auto [i, plan] : llvm::enumerate(plans)) {
+      diag << (i ? ", " : "") << plan.fingerprint << " (" << plan.taps.size()
+           << " taps"
+           << (plans.size() > 1 ? (", @" + bodyName(plan)).str()
+                                : std::string())
+           << ")";
+    }
+    diag << ". The ranges belong to a different import of the model or to "
+            "other --quantize-* options; regenerate them from this module's "
+            "rocket-quantize-taps list.";
+    return diag;
+  }
+  const Plan &reference = plans[*matched];
+  for (const Plan &plan : plans) {
+    bool same = plan.taps.size() == reference.taps.size();
+    for (size_t t = 0; same && t < plan.taps.size(); ++t) {
+      const QuantTap &a = plan.taps[t];
+      const QuantTap &b = reference.taps[t];
+      same = a.op == b.op && a.ordinal == b.ordinal && a.slot == b.slot &&
+             tapDtype(a) == tapDtype(b);
+    }
+    if (!same) {
+      return module.emitError()
+             << "rocket-quantize: shape-set body @" << bodyName(plan) << " has "
+             << plan.taps.size() << " taps that do not line up with @"
+             << bodyName(reference) << "'s " << reference.taps.size()
+             << ", which '" << path << "' was made for";
+    }
+  }
+  return *matched;
+}
+
 FailureOr<SmallVector<Range>> readRanges(ModuleOp module, StringRef path,
-                                         const Plan &plan) {
+                                         ArrayRef<Plan> plans,
+                                         unsigned &matched) {
   auto buffer = llvm::MemoryBuffer::getFile(path);
   if (!buffer) {
     return module.emitError() << "rocket-quantize: cannot read ranges file '"
@@ -826,16 +982,13 @@ FailureOr<SmallVector<Range>> readRanges(ModuleOp module, StringRef path,
                               << "' is not a version-1 ranges file";
   }
   std::optional<StringRef> fingerprint = root->getString("fingerprint");
-  if (!fingerprint || *fingerprint != plan.fingerprint) {
-    return module.emitError()
-           << "rocket-quantize: '" << path << "' was made for tap list "
-           << (fingerprint ? *fingerprint : StringRef("<none>"))
-           << ", but this module and these options give " << plan.fingerprint
-           << " (" << plan.taps.size()
-           << " taps). The ranges belong to a different import of the model "
-              "or to other --quantize-* options; regenerate them from this "
-              "module's rocket-quantize-taps list.";
+  FailureOr<unsigned> index =
+      matchPlan(module, path, fingerprint ? *fingerprint : StringRef(), plans);
+  if (failed(index)) {
+    return failure();
   }
+  matched = *index;
+  const Plan &plan = plans[matched];
   const llvm::json::Array *taps = root->getArray("taps");
   if (!taps || taps->size() != plan.taps.size()) {
     return module.emitError()
@@ -876,10 +1029,20 @@ FailureOr<SmallVector<Range>> readRanges(ModuleOp module, StringRef path,
 // Rewriting
 //===----------------------------------------------------------------------===//
 
+// Quantized weight blobs by name and bytes, shared by the bodies of a shape
+// set: each body's conv N quantizes the same float weight with the same
+// scales, so they name one resource and the weights are stored once, as the
+// float bodies' shared dense_resource block is. Within one body every blob
+// name is distinct, so nothing there is merged.
+using BlobCache = std::map<std::string, ElementsAttr>;
+
 class Rewriter {
  public:
-  Rewriter(Plan &plan, ArrayRef<Range> ranges)
-      : plan(plan), context(plan.function.getContext()), builder(context) {
+  Rewriter(Plan &plan, ArrayRef<Range> ranges, BlobCache &blobs)
+      : plan(plan),
+        context(plan.function.getContext()),
+        builder(context),
+        blobs(blobs) {
     Block &body = plan.function.getBody().front();
     constantPoint = &body.front();
     for (const Param &param : plan.params) {
@@ -1021,10 +1184,16 @@ class Rewriter {
     }
     ArrayRef<char> bytes(reinterpret_cast<const char *>(data.data()),
                          data.size() * sizeof(T));
-    AsmResourceBlob blob =
-        HeapAsmResourceBlob::allocateAndCopyWithAlign(bytes, alignof(T));
-    return constant(
-        loc, DenseResourceElementsAttr::get(type, blobName, std::move(blob)));
+    std::string key =
+        (blobName + Twine('\0') + typeString(type) + Twine('\0')).str() +
+        std::string(bytes.begin(), bytes.end());
+    ElementsAttr &attr = blobs[key];
+    if (!attr) {
+      AsmResourceBlob blob =
+          HeapAsmResourceBlob::allocateAndCopyWithAlign(bytes, alignof(T));
+      attr = DenseResourceElementsAttr::get(type, blobName, std::move(blob));
+    }
+    return constant(loc, attr);
   }
 
   // The scale and zero point constants of activation |param|, made once.
@@ -1060,14 +1229,21 @@ class Rewriter {
         ->getResult(0);
   }
 
-  Value dequantizeAxis0(Value codes, Value scale, Value zero, Location loc) {
+  // A DequantizeLinear of constant |codes| with scalar |scale| and |zero|.
+  Value dequantizeWith(Value codes, Value scale, Value zero, Location loc) {
     auto type = cast<Torch::ValueTensorType>(codes.getType());
-    auto op = Torch::OperatorOp::create(
-        builder, loc,
-        TypeRange{vtensor(type.getSizes(), Float32Type::get(context))},
-        "onnx.DequantizeLinear", ValueRange{codes, scale, zero}, 0);
-    op->setAttr("torch.onnx.axis", IntegerAttr::get(si(64), 0));
-    return op->getResult(0);
+    return Torch::OperatorOp::create(
+               builder, loc,
+               TypeRange{vtensor(type.getSizes(), Float32Type::get(context))},
+               "onnx.DequantizeLinear", ValueRange{codes, scale, zero}, 0)
+        ->getResult(0);
+  }
+
+  Value dequantizeAxis0(Value codes, Value scale, Value zero, Location loc) {
+    Value result = dequantizeWith(codes, scale, zero, loc);
+    result.getDefiningOp()->setAttr("torch.onnx.axis",
+                                    IntegerAttr::get(si(64), 0));
+    return result;
   }
 
   // The codes of a quantized op's input: the QuantizeLinear planned for a
@@ -1109,6 +1285,9 @@ class Rewriter {
     std::optional<SmallVector<float>> weight = readF32(conv->getOperand(1));
     if (!weight) {
       return conv->emitError("rocket-quantize: cannot read the weight data");
+    }
+    if (plan.perTensor) {
+      return rewriteConvPerTensor(d, *weight, ordinal);
     }
     int64_t channels = shape[0];
     int64_t perChannel = static_cast<int64_t>(weight->size()) / channels;
@@ -1184,6 +1363,111 @@ class Rewriter {
     operands[1] = dequantizeAxis0(w, ws, wz, loc);
     conv->setOperands(operands);
     finishResult(d, conv->getResult(0));
+    return success();
+  }
+
+  // per-tensor=true: the conv becomes the `onnx.QLinearConv` ORT's QOperator
+  // quantizer writes (`QLinearConv.quantize`), on codes in and codes out:
+  // one symmetric int8 weight scale, an int32 bias at x_scale * w_scale with
+  // no scale operand of its own. The x scale and zero point are the ones
+  // the input's Q/DQ use (after a MaxPool share); the bias is quantized
+  // against the input's own calibrated scale, as for per-channel.
+  //
+  // A conv with asymmetric pads is written as DQ(x), DQ(w), DQ(b) -> Conv ->
+  // Q instead, with the same codes and scales (hasAsymmetricPads): the
+  // QLinearConv would crash torch-mlir. ORT computes the two spellings
+  // identically, so this is the model `quantize_onnx_int8.py --no-per-channel
+  // --quantize-asymmetric-pads` writes, in the form that compiles.
+  LogicalResult rewriteConvPerTensor(Decision &d, ArrayRef<float> weight,
+                                     int ordinal) {
+    Operation *conv = d.op;
+    Location loc = conv->getLoc();
+    Value input = d.inputs[0].value;
+    auto weightType =
+        cast<Torch::ValueTensorType>(conv->getOperand(1).getType());
+    ArrayRef<int64_t> shape = weightType.getSizes();
+    int64_t channels = shape[0];
+
+    std::optional<SmallVector<float>> bias;
+    if (conv->getNumOperands() > 2 && !isNone(conv->getOperand(2))) {
+      bias = readF32(conv->getOperand(2));
+      if (!bias || static_cast<int64_t>(bias->size()) != channels) {
+        return conv->emitError("rocket-quantize: cannot read the bias data");
+      }
+    }
+    float scale = symmetricWeightScale(weight);
+    float inputScale = biasInputScale(input);
+    if (bias) {
+      if (std::optional<float> raised =
+              adjustedTensorWeightScale(*bias, inputScale, scale)) {
+        scale = *raised;
+        ++raisedWeightScales;
+      }
+    }
+    SmallVector<int8_t> codesW(weight.size());
+    for (auto [i, v] : llvm::enumerate(weight)) {
+      codesW[i] = quantizeWeight(v, scale);
+    }
+
+    builder.setInsertionPoint(conv);
+    std::string base = ("rocket_quantize_conv" + Twine(ordinal)).str();
+    auto [xs, xz] = paramConstants(paramOfInput(input), loc);
+    Value w = constantData<int8_t>(loc, shape, si(8), ArrayRef<int8_t>(codesW),
+                                   base + "_weight");
+    Value ws = constantData<float>(loc, {}, Float32Type::get(context),
+                                   ArrayRef<float>(scale), "");
+    int8_t zero = 0;
+    Value wz = constantData<int8_t>(loc, {}, si(8), ArrayRef<int8_t>(zero), "");
+    if (hasAsymmetricPads(conv)) {
+      SmallVector<Value> operands(conv->getOperands());
+      operands[0] = dequantize(codesOf(input), paramOfInput(input), loc);
+      operands[1] = dequantizeWith(w, ws, wz, loc);
+      if (bias) {
+        SmallVector<int32_t> codesB(channels);
+        for (int64_t c = 0; c < channels; ++c) {
+          codesB[c] = quantizeBias((*bias)[c], inputScale * scale);
+        }
+        Value b = constantData<int32_t>(
+            loc, {channels}, si(32), ArrayRef<int32_t>(codesB), base + "_bias");
+        // QLinearConv's meaning: int32 in units of the x_scale it reads.
+        float biasScale = paramValues(paramOfInput(input)).scale * scale;
+        Value bs = constantData<float>(loc, {}, Float32Type::get(context),
+                                       ArrayRef<float>(biasScale), "");
+        int32_t zero32 = 0;
+        Value bz = constantData<int32_t>(loc, {}, si(32),
+                                         ArrayRef<int32_t>(zero32), "");
+        operands[2] = dequantizeWith(b, bs, bz, loc);
+      }
+      conv->setOperands(operands);
+      finishResult(d, conv->getResult(0));
+      ++asymmetricQdqConvs;
+      return success();
+    }
+    auto [ys, yz] = paramConstants(d.outParam, loc);
+    SmallVector<Value> operands{codesOf(input), xs, xz, w, ws, wz, ys, yz};
+    if (bias) {
+      SmallVector<int32_t> codesB(channels);
+      for (int64_t c = 0; c < channels; ++c) {
+        codesB[c] = quantizeBias((*bias)[c], inputScale * scale);
+      }
+      operands.push_back(constantData<int32_t>(
+          loc, {channels}, si(32), ArrayRef<int32_t>(codesB), base + "_bias"));
+    }
+    auto resultType =
+        cast<Torch::ValueTensorType>(conv->getResult(0).getType());
+    auto qconv = Torch::OperatorOp::create(
+        builder, loc, TypeRange{vtensor(resultType.getSizes(), ui(8))},
+        "onnx.QLinearConv", operands, 0);
+    for (NamedAttribute attr : conv->getDiscardableAttrs()) {
+      qconv->setAttr(attr.getName(), attr.getValue());
+    }
+    Value q = qconv->getResult(0);
+    qOf[conv->getResult(0)] = q;
+    if (d.folded) {
+      qOf[d.folded->getResult(0)] = q;
+      dead.insert(d.folded);
+    }
+    dead.insert(conv);
     return success();
   }
 
@@ -1277,6 +1561,7 @@ class Rewriter {
   Plan &plan;
   MLIRContext *context;
   OpBuilder builder;
+  BlobCache &blobs;
   Operation *constantPoint;
   SmallVector<ActivationParams> ownParams;
   SmallVector<ActivationParams> effectiveParams;
@@ -1289,6 +1574,8 @@ class Rewriter {
 
  public:
   unsigned raisedWeightScales = 0;
+  // per-tensor=true convs with asymmetric pads, written as QDQ.
+  unsigned asymmetricQdqConvs = 0;
 };
 
 std::string formatScale(float scale) {
@@ -1340,6 +1627,7 @@ struct QuantizeOptionFlags {
     options.residualSkip = pass.residualSkip;
     options.classifier = pass.classifier;
     options.exclude.assign(pass.exclude.begin(), pass.exclude.end());
+    options.perTensor = pass.perTensor;
     return options;
   }
 };
@@ -1374,6 +1662,11 @@ struct RocketQuantizeTapsPass
   ListOption<std::string> exclude{
       *this, "exclude",
       llvm::cl::desc("Nodes to leave float: Op:ordinal or ONNX node name")};
+  // Accepted so both passes take one options string; it changes no tap.
+  Option<bool> perTensor{*this, "per-tensor",
+                         llvm::cl::desc("--quantize-per-tensor (changes no "
+                                        "tap)"),
+                         llvm::cl::init(false)};
 
   void runOnOperation() final {
     ModuleOp module = getOperation();
@@ -1411,6 +1704,7 @@ struct RocketQuantizePass
     residualSkip = options.residualSkip;
     classifier = options.classifier;
     exclude = options.exclude;
+    perTensor = options.perTensor;
   }
 
   StringRef getArgument() const final { return "rocket-quantize"; }
@@ -1433,34 +1727,59 @@ struct RocketQuantizePass
   ListOption<std::string> exclude{
       *this, "exclude",
       llvm::cl::desc("Nodes to leave float: Op:ordinal or ONNX node name")};
+  Option<bool> perTensor{
+      *this, "per-tensor",
+      llvm::cl::desc("--quantize-per-tensor: one weight scale per conv, "
+                     "written as onnx.QLinearConv"),
+      llvm::cl::init(false)};
 
   void runOnOperation() final {
     ModuleOp module = getOperation();
     QuantizeOptions options = QuantizeOptionFlags::read(*this);
-    FailureOr<Plan> plan = buildPlan(module, options);
-    if (failed(plan)) {
+    FailureOr<SmallVector<Plan, 1>> plans = buildPlans(module, options);
+    if (failed(plans)) {
       return signalPassFailure();
     }
-    FailureOr<SmallVector<Range>> values = readRanges(module, ranges, *plan);
+    unsigned matched = 0;
+    FailureOr<SmallVector<Range>> values =
+        readRanges(module, ranges, *plans, matched);
     if (failed(values)) {
       return signalPassFailure();
     }
-    Rewriter rewriter(*plan, *values);
-    if (failed(rewriter.run())) {
-      return signalPassFailure();
+    BlobCache blobs;
+    for (auto [i, plan] : llvm::enumerate(*plans)) {
+      Rewriter rewriter(plan, *values, blobs);
+      if (failed(rewriter.run())) {
+        return signalPassFailure();
+      }
+      // One report: every body has the same taps and the same scales.
+      if (i == matched) {
+        writeDecisions(module, plan, rewriter);
+      }
+      unsigned convs = 0;
+      for (const Decision &d : plan.decisions) {
+        convs += d.kind == Decision::Kind::Conv;
+      }
+      llvm::errs() << "rocket-quantize: ";
+      if (plans->size() > 1) {
+        llvm::errs() << "@" << plan.function.getSymName() << ": ";
+      }
+      llvm::errs() << plan.taps.size() << " tap(s), " << convs
+                   << " convolution(s) quantized, "
+                   << plan.foldedActivations.size() << " activation(s) folded, "
+                   << rewriter.skipped()
+                   << " residual skip operand(s) read through int8, "
+                   << rewriter.raisedWeightScales
+                   << (options.perTensor ? " per-tensor weight scale(s)"
+                                         : " weight channel scale(s)")
+                   << " raised for the int32 bias";
+      if (options.perTensor) {
+        llvm::errs() << ", " << rewriter.asymmetricQdqConvs
+                     << " asymmetric-pad convolution(s) written as DQ -> Conv "
+                        "-> Q, not QLinearConv";
+      }
+      llvm::errs() << "\n";
     }
-    writeDecisions(module, *plan, rewriter);
-    unsigned convs = 0;
-    for (const Decision &d : plan->decisions) {
-      convs += d.kind == Decision::Kind::Conv;
-    }
-    llvm::errs() << "rocket-quantize: " << plan->taps.size() << " tap(s), "
-                 << convs << " convolution(s) quantized, "
-                 << plan->foldedActivations.size() << " activation(s) folded, "
-                 << rewriter.skipped()
-                 << " residual skip operand(s) read through int8, "
-                 << rewriter.raisedWeightScales
-                 << " weight channel scale(s) raised for the int32 bias\n";
   }
 };
 

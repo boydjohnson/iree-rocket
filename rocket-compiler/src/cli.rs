@@ -335,7 +335,8 @@ pub struct QuantizeArgs {
     /// refused when they do not match. Phase 0 writes it with
     /// `quantize_onnx_int8.py --quantize-taps ... --ranges-output ...` from
     /// onnxruntime's own calibration. The file's hash is recorded in the
-    /// module's build record.
+    /// module's build record. A shape set is quantized body by body from the
+    /// one file, made for one of its shapes.
     #[arg(long, value_name = "RANGES")]
     pub quantize_ranges: Option<PathBuf>,
 
@@ -351,6 +352,14 @@ pub struct QuantizeArgs {
     /// Add. Lossy, and a model change.
     #[arg(long)]
     pub quantize_classifier: bool,
+
+    /// With `--quantize-ranges`: one int8 weight scale per convolution
+    /// instead of one per output channel, each conv written as the
+    /// `QLinearConv` `tools/quantize_onnx_int8.py --no-per-channel` writes.
+    /// Costs ImageNet top-1 (agent-docs/accuracy-gate-imagenet.md); the same
+    /// ranges file serves both, since it changes no tap.
+    #[arg(long)]
+    pub quantize_per_tensor: bool,
 
     /// With `--quantize-ranges`: leave this node float. `Op:ordinal` (`Conv:0`
     /// is the first Conv in the model) or the ONNX node name a

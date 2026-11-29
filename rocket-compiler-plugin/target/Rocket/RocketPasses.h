@@ -38,6 +38,11 @@ struct QuantizeOptions {
   // Quantize the classifier tail: the pool's residual Add, the global
   // average pool, the Flatten and the Gemm (`--quantize-classifier`).
   bool classifier = false;
+  // One int8 weight scale per convolution instead of one per output channel
+  // (`--quantize-per-tensor`, the script's `--no-per-channel`): each conv
+  // becomes the `onnx.QLinearConv` ORT's QOperator quantizer writes. It
+  // changes no tap, so it is not part of the ranges file's fingerprint.
+  bool perTensor = false;
   // Nodes to leave float, as `Op:ordinal` (`Conv:0` is the first onnx.Conv
   // in program order) or the ONNX node name the import kept as a location.
   llvm::SmallVector<std::string> exclude;

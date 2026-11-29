@@ -83,7 +83,7 @@ So the plan uses ORT to **run** the model and ports the rest.
 | which tensors get quantized; Relu/Clip fold; MaxPool shares its input's scale; unfoldable activations; skip/classifier options | ORT plus Python | `rocket-quantize` pass |
 | weight and bias codes | ORT | `rocket-quantize` pass |
 | per-channel respell, contrib expansion, per-tensor matmul weights | Python | **gone**: we emit QDQ directly |
-| asymmetric-pad exclusion | Python | probably gone (see risks) |
+| asymmetric-pad exclusion | Python | **gone** for QDQ convs; per-tensor ones are written as QDQ (Phase 0 follow-up) |
 | bring-your-own models (`qoperator_expand.py`) | import | stays: stock ORT models still come in this way |
 
 So one piece of Python survives: reading images and applying the model's
@@ -451,18 +451,160 @@ the times are rough):
    gated models.
    - A conv output that is also a graph output counts as a second consumer
      here. The script counts only node inputs.
-5. **Not ported.**
+5. **Not ported in Phase 0**, all three since closed (see the follow-up
+   below):
    - Per-tensor conv weights: the `ours`, `ours_cls` and `ours_skip_cls`
      variants. Phase 0 is per-channel only, the tool's default.
    - The asymmetric-pad exclusion. Neither model has asymmetric pads, so
-     the risk below is still untested.
-   - Shape sets: the pass refuses a module with more than one ONNX body.
+     the risk below was untested.
+   - Shape sets: the pass refused a module with more than one ONNX body.
 6. **The tap list depends on the options.** That means one ranges file per
    option set. Phase 1 could calibrate the union of taps once and write
    each file from it.
 7. **The taps pass runs through `iree-opt` for now.** There is no
    `rocket-compiler` subcommand for it in Phase 0. `calibrate` will run it
    through `ireeCompilerInvocationRunPassPipeline` as planned.
+
+### Phase 0 follow-up: per-tensor, asymmetric pads, shape sets (2026-11-29)
+
+The three gaps item 5 lists, closed so Phase 2 leaves no model behind. Same
+setup as the Phase 0 gates: `main` @ `8c0534d` plus this change, scratch
+`libIREECompiler` (relinked, patch 0003), ORT 1.28.0, the accuracy gate's
+500 `calib.npy` images, `orangepi` at 600 MHz on 7.3.6, one
+`iree-run-module` for both arms, the same 8 ImageNet images.
+
+**Per-tensor weights: `rocket-quantize{per-tensor=true}`.**
+
+- rocket-compiler `--quantize-per-tensor`, plugin flag
+  `--iree-rocket-quantize-per-tensor`; the script's `--no-per-channel`.
+- Each conv becomes the `onnx.QLinearConv` ORT's QOperator quantizer writes
+  (`QLinearConv.quantize`) and the script leaves unrespelled: codes in,
+  codes out, one symmetric int8 weight scale, an int32 bias at
+  `x_scale * w_scale` with no scale operand.
+- ORT's int32-bias weight-scale raise has a per-tensor branch, ported too.
+  It raises the one scale against the bias's absmax and requantizes the
+  whole weight. Unlike the per-channel branch it is float64 from the start
+  (`np.minimum(bias.min(), np.array(0, dtype=np.float64))`), so the two
+  can round to different float32 scales. The lit test's bias was picked
+  where they do. The raise fires on none of the four gated per-tensor
+  variants (against 18 and 3 channels per-channel), so only lit covers it.
+- **It changes no tap and is not in the fingerprint.** The Python run
+  writes byte-identical `ranges.json` for `--no-per-channel` and
+  `--per-channel` on all four option sets, so one ranges file serves both
+  modes. Existing per-channel files and Phase 1's gate are untouched. The
+  taps pass accepts `per-tensor=true` and ignores it.
+- The classifier is unchanged: its QLinearMatMul was per-tensor already.
+
+| model | variant | taps | Python `.onnx` md5 = accuracy gate's | Q/DQ vs Python import | dispatch sites NPU / CPU (Python = ours) | `--no-offload` sites | board NPU bit-identical | board `--no-offload` bit-identical |
+|---|---|---|---|---|---|---|---|---|
+| MobileNetV2 | `ours` | 63 | yes | identical | 54 / 24 | 64 | 8 / 8 | 8 / 8 |
+| MobileNetV2 | `ours_cls` | 65 | yes | identical | 53 / 23 | 64 | 8 / 8 | 8 / 8 |
+| ResNet50 | `ours` | 70 | yes | identical | 56 / 27 | 64 | 8 / 8 | 8 / 8 |
+| ResNet50 | `ours_skip_cls` | 73 | yes | identical | 71 / 4 | 57 | 8 / 8 | 8 / 8 |
+
+- The NPU arms match entry point for entry point. The ResNet50
+  `--no-offload` arms match once the dispatch ordinal is dropped, as in
+  Phase 0.
+- Negative control: the per-channel output of the same ranges compared
+  against the per-tensor import differs in 248/528 ops, and still matches
+  `ours_pc`.
+- The board run used the lib before the asymmetric-pad and shape-set
+  commits. Those touch neither model (0 asymmetric-pad convs), and all
+  eight Q/DQ comparisons, per-tensor and Phase 0's per-channel, are still
+  hash-equal on the final lib.
+
+**Asymmetric pads: the rule is dropped for QDQ convs; per-tensor ones are
+written as QDQ.** Test model: 64x64 input; a stride-2 3x3 conv and a
+stride-2 depthwise 3x3 with `pads = [0, 0, 1, 1]` (TF SAME); a 4x4 conv with
+`[1, 1, 2, 2]`; one symmetric 3x3; a 1x1 head. Random weights, 64 random
+calibration inputs, 4 eval inputs. The script was run with and without
+`--quantize-asymmetric-pads`.
+
+- **The QLinearConv crash is still there on IREE 3.14.** The per-tensor
+  `--quantize-asymmetric-pads` import segfaults in
+  `convert-torch-onnx-to-torch`, at `AtenPadOp::create` under the ONNX conv
+  pattern: the null pad value the script's docstring describes. It
+  crashes the same way from the Python import and from the pass's
+  QLinearConv.
+- **The QDQ form compiles and is correct.** Both asymmetric 3x3 convs run on
+  the NPU at int8; the 4x4 stays on the CPU at int8. Against ORT on the
+  same quantized model, in units of the output scale:
+
+  | build | NPU max \|diff\| | `--no-offload` max \|diff\| |
+  |---|---|---|
+  | per-channel, asymmetric convs excluded (the script's default; control) | 2 LSB | 1 LSB |
+  | per-channel, quantized (`--quantize-asymmetric-pads`) | 2 LSB | 1 LSB |
+  | per-tensor, excluded (control) | 2 LSB | 1 LSB |
+  | per-tensor, quantized, written as QDQ (the pass) | 1 LSB | **0**: bit-exact, 4/4 |
+
+  A wrong pad would put whole border rows tens of LSB off.
+- **Per-channel**: the pass's output is hash-equal to the script's
+  `--per-channel --quantize-asymmetric-pads` import, and its board outputs
+  are bit-identical on both arms. The pass never had the rule, so nothing
+  changed. Its reference for such a model is the script *with*
+  `--quantize-asymmetric-pads`.
+- **Per-tensor**: a conv with asymmetric `pads` is written as DQ(x), DQ(w),
+  DQ(b) → Conv → Q, with the per-tensor codes and scalar scales (bias scale
+  `x_scale * w_scale`, QLinearConv's meaning). Every other conv stays a
+  QLinearConv.
+  - ORT runs the script's QLinearConv model and its QDQ respelling
+    bit-identically (4/4).
+  - The pass's output is hash-equal to that respelling's import, and the
+    two builds are bit-identical on the board, both arms.
+  - The `--no-offload` arm is bit-exact against ORT on the QLinearConv
+    model itself.
+  - The pass's stderr line counts these convs. The report is unchanged.
+- **Not covered.** Detection reads `pads`, exactly as the script's
+  `asymmetric_pad_convs` does. An `auto_pad = SAME_*` conv whose total pad
+  is odd is asymmetric too, and neither checks it. Untested.
+- **For Phase 2**: the script still excludes these convs by default, so on
+  a model with asymmetric pads its default output and the pass's differ
+  (none of the gated models have them). The pass's behaviour is the one to
+  keep. Flipping the frozen script's default is optional.
+
+**Shape sets: every body quantized from the same ranges.**
+
+- `rocket-quantize` plans each function that holds ONNX ops. The ranges
+  file's fingerprint must match one body: the shape calibration ran at,
+  which needn't be the first. Every other body must have the same taps
+  (op, ordinal, slot and element type; only the extents differ). All are
+  rewritten from those ranges. Bodies that disagree are refused, naming
+  both.
+- **Weights stay stored once.** Each body's conv *N* quantizes the same
+  float weight with the same scales. The int8 blobs are cached by name and
+  bytes across bodies, so both name one `dense_resource`, as the float
+  bodies share one block. Within a body every blob name is distinct, so
+  nothing there merges.
+- `rocket-quantize-taps` refuses a set: a tap list belongs to one shape.
+  List the taps of that shape's own import. `import_onnx.py --dim` keeps
+  each one as `<stem>.shapes/<tag>/<stem>.mlir`, and the 224x224 one has
+  Phase 0's fingerprint, so its ranges file applies as is.
+- One report, from the matched body: the scales are the same in every
+  body.
+- **Gate**: MobileNetV2 with H/W made symbolic in the prepared ONNX,
+  imported as `--dim height=224,160 --dim width=224,192`, quantized with
+  the `ours_pc` ranges.
+  - Each body was compared against a standalone build of its own
+    single-shape import, quantized from the same ranges (the 160x192 file
+    with its fingerprint swapped).
+  - Bit-identical on the board for all 8 images, at both shapes, per-channel
+    and per-tensor, NPU and `--no-offload`: 64/64.
+  - The NPU vmfb is 42 KB over a standalone build, not the 3.5 MB of a
+    second copy of the weights.
+
+**Tests.** `rocket_quantize_per_tensor_weight.mlir`,
+`rocket_quantize_asymmetric_pads.mlir` (both modes),
+`rocket_quantize_shape_set.mlir` (the taps refusal included) and
+`rocket_quantize_shape_set_mismatch.mlir`.
+- Expected bytes are ORT 1.28's own `quantize_static(QOperator,
+  per_channel=False)` on the same tiny models, ranges pinned with
+  `TensorQuantOverrides`.
+- Lit 82/82, `cargo test -p rocket-compiler` 112/112, `cargo fmt --check`
+  clean.
+
+**Recipe, per-tensor.** As Phase 0's, with `--no-per-channel` on the script
+and `--quantize-per-tensor` on the compile. The per-channel ranges file
+works as is.
 
 **Phase 1: `rocket-compiler calibrate`.** Run it on the same `.npy` inputs
 the Python calibrator saw (write them out from `load_images` once). Gates:
@@ -517,10 +659,10 @@ nothing calls them.
   inference and our exporter's constant folding (it already folds
   BatchNorm) enough without it? Answer it with the accuracy gate, not by
   assumption.
-- **Asymmetric pads**: the segfault was in torch-mlir's *QLinearConv*
-  pattern. DQ → Conv → Q imports as a float `onnx.Conv`, so it may not apply
-  any more. Test it on a model with asymmetric pads before dropping the
-  exclusion.
+- **Asymmetric pads**: resolved (Phase 0 follow-up). The QLinearConv
+  segfault is still there on IREE 3.14. The QDQ form compiles and is
+  correct on the board, so per-tensor convs with asymmetric pads are
+  written as QDQ.
 - **Large weights**: the pass reads f32 weight data (`dense_resource`
   literals) and writes i8 data. Measure compile time and memory on ViT-L
   scale before calling it done.
