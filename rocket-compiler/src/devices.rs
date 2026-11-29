@@ -246,7 +246,7 @@ mod tests {
         argv.extend_from_slice(extra);
         match crate::cli::Cli::try_parse_from(argv).unwrap().command {
             crate::cli::Command::Compile(args) => args.common,
-            crate::cli::Command::Audit(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 

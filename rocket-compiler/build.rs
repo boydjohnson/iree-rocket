@@ -2,6 +2,7 @@ use std::{env, path::PathBuf};
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_path = PathBuf::from(env::var("OUT_DIR").unwrap());
     let include_dir = manifest_dir.join("vendor/iree-headers");
     let header = include_dir.join("iree/compiler/embedding_api.h");
 
@@ -22,9 +23,36 @@ fn main() {
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .generate()
         .expect("failed to generate IREE compiler embedding API bindings");
-
-    let out_path = PathBuf::from(env::var("OUT_DIR").unwrap());
     bindings
         .write_to_file(out_path.join("bindings.rs"))
         .expect("failed to write bindings.rs");
+
+    // onnxruntime's C API, for `rocket-compiler calibrate` only. The library
+    // exports one symbol, `OrtGetApiBase`, and everything else is a function
+    // pointer in the `OrtApi` table it returns, so only types are bound here;
+    // `calibrate/ort.rs` looks the symbol up with libloading at run time.
+    let ort_dir = manifest_dir.join("vendor/onnxruntime");
+    let ort_header = ort_dir.join("onnxruntime_c_api.h");
+    println!("cargo:rerun-if-changed={}", ort_header.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        ort_dir.join("onnxruntime_ep_c_api.h").display()
+    );
+    let ort = bindgen::Builder::default()
+        .header(ort_header.to_str().unwrap())
+        .clang_arg(format!("-I{}", ort_dir.display()))
+        .allowlist_type("OrtApiBase")
+        .allowlist_type("OrtApi")
+        .allowlist_type("GraphOptimizationLevel")
+        .allowlist_type("ONNXTensorElementDataType")
+        .allowlist_type("OrtLoggingLevel")
+        .allowlist_type("OrtAllocatorType")
+        .allowlist_type("OrtMemType")
+        .allowlist_var("ORT_API_VERSION")
+        .layout_tests(false)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .generate()
+        .expect("failed to generate onnxruntime C API bindings");
+    ort.write_to_file(out_path.join("ort_bindings.rs"))
+        .expect("failed to write ort_bindings.rs");
 }

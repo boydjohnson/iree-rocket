@@ -31,11 +31,13 @@ pub fn plugin_flags(args: &QuantizeArgs) -> Result<Vec<String>, String> {
     let Some(ranges) = &args.quantize_ranges else {
         if args.quantize_residual_skip
             || args.quantize_classifier
+            || args.quantize_per_tensor
             || !args.quantize_exclude.is_empty()
         {
             return Err(
-                "--quantize-residual-skip, --quantize-classifier and --quantize-exclude \
-                        choose what --quantize-ranges quantizes; they do nothing without it"
+                "--quantize-residual-skip, --quantize-classifier, --quantize-per-tensor \
+                        and --quantize-exclude choose what --quantize-ranges quantizes; they \
+                        do nothing without it"
                     .to_string(),
             );
         }
@@ -48,6 +50,9 @@ pub fn plugin_flags(args: &QuantizeArgs) -> Result<Vec<String>, String> {
     }
     if args.quantize_classifier {
         flags.push("--iree-rocket-quantize-classifier".to_string());
+    }
+    if args.quantize_per_tensor {
+        flags.push("--iree-rocket-quantize-per-tensor".to_string());
     }
     for node in &args.quantize_exclude {
         flags.push(format!("--iree-rocket-quantize-exclude={node}"));
@@ -216,6 +221,7 @@ mod tests {
             quantize_ranges: Some(ranges.clone()),
             quantize_residual_skip: true,
             quantize_classifier: true,
+            quantize_per_tensor: true,
             quantize_exclude: vec!["Conv:0".to_string()],
         };
         let flags = plugin_flags(&args).unwrap();
@@ -225,6 +231,7 @@ mod tests {
             [
                 "--iree-rocket-quantize-residual-skip",
                 "--iree-rocket-quantize-classifier",
+                "--iree-rocket-quantize-per-tensor",
                 "--iree-rocket-quantize-exclude=Conv:0",
             ]
         );

@@ -22,6 +22,10 @@ Files: rocket-compiler/vendor/iree-headers/*
 Copyright: The IREE Authors
 License: Apache-2.0 with LLVM exception
 
+Files: rocket-compiler/vendor/onnxruntime/*
+Copyright: Microsoft Corporation
+License: Expat
+
 Files: iree-build/iree-src/third_party/llvm-project/*
 Copyright: LLVM Project contributors
 License: Apache-2.0 with LLVM exception

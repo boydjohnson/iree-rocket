@@ -1568,17 +1568,32 @@ resolution to all of them.
 - **Per-body rules.** A rule applies to every body. A selector that picks
   one body (`nodes@160x192: ...`) has not been needed, and the resolution
   is built so a body can never disagree with the others about which node
-  is which.
-- **Layout edges per body.** `rocket.layout_decisions` rows already carry
-  their function in the JSON, but the text table does not group them.
-- **Checking for shadowing at import time.** Today `rocket-compiler`
-  refuses a shadowed body, but only after every import has run. Import time
-  would be the cheaper place.
-- **A multi-input model** is no longer untested: BERT, with `input_ids` and
-  `attention_mask` both on `sequence_length`, ran in the survey below.
+  is which. Still not built (2026-11-29): no model has asked for it, and a
+  per-body rule would be the first way for two bodies to place one ONNX node
+  differently, which the audit and `--strict` would then have to report per
+  body.
 - **Import time scales with the set:** one full import per shape, plus one
   oracle each unless `--skip-oracle` is given. Compile time adds about 1.5 s
-  per shape (the gate).
+  per shape (the gate). The imports run one after another; running them in
+  parallel would trade wall time for peak memory (each holds the model and,
+  with an oracle, an ONNX Runtime session), so it is left as is.
+- **A multi-input model** is no longer untested: BERT, with `input_ids` and
+  `attention_mask` both on `sequence_length`, ran in the survey below.
+
+Done 2026-11-29:
+
+- **Layout edges per body.** With more than one function, the audit's
+  `Layout` section now prints a total and then each body's edges under a
+  `@main_graph$<tag>$async` header with its own counts, the way placement
+  candidates were already grouped. A dense edge in a `--strict-layout`
+  failure names its body (`... @ /layer1/Conv in @main_graph$160x192$async`).
+  A single-shape module prints exactly what it did before.
+- **Shadowing at import time.** `import_onnx.py` (and so
+  `model_survey.py`, which plans with the same function) refuses a shape
+  that an earlier range already holds before any import runs. Containment
+  is per `--dim` name, which is the per-input-dim test `rocket-compiler`
+  still makes (`shapeset.rs`, `covers`), since every input dim a name sits
+  on takes that name's value.
 
 ### The model survey with shape sets (2026-11-28, `main` @ `9e83b3b`)
 
@@ -1866,6 +1881,83 @@ against static:
 Every NPU edge packs in both builds. Static fp16 runs that max pool on the
 CPU too, so putting it on the NPU is a lever for both builds, not for this
 gap.
+
+### The fp16 gap closed (2026-11-29, `main` @ `8c0534d`)
+
+Two changes, after which the symbolic fp16 build runs the same four CPU
+dispatches as static.
+
+**1. The f16 max pool on the NPU.** The pool was on the CPU in both builds
+for a typing reason only.
+- Every max-pool matcher asked for f32. The fp16 ONNX exports import as f16,
+  so their pad-1 3x3/s2 stem pool declined on the element type. This is the
+  gap `f16` average pooling had until its `_f16` twins.
+- `rocket-fold-conv-pad` already marked an f16 -inf pad, and the PPU
+  executable (`#rocket_pooling_max_pad1_target_s2`) is fp16 already.
+- New in the spec: `@match_pooling_nhwc_max_s2_pad1_f16`, its cast-and-call,
+  and `@call_rocket_pooling_max_nhwc_s2_pad1_f16`. The shim has no narrowing
+  or widening, only the init's `maximumf`, which `rocket-fold-neutral-init`
+  drops for the -inf fill.
+- The pool's three edges then pack. In the symbolic build they are the
+  checked kind from #170.
+
+**2. The symbolic stem without its copy.** `rocket-space-to-depth-stem`
+padded one row and column and then sliced to `2 * out + 6`. IREE
+materialized that as a `slow_memcpy` of the padded image.
+- A floor-mode stem's input extent `H` is `2 * out + 5` or `2 * out + 6`. So
+  the slice never crops, and one zero pad of `H mod 2` does the same job.
+- The pad is spelled `2 * ((H + 1) floordiv 2) - H`, the ops ValueBounds
+  models, so the folded convolution keeps its admission bound.
+- IREE then fuses the pad into the fold's transpose, as it does for static.
+
+Gates:
+
+- Lit 78/78. New: `@stem_pool_f16` in `rocket_fp16_max_pool_pad.mlir`.
+  `@symbolic_stem` now expects one pad and no slice.
+- **Byte gate**, `main` @ `8c0534d` against this change. Seven builds are
+  identical apart from the record's library and spec hashes:
+  - int8 static, `128:224` and `128:256` ResNet50;
+  - int8 static and `128:256` MobileNetV2;
+  - the survey's fp16 MobileNetV2 and torchvision ResNet50, whose pool
+    already arrives f32.
+- **Three builds change:**
+
+  | build | NPU / CPU sites | packed edges |
+  |---|---|---|
+  | fp16 ResNet50 static | 55/6 -> 56/4 | 66/67 -> 69/70 |
+  | fp16 ResNet50 `128:256` | 55/7 -> 56/4 | 66/66 -> 69/69 |
+  | survey fp16 wide_resnet50_2 | 55/9 -> 56/7 | 57/58 -> 60/61 |
+
+- **Board correctness.** Every output is bit-exact against `main` (a max
+  pool selects, it doesn't round):
+  - ResNet50 static at 224;
+  - ResNet50 symbolic at 224, 160x192, 201x199 and 225x223, where the odd
+    sizes take the stem's pad and the checked pool edges' repack;
+  - wide_resnet50_2 at 224.
+
+Latency, `orangepi` at 600 MHz, `--task_topology_cpu_ids=4,5,6,7`, median of
+15 per pass, interleaved:
+
+| ms | `main` | this change |
+|---|---|---|
+| ResNet50 fp16 static, 224 (7 passes) | 27.9-28.7 | 26.5-26.8 (one 28.9) |
+| ResNet50 fp16 `128:256`, 224 (7 passes) | 28.7-29.0 | 26.4-27.5 (two at 29.5-29.9) |
+| the same, pool change only | | 26.7-27.0 (one 30.7) |
+| ResNet50 fp16 `128:256`, 160x192 (3+3) | 20.9-21.6 | 18.8-19.6 (one 20.9) |
+| ResNet50 fp16 `128:256`, 201x199 (3) | 25.9-26.0 | 23.9-24.3 |
+| wide_resnet50_2 fp16 static, 224 (3) | 82.9-83.1 | 80.4-81.2 |
+
+- **Symbolic now equals static.** At 224 the symbolic build sits within
+  static's spread, both about 1.2 ms faster than before. The 0.9 ms gap was
+  the CPU pool compiled for dynamic sizes and the copy.
+- **The stem change is too small for wall time to see.** `perf`, wall ms per
+  inference, at 224:
+  - static has the transpose 0.10 + s2d transpose 0.07;
+  - pool change only adds `slow_memcpy` 0.05 to the same two;
+  - both changes leave the same two dispatches as static, at 0.09 + 0.07.
+- The board runs used a runtime and lib built before #169, #171 and #172.
+  None of them touches pooling, the stem or the layout word. The byte gate
+  above is at `8c0534d`.
 
 ## Phases and gates
 

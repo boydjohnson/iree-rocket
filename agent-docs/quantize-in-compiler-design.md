@@ -1,7 +1,8 @@
 # Quantizing inside rocket-compiler: design note (2026-11-28)
 
 Status: **Phase 0 done (2026-11-29, [results](#phase-0-results-2026-11-29));
-phases 1 and 2 not started.** This note covers moving the work
+Phase 1 done (2026-11-29, [results](#phase-1-results-2026-11-29)); Phase 2
+not started.** This note covers moving the work
 `tools/quantize_onnx_int8.py` does today into rocket-compiler. The
 calibration run would use ONNX Runtime's C library, loaded at runtime; the
 scale math and the choice of what to quantize would be a compiler pass. It
@@ -83,7 +84,7 @@ So the plan uses ORT to **run** the model and ports the rest.
 | which tensors get quantized; Relu/Clip fold; MaxPool shares its input's scale; unfoldable activations; skip/classifier options | ORT plus Python | `rocket-quantize` pass |
 | weight and bias codes | ORT | `rocket-quantize` pass |
 | per-channel respell, contrib expansion, per-tensor matmul weights | Python | **gone**: we emit QDQ directly |
-| asymmetric-pad exclusion | Python | probably gone (see risks) |
+| asymmetric-pad exclusion | Python | **gone** for QDQ convs; per-tensor ones are written as QDQ (Phase 0 follow-up) |
 | bring-your-own models (`qoperator_expand.py`) | import | stays: stock ORT models still come in this way |
 
 So one piece of Python survives: reading images and applying the model's
@@ -451,18 +452,160 @@ the times are rough):
    gated models.
    - A conv output that is also a graph output counts as a second consumer
      here. The script counts only node inputs.
-5. **Not ported.**
+5. **Not ported in Phase 0**, all three since closed (see the follow-up
+   below):
    - Per-tensor conv weights: the `ours`, `ours_cls` and `ours_skip_cls`
      variants. Phase 0 is per-channel only, the tool's default.
    - The asymmetric-pad exclusion. Neither model has asymmetric pads, so
-     the risk below is still untested.
-   - Shape sets: the pass refuses a module with more than one ONNX body.
+     the risk below was untested.
+   - Shape sets: the pass refused a module with more than one ONNX body.
 6. **The tap list depends on the options.** That means one ranges file per
    option set. Phase 1 could calibrate the union of taps once and write
    each file from it.
 7. **The taps pass runs through `iree-opt` for now.** There is no
    `rocket-compiler` subcommand for it in Phase 0. `calibrate` will run it
    through `ireeCompilerInvocationRunPassPipeline` as planned.
+
+### Phase 0 follow-up: per-tensor, asymmetric pads, shape sets (2026-11-29)
+
+The three gaps item 5 lists, closed so Phase 2 leaves no model behind. Same
+setup as the Phase 0 gates: `main` @ `8c0534d` plus this change, scratch
+`libIREECompiler` (relinked, patch 0003), ORT 1.28.0, the accuracy gate's
+500 `calib.npy` images, `orangepi` at 600 MHz on 7.3.6, one
+`iree-run-module` for both arms, the same 8 ImageNet images.
+
+**Per-tensor weights: `rocket-quantize{per-tensor=true}`.**
+
+- rocket-compiler `--quantize-per-tensor`, plugin flag
+  `--iree-rocket-quantize-per-tensor`; the script's `--no-per-channel`.
+- Each conv becomes the `onnx.QLinearConv` ORT's QOperator quantizer writes
+  (`QLinearConv.quantize`) and the script leaves unrespelled: codes in,
+  codes out, one symmetric int8 weight scale, an int32 bias at
+  `x_scale * w_scale` with no scale operand.
+- ORT's int32-bias weight-scale raise has a per-tensor branch, ported too.
+  It raises the one scale against the bias's absmax and requantizes the
+  whole weight. Unlike the per-channel branch it is float64 from the start
+  (`np.minimum(bias.min(), np.array(0, dtype=np.float64))`), so the two
+  can round to different float32 scales. The lit test's bias was picked
+  where they do. The raise fires on none of the four gated per-tensor
+  variants (against 18 and 3 channels per-channel), so only lit covers it.
+- **It changes no tap and is not in the fingerprint.** The Python run
+  writes byte-identical `ranges.json` for `--no-per-channel` and
+  `--per-channel` on all four option sets, so one ranges file serves both
+  modes. Existing per-channel files and Phase 1's gate are untouched. The
+  taps pass accepts `per-tensor=true` and ignores it.
+- The classifier is unchanged: its QLinearMatMul was per-tensor already.
+
+| model | variant | taps | Python `.onnx` md5 = accuracy gate's | Q/DQ vs Python import | dispatch sites NPU / CPU (Python = ours) | `--no-offload` sites | board NPU bit-identical | board `--no-offload` bit-identical |
+|---|---|---|---|---|---|---|---|---|
+| MobileNetV2 | `ours` | 63 | yes | identical | 54 / 24 | 64 | 8 / 8 | 8 / 8 |
+| MobileNetV2 | `ours_cls` | 65 | yes | identical | 53 / 23 | 64 | 8 / 8 | 8 / 8 |
+| ResNet50 | `ours` | 70 | yes | identical | 56 / 27 | 64 | 8 / 8 | 8 / 8 |
+| ResNet50 | `ours_skip_cls` | 73 | yes | identical | 71 / 4 | 57 | 8 / 8 | 8 / 8 |
+
+- The NPU arms match entry point for entry point. The ResNet50
+  `--no-offload` arms match once the dispatch ordinal is dropped, as in
+  Phase 0.
+- Negative control: the per-channel output of the same ranges compared
+  against the per-tensor import differs in 248/528 ops, and still matches
+  `ours_pc`.
+- The board run used the lib before the asymmetric-pad and shape-set
+  commits. Those touch neither model (0 asymmetric-pad convs), and all
+  eight Q/DQ comparisons, per-tensor and Phase 0's per-channel, are still
+  hash-equal on the final lib.
+
+**Asymmetric pads: the rule is dropped for QDQ convs; per-tensor ones are
+written as QDQ.** Test model: 64x64 input; a stride-2 3x3 conv and a
+stride-2 depthwise 3x3 with `pads = [0, 0, 1, 1]` (TF SAME); a 4x4 conv with
+`[1, 1, 2, 2]`; one symmetric 3x3; a 1x1 head. Random weights, 64 random
+calibration inputs, 4 eval inputs. The script was run with and without
+`--quantize-asymmetric-pads`.
+
+- **The QLinearConv crash is still there on IREE 3.14.** The per-tensor
+  `--quantize-asymmetric-pads` import segfaults in
+  `convert-torch-onnx-to-torch`, at `AtenPadOp::create` under the ONNX conv
+  pattern: the null pad value the script's docstring describes. It
+  crashes the same way from the Python import and from the pass's
+  QLinearConv.
+- **The QDQ form compiles and is correct.** Both asymmetric 3x3 convs run on
+  the NPU at int8; the 4x4 stays on the CPU at int8. Against ORT on the
+  same quantized model, in units of the output scale:
+
+  | build | NPU max \|diff\| | `--no-offload` max \|diff\| |
+  |---|---|---|
+  | per-channel, asymmetric convs excluded (the script's default; control) | 2 LSB | 1 LSB |
+  | per-channel, quantized (`--quantize-asymmetric-pads`) | 2 LSB | 1 LSB |
+  | per-tensor, excluded (control) | 2 LSB | 1 LSB |
+  | per-tensor, quantized, written as QDQ (the pass) | 1 LSB | **0**: bit-exact, 4/4 |
+
+  A wrong pad would put whole border rows tens of LSB off.
+- **Per-channel**: the pass's output is hash-equal to the script's
+  `--per-channel --quantize-asymmetric-pads` import, and its board outputs
+  are bit-identical on both arms. The pass never had the rule, so nothing
+  changed. Its reference for such a model is the script *with*
+  `--quantize-asymmetric-pads`.
+- **Per-tensor**: a conv with asymmetric `pads` is written as DQ(x), DQ(w),
+  DQ(b) → Conv → Q, with the per-tensor codes and scalar scales (bias scale
+  `x_scale * w_scale`, QLinearConv's meaning). Every other conv stays a
+  QLinearConv.
+  - ORT runs the script's QLinearConv model and its QDQ respelling
+    bit-identically (4/4).
+  - The pass's output is hash-equal to that respelling's import, and the
+    two builds are bit-identical on the board, both arms.
+  - The `--no-offload` arm is bit-exact against ORT on the QLinearConv
+    model itself.
+  - The pass's stderr line counts these convs. The report is unchanged.
+- **Not covered.** Detection reads `pads`, exactly as the script's
+  `asymmetric_pad_convs` does. An `auto_pad = SAME_*` conv whose total pad
+  is odd is asymmetric too, and neither checks it. Untested.
+- **For Phase 2**: the script still excludes these convs by default, so on
+  a model with asymmetric pads its default output and the pass's differ
+  (none of the gated models have them). The pass's behaviour is the one to
+  keep. Flipping the frozen script's default is optional.
+
+**Shape sets: every body quantized from the same ranges.**
+
+- `rocket-quantize` plans each function that holds ONNX ops. The ranges
+  file's fingerprint must match one body: the shape calibration ran at,
+  which needn't be the first. Every other body must have the same taps
+  (op, ordinal, slot and element type; only the extents differ). All are
+  rewritten from those ranges. Bodies that disagree are refused, naming
+  both.
+- **Weights stay stored once.** Each body's conv *N* quantizes the same
+  float weight with the same scales. The int8 blobs are cached by name and
+  bytes across bodies, so both name one `dense_resource`, as the float
+  bodies share one block. Within a body every blob name is distinct, so
+  nothing there merges.
+- `rocket-quantize-taps` refuses a set: a tap list belongs to one shape.
+  List the taps of that shape's own import. `import_onnx.py --dim` keeps
+  each one as `<stem>.shapes/<tag>/<stem>.mlir`, and the 224x224 one has
+  Phase 0's fingerprint, so its ranges file applies as is.
+- One report, from the matched body: the scales are the same in every
+  body.
+- **Gate**: MobileNetV2 with H/W made symbolic in the prepared ONNX,
+  imported as `--dim height=224,160 --dim width=224,192`, quantized with
+  the `ours_pc` ranges.
+  - Each body was compared against a standalone build of its own
+    single-shape import, quantized from the same ranges (the 160x192 file
+    with its fingerprint swapped).
+  - Bit-identical on the board for all 8 images, at both shapes, per-channel
+    and per-tensor, NPU and `--no-offload`: 64/64.
+  - The NPU vmfb is 42 KB over a standalone build, not the 3.5 MB of a
+    second copy of the weights.
+
+**Tests.** `rocket_quantize_per_tensor_weight.mlir`,
+`rocket_quantize_asymmetric_pads.mlir` (both modes),
+`rocket_quantize_shape_set.mlir` (the taps refusal included) and
+`rocket_quantize_shape_set_mismatch.mlir`.
+- Expected bytes are ORT 1.28's own `quantize_static(QOperator,
+  per_channel=False)` on the same tiny models, ranges pinned with
+  `TensorQuantOverrides`.
+- Lit 82/82, `cargo test -p rocket-compiler` 112/112, `cargo fmt --check`
+  clean.
+
+**Recipe, per-tensor.** As Phase 0's, with `--no-per-channel` on the script
+and `--quantize-per-tensor` on the compile. The per-channel ranges file
+works as is.
 
 **Phase 1: `rocket-compiler calibrate`.** Run it on the same `.npy` inputs
 the Python calibrator saw (write them out from `load_images` once). Gates:
@@ -474,6 +617,208 @@ the Python calibrator saw (write them out from `load_images` once). Gates:
 - The ImageNet accuracy gate is then a confirmation, not the test: top-1
   within the 95% interval of the Python numbers (ResNet50 80.92, mnv2 71.89
   on the NPU).
+
+### Phase 1 results (2026-11-29)
+
+Bit-exact on every gate. With ORT's default thread count, `calibrate`
+writes the same ranges as Phase 0's Python dump, tap for tap and byte for
+byte, on all four variants. The modules built from them are identical to
+the ones built from the Python ranges, except for the ranges file's hash in
+the build record, and they give bit-identical board outputs, NPU and
+`--no-offload`. The thread count turned out to change the ranges, so the
+default pins it to 1 (difference 1 below).
+
+**What landed** (`rocket-compiler/src/calibrate/`, about 2,600 lines with
+tests):
+
+- **`rocket-compiler calibrate --input m.mlir --onnx m.onnx
+  --calibration-inputs dir/ --output ranges.json`**, plus
+  `--quantize-residual-skip`, `--quantize-classifier` and
+  `--quantize-exclude` as in `compile`.
+  - `--also-output OPTIONS=PATH` (repeatable; OPTIONS is `none` or a comma
+    list of `residual-skip`, `classifier`, `exclude:NODE`) writes another
+    option set's file from the same run. The model runs once over the union
+    of the sets' tensors. That is Phase 0 note 6.
+  - `--onnxruntime-lib`, `--intra-op-threads` (default 1, see below) and
+    `--save-augmented PATH`.
+- **Taps** (`mod.rs`). The `rocket-quantize-taps` pass runs through
+  `ireeCompilerInvocationRunPassPipeline` on one parse of the import, once
+  per option set. It writes to a temporary file, which is read back with
+  `serde_json`; that crate was already in `Cargo.lock` through
+  `iree-rocket-hal`.
+  - Each tap maps to its ONNX tensor by op ordinal, the way the script's
+    `tap_tensor_name` maps it.
+  - Checks: the ordinal exists, the node name matches where the import kept
+    it, the tensor has the tap's shape (from the graph inputs, outputs or
+    `value_info`, in ORT's precedence, or from an initializer) and is a
+    float activation, not an initializer. A tap with no recorded shape is an
+    error too. Any mismatch fails the run, so no tap is ever skipped.
+  - A `Gemm:k:product` tap is checked against the plain-classifier form
+    `split_gemms_for_quantization` splits, and is named as the script names
+    it: `<out>_matmul`.
+- **The augmented graph** (`onnx.rs`): the raw protobuf reader plus
+  append-only writer the risks section recommends. Nothing new went into
+  `Cargo.toml`'s protobuf side.
+  - The model bytes are copied as they are. The `graph` field is re-emitted
+    as the original graph bytes followed by the new nodes, initializers and
+    outputs, under a new length.
+  - Reading needed only nodes (op type, name, domain, inputs, outputs, int
+    and float attributes), initializers (dims, type, `raw_data`,
+    `float_data`, `external_data`) and value infos.
+  - A unit test checks that every byte outside the additions survives,
+    including unknown fields.
+- **ORT** (`ort.rs`). `vendor/onnxruntime/` holds `onnxruntime_c_api.h` and
+  `onnxruntime_ep_c_api.h` from 1.23.2 (API 23), unmodified, out of the
+  `Microsoft.ML.OnnxRuntime` NuGet package, with their sha256s. bindgen
+  binds only the types.
+  - `libloading` opens the library from `--onnxruntime-lib`, then
+    `$ORT_DYLIB_PATH`, then the loader's search for `libonnxruntime.so(.1)`.
+    It looks up `OrtGetApiBase` and calls `GetApi(23)`.
+  - The session is created from memory with `ORT_DISABLE_ALL` and the
+    default CPU provider. The external-initializer folder config entry is
+    set when an initializer is external.
+  - Without a library the error names the pip wheel's
+    `onnxruntime/capi/libonnxruntime.so.<version>`. The release binary's
+    `NEEDED` is libc, libgcc_s and ld-linux only, so neither compiling nor
+    the `.deb` depends on ORT.
+- **Inputs and merge** (`npy.rs`, `ranges.rs`).
+  - `.npy` files are read in name order with their header parsed: versions 1
+    to 3, little-endian numeric dtypes, C order. Fortran order, big-endian
+    data and a wrong data length are refused.
+  - A file holds one sample, or a stack along a leading batch dimension when
+    the model's batch is 1. So `calib.npy` itself works too.
+  - The merge is `np.nanmin`/`np.nanmax` across inputs; on a `0.0`/`-0.0`
+    tie the earlier value stays, as with numpy's `minimum`.
+  - `ranges.json` is written in Phase 0's layout with Python's float `repr`.
+    After `inputs` it adds `onnxruntime` (the version string), `machine`
+    (arch, CPU model, CPU count, the SIMD flags ORT dispatches on) and
+    `intra_op_threads`. `rocket-quantize` ignores all three.
+
+**Recipe** (`lib` is a `libIREECompiler.so` with the plugin; the prepared
+model and its import as in Phase 0's recipe):
+
+```sh
+python -c "import numpy as np; a = np.load('calib.npy'); \
+  [np.save(f'calib/calib_{i:03d}.npy', a[i:i+1]) for i in range(len(a))]"
+rocket-compiler calibrate --iree-compiler-lib lib --onnxruntime-lib libonnxruntime.so.1.28.0 \
+  --input m.prepared.mlir --onnx m.prepared.onnx --calibration-inputs calib \
+  --output m.ours_pc.ranges.json --also-output classifier,residual-skip=m.ours_skip_cls_pc.ranges.json
+rocket-compiler compile --input m.prepared.mlir --quantize-ranges m.ours_skip_cls_pc.ranges.json \
+  --quantize-residual-skip --quantize-classifier --output m.vmfb
+```
+
+**Gates.** `main` @ `8c0534d` plus this change, a scratch `libIREECompiler`
+relinked from it (patch 0003), and Phase 0's prepared ONNX, imports and
+Python ranges files. Calibration ran on the accuracy gate's 500 `calib.npy`
+images as 500 `.npy` files, with the ORT 1.28.0 build from the optimum-onnx
+venv that Phase 0 used, on the same machine: laplace, a 16-core Ultra 7
+255H. The board was `orangepi` at 600 MHz, on a runtime built from this
+branch, running one `iree-run-module` on Phase 0's 8 ImageNet images.
+
+| model | variant | taps | ranges vs Python (`--intra-op-threads 0`) | module vs Python-ranges module, NPU / `--no-offload` | board NPU bit-identical | board `--no-offload` bit-identical |
+|---|---|---|---|---|---|---|
+| MobileNetV2 | `ours_pc` | 63 | identical, tap section byte for byte | identical / identical | 8 / 8 | 8 / 8 |
+| MobileNetV2 | `ours_cls_pc` | 65 | identical | identical / identical | 8 / 8 | 8 / 8 |
+| ResNet50 | `ours_pc` | 70 | identical | identical / identical | 8 / 8 | 8 / 8 |
+| ResNet50 | `ours_skip_cls_pc` | 73 | identical | identical / identical | 8 / 8 | 8 / 8 |
+
+- **Ranges.** Each variant's `fingerprint`, `options`, `inputs` and every
+  tap's `index`, `tensor`, `min` and `max` are equal, and the `"taps"`
+  sections are byte-identical text. One run per model covers both of its
+  option sets: 65 tensors for MobileNetV2, 73 for ResNet50.
+- **"Identical" modules.** After the Python file's sha256 is swapped for
+  the `calibrate` file's in the Python-ranges module, the 8 bytes still
+  different are both CRC32 fields of `module.fb`, its local header and its
+  central-directory entry, and each holds its own module's CRC. The record
+  has to differ: the two files differ in their `source` and provenance
+  lines. The same comparator reports the 1-thread modules as different (94
+  bytes on MobileNetV2 `ours_pc` NPU).
+- **Board.** 64 / 64 outputs are bit-identical to the Python-ranges
+  modules'. The default 1-thread ranges give different outputs, as they
+  should: max |Δ logit| 0.13 on MobileNetV2 and 0.52 on ResNet50, with the
+  same top-1 on all 64.
+- **Accuracy** (10000 ImageNet validation images, NPU arm, on this branch's
+  runtime, against the accuracy table's own NPU logits for the
+  Python-quantized model):
+
+  | model | variant | ranges | top-1 | vs the Python model (pp, 95%) | logits bit-identical |
+  |---|---|---|---|---|---|
+  | ResNet50 | `ours_skip_cls_pc` | `--intra-op-threads 0` | **80.92** | +0.00 ± 0.00 | 10000 / 10000 |
+  | ResNet50 | `ours_skip_cls_pc` | default (1 thread) | 80.86 | -0.06 ± 0.19 (-49/+43) | 0 / 10000 |
+  | MobileNetV2 | `ours_cls_pc` | `--intra-op-threads 0` | **71.89** | +0.00 ± 0.00 | 10000 / 10000 |
+  | MobileNetV2 | `ours_cls_pc` | default (1 thread) | 71.79 | -0.10 ± 0.15 (-36/+26) | 817 / 10000 |
+
+  The `--intra-op-threads 0` modules reproduce the table's logits bit for
+  bit on every image. Those logits came from the Python model's import, an
+  older compiler and an older runtime. The 1-thread ranges are within the
+  interval on both models, with 98.5-98.8% top-1 agreement.
+- **Older ORT.** The board-conversion venv's onnxruntime 1.23.2, the oldest
+  supported, loaded through `$ORT_DYLIB_PATH`, gives byte-identical ranges
+  to 1.28.0 at both thread settings, on all four variants. So the
+  vendored API-23 header serves both, and the two builds' CPU kernels agree
+  on this machine.
+- **Tests.** Rust unit tests cover the `.npy` reader (header, versions 1 and
+  2, scalars, refusals), the protobuf reader and appender (round trip, the
+  untouched bytes and unknown fields preserved), the merge (NaN, signed-zero
+  ties), Python's float `repr` (cross-checked against CPython on 200,000
+  random f32 bit patterns once, outside the suite), the tap mapping and its
+  errors, the Gemm product's transposed weight, and the library lookup
+  order. `cargo test -p rocket-compiler` 129/129, lit 78/78, `cargo fmt
+  --check` clean.
+
+**With the Phase 0 follow-up.** `--quantize-per-tensor` changes no tap and
+isn't in the fingerprint, so one `calibrate` file serves both weight modes
+and `calibrate` has no such flag. For a shape set, calibrate the
+single-shape import of one of its shapes (`<stem>.shapes/<tag>/<stem>.mlir`,
+with that shape's ONNX). `rocket-quantize-taps` refuses the set itself, and
+the file then quantizes every body.
+
+**Cost:** MobileNetV2 6-8 s and 210 MB; ResNet50 30-48 s and 600 MB, for
+500 inputs and both option sets, the IREE parse included.
+
+**What turned out differently from the plan:**
+
+1. **The intra-op thread count changes the ranges.** On MobileNetV2, 1, 2,
+   4 and 8 threads give four different sets of ranges, differing from the
+   16-thread default in 38-43 of 63 taps, by up to 9 ulp (median 2). 15, 16
+   and 17 threads give the default's. ResNet50 differs in 68 of 70 at one
+   thread. ORT's conv kernels evidently split their reductions by thread
+   count.
+   - So the default is `--intra-op-threads 1`, as the risks section said,
+     which gives one answer per ORT build and CPU instruction set whatever
+     the core count.
+   - The Python script calibrates with ORT's default, one thread per
+     physical core, so its ranges belong to the core count of the machine
+     that ran it. The bit-identity gate therefore ran with
+     `--intra-op-threads 0`, which reproduces the script on the same
+     machine.
+   - The 1-thread ranges are a different calibration of the same model, at
+     the same accuracy (above).
+2. **ORT's `augment_graph` writes `keepdims=1` plus a `Reshape` to `[-1]`**,
+   not `keepdims=0` as this note said. `calibrate` writes the same form,
+   with the nodes appended rather than inserted before each tensor's first
+   reader; ORT orders the nodes itself. min and max are exact, so the form
+   cannot change a value.
+3. **The classifier product comes from a MatMul beside the Gemm, not a
+   split.** The augmented graph keeps the Gemm and adds `MatMul(A, B')`.
+   B' is a new initializer holding the weight transposed once, which is
+   what the script's split stores. Because it is a constant, ORT prepacks
+   it as it does in the split graph; a `Transpose` node in front would not
+   be a constant. Only the product is tapped, so the Gemm's own output
+   never matters.
+4. **Python's float `repr` breaks ties to even.** When an f32 widened to
+   f64 lies exactly halfway between two shortest round-trip strings, Rust's
+   `{:e}` takes the upper one and David Gay's `dtoa` the even one:
+   -87.881378173828125 prints as `-87.88137817382812` in Python and
+   `-87.88137817382813` from Rust. One MobileNetV2 tap hit this. The value
+   was right either way; byte-identical text needed the port.
+5. **Not done.**
+   - A model with external data. The code sets ORT's
+     `session.model_external_initializers_file_folder_path` and reads an
+     external classifier weight itself, but no model over 2 GB was run.
+   - Multi-input models (`calibrate` refuses them), non-f32 taps, and
+     calibrating on the board (aarch64): neither was attempted.
+   - The doc's other names for inputs. `.npy` only, as planned.
 
 **Phase 2: switch the default.** The docs point at `calibrate` plus
 `--quantize-ranges`. `quantize_onnx_int8.py` stays, frozen, as the
@@ -496,20 +841,28 @@ nothing calls them.
   The second is less code than it sounds, and loses nothing. Pick it unless
   reading turns out to need more of the schema than node, value_info and
   initializer names and shapes.
+  *Phase 1: the second, `calibrate/onnx.rs`. Reading also needed two Gemm
+  attributes and the classifier weight's data, nothing more.*
 - **External data.** Models over 2 GB (ViT-L scale) keep their weights in
   side files. Write the augmented model next to the original so relative
   paths still resolve. Alternatively, create the session from bytes and point
   ORT at the folder with the
   `session.model_external_initializers_file_folder_path` config entry.
+  *Phase 1 takes the second route, but no external-data model has been run
+  yet.*
 - **Bit-exactness is per build and per machine.** ORT's CPU kernels pick
   their code by CPU feature (AVX2 vs AVX-512), and possibly by thread count.
   Record the ORT version and the machine in `ranges.json`. Phase 1 checks
   whether the intra-op thread count changes any range; if it does, pin it to
   1 for calibration.
+  *Phase 1: it does (up to 9 ulp on MobileNetV2), so `calibrate` pins it to
+  1 by default. See [Phase 1 results](#phase-1-results-2026-11-29),
+  difference 1. 1.23.2 and 1.28.0 gave the same ranges on laplace.*
 - **Packaging.** Pop/Ubuntu 24.04 has no libonnxruntime package. It's an
   optional runtime dependency, found by flag or environment variable, and
   never a Depends of the `.deb`. `calibrate` fails with a message naming
   the pip wheel's copy when it can't find a library.
+  *Phase 1: so it is; the release binary links no ORT library.*
 - **`quant_pre_process`** (symbolic shape inference in Python with sympy,
   plus ORT's basic graph optimizations, which the C API could reproduce
   with `SetOptimizedModelFilePath`) stays in Python for phases 0 and 1, so
@@ -517,10 +870,10 @@ nothing calls them.
   inference and our exporter's constant folding (it already folds
   BatchNorm) enough without it? Answer it with the accuracy gate, not by
   assumption.
-- **Asymmetric pads**: the segfault was in torch-mlir's *QLinearConv*
-  pattern. DQ → Conv → Q imports as a float `onnx.Conv`, so it may not apply
-  any more. Test it on a model with asymmetric pads before dropping the
-  exclusion.
+- **Asymmetric pads**: resolved (Phase 0 follow-up). The QLinearConv
+  segfault is still there on IREE 3.14. The QDQ form compiles and is
+  correct on the board, so per-tensor convs with asymmetric pads are
+  written as QDQ.
 - **Large weights**: the pass reads f32 weight data (`dense_resource`
   literals) and writes i8 data. Measure compile time and memory on ViT-L
   scale before calling it done.

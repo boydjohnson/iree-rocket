@@ -41,24 +41,32 @@ util.func public @declines(%i8: tensor<1x230x230x3xi8>, %wi8: tensor<7x7x3x64xi8
 }
 
 // Symbolic height and width (a model imported with `--dim height=LO:HI`).
-// The padded kernel reaches `need = 2 * out + 6` rows -- even for any `out`,
-// so no divisibility has to be proven -- and the input holds at least
-// `need - 1`: one zero row and column at the high end, a slice of exactly
-// `need`, and a fold into `out + 3` rows, every size a value. The filter is
+// Each spatial extent `H` is zero-padded at the high end by `H mod 2`,
+// spelled `2 * ((H + 1) floordiv 2) - H` so ValueBounds can bound it, and
+// folds into `(H + 1) floordiv 2` rows, every size a value. One pad and no
+// slice, so IREE fuses the pad into the fold's transpose. The filter is
 // folded exactly as in the static form.
 // CHECK-LABEL: util.func public @symbolic_stem
 // CHECK-DAG: %[[C1:.+]] = arith.constant 1 : index
 // CHECK-DAG: %[[C2:.+]] = arith.constant 2 : index
-// CHECK: %[[OH:.+]] = tensor.dim %[[INIT:.+]], %[[C1]] : tensor<1x?x?x64xf32>
-// CHECK: %[[OW:.+]] = tensor.dim %[[INIT]], %[[C2]] : tensor<1x?x?x64xf32>
-// CHECK: %[[PADDED:.+]] = tensor.pad %{{.+}} low[0, 0, 0, 0] high[0, 1, 1, 0]
+// CHECK: %[[H:.+]] = tensor.dim %[[X:.+]], %[[C1]] : tensor<1x?x?x3xf16>
+// CHECK: %[[W:.+]] = tensor.dim %[[X]], %[[C2]] : tensor<1x?x?x3xf16>
+// CHECK: %[[HR:.+]] = arith.addi %[[H]], %[[C1]] : index
+// CHECK: %[[FH:.+]] = arith.floordivsi %[[HR]], %[[C2]] : index
+// CHECK: %[[HE:.+]] = arith.muli %[[FH]], %[[C2]] : index
+// CHECK: %[[PH:.+]] = arith.subi %[[HE]], %[[H]] : index
+// CHECK: %[[WR:.+]] = arith.addi %[[W]], %[[C1]] : index
+// CHECK: %[[FW:.+]] = arith.floordivsi %[[WR]], %[[C2]] : index
+// CHECK: %[[WE:.+]] = arith.muli %[[FW]], %[[C2]] : index
+// CHECK: %[[PW:.+]] = arith.subi %[[WE]], %[[W]] : index
+// CHECK: %[[PADDED:.+]] = tensor.pad %[[X]] low[0, 0, 0, 0] high[0, %[[PH]], %[[PW]], 0]
 // CHECK: } : tensor<1x?x?x3xf16> to tensor<1x?x?x3xf16>
-// CHECK: %[[CROPPED:.+]] = tensor.extract_slice %[[PADDED]][0, 0, 0, 0] [1, %{{.+}}, %{{.+}}, 3] [1, 1, 1, 1]
-// CHECK: %[[SPLIT:.+]] = tensor.expand_shape %[[CROPPED]] {{\[\[}}0], [1, 2], [3, 4], [5]] output_shape [1, %{{.+}}, 2, %{{.+}}, 2, 3] : tensor<1x?x?x3xf16> into tensor<1x?x2x?x2x3xf16>
+// CHECK-NOT: tensor.extract_slice
+// CHECK: %[[SPLIT:.+]] = tensor.expand_shape %[[PADDED]] {{\[\[}}0], [1, 2], [3, 4], [5]] output_shape [1, %[[FH]], 2, %[[FW]], 2, 3] : tensor<1x?x?x3xf16> into tensor<1x?x2x?x2x3xf16>
 // CHECK: %[[GROUPED:.+]] = linalg.transpose ins(%[[SPLIT]] : tensor<1x?x2x?x2x3xf16>) {{.+}} permutation = [0, 1, 3, 2, 4, 5]
 // CHECK: %[[FOLDED:.+]] = tensor.collapse_shape %[[GROUPED]] {{\[\[}}0], [1], [2], [3, 4, 5]] : tensor<1x?x?x2x2x3xf16> into tensor<1x?x?x12xf16>
 // CHECK: %[[KERNEL:.+]] = tensor.collapse_shape %{{.+}} : tensor<4x4x2x2x3x64xf16> into tensor<4x4x12x64xf16>
-// CHECK: linalg.conv_2d_nhwc_hwcf {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>} ins(%[[FOLDED]], %[[KERNEL]] : tensor<1x?x?x12xf16>, tensor<4x4x12x64xf16>) outs(%[[INIT]] : tensor<1x?x?x64xf32>)
+// CHECK: linalg.conv_2d_nhwc_hwcf {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>} ins(%[[FOLDED]], %[[KERNEL]] : tensor<1x?x?x12xf16>, tensor<4x4x12x64xf16>) outs(%{{.+}} : tensor<1x?x?x64xf32>)
 // CHECK-NOT: linalg.conv_2d_nhwc_hwcf
 util.func public @symbolic_stem(%x: tensor<1x?x?x3xf16>, %w: tensor<7x7x3x64xf16>, %init: tensor<1x?x?x64xf32>) -> tensor<1x?x?x64xf32> {
   %0 = linalg.conv_2d_nhwc_hwcf {dilations = dense<1> : vector<2xi64>, strides = dense<2> : vector<2xi64>} ins(%x, %w : tensor<1x?x?x3xf16>, tensor<7x7x3x64xf16>) outs(%init : tensor<1x?x?x64xf32>) -> tensor<1x?x?x64xf32>

@@ -97,10 +97,19 @@ impl PlacementAudit {
                     .to_string(),
             );
         }
+        // A shape set's bodies share every location, so name the body.
+        let several = self.layout.functions().len() > 1;
         let dense: Vec<String> = self
             .layout
             .dense_npu_edges()
-            .map(|edge| format!("{edge}").trim_end().to_string())
+            .map(|edge| {
+                let line = format!("{edge}").trim_end().to_string();
+                if several {
+                    format!("{line} in @{}", edge.function)
+                } else {
+                    line
+                }
+            })
             .collect();
         if dense.is_empty() {
             return None;
@@ -435,18 +444,39 @@ impl fmt::Display for PlacementAudit {
                 "Layout: none recorded (no Rocket dispatch, or rocket-assign-layout did not run)."
             )?;
         } else {
-            let npu = self.layout.npu_edges().count();
-            let packed = self.layout.packed_npu_edges();
-            writeln!(
-                f,
-                "Layout ({npu} NPU -> NPU edge(s): {packed} packed, {} dense; {} dispatch(es) read \
-                 only through their cube; {} edge(s) fed from the CPU or an argument):",
-                npu - packed,
-                self.layout.cube_only_sites(),
-                self.layout.edges.len() - npu,
-            )?;
-            for edge in self.layout.npu_edges() {
-                write!(f, "{edge}")?;
+            let summary = |layout: &LayoutRecord| {
+                let npu = layout.npu_edges().count();
+                let packed = layout.packed_npu_edges();
+                format!(
+                    "{npu} NPU -> NPU edge(s): {packed} packed, {} dense; {} dispatch(es) read \
+                     only through their cube; {} edge(s) fed from the CPU or an argument",
+                    npu - packed,
+                    layout.cube_only_sites(),
+                    layout.edges.len() - npu,
+                )
+            };
+            let functions = self.layout.functions();
+            if functions.len() > 1 {
+                // A shape set: the bodies share every ONNX location, so each
+                // body's edges are listed under it, the way its candidates are.
+                writeln!(
+                    f,
+                    "Layout ({}, in {} functions):",
+                    summary(&self.layout),
+                    functions.len()
+                )?;
+                for function in functions {
+                    let own = self.layout.of_function(function);
+                    writeln!(f, "  @{function}: {}", summary(&own))?;
+                    for edge in own.npu_edges() {
+                        write!(f, "  {edge}")?;
+                    }
+                }
+            } else {
+                writeln!(f, "Layout ({}):", summary(&self.layout))?;
+                for edge in self.layout.npu_edges() {
+                    write!(f, "{edge}")?;
+                }
             }
         }
         Ok(())
@@ -748,5 +778,74 @@ mod tests {
         let text = audit().to_string();
         assert!(!text.contains("  @main:"), "{text}");
         assert!(!audit().strict_offload_failure().unwrap().contains(" in @"));
+    }
+
+    /// A shape set at the flow phase: each body's layout record on its own
+    /// function, at the same ONNX location.
+    const SHAPE_SET_LAYOUT_IR: &str = r#"
+  util.func private @main_graph$224x224$async(%arg0: tensor<1xf16>) -> tensor<1xf16> attributes {rocket.layout_decisions = [{edge = "output", kind = "pooling", loc = loc("/maxpool/MaxPool"), packed_readers = 1 : i64, reason = "", site = "pool_exec::pool", verdict = "cube"}, {binding = 0 : i64, edge = "input", kind = "conv2d", loc = loc("/layer1/Conv"), producer = "pool_exec::pool", reason = "geometries identical", site = "conv_exec::conv", verdict = "packed"}]} {
+    util.return %arg0 : tensor<1xf16>
+  }
+  util.func private @main_graph$128_224x128_224$async(%arg0: tensor<1xf16>) -> tensor<1xf16> attributes {rocket.layout_decisions = [{edge = "output", kind = "pooling", loc = loc("/maxpool/MaxPool"), packed_readers = 0 : i64, reason = "", site = "pool_exec::pool", verdict = "cube"}, {binding = 0 : i64, edge = "input", kind = "conv2d", loc = loc("/layer1/Conv"), producer = "pool_exec::pool", reason = "producer surfaces 52 pixels apart, consumer packs at 49", site = "conv_exec::conv", verdict = "dense"}]} {
+    util.return %arg0 : tensor<1xf16>
+  }
+"#;
+
+    #[test]
+    fn a_shape_sets_layout_edges_are_listed_under_their_body() {
+        let set = PlacementAudit::new(
+            DecisionRecord::default(),
+            LayoutRecord::scan(SHAPE_SET_LAYOUT_IR),
+            PlacementReport::scan(PLACEMENT_IR),
+        );
+        assert_eq!(
+            set.layout.functions(),
+            [
+                "main_graph$224x224$async",
+                "main_graph$128_224x128_224$async"
+            ]
+        );
+        let text = set.to_string();
+        assert!(
+            text.contains(
+                "Layout (2 NPU -> NPU edge(s): 1 packed, 1 dense; 1 dispatch(es) read only \
+                 through their cube; 0 edge(s) fed from the CPU or an argument, in 2 functions):"
+            ),
+            "{text}"
+        );
+        let first = text
+            .find("  @main_graph$224x224$async: 1 NPU -> NPU edge(s): 1 packed, 0 dense; 1 dispatch(es)")
+            .expect(&text);
+        let second = text
+            .find("  @main_graph$128_224x128_224$async: 1 NPU -> NPU edge(s): 0 packed, 1 dense; 0 dispatch(es)")
+            .expect(&text);
+        let packed = text
+            .find("    pool_exec::pool -> conv_exec::conv[0] (conv2d): packed @ /layer1/Conv")
+            .expect(&text);
+        let dense = text
+            .find("    pool_exec::pool -> conv_exec::conv[0] (conv2d): dense: producer surfaces 52")
+            .expect(&text);
+        assert!(
+            first < packed && packed < second && second < dense,
+            "{text}"
+        );
+        let strict = set.strict_layout_failure().expect("one dense edge");
+        assert!(
+            strict.ends_with("@ /layer1/Conv in @main_graph$128_224x128_224$async"),
+            "{strict}"
+        );
+        // One function: no per-function headers, no function in the finding.
+        let one = PlacementAudit::new(
+            DecisionRecord::default(),
+            LayoutRecord::scan(SHAPE_SET_LAYOUT_IR).of_function("main_graph$128_224x128_224$async"),
+            PlacementReport::scan(PLACEMENT_IR),
+        );
+        let text = one.to_string();
+        assert!(
+            text.contains("Layout (1 NPU -> NPU edge(s): 0 packed, 1 dense;"),
+            "{text}"
+        );
+        assert!(!text.contains("  @main_graph"), "{text}");
+        assert!(!one.strict_layout_failure().unwrap().contains(" in @"));
     }
 }
