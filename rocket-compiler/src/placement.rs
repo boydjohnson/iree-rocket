@@ -468,8 +468,10 @@ pub fn resolve(graph: &Graph, rules: Vec<Rule>, set: DeviceSet) -> Result<Resolu
 
 impl Resolution {
     /// The audit's table: every node, the device and numerics it was given,
-    /// and the rule that gave them; `default` for the rest.
-    pub fn render(&self, graph: &Graph, outcome: Option<&crate::sections::Outcome>) -> String {
+    /// and the rule that gave them; `default` for the rest. With outcomes,
+    /// where each node ran: once when every shape-set body agrees, per body
+    /// when they do not.
+    pub fn render(&self, graph: &Graph, outcomes: &[crate::sections::Outcome]) -> String {
         let placed = self.placed_by.iter().filter(|r| r.is_some()).count();
         let mut out = format!(
             "Placement rules ({} rule(s); {} of {} node(s) placed by a rule, the rest by \
@@ -489,9 +491,7 @@ impl Resolution {
             .max()
             .unwrap_or(0);
         for (index, (node, rule)) in graph.nodes.iter().zip(&self.placed_by).enumerate() {
-            let ran = outcome
-                .map(|o| format!("  runs on {}", o.ran_on[index].label(&o.fallback)))
-                .unwrap_or_default();
+            let ran = ran_on_label(outcomes, index);
             let placement = match rule {
                 Some(i) => {
                     let rule = &self.rules[*i];
@@ -512,13 +512,29 @@ impl Resolution {
         out
     }
 
-    /// `"node_placement"` for `--report-json`.
-    pub fn to_json(&self, graph: &Graph, outcome: Option<&crate::sections::Outcome>) -> String {
+    /// `"node_placement"` for `--report-json`. `ran_on` is a string for a
+    /// module with one graph, and an object from body to string for a shape
+    /// set; each boundary of a shape set names its `body`.
+    pub fn to_json(&self, graph: &Graph, outcomes: &[crate::sections::Outcome]) -> String {
+        use crate::audit::json_string;
         let mut out = String::from("  \"node_placement\": [\n");
         for (i, (node, rule)) in graph.nodes.iter().zip(&self.placed_by).enumerate() {
-            let ran = outcome
-                .map(|o| crate::audit::json_string(&o.ran_on[i].label(&o.fallback)))
-                .unwrap_or_else(|| "null".to_string());
+            let ran = match outcomes {
+                [] => "null".to_string(),
+                [o] if o.body.is_none() => json_string(&o.ran_on[i].label(&o.fallback)),
+                _ => format!(
+                    "{{{}}}",
+                    outcomes
+                        .iter()
+                        .map(|o| format!(
+                            "{}: {}",
+                            json_string(o.body.as_deref().unwrap_or("")),
+                            json_string(&o.ran_on[i].label(&o.fallback))
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            };
             let comma = if i + 1 == graph.nodes.len() { "" } else { "," };
             let (device, numerics, origin) = match rule {
                 Some(r) => {
@@ -542,23 +558,32 @@ impl Resolution {
             ));
         }
         out.push_str("  ]");
-        if let Some(outcome) = outcome {
+        if !outcomes.is_empty() {
+            let rows: Vec<String> = outcomes
+                .iter()
+                .flat_map(|outcome| {
+                    let body = outcome
+                        .body
+                        .as_deref()
+                        .map(|b| format!("\"body\": {}, ", json_string(b)))
+                        .unwrap_or_default();
+                    outcome.boundaries.iter().map(move |b| {
+                        format!(
+                            "    {{{body}\"tensor\": {}, \"from\": {}, \"to\": {}, \"bytes\": {}}}",
+                            json_string(&b.tensor),
+                            json_string(&b.from.label(&outcome.fallback)),
+                            json_string(&b.to.label(&outcome.fallback)),
+                            b.bytes
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "null".to_string())
+                        )
+                    })
+                })
+                .collect();
             out.push_str(",\n  \"boundaries\": [\n");
-            for (i, b) in outcome.boundaries.iter().enumerate() {
-                let comma = if i + 1 == outcome.boundaries.len() {
-                    ""
-                } else {
-                    ","
-                };
-                out.push_str(&format!(
-                    "    {{\"tensor\": {}, \"from\": {}, \"to\": {}, \"bytes\": {}}}{comma}\n",
-                    crate::audit::json_string(&b.tensor),
-                    crate::audit::json_string(&b.from.label(&outcome.fallback)),
-                    crate::audit::json_string(&b.to.label(&outcome.fallback)),
-                    b.bytes
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| "null".to_string())
-                ));
+            for (i, row) in rows.iter().enumerate() {
+                out.push_str(row);
+                out.push_str(if i + 1 == rows.len() { "\n" } else { ",\n" });
             }
             out.push_str("  ]");
         }
@@ -566,12 +591,141 @@ impl Resolution {
     }
 }
 
+/// `  runs on npu`: where node `index` ran, once when every outcome agrees,
+/// else per shape-set body (`  runs on npu in @a, cpu in @b`). Empty without
+/// outcomes.
+fn ran_on_label(outcomes: &[crate::sections::Outcome], index: usize) -> String {
+    let labels: Vec<String> = outcomes
+        .iter()
+        .map(|o| o.ran_on[index].label(&o.fallback))
+        .collect();
+    let Some(first) = labels.first() else {
+        return String::new();
+    };
+    if labels.iter().all(|l| l == first) {
+        return format!("  runs on {first}");
+    }
+    let per_body: Vec<String> = labels
+        .iter()
+        .zip(outcomes)
+        .map(|(label, o)| format!("{label} in @{}", o.body.as_deref().unwrap_or("?")))
+        .collect();
+    format!("  runs on {}", per_body.join(", "))
+}
+
+/// The module's ONNX graph: one for a static import, one per body for a
+/// shape set (`shapeset.rs`).
+#[derive(Clone, Debug, Default)]
+pub struct Graphs {
+    /// What `--place` resolves against: the module's graph, or for a shape
+    /// set the first body's. The bodies agree node for node ([`same_nodes`]),
+    /// so a node index means the same node in every one of them.
+    pub graph: Graph,
+    /// For a shape set, each body's function name and graph, in set order;
+    /// empty for any other module. The bodies differ only in their types,
+    /// which is what a boundary's byte count is read from.
+    pub bodies: Vec<(String, Graph)>,
+}
+
 /// Reads the ONNX graph off a freshly parsed module: every
 /// `torch.operator "onnx.<Op>"` except `onnx.Constant`, its NameLoc as its
 /// name, its operands traced back to nodes or graph inputs. Also reads
 /// `rocket.onnx.node_outputs` and removes it, so it never rides any further
 /// down the pipeline.
-pub fn read_graph(api: &MlirApi, module: MlirOperation) -> Graph {
+///
+/// `bodies` names a shape set's entry functions. Each is the same ONNX file
+/// pinned at another shape, so every node appears once per body under one
+/// name; each body's graph is read from its own function alone, and they must
+/// agree node for node.
+pub fn read_graphs(
+    api: &MlirApi,
+    module: MlirOperation,
+    bodies: &[String],
+) -> Result<Graphs, String> {
+    let outputs = read_node_outputs(api, module);
+    if bodies.is_empty() {
+        return Ok(Graphs {
+            graph: read_graph_under(api, module, &outputs),
+            bodies: Vec::new(),
+        });
+    }
+    let mut read = Vec::with_capacity(bodies.len());
+    for function in bodies {
+        let op = top_level_function(api, module, function)
+            .ok_or_else(|| format!("shape set: the module has no func.func @{function}"))?;
+        let graph = read_graph_under(api, op, &outputs);
+        if let Some((first, first_graph)) = read.first() {
+            same_nodes(first_graph, &graph).map_err(|difference| {
+                format!(
+                    "shape set: @{function} is not the same graph as @{first} ({difference}), \
+                     so one --place resolution cannot describe both"
+                )
+            })?;
+        }
+        read.push((function.clone(), graph));
+    }
+    Ok(Graphs {
+        graph: read[0].1.clone(),
+        bodies: read,
+    })
+}
+
+/// Whether two bodies of a shape set are one graph: the same nodes in the
+/// same order, with the same names, op types, edges and inputs. Types may
+/// differ; that is what tells the bodies apart. The first difference, if any.
+pub fn same_nodes(a: &Graph, b: &Graph) -> Result<(), String> {
+    if a.inputs != b.inputs {
+        return Err(format!("inputs {:?} against {:?}", a.inputs, b.inputs));
+    }
+    if a.nodes.len() != b.nodes.len() {
+        return Err(format!(
+            "{} node(s) against {}",
+            a.nodes.len(),
+            b.nodes.len()
+        ));
+    }
+    for (i, (x, y)) in a.nodes.iter().zip(&b.nodes).enumerate() {
+        if x.name != y.name || x.op_type != y.op_type {
+            return Err(format!(
+                "node {i} is {} ({}) against {} ({})",
+                x.name, x.op_type, y.name, y.op_type
+            ));
+        }
+        if x.operands != y.operands || x.outputs != y.outputs {
+            return Err(format!("{} has other operands or outputs", x.name));
+        }
+    }
+    Ok(())
+}
+
+/// The top-level `func.func @name`.
+fn top_level_function(api: &MlirApi, module: MlirOperation, name: &str) -> Option<MlirOperation> {
+    unsafe {
+        let block = (api.mlirRegionGetFirstBlock)((api.mlirOperationGetRegion)(module, 0));
+        let mut op = (api.mlirBlockGetFirstOperation)(block);
+        while !op.is_null() {
+            let kind = (api.mlirIdentifierStr)((api.mlirOperationGetName)(op)).to_owned_string();
+            let sym = (api.mlirOperationGetAttributeByName)(op, MlirStringRef::new("sym_name"));
+            if kind == "func.func"
+                && !sym.is_null()
+                && (api.mlirAttributeIsAString)(sym)
+                && (api.mlirStringAttrGetValue)(sym).to_owned_string() == name
+            {
+                return Some(op);
+            }
+            op = (api.mlirOperationGetNextInBlock)(op);
+        }
+    }
+    None
+}
+
+/// The graph of every node under `root` (the module, or one function), its
+/// inputs the first `func.func`'s arguments.
+fn read_graph_under(
+    api: &MlirApi,
+    root: MlirOperation,
+    outputs: &BTreeMap<String, Vec<String>>,
+) -> Graph {
     struct Walk<'a> {
         api: &'a MlirApi,
         graph: Graph,
@@ -690,7 +844,7 @@ pub fn read_graph(api: &MlirApi, module: MlirOperation) -> Graph {
     };
     unsafe {
         (api.mlirOperationWalk)(
-            module,
+            root,
             callback,
             (&mut walk as *mut Walk<'_>).cast(),
             crate::compiler::mlir::WALK_PRE_ORDER,
@@ -703,7 +857,6 @@ pub fn read_graph(api: &MlirApi, module: MlirOperation) -> Graph {
             graph.tensors.insert(input.clone(), Source::Input(i));
         }
     }
-    let outputs = read_node_outputs(api, module);
     graph.has_node_outputs = !outputs.is_empty();
     let by_name: HashMap<&str, usize> = graph
         .nodes
@@ -713,7 +866,7 @@ pub fn read_graph(api: &MlirApi, module: MlirOperation) -> Graph {
         .collect();
     let mut tensors = Vec::new();
     let mut named = Vec::new();
-    for (node, names) in &outputs {
+    for (node, names) in outputs {
         if let Some(&i) = by_name.get(node.as_str()) {
             for (k, tensor) in names.iter().enumerate() {
                 tensors.push((tensor.clone(), Source::Node(i, k)));
@@ -1008,16 +1161,96 @@ mod tests {
             BOTH,
         )
         .unwrap();
-        let text = r.render(&g, None);
+        let text = r.render(&g, &[]);
         assert!(text.contains("3 of 4 node(s)"), "{text}");
         assert!(
             text.contains("/a/Conv        Conv     npu fp16 t:1"),
             "{text}"
         );
         assert!(text.contains("/b/Conv        Conv     default"), "{text}");
-        let json = r.to_json(&g, None);
+        let json = r.to_json(&g, &[]);
         assert!(
             json.contains(r#"{"node": "/head/Softmax", "op": "Softmax", "device": "cpu", "numerics": null, "rule": "t:1", "ran_on": null}"#),
+            "{json}"
+        );
+    }
+
+    /// A shape set's second body: the same nodes, smaller tensors.
+    #[test]
+    fn shape_set_bodies_agree_on_nodes_and_may_differ_in_types() {
+        let a = graph();
+        let mut b = graph();
+        for node in &mut b.nodes {
+            node.result_types = vec!["!torch.vtensor<[1,8,2,2],f16>".to_string()];
+        }
+        same_nodes(&a, &b).unwrap();
+
+        let mut renamed = graph();
+        renamed.nodes[2].name = "/c/Conv".to_string();
+        let err = same_nodes(&a, &renamed).unwrap_err();
+        assert_eq!(err, "node 2 is /b/Conv (Conv) against /c/Conv (Conv)");
+
+        let mut rewired = graph();
+        rewired.nodes[2].operands.pop();
+        let err = same_nodes(&a, &rewired).unwrap_err();
+        assert!(err.contains("/b/Conv has other operands"), "{err}");
+
+        let mut shorter = graph();
+        shorter.nodes.pop();
+        assert_eq!(same_nodes(&a, &shorter).unwrap_err(), "4 node(s) against 3");
+    }
+
+    /// Where a node ran is printed once when the bodies agree, per body when
+    /// they do not; the JSON gives it per body either way.
+    #[test]
+    fn the_report_names_the_body_where_a_shape_sets_bodies_disagree() {
+        use crate::sections::{Effective, Outcome, RanOn};
+        let g = graph();
+        let r = resolve(&g, vec![rule("cpu op: Softmax")], BOTH).unwrap();
+        let ran = |devices: [RanOn; 4]| {
+            devices
+                .iter()
+                .map(|&device| Effective {
+                    device,
+                    folded: false,
+                    guessed: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        let body = |name: &str, ran_on: Vec<Effective>| Outcome {
+            ran_on,
+            fallback: "cpu".to_string(),
+            boundaries: vec![],
+            body: Some(name.to_string()),
+            dispatches: vec![],
+        };
+        let outcomes = [
+            body(
+                "main_graph$224x224",
+                ran([RanOn::Npu, RanOn::Npu, RanOn::Npu, RanOn::Fallback]),
+            ),
+            body(
+                "main_graph$160x192",
+                ran([RanOn::Npu, RanOn::Npu, RanOn::Fallback, RanOn::Fallback]),
+            ),
+        ];
+        let text = r.render(&g, &outcomes);
+        assert!(
+            text.contains("/a/Conv        Conv     default  runs on npu\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "/b/Conv        Conv     default  runs on npu in @main_graph$224x224, cpu in \
+                 @main_graph$160x192\n"
+            ),
+            "{text}"
+        );
+        let json = r.to_json(&g, &outcomes);
+        assert!(
+            json.contains(
+                r#""node": "/b/Conv", "op": "Conv", "device": null, "numerics": null, "rule": "default", "ran_on": {"main_graph$224x224": "npu", "main_graph$160x192": "cpu"}}"#
+            ),
             "{json}"
         );
     }

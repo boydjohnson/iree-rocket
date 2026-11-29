@@ -322,6 +322,7 @@ mod tests {
             nodes: vec!["/head/Softmax".to_string()],
             body_nodes: vec![],
             positions: vec![],
+            function: String::new(),
         };
         let bare = Dispatch {
             device: "cpu_device".to_string(),
@@ -329,6 +330,7 @@ mod tests {
             nodes: vec![],
             body_nodes: vec![],
             positions: vec![],
+            function: String::new(),
         };
         let text = npu_only_failure(&[&named, &bare]);
         assert!(text.starts_with("--npu: 2 dispatch(es)"), "{text}");

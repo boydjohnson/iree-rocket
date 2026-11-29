@@ -144,15 +144,21 @@ impl PlacementAudit {
             );
         }
         let mut problems = Vec::new();
+        let per_function = self.decisions.functions().len() > 1;
         for decision in self
             .decisions
             .not_accepted()
             .filter(|d| d.limit != "placement")
         {
             problems.push(format!(
-                "  {} at {} -> {} [{}]: {}",
+                "  {} at {}{} -> {} [{}]: {}",
                 decision.kind,
                 decision.location,
+                if per_function {
+                    format!(" in @{}", decision.function)
+                } else {
+                    String::new()
+                },
                 decision.decision,
                 decision.status,
                 decision.detail
@@ -315,13 +321,42 @@ impl fmt::Display for PlacementAudit {
                  rocket-plan-candidates did not run)."
             )?;
         } else {
-            writeln!(
-                f,
-                "Placement decisions ({} candidate(s) at selection time):",
-                r.candidates
-            )?;
-            for decision in &self.decisions.decisions {
-                write!(f, "{decision}")?;
+            let functions = self.decisions.functions();
+            if functions.len() > 1 {
+                writeln!(
+                    f,
+                    "Placement decisions ({} candidate(s) at selection time, in {} functions: a \
+                     shape set's bodies share every location, so each candidate is listed \
+                     under its own):",
+                    r.candidates,
+                    functions.len()
+                )?;
+                for function in functions {
+                    let own = self.decisions.of_function(function);
+                    writeln!(
+                        f,
+                        "  @{function}: {} candidate(s), {} direct, {} tiled, {} cpu, {} \
+                         deferred; {} hardware job(s) planned",
+                        own.decisions.len(),
+                        own.count_of("direct"),
+                        own.count_of("tiled"),
+                        own.count_of("cpu"),
+                        own.count_of("deferred"),
+                        own.hardware_jobs(),
+                    )?;
+                    for decision in &own.decisions {
+                        write!(f, "{decision}")?;
+                    }
+                }
+            } else {
+                writeln!(
+                    f,
+                    "Placement decisions ({} candidate(s) at selection time):",
+                    r.candidates
+                )?;
+                for decision in &self.decisions.decisions {
+                    write!(f, "{decision}")?;
+                }
             }
             writeln!(
                 f,
@@ -640,5 +675,68 @@ mod tests {
         );
         // Every `"` in a detail string has to survive the round trip.
         assert!(!json.contains("\n\"detail\""), "{json}");
+    }
+
+    /// A shape set at preprocessing: both bodies carry the same ONNX
+    /// location, and only the function tells their candidates apart.
+    const SHAPE_SET_IR: &str = r#"
+  util.func private @main_graph$224x224$async(%arg0: !hal.buffer_view) -> !hal.buffer_view attributes {rocket.plan_decisions = [{columns = 1 : i64, decision = "direct", detail = "cbuf 6/6", jobs = 1 : i64, kind = "dense_conv2d", layout = "nhwc", limit = "none", loc = loc("/layer4/Conv"), precision = "int8_requant", shape = "7x7 Cin 512 Cout 512 k3x3 s1", status = "ok"}]} {
+    util.return %arg0 : !hal.buffer_view
+  }
+  util.func private @main_graph$160x192$async(%arg0: !hal.buffer_view) -> !hal.buffer_view attributes {rocket.plan_decisions = [{columns = 0 : i64, decision = "cpu", detail = "too narrow", jobs = 0 : i64, kind = "dense_conv2d", layout = "nhwc", limit = "validation", loc = loc("/layer4/Conv"), precision = "int8_requant", shape = "5x6 Cin 512 Cout 512 k3x3 s1", status = "unvalidated_configuration"}]} {
+    util.return %arg0 : !hal.buffer_view
+  }
+"#;
+
+    #[test]
+    fn a_shape_sets_candidates_are_listed_under_their_body() {
+        let set = PlacementAudit::new(
+            DecisionRecord::scan(SHAPE_SET_IR),
+            LayoutRecord::default(),
+            PlacementReport::scan(PLACEMENT_IR),
+        );
+        assert_eq!(
+            set.decisions.functions(),
+            ["main_graph$224x224$async", "main_graph$160x192$async"]
+        );
+        let text = set.to_string();
+        assert!(
+            text.contains("Placement decisions (2 candidate(s) at selection time, in 2 functions"),
+            "{text}"
+        );
+        let first = text
+            .find(
+                "  @main_graph$224x224$async: 1 candidate(s), 1 direct, 0 tiled, 0 cpu, 0 deferred",
+            )
+            .expect(&text);
+        let second = text
+            .find(
+                "  @main_graph$160x192$async: 1 candidate(s), 0 direct, 0 tiled, 1 cpu, 0 deferred",
+            )
+            .expect(&text);
+        let direct = text
+            .find("dense_conv2d at /layer4/Conv -> Rocket, direct")
+            .expect(&text);
+        let cpu = text
+            .find("dense_conv2d at /layer4/Conv -> CPU [unvalidated_configuration]")
+            .expect(&text);
+        assert!(first < direct && direct < second && second < cpu, "{text}");
+        // The total still covers both bodies.
+        assert!(
+            text.contains("  1 direct, 0 tiled, 1 cpu, 0 deferred;"),
+            "{text}"
+        );
+        let strict = set.strict_offload_failure().expect("one refused");
+        assert!(
+            strict.contains(
+                "dense_conv2d at /layer4/Conv in @main_graph$160x192$async -> cpu \
+                 [unvalidated_configuration]"
+            ),
+            "{strict}"
+        );
+        // One function: no headers, no function in the findings.
+        let text = audit().to_string();
+        assert!(!text.contains("  @main:"), "{text}");
+        assert!(!audit().strict_offload_failure().unwrap().contains(" in @"));
     }
 }
