@@ -402,6 +402,58 @@ pub struct QuantizeArgs {
     /// `tools/import_onnx.py` import keeps. Repeatable.
     #[arg(long, value_name = "NODE")]
     pub quantize_exclude: Vec<String>,
+
+    /// The precision a float import runs at. `fp16` is what a float import
+    /// gets without this flag: the transform spec demotes each convolution
+    /// and matmul it offloads. `int8` quantizes the model, from ranges
+    /// `--calibration-file` calibrates in this run or from `--quantize-ranges`
+    /// (agent-docs/compile-issues.md). `--quantize-ranges` alone still
+    /// implies `int8`.
+    #[arg(long, value_enum, value_name = "TYPE")]
+    pub data_type: Option<DataType>,
+
+    /// With `--data-type int8`: calibrate here instead of with `rocket-compiler
+    /// calibrate`. Each FILE is a `.npy` holding one input of the model's
+    /// input shape or a stack of them along a leading batch dimension, or a
+    /// directory of them read in name order; files are read in the order
+    /// given. onnxruntime runs the ONNX model the import was made from
+    /// (`rocket.source_onnx`, which `tools/import_onnx.py` records, or
+    /// `--onnx`), with the same `--quantize-*` and `--place` options as this
+    /// compile, so the two cannot disagree. Loads onnxruntime; nothing else in
+    /// `compile` does.
+    #[arg(long, value_name = "FILE", num_args = 1..)]
+    pub calibration_file: Vec<PathBuf>,
+
+    /// With `--calibration-file`: the ONNX model the import was made from,
+    /// for an import with no `rocket.source_onnx`. Checked against the
+    /// recorded hash when the import has one.
+    #[arg(long, value_name = "ONNX")]
+    pub onnx: Option<PathBuf>,
+
+    /// With `--calibration-file`: libonnxruntime.so, 1.23 or later; see
+    /// `calibrate --onnxruntime-lib`.
+    #[arg(long, value_name = "LIB")]
+    pub onnxruntime_lib: Option<PathBuf>,
+
+    /// With `--calibration-file`: onnxruntime's intra-op thread count
+    /// (default 1). It changes the ranges; see `calibrate --intra-op-threads`.
+    #[arg(long, value_name = "N")]
+    pub calibration_threads: Option<usize>,
+
+    /// With `--calibration-file`: where to write the ranges. `compile`
+    /// defaults to the output's name with `.ranges.json` for its extension;
+    /// `audit` defaults to a temporary file it removes. The module's build
+    /// record holds the file's hash, as with `--quantize-ranges`, so a
+    /// module built from it again with `--quantize-ranges` is identical.
+    #[arg(long, value_name = "PATH")]
+    pub ranges_out: Option<PathBuf>,
+}
+
+/// `--data-type`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum DataType {
+    Fp16,
+    Int8,
 }
 
 /// `rocket-compiler calibrate`. The only subcommand that loads onnxruntime;

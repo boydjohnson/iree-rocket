@@ -1183,7 +1183,7 @@ fn strict_failure(
 /// `--quantize-*` options name what `--quantize-ranges` quantizes, so they
 /// are refused without it rather than silently ignored.
 fn check_quantize_flags(common: &cli::CommonArgs) -> Result<(), Box<dyn Error>> {
-    quantize::plugin_flags(&common.quantize)?;
+    quantize::validate(&common.quantize)?;
     Ok(())
 }
 
@@ -1203,6 +1203,7 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     check_offload_flags(&resolved.common)?;
     check_quantize_flags(&resolved.common)?;
     identity::validate_module_name(&resolved.common.module_name)?;
+    let calibration = quantize::PendingCalibration::plan(&mut resolved.common, Some(&args.output))?;
     let lib_path = resolve_lib_path(resolved.common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
     resolved.common.int8_data_tiling = cpu_target::check_library(
@@ -1218,6 +1219,12 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     let library = unsafe { Library::load(&lib_path) }?;
 
     let flags = compile_flags(common, transform_spec.path());
+    library.setup_global_cl(&flags);
+    // After the global command line (it can be set only once per process)
+    // and before the build record, which hashes the ranges it writes.
+    if let Some(calibration) = &calibration {
+        calibration.run(&library)?;
+    }
     let record = build_record(
         common,
         &library,
@@ -1225,7 +1232,6 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
         transform_spec.path(),
         &flags,
     )?;
-    library.setup_global_cl(&flags);
     let session = Session::create(&library);
 
     let source = Source::open_file(&session, &common.input)?;
@@ -1316,6 +1322,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     check_offload_flags(&resolved.common)?;
     check_quantize_flags(&resolved.common)?;
     identity::validate_module_name(&resolved.common.module_name)?;
+    let calibration = quantize::PendingCalibration::plan(&mut resolved.common, None)?;
     let lib_path = resolve_lib_path(resolved.common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
     resolved.common.int8_data_tiling = cpu_target::check_library(
@@ -1331,6 +1338,12 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     let library = unsafe { Library::load(&lib_path) }?;
 
     let flags = compile_flags(common, transform_spec.path());
+    library.setup_global_cl(&flags);
+    // After the global command line (it can be set only once per process)
+    // and before the build record, which hashes the ranges it writes.
+    if let Some(calibration) = &calibration {
+        calibration.run(&library)?;
+    }
     let record = build_record(
         common,
         &library,
@@ -1338,7 +1351,6 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
         transform_spec.path(),
         &flags,
     )?;
-    library.setup_global_cl(&flags);
     let session = Session::create(&library);
 
     let source = Source::open_file(&session, &common.input)?;
