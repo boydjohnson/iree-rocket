@@ -283,6 +283,8 @@ cosine of the CPU arm (0.9878).
 
 **Measured non-levers:**
 - **`ROCKET_NPU_CORES=3`** is +9 ms (99.2 vs 90.1 ms), bit-identical.
+  (That was round-robin placement. Under `home`, the default since
+  2026-11-30, N = 3 is flat at 53.5 vs 53.4 ms: ISSUES.md P11.)
   `stage` adds 16 ms per inference while `wait.npu` falls only 2.6 ms, and
   jobs overlap 4% of the time. Every dispatch here is serial, so the fan-out
   buys nothing.
