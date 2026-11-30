@@ -1222,3 +1222,124 @@ func.func @qdq_projection_head_split_no_npu(%x: tensor<1x4x16xi8>) -> tensor<1x2
   return %q2 : tensor<1x2x4x4xi8>
 }
 }
+
+// -----
+
+// A head dimension that is a whole number of 8-byte words, with the
+// innermost dimension kept in place (Q and V): the i8 head split is moved as
+// i64 words, between two `iree_tensor_ext.bitcast`s, since IREE's CPU codegen
+// moves an i8 transpose a byte at a time.
+
+#map2 = affine_map<(d0, d1) -> (d0, d1)>
+#col2 = affine_map<(d0, d1) -> (d1)>
+#map3 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#scalar3 = affine_map<(d0, d1, d2) -> ()>
+#bias3 = affine_map<(d0, d1, d2) -> (d2)>
+#map4 = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#scalar4 = affine_map<(d0, d1, d2, d3) -> ()>
+
+// CHECK-LABEL: func.func @qdq_projection_head_split_words
+// CHECK:       %[[HEADS:.+]] = tensor.expand_shape %{{.+}} {{\[}}[0], [1], [2, 3]] output_shape [1, 4, 2, 8] : tensor<1x4x16xi8> into tensor<1x4x2x8xi8>
+// CHECK:       %[[WORDS:.+]] = iree_tensor_ext.bitcast %[[HEADS]] : tensor<1x4x2x8xi8> -> tensor<1x4x2x1xi64>
+// CHECK:       %[[MOVED:.+]] = linalg.transpose ins(%[[WORDS]] : tensor<1x4x2x1xi64>) outs(%{{.+}} : tensor<1x2x4x1xi64>) permutation = [0, 2, 1, 3]
+// CHECK:       %[[SPLIT:.+]] = iree_tensor_ext.bitcast %[[MOVED]] : tensor<1x2x4x1xi64> -> tensor<1x2x4x8xi8>
+// CHECK-NOT:   iree_linalg_ext.quantize_affine
+// CHECK:       return %[[SPLIT]]
+func.func @qdq_projection_head_split_words(%x: tensor<1x4x16xi8>) -> tensor<1x2x4x8xi8> {
+  %wq = arith.constant dense<3> : tensor<16x16xi8>
+  %sw = arith.constant dense<4.000000e-03> : tensor<16xf32>
+  %bias = arith.constant dense<1.000000e-02> : tensor<16xf32>
+  %sx = arith.constant 2.500000e-01 : f32
+  %s1 = arith.constant 1.250000e-01 : f32
+  %s2 = arith.constant 2.500000e-01 : f32
+  %zx = arith.constant -128 : i64
+  %z1 = arith.constant 4 : i64
+  %z2 = arith.constant 3 : i64
+  %zero = arith.constant 0.000000e+00 : f32
+  %e0 = tensor.empty() : tensor<1x4x16xf32>
+  %xf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%x, %sx, %zx : tensor<1x4x16xi8>, f32, i64) outs(%e0 : tensor<1x4x16xf32>) -> tensor<1x4x16xf32>
+  %e1 = tensor.empty() : tensor<16x16xf32>
+  %wf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map2, #col2, #map2], quant_min = -128, quant_max = 127>
+      ins(%wq, %sw : tensor<16x16xi8>, tensor<16xf32>) outs(%e1 : tensor<16x16xf32>) -> tensor<16x16xf32>
+  %e2 = tensor.empty() : tensor<1x16x16xf32>
+  %wb = linalg.broadcast ins(%wf : tensor<16x16xf32>) outs(%e2 : tensor<1x16x16xf32>) dimensions = [0]
+  %e3 = tensor.empty() : tensor<1x4x16xf32>
+  %init = linalg.fill ins(%zero : f32) outs(%e3 : tensor<1x4x16xf32>) -> tensor<1x4x16xf32>
+  %xc = tensor.collapse_shape %xf [[0, 1], [2]] : tensor<1x4x16xf32> into tensor<4x16xf32>
+  %wc = tensor.collapse_shape %wb [[0, 1], [2]] : tensor<1x16x16xf32> into tensor<16x16xf32>
+  %ic = tensor.collapse_shape %init [[0, 1], [2]] : tensor<1x4x16xf32> into tensor<4x16xf32>
+  %y = linalg.matmul ins(%xc, %wc : tensor<4x16xf32>, tensor<16x16xf32>) outs(%ic : tensor<4x16xf32>) -> tensor<4x16xf32>
+  %ye = tensor.expand_shape %y [[0, 1], [2]] output_shape [1, 4, 16] : tensor<4x16xf32> into tensor<1x4x16xf32>
+  %e5 = tensor.empty() : tensor<1x4x16xi8>
+  %q1 = iree_linalg_ext.quantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%ye, %s1, %z1 : tensor<1x4x16xf32>, f32, i64) outs(%e5 : tensor<1x4x16xi8>) -> tensor<1x4x16xi8>
+  %d1 = iree_linalg_ext.dequantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%q1, %s1, %z1 : tensor<1x4x16xi8>, f32, i64) outs(%e3 : tensor<1x4x16xf32>) -> tensor<1x4x16xf32>
+  %a = linalg.elementwise <add> indexing_maps = [#bias3, #map3, #map3] ins(%bias, %d1 : tensor<16xf32>, tensor<1x4x16xf32>) outs(%e3 : tensor<1x4x16xf32>) -> tensor<1x4x16xf32>
+  %h = tensor.expand_shape %a [[0], [1], [2, 3]] output_shape [1, 4, 2, 8] : tensor<1x4x16xf32> into tensor<1x4x2x8xf32>
+  %e6 = tensor.empty() : tensor<1x2x4x8xf32>
+  %t = linalg.transpose ins(%h : tensor<1x4x2x8xf32>) outs(%e6 : tensor<1x2x4x8xf32>) permutation = [0, 2, 1, 3]
+  %e7 = tensor.empty() : tensor<1x2x4x8xi8>
+  %q2 = iree_linalg_ext.quantize_affine <indexing_maps = [#map4, #scalar4, #scalar4, #map4], quant_min = -128, quant_max = 127>
+      ins(%t, %s2, %z2 : tensor<1x2x4x8xf32>, f32, i64) outs(%e7 : tensor<1x2x4x8xi8>) -> tensor<1x2x4x8xi8>
+  return %q2 : tensor<1x2x4x8xi8>
+}
+
+// -----
+
+// The same, with the innermost dimension moved (K, transposed for Q.K^T): a
+// real byte transpose, which stays i8.
+
+#map2 = affine_map<(d0, d1) -> (d0, d1)>
+#col2 = affine_map<(d0, d1) -> (d1)>
+#map3 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#scalar3 = affine_map<(d0, d1, d2) -> ()>
+#bias3 = affine_map<(d0, d1, d2) -> (d2)>
+#map4 = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#scalar4 = affine_map<(d0, d1, d2, d3) -> ()>
+
+// CHECK-LABEL: func.func @qdq_projection_head_split_bytes
+// CHECK-NOT:   iree_tensor_ext.bitcast
+// CHECK:       %[[SPLIT:.+]] = linalg.transpose ins(%{{.+}} : tensor<1x4x2x8xi8>) outs(%{{.+}} : tensor<1x2x8x4xi8>) permutation = [0, 2, 3, 1]
+// CHECK:       return %[[SPLIT]]
+func.func @qdq_projection_head_split_bytes(%x: tensor<1x4x16xi8>) -> tensor<1x2x8x4xi8> {
+  %wq = arith.constant dense<3> : tensor<16x16xi8>
+  %sw = arith.constant dense<4.000000e-03> : tensor<16xf32>
+  %bias = arith.constant dense<1.000000e-02> : tensor<16xf32>
+  %sx = arith.constant 2.500000e-01 : f32
+  %s1 = arith.constant 1.250000e-01 : f32
+  %s2 = arith.constant 2.500000e-01 : f32
+  %zx = arith.constant -128 : i64
+  %z1 = arith.constant 4 : i64
+  %z2 = arith.constant 3 : i64
+  %zero = arith.constant 0.000000e+00 : f32
+  %e0 = tensor.empty() : tensor<1x4x16xf32>
+  %xf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%x, %sx, %zx : tensor<1x4x16xi8>, f32, i64) outs(%e0 : tensor<1x4x16xf32>) -> tensor<1x4x16xf32>
+  %e1 = tensor.empty() : tensor<16x16xf32>
+  %wf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map2, #col2, #map2], quant_min = -128, quant_max = 127>
+      ins(%wq, %sw : tensor<16x16xi8>, tensor<16xf32>) outs(%e1 : tensor<16x16xf32>) -> tensor<16x16xf32>
+  %e2 = tensor.empty() : tensor<1x16x16xf32>
+  %wb = linalg.broadcast ins(%wf : tensor<16x16xf32>) outs(%e2 : tensor<1x16x16xf32>) dimensions = [0]
+  %e3 = tensor.empty() : tensor<1x4x16xf32>
+  %init = linalg.fill ins(%zero : f32) outs(%e3 : tensor<1x4x16xf32>) -> tensor<1x4x16xf32>
+  %xc = tensor.collapse_shape %xf [[0, 1], [2]] : tensor<1x4x16xf32> into tensor<4x16xf32>
+  %wc = tensor.collapse_shape %wb [[0, 1], [2]] : tensor<1x16x16xf32> into tensor<16x16xf32>
+  %ic = tensor.collapse_shape %init [[0, 1], [2]] : tensor<1x4x16xf32> into tensor<4x16xf32>
+  %y = linalg.matmul ins(%xc, %wc : tensor<4x16xf32>, tensor<16x16xf32>) outs(%ic : tensor<4x16xf32>) -> tensor<4x16xf32>
+  %ye = tensor.expand_shape %y [[0, 1], [2]] output_shape [1, 4, 16] : tensor<4x16xf32> into tensor<1x4x16xf32>
+  %e5 = tensor.empty() : tensor<1x4x16xi8>
+  %q1 = iree_linalg_ext.quantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%ye, %s1, %z1 : tensor<1x4x16xf32>, f32, i64) outs(%e5 : tensor<1x4x16xi8>) -> tensor<1x4x16xi8>
+  %d1 = iree_linalg_ext.dequantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%q1, %s1, %z1 : tensor<1x4x16xi8>, f32, i64) outs(%e3 : tensor<1x4x16xf32>) -> tensor<1x4x16xf32>
+  %a = linalg.elementwise <add> indexing_maps = [#bias3, #map3, #map3] ins(%bias, %d1 : tensor<16xf32>, tensor<1x4x16xf32>) outs(%e3 : tensor<1x4x16xf32>) -> tensor<1x4x16xf32>
+  %h = tensor.expand_shape %a [[0], [1], [2, 3]] output_shape [1, 4, 2, 8] : tensor<1x4x16xf32> into tensor<1x4x2x8xf32>
+  %e6 = tensor.empty() : tensor<1x2x8x4xf32>
+  %t = linalg.transpose ins(%h : tensor<1x4x2x8xf32>) outs(%e6 : tensor<1x2x8x4xf32>) permutation = [0, 2, 3, 1]
+  %e7 = tensor.empty() : tensor<1x2x8x4xi8>
+  %q2 = iree_linalg_ext.quantize_affine <indexing_maps = [#map4, #scalar4, #scalar4, #map4], quant_min = -128, quant_max = 127>
+      ins(%t, %s2, %z2 : tensor<1x2x8x4xf32>, f32, i64) outs(%e7 : tensor<1x2x8x4xi8>) -> tensor<1x2x8x4xi8>
+  return %q2 : tensor<1x2x8x4xi8>
+}
