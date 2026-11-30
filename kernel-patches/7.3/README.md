@@ -1,4 +1,7 @@
-# Kernel patches — Armbian `7.3.6-edge-rockchip64`
+# Kernel patches, 7.3 series — Armbian `7.3.6-edge-rockchip64`
+
+This directory is the 7.3 series this project tracks; see
+[`../README.md`](../README.md) for the layout.
 
 Every measured result in this repository was taken on an RK3588 running
 mainline `accel/rocket` **as Armbian 7.3.5 ships it, plus the three changes
@@ -15,7 +18,7 @@ the timings elsewhere in this repository are still 7.3.5 numbers.
 On a stock module, at either version, the stack does not merely run slower:
 every pooling job is killed by the watchdog, so most of the surveyed models fail outright.
 If you are bringing up a board, read
-[`agent-docs/board-setup.md`](../agent-docs/board-setup.md) alongside this.
+[`agent-docs/board-setup.md`](../../agent-docs/board-setup.md) alongside this.
 
 > ### Two of these three come from someone else's project
 >
@@ -109,7 +112,7 @@ Against an Armbian `7.3.6-edge-rockchip64` (or `7.3.5`) kernel source tree,
 with the `rocket` driver present at `drivers/accel/rocket/`:
 
 ```sh
-for p in /path/to/kernel-patches/0*.patch; do
+for p in /path/to/kernel-patches/7.3/0*.patch; do
   git apply --check "$p" && git apply "$p" || { echo "FAILED: $p"; break; }
 done
 # then build the module out of tree, or rebuild the kernel package
@@ -202,7 +205,9 @@ apply to both.
    48 matched. A mismatch means the base is wrong; do not patch on top of it.
 4. **Apply the three patches** with the loop above. If a patch stops applying,
    rebase it, add a bracketed note recording the new kernel, and rename the
-   file's suffix to match.
+   file's suffix to match. A stable bump within 7.3 updates the files here in
+   place; a new series (7.4) gets its own directory, as
+   [`../README.md`](../README.md) describes.
 5. **Build the patched module.** When checking it against an earlier build,
    compare sections or FUNC sizes, not sha256 (see above).
 6. **Install to `updates/`, `depmod -a`, reboot** -- as above, never
@@ -255,6 +260,6 @@ settled:
   stock?
 
 Both are tracked in
-[`agent-docs/open-questions.md`](../agent-docs/open-questions.md) 2.6.1 and
+[`agent-docs/open-questions.md`](../../agent-docs/open-questions.md) 2.6.1 and
 2.6.2. Getting the PPU change and a devfreq-shaped clock fix upstream is the
 most useful thing anyone working on this driver could do for this project.
