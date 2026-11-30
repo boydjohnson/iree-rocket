@@ -1225,6 +1225,7 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     if let Some(calibration) = &calibration {
         calibration.run(&library)?;
     }
+    let calibration_summary = quantize::announce_calibration(&common.quantize);
     let record = build_record(
         common,
         &library,
@@ -1304,6 +1305,7 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
         }
         let mut audit = audit::PlacementAudit::new(record, layout, placement);
         audit.quantize = quantized;
+        audit.quantize.calibration = calibration_summary;
         deliver_audit(common, &audit)?;
     }
     invocation.set_compile_to_phase("end");
@@ -1344,6 +1346,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     if let Some(calibration) = &calibration {
         calibration.run(&library)?;
     }
+    let calibration_summary = quantize::announce_calibration(&common.quantize);
     let record = build_record(
         common,
         &library,
@@ -1409,6 +1412,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     let quantized_nodes = quantized.nodes.clone();
     let mut audit = audit::PlacementAudit::new(record, layout, placement);
     audit.quantize = quantized;
+    audit.quantize.calibration = calibration_summary;
     if let Some(resolution) = &rules {
         print!("{}", resolution.render(graph, &outcomes, &quantized_nodes));
         for outcome in &outcomes {

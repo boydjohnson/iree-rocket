@@ -354,7 +354,7 @@ def stage_quantize(args: argparse.Namespace) -> None:
     if any(VARIANTS[v]["kind"] == "compiler" for v in wanted) and not calib_dir(work).exists():
         from quantize_prepare import write_samples
 
-        write_samples(calib, [1, *IMAGE_SHAPE], calib_dir(work))
+        write_samples(calib, [1, *IMAGE_SHAPE], calib_dir(work), "npy", calib_path.name)
     for model in args.models:
         spec = MODELS[model]
         (work / model).mkdir(parents=True, exist_ok=True)

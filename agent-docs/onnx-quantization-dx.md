@@ -78,9 +78,10 @@ Until then a type is "hardware-validated" and is not advertised to users.
 Calibration data comes from the user: a few hundred samples from the
 training distribution, not from the evaluation set, one `.npy` per sample
 (`tools/quantize_prepare.py` writes them). `--synthetic-calibration N`
-stays, for bring-up only. Proposed: `calibrate` prints a warning when its
-inputs were synthetic, and the ranges file records that, so a module built
-from them can say so.
+stays, for bring-up only. Done (compile-issues.md issue 7): the
+calibration directory carries a `calibration.json` manifest, the ranges
+file records `calibration_source`, and `compile` and `audit` warn on any
+build whose ranges came from random inputs.
 
 ## Tier 2: bring your own quantized ONNX
 
@@ -169,7 +170,8 @@ in [compile-issues.md](compile-issues.md).
 
 1. **`source_precision` in the report + `--strict-precision`.** Small,
    and it makes every later step measurable. No behaviour change.
-2. **Synthetic-calibration warning and record.** Small.
+2. **Synthetic-calibration warning and record.** Done (compile-issues.md
+   issue 7).
 3. **int8 MatMul taps in `calibrate`.** Brings transformers onto tier 1;
    today they reach int8 only through BYO.
 4. **bf16 from the compiler.** A conversion like fp16, gated the same way.
