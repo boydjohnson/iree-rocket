@@ -102,6 +102,27 @@ jobs:
             done
           done
 
+      # compile-issues.md issue 10: `compile --data-type int8
+      # --calibration-file` builds the same ranges file and module, byte for
+      # byte, as `calibrate` then `compile --quantize-ranges`, and a second
+      # compile reuses its ranges. The fixture is tiny_cnn imported with
+      # `import_onnx.py --for-int8` (make_tiny_cnn.py --int8); onnxruntime
+      # comes from pip, in a venv since the runner's Python is
+      # externally managed.
+      - name: int8 in one command builds calibrate + compile's bytes
+        run: |
+          set -euo pipefail
+          python3 -m venv "${RUNNER_TEMP}/ort"
+          "${RUNNER_TEMP}/ort/bin/pip" install --quiet onnxruntime numpy
+          export PYTHON="${RUNNER_TEMP}/ort/bin/python"
+          for opts in "" "--quantize --quantize-classifier"; do
+            echo "::group::int8 ${opts:-(no options)}"
+            tools/check_int8_one_command.sh "${PKG}/bin/rocket-compiler" \
+              tools/fixtures/determinism/int8/tiny_cnn.mlir ${opts} -- \
+              --transform-spec "${PKG}/share/rocket/rocket_conv2d_transform_spec.mlir"
+            echo "::endgroup::"
+          done
+
       # Phase 1: each device-set spelling builds its old form's bytes, `--npu`
       # alone refuses by naming what it cannot place, and contract 3's
       # unsupported sets are refused. The `--gpu` row needs a vulkan-spirv
