@@ -37,7 +37,11 @@
 //   - fed only by each other, through identity maps, by `x` through an
 //     identity map, and by constants (scalars, splats, or dense tensors read
 //     through a projected permutation -- a per-channel bias);
-//   - read by nothing outside the chain except through the root.
+//   - read by nothing outside the chain except through the root, or by a
+//     `tensor.dim`: with a dynamic dimension (the symbolic import's
+//     `[1, ?, 3072]`), each op's size comes from a `tensor.dim` of the op
+//     before it, the root's init among them. Every member has `x`'s shape,
+//     so those `tensor.dim`s are pointed at `x` instead.
 //
 // The dimensions the non-splat constants vary along are the table's key: for
 // BERT's GELU, the 3072 channels. The table is `[key extents..., 256] x i8`,
@@ -83,6 +87,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectResourceBlobManager.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/Pass.h"
@@ -667,6 +672,8 @@ struct Chain {
   SmallVector<std::pair<uint32_t, Slot>> literals;
   uint32_t xSlot = 0, resultSlot = 0, slotCount = 0;
   SmallVector<int64_t> keyLoops; // sorted root loops the table is keyed on
+  // `tensor.dim`s of intermediate results, to be read from `x` instead.
+  SmallVector<tensor::DimOp> dims;
   bool transcendental = false;
 
   ~Chain() {
@@ -678,8 +685,10 @@ struct Chain {
   }
 };
 
-/// Collects the chain behind `root`, or fails.
-static bool collect(Operation *root, Chain &chain) {
+/// Collects the chain behind `root`, or fails. Without `dominance`, a
+/// `tensor.dim` of an intermediate result fails it like any other reader.
+static bool collect(Operation *root, Chain &chain,
+                    DominanceInfo *dominance = nullptr) {
   auto rootType = cast<RankedTensorType>(root->getResult(0).getType());
   int64_t rank = rootType.getRank();
   llvm::SetVector<Operation *> members;
@@ -743,15 +752,22 @@ static bool collect(Operation *root, Chain &chain) {
     return false;
   }
   // Nothing outside the chain may read an intermediate result: it would
-  // keep the op alive and the table would save nothing.
+  // keep the op alive and the table would save nothing. A `tensor.dim` only
+  // reads the shape, which every member shares with `x` (identity maps
+  // throughout), so it can read `x` instead -- where `x` is in scope.
   for (Operation *op : members) {
     if (op == root) {
       continue;
     }
     for (Operation *user : op->getResult(0).getUsers()) {
-      if (!members.contains(user)) {
+      if (members.contains(user)) {
+        continue;
+      }
+      auto dim = dyn_cast<tensor::DimOp>(user);
+      if (!dim || !dominance || !dominance->properlyDominates(chain.x, dim)) {
         return false;
       }
+      chain.dims.push_back(dim);
     }
   }
   SmallVector<Operation *> ordered(members.begin(), members.end());
@@ -1693,19 +1709,25 @@ struct RocketTabulateInt8ElementwisePass
         return;
       }
       auto type = dyn_cast<RankedTensorType>(op->getResult(0).getType());
-      if (type && type.hasStaticShape() && type.getElementType().isInteger(8) &&
+      // Dynamic dimensions are fine as long as the table's key loops are
+      // static, which `tabulate` checks.
+      if (type && type.getElementType().isInteger(8) &&
           isChainCandidate(op, type.getRank())) {
         roots.push_back(op);
       }
     });
     int64_t tabulated = 0;
+    DominanceInfo dominance(getOperation());
     for (Operation *root : roots) {
       SmallVector<Operation *> dead;
       {
         Chain chain;
-        if (!collect(root, chain) || !compile(chain) || !chain.transcendental ||
-            !tabulate(chain)) {
+        if (!collect(root, chain, &dominance) || !compile(chain) ||
+            !chain.transcendental || !tabulate(chain)) {
           continue;
+        }
+        for (tensor::DimOp dim : chain.dims) {
+          dim.getSourceMutable().assign(chain.x);
         }
         for (ChainOp &op : llvm::reverse(chain.ops)) {
           dead.push_back(op.op);
