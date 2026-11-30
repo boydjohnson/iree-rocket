@@ -455,6 +455,8 @@ by 3072 per element. That version gained only 5.7 ms.
 - QDQ BERT: all 12 GELUs, in both arms. They become one shared
   `elementwise_128x3072_i8xi32xi8` executable whose table is a binding.
   The module grows 9.2 MB (12 x 768 KiB).
+- The symbolic 1:512 import: none until 2026-11-30, all 12 since (see
+  "The symbolic import" below).
 - ResNet50 int8, MobileNetV2 int8 and ResNet50 fp16 (`survey/boardset`):
   nothing. Their modules are byte-identical apart from the 69 bytes of the
   spec hash.
@@ -508,6 +510,71 @@ normalized by the unchanged `128x768x768` matmul in the same `perf` run:
 Wall time on the shared board could not resolve it. Before: 683-699 ms;
 after: 674-699 ms. The other session's runs contaminated two further pairs
 (752 and 983 ms).
+
+### The symbolic import (2026-11-30)
+
+**What was wrong.** Until 2026-11-30 the pass replaced none of the 12 GELUs
+in the symbolic 1:512 import (`bq_r512.mlir`), so every arm of it ran `erf`
+per element. The chain's IR at the pass is the static one with `128`
+replaced by `?`. Two things turned it away:
+- The root walk took only roots with a static shape, so
+  `tensor<1x?x3072xi8>` was never a root.
+- With a dynamic dimension each op's init is
+  `tensor.empty(tensor.dim %previous_op, 1)`. The root's init is among
+  them. Those `tensor.dim`s are readers outside the chain, so `collect`
+  would have refused the chain anyway.
+
+**The fix.** Roots may have dynamic dimensions; the table's key loops must
+still be static, which `tabulate` already checked. A `tensor.dim` of an
+intermediate result is allowed where `x` dominates it, and is pointed at
+`x`: every member has `x`'s shape, since all non-constant reads use identity
+maps. Lit: `@gelu_dynamic` in `rocket_tabulate_int8_elementwise.mlir`,
+whose table must equal the static `@gelu`'s.
+
+**Where it fires.** `bq_r512.mlir`: 12 chains, in the NPU arm and in
+`--no-offload --int8-data-tiling all`. Every other module is byte-identical
+apart from the compiler library's hash and the zip CRC-32 that covers it:
+- QDQ BERT static, NPU and `--no-offload --int8-data-tiling all`;
+- ResNet50 and MobileNetV2 QDQ per-channel (`survey/accuracy-gate`);
+- ResNet50 and MobileNetV2 int8 (`survey/boardset`);
+- BERT f32, ViT-B/16 fp16 and BLIP fp16 (the survey imports).
+
+**Timings** (orangepi, NPU 600 MHz, governor performance,
+`--task_topology_cpu_ids=4,5,6,7`). Medians of 10, three interleaved
+rounds, no overlapping NPU user. Same library and spec, with and without
+the fix:
+
+| symbolic 1:512 arm | tokens | before | table |
+|---|---|---|---|
+| `--no-offload --int8-data-tiling all` | 128 | 81.7, 82.2, 82.3 ms | **75.8, 76.0, 76.2 ms** |
+| `--no-offload --int8-data-tiling all` | 384 | 324, 323, 324 ms | **299, 299, 298 ms** |
+| NPU | 128 | 62.5, 62.5, 62.6 ms | **54.0, 54.2, 54.3 ms** |
+| NPU | 384 | 239, 239, 240 ms | **214, 214, 213 ms** |
+
+The static `--no-offload --int8-data-tiling all` arm at 128 ran
+67.6, 67.7, 67.9 ms in the same rounds. The NPU arm's gain is the one
+lever 2b's branch had attributed to its DPU GELU: that branch's symbolic
+base (62.1 ms, 238 ms) was this "before".
+
+**Outputs.** Each run is three calls in one process, all three byte-equal:
+
+| arm | tokens | cos vs f32 | cos vs ORT-QDQ |
+|---|---|---|---|
+| `--no-offload`, before | 128 | 0.98109 | 0.98880 |
+| `--no-offload`, table | 128 | **0.98114** | **0.98898** |
+| `--no-offload` static (table) | 128 | 0.98138 | 0.98910 |
+| `--no-offload`, before | 384 | 0.62715 | 0.96150 |
+| `--no-offload`, table | 384 | 0.61709 | 0.96120 |
+| NPU, before | 128 | 0.98013 | 0.98969 |
+| NPU, table | 128 | 0.98037 | 0.98967 |
+| NPU, before | 384 | 0.62624 | 0.96418 |
+| NPU, table | 384 | 0.62713 | 0.96239 |
+
+(At 384 every quantized arm is ~0.62 from f32, ORT-QDQ itself 0.613: the
+model was calibrated at 128.) The symbolic `--no-offload` arm was never
+byte-equal to the static one at 128. Before the fix it was at cos 0.99190
+(max 0.36) from it, after at 0.99357 (max 0.33). The rest of that gap lies
+outside the GELU and was not chased.
 
 ## Lever 3, measured (2026-11-29)
 
