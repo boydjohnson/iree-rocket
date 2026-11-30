@@ -14,7 +14,8 @@
 > answered ("Lever 2b, step one, measured"): the DPU LUT runs bit-exact inside
 > the requantized convolution; the rest of 2b is planned there. The int8
 > head-split transposes now move i64 words: 48.9 -> 48.0 ms, bit-identical
-> ("The head-split transposes, measured"). Open: levers 2b, 7. Everything above "Lever 3a, measured"
+> ("The head-split transposes, measured"). Lever 7 is a measured non-lever:
+> the fused LayerNorm IREE builds is slower than the pair. Open: the rest of 2b. Everything above "Lever 3a, measured"
 > is the 2026-11-28 profile at 89.8 ms and is **historical**: its 89.8 ms and
 > **7.5x** figures are against a CPU arm without IREE's int8 ukernel. The fair
 > NPU-against-CPU figure is 55.4 ms against 70.1 ms (`--no-offload
@@ -286,9 +287,14 @@ cosine of the CPU arm (0.9878).
 | 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | **Done: -2.7 ms measured (-30 ms at 384), bit-identical** (see "Lever 4, measured" below). The table is `[row max x code]`, 256 KiB: a 256-entry one is not bit-exact. 10.4 cycles per element remain |
 | 5 | Fold the Q/K/V bias into the NPU requant; the head split becomes layout only | -3 to -3.5 | 36 dispatches, 3.5 ms [measured] | **Done: -2.0 to -2.5 ms measured (-4 ms at 384)** (see "Lever 5, measured" below). One rounding fewer: cos vs f32 up on every row, vs ORT-QDQ within 0.003. The i8 transposes left cost 1.5 ms; **the Q/V ones now move i64 words: -0.8 ms, bit-exact** (see "The head-split transposes, measured") |
 | 6 | Cache the constant bias pack and the per-site record | -3 to -4 | `pack.bias` 2.0 + `record` 2.8 [measured] | **Done: -2.2 ms measured, bit-identical** (see "Lever 6, measured" below). `record` was 1.7 ms by then, and only its planning is constant |
-| 7 | One dispatch per LayerNorm instead of two | ~-1 | | IREE dispatch formation |
+| 7 | One dispatch per LayerNorm instead of two | ~-1 | | **Measured non-lever:** IREE fuses the pair only under module-wide aggressive fusion, which breaks two other BERT dispatches, and its fused LayerNorm is slower (0.200 vs 0.175 ms standalone). See "Lever 7, measured: not a lever" |
 
 **Measured non-levers:**
+- **One dispatch per LayerNorm** (lever 7): IREE's fused LayerNorm is
+  slower than the pair (0.200 vs 0.175 ms), and the only flag that fuses it
+  is module-wide and breaks two other dispatches.
+- **IREE's multi-use encoding fusion** (the packs folded into the head-split
+  transposes): in the noise once those move i64 words.
 - **`ROCKET_NPU_CORES=3`** is +9 ms (99.2 vs 90.1 ms), bit-identical.
   (That was round-robin placement. Under `home`, the default since
   2026-11-30, N = 3 is flat at 53.5 vs 53.4 ms: ISSUES.md P11.)
@@ -1670,3 +1676,47 @@ f32, ViT-B/16, BLIP, and QDQ BERT `--no-offload --int8-data-tiling all`.
 **What is left of the head split:** K's byte transpose (0.25-0.5 ms) and the
 Q/V packs (0.4-0.5 ms). The multi-use encoding flag is a measured
 non-lever.
+
+## Lever 7, measured: not a lever (2026-11-30)
+
+**The pair.** Each LayerNorm is two CPU dispatches, `reduction_128x768_f32`
+(50 per inference, 3.5 ms of wall):
+- the first dequantizes the NPU output and the int8 residual, adds them and
+  the bias, takes the row sum, and **stores the centered rows as f32**
+  (384 KiB);
+- the second reloads them for the sum of squares, rsqrt, gamma, beta and the
+  quantize.
+
+**Why IREE splits it.** Dispatch formation fuses a reduction into a consumer
+reduction only under `--iree-dispatch-creation-enable-aggressive-fusion`.
+That flag does make every LayerNorm one dispatch (50 -> 25), but it cannot
+be used here. It is module-wide, and two other BERT dispatches stop
+compiling under it:
+- the embedding LayerNorm needs 36 KiB of stack against the 32 KiB limit;
+- an attention zero-point sum fused with its neighbours trips IREE's
+  large-vector check (8192-byte vectors).
+
+**And the fused dispatch is slower anyway.** A standalone LayerNorm with
+BERT's body, built both ways, on the A76s at 4 workers [measured], median of
+10, two runs each:
+
+| build | wall | CPU time |
+|---|---|---|
+| two dispatches (default) | **0.175, 0.176 ms** | 0.47 ms |
+| one dispatch (aggressive fusion) | 0.200, 0.201 ms | 0.62 ms |
+
+IREE's fused dispatch costs a third more CPU time than the two it replaces:
+the f32 round trip it saves is cheaper than what the fused codegen adds. So
+"one dispatch" is not the lever it was assumed to be.
+
+**What would still work, and why it is not done.** A single pass that
+computes the sum and the sum of squares together, `var = E[x^2] - mean^2`,
+is one reduction and one elementwise consumer. IREE fuses that shape by
+default. It changes the numerics, though: f32 cancellation in
+`E[x^2] - mean^2`, and not bit-exact against ORT's two-pass LayerNorm. It
+would have to be gated against f32 and ORT like lever 5, for a ceiling
+below the 1 ms estimate. It is not worth that.
+
+Reproducing: `ln.mlir` (this section's body) compiled with and without
+`--iree-dispatch-creation-enable-aggressive-fusion=true`, then
+`iree-benchmark-module --device=local-task --task_topology_cpu_ids=4,5,6,7`.
