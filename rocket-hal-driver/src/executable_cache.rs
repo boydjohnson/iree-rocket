@@ -49,10 +49,10 @@ use crate::{
     },
     executable::{
         Conv2dExecutable, ElementwiseBinaryExecutable, ElementwiseGeometry,
-        ElementwiseLutExecutable, ElementwiseUnaryExecutable, LutFunction, MatmulExecutable,
-        PackedFilter, PoolingExecutable, RuntimeConv2dDimension, RuntimeConv2dQuantParam,
-        RuntimeElementwiseDimension, RuntimeElementwiseQuantParam, RuntimeMatmulDimension,
-        RuntimePoolingDimension, UkernelShape,
+        ElementwiseLutExecutable, ElementwiseUnaryExecutable, LutFunction, LutTemplate,
+        MatmulExecutable, PackedFilter, PoolingExecutable, RuntimeConv2dDimension,
+        RuntimeConv2dQuantParam, RuntimeElementwiseDimension, RuntimeElementwiseQuantParam,
+        RuntimeMatmulDimension, RuntimePoolingDimension, UkernelShape,
     },
     status,
 };
@@ -215,6 +215,9 @@ fn decode_flatbuffer_shape(data: &[u8]) -> Result<UkernelShape, ()> {
                         schema::Conv2DQuantParam::OUTPUT_ZERO_POINT => {
                             RuntimeConv2dQuantParam::OutputZeroPoint
                         }
+                        schema::Conv2DQuantParam::LUT_INPUT_SCALE => {
+                            RuntimeConv2dQuantParam::LutInputScale
+                        }
                         // Unknown to this runtime: a value from a newer
                         // schema. It still consumed a push-constant ordinal on
                         // the producer's side, so skipping it would shift
@@ -311,6 +314,16 @@ fn decode_flatbuffer_shape(data: &[u8]) -> Result<UkernelShape, ()> {
                 groups: conv_def.groups(),
                 per_channel_scale: conv_def.per_channel_scale(),
                 packed_filter: conv_def.packed_filter().map(decode_packed_filter),
+                lut: match conv_def.lut_function() {
+                    schema::LutFunction::NONE => None,
+                    schema::LutFunction::GELU => Some(LutTemplate {
+                        function: conv::LutFunction::Gelu,
+                        input_scale: conv_def.lut_input_scale(),
+                    }),
+                    // A function from a newer schema: refuse rather than run
+                    // the plain requantization in its place.
+                    _ => return Err(()),
+                },
             };
             executable.validate_template().map_err(|_| ())?;
             Ok(UkernelShape::Conv2d(executable))
@@ -1269,6 +1282,118 @@ mod tests {
             true,
         );
         assert!(decode_flatbuffer_shape(&no_output_scale).is_err());
+    }
+
+    /// A GELU LUT epilogue on the requantized matmul line: `[1, 1, M, K]`
+    /// with M a runtime width, the four BERT push constants.
+    fn encode_lut_conv_executable(lut_input_scale: f32, kernel: u32, height: u32) -> Vec<u8> {
+        let mut builder = flatbuffers::FlatBufferBuilder::new();
+        let runtime_dimensions = builder.create_vector(&[schema::Conv2DDimension::INPUT_WIDTH]);
+        let mut params = vec![
+            schema::Conv2DQuantParam::OUTPUT_SCALE,
+            schema::Conv2DQuantParam::OUTPUT_ZERO_POINT,
+        ];
+        if lut_input_scale == 0.0 {
+            params.push(schema::Conv2DQuantParam::LUT_INPUT_SCALE);
+        }
+        let runtime_quantization = builder.create_vector(&params);
+        let name = builder.create_string("rocket_dynamic_conv_int8_requant_gelu");
+        let conv = schema::Conv2DDef::create(
+            &mut builder,
+            &schema::Conv2DDefArgs {
+                input_width: 0,
+                input_height: height,
+                input_channels: 768,
+                output_channels: 3072,
+                weights_width: kernel,
+                weights_height: kernel,
+                stride: 1,
+                precision: schema::Precision::INT8,
+                input_scale: 1.0,
+                weights_scale: 1.0,
+                output_scale: 0.0,
+                runtime_dimensions: Some(runtime_dimensions),
+                runtime_quantization: Some(runtime_quantization),
+                per_channel_scale: true,
+                lut_function: schema::LutFunction::GELU,
+                lut_input_scale,
+                ..Default::default()
+            },
+        );
+        let export = schema::ExportDef::create(
+            &mut builder,
+            &schema::ExportDefArgs {
+                name: Some(name),
+                kernel_type: schema::KernelDef::Conv2DDef,
+                kernel: Some(conv.as_union_value()),
+            },
+        );
+        let exports = builder.create_vector(&[export]);
+        let executable = schema::ExecutableDef::create(
+            &mut builder,
+            &schema::ExecutableDefArgs {
+                exports: Some(exports),
+            },
+        );
+        schema::finish_executable_def_buffer(&mut builder, executable);
+        let flatbuffer = builder.finished_data();
+        let mut data = vec![0u8; IREE_FLATBUFFER_HEADER_SIZE];
+        data[0..4].copy_from_slice(b"RKT1");
+        data[8..16].copy_from_slice(&(flatbuffer.len() as u64).to_le_bytes());
+        data.extend_from_slice(flatbuffer);
+        data
+    }
+
+    #[test]
+    fn resolves_a_gelu_lut_epilogue() {
+        let data = encode_lut_conv_executable(0.0, 1, 1);
+        let UkernelShape::Conv2d(executable) = decode_flatbuffer_shape(&data).unwrap() else {
+            panic!("expected Conv2d");
+        };
+        let constants: Vec<u8> = [
+            128u32,
+            0.0333f32.to_bits(),
+            (-123i32) as u32,
+            1.6e-5f32.to_bits(),
+        ]
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .collect();
+        let (shape, _) = executable.resolve_shape(&constants).unwrap();
+        let conv::Activation::Lut(epilogue) = shape.activation else {
+            panic!("expected a LUT epilogue, got {:?}", shape.activation);
+        };
+        assert_eq!(epilogue.function, conv::LutFunction::Gelu);
+        assert_eq!(epilogue.input_scale(), 1.6e-5);
+        assert_eq!(epilogue.output_scale(), 0.0333);
+        assert_eq!(
+            shape.precision.quantization().unwrap().output_zero_point,
+            -123
+        );
+        // A static input scale needs no push constant.
+        let fixed = encode_lut_conv_executable(2e-5, 1, 1);
+        let UkernelShape::Conv2d(executable) = decode_flatbuffer_shape(&fixed).unwrap() else {
+            panic!("expected Conv2d");
+        };
+        let (shape, _) = executable.resolve_shape(&constants[..12]).unwrap();
+        assert!(matches!(shape.activation, conv::Activation::Lut(e) if e.input_scale() == 2e-5));
+        // A zero input scale pushed at dispatch is a dispatch that pushed
+        // nothing.
+        let mut zero = constants.clone();
+        zero[12..16].copy_from_slice(&0u32.to_ne_bytes());
+        assert!(decode_flatbuffer_shape(&data).is_ok());
+        let UkernelShape::Conv2d(executable) = decode_flatbuffer_shape(&data).unwrap() else {
+            panic!("expected Conv2d");
+        };
+        assert!(executable.resolve_shape(&zero).is_err());
+    }
+
+    #[test]
+    fn admits_a_lut_epilogue_on_the_matmul_line_only() {
+        // A 3x3 kernel, or an image taller than one row, is not the
+        // requantized matmul path.
+        assert!(decode_flatbuffer_shape(&encode_lut_conv_executable(0.0, 3, 1)).is_err());
+        assert!(decode_flatbuffer_shape(&encode_lut_conv_executable(0.0, 1, 4)).is_err());
     }
 
     #[test]
