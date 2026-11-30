@@ -418,16 +418,23 @@ impl CalibrationSummary {
         })
     }
 
-    /// The warning `compile` and `audit` print, when there is one.
-    pub fn warning(&self) -> Option<String> {
-        self.synthetic.then(|| {
-            format!(
+    /// The warnings `compile` and `audit` print: random inputs, and too
+    /// few samples (`calibrate::FEW_SAMPLES`; a file that records no count
+    /// draws none).
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.synthetic {
+            out.push(format!(
                 "WARNING: the int8 ranges were calibrated on random inputs ({}): the module \
                  runs, but its accuracy is meaningless. Calibrate on a few hundred real \
                  samples before judging accuracy.",
                 self.source
-            )
-        })
+            ));
+        }
+        if self.inputs > 0 && (self.inputs as usize) < calibrate::FEW_SAMPLES {
+            out.push(calibrate::few_samples_warning(self.inputs as usize));
+        }
+        out
     }
 }
 
@@ -442,11 +449,11 @@ impl fmt::Display for CalibrationSummary {
 }
 
 /// The calibration summary of the ranges this build quantizes with, if
-/// any, with the synthetic-input warning printed. Call once the ranges
+/// any, with its warnings printed. Call once the ranges
 /// file exists (after a `--calibration-file` calibration).
 pub fn announce_calibration(args: &QuantizeArgs) -> Option<CalibrationSummary> {
     let summary = CalibrationSummary::read(args.quantize_ranges.as_deref()?)?;
-    if let Some(warning) = summary.warning() {
+    for warning in summary.warnings() {
         eprintln!("{warning}");
     }
     Some(summary)
@@ -566,7 +573,7 @@ impl fmt::Display for QuantizeRecord {
         )?;
         if let Some(c) = &self.calibration {
             writeln!(f, "  {c}")?;
-            if let Some(warning) = c.warning() {
+            for warning in c.warnings() {
                 writeln!(f, "  {warning}")?;
             }
         }
@@ -821,12 +828,11 @@ mod tests {
             summary.to_string(),
             "Calibration: 8 input(s) from synthetic, onnxruntime 1.29.0"
         );
-        assert!(
-            summary
-                .warning()
-                .unwrap()
-                .contains("accuracy is meaningless")
-        );
+        // 8 random inputs: both warnings.
+        let warnings = summary.warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("accuracy is meaningless"));
+        assert!(warnings[1].contains("calibrating on 8 sample(s)"));
 
         // A file from before the field, and one from real images.
         let old = dir.join("old.json");
@@ -837,7 +843,7 @@ mod tests {
         .unwrap();
         let summary = CalibrationSummary::read(&old).unwrap();
         assert_eq!(summary.source, "not recorded");
-        assert_eq!(summary.warning(), None);
+        assert_eq!(summary.warnings(), Vec::<String>::new());
         assert_eq!(CalibrationSummary::read(&dir.join("missing.json")), None);
 
         // The audit's text and JSON carry it.
