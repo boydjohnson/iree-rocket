@@ -174,6 +174,16 @@ pub struct Provenance {
     /// sha256 (hex) over the calibration inputs' own sha256s, one line each,
     /// in the order they were read.
     pub inputs_sha256: String,
+    /// Where the inputs came from, from the `calibration.json` manifest
+    /// `tools/quantize_prepare.py --calibration-out` writes beside them:
+    /// `images: <weights>`, `npy: <file>`, `synthetic`, or `unmarked` for a
+    /// directory without one; several directories join with ` + `.
+    pub calibration_source: String,
+}
+
+/// Whether a `calibration_source` includes random inputs.
+pub fn is_synthetic(source: &str) -> bool {
+    source.split(" + ").any(|part| part == "synthetic")
 }
 
 pub struct RangesFile<'a> {
@@ -242,6 +252,10 @@ impl RangesFile<'_> {
         out.push_str(&format!(
             " \"inputs_sha256\": {},\n",
             python_json_string(&p.inputs_sha256)
+        ));
+        out.push_str(&format!(
+            " \"calibration_source\": {},\n",
+            python_json_string(&p.calibration_source)
         ));
         out.push_str(" \"taps\": [");
         let taps: Vec<String> = self
@@ -315,6 +329,7 @@ pub fn reuse_mismatch(
         ("inputs_sha256", p.inputs_sha256.as_str()),
         ("onnxruntime", p.onnxruntime.as_str()),
         ("machine", p.machine.as_str()),
+        ("calibration_source", p.calibration_source.as_str()),
     ] {
         match text(key) {
             None => return Some(format!("it records no {key}")),
@@ -343,6 +358,15 @@ pub fn reuse_mismatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_is_any_part_of_the_source() {
+        assert!(is_synthetic("synthetic"));
+        assert!(is_synthetic("npy: calib.npy + synthetic"));
+        assert!(!is_synthetic("images: ResNet50_Weights.DEFAULT"));
+        assert!(!is_synthetic("unmarked"));
+        assert!(!is_synthetic("npy: synthetic.npy"));
+    }
 
     #[test]
     fn the_merge_is_min_of_minima_and_max_of_maxima() {
@@ -421,6 +445,7 @@ mod tests {
             intra_op_threads: 1,
             onnx_sha256: "ab".to_string(),
             inputs_sha256: "cd".to_string(),
+            calibration_source: "npy: calib.npy".to_string(),
         };
         let taps = [TapRange {
             index: 0,
@@ -449,6 +474,7 @@ mod tests {
                 intra_op_threads: provenance.intra_op_threads,
                 onnx_sha256: provenance.onnx_sha256.clone(),
                 inputs_sha256: provenance.inputs_sha256.clone(),
+                calibration_source: provenance.calibration_source.clone(),
             };
             f(&mut p);
             reuse_mismatch(&text, "f52aa24b1f8e3efb", &options, 1, &p)
@@ -472,6 +498,11 @@ mod tests {
             other(&|p| p.machine = "aarch64".into())
                 .unwrap()
                 .contains("machine")
+        );
+        assert!(
+            other(&|p| p.calibration_source = "synthetic".into())
+                .unwrap()
+                .contains("calibration_source")
         );
         assert!(
             other(&|p| p.intra_op_threads = 0)
@@ -512,7 +543,7 @@ mod tests {
              false\n },\n \"source\": \"onnxruntime 1.28.0 MinMax (rocket-compiler calibrate)\",\n \
              \"inputs\": 500,\n \"onnxruntime\": \"1.28.0\",\n \"machine\": \"x86_64\",\n \
              \"intra_op_threads\": 1,\n \"onnx_sha256\": \"ab\",\n \"inputs_sha256\": \"cd\",\n \
-             \"taps\": [\n  {\n   \"index\": 0,\n   \"tensor\": \
+             \"calibration_source\": \"npy: calib.npy\",\n \"taps\": [\n  {\n   \"index\": 0,\n   \"tensor\": \
              \"input\",\n   \"min\": -2.1179039478302,\n   \"max\": 2.640000104904175\n  }\n ]\n}\n"
         );
     }

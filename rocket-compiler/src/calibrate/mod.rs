@@ -772,6 +772,39 @@ pub fn calibrate_or_reuse(
     run_calibration(request, library, Some(existing))
 }
 
+/// The `calibration_source` for these inputs: each distinct directory's
+/// `calibration.json` (`tools/quantize_prepare.py`), in order of first use.
+fn calibration_source(inputs: &[PathBuf]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for dir in inputs.iter().map(|p| p.parent().unwrap_or(Path::new(""))) {
+        if !seen.insert(dir.to_path_buf()) {
+            continue;
+        }
+        let manifest = fs::read_to_string(dir.join("calibration.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let field = |k: &str| {
+            manifest
+                .as_ref()
+                .and_then(|m| m.get(k))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let part = match (field("source").as_str(), field("detail")) {
+            ("", _) => "unmarked".to_string(),
+            ("synthetic", _) => "synthetic".to_string(),
+            (source, detail) if detail.is_empty() => source.to_string(),
+            (source, detail) => format!("{source}: {detail}"),
+        };
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    parts.join(" + ")
+}
+
 /// sha256 (hex) over each input's sha256 (hex), one line each, in order.
 fn inputs_digest(inputs: &[PathBuf]) -> Result<String, String> {
     use sha2::{Digest, Sha256};
@@ -813,6 +846,7 @@ fn run_calibration(
             format!("{:x}", Sha256::digest(&onnx_bytes))
         },
         inputs_sha256: inputs_digest(&request.inputs)?,
+        calibration_source: calibration_source(&request.inputs),
     };
     if let Some(existing) = reuse
         && let Ok(text) = fs::read_to_string(existing)
@@ -1163,6 +1197,42 @@ mod tests {
             ..Default::default()
         };
         assert!(taps_pipeline(&bad, Path::new("/tmp/t.json")).is_err());
+    }
+
+    #[test]
+    fn the_source_comes_from_each_directory_manifest() {
+        let dir = std::env::temp_dir().join(format!("rocket-source-{}", std::process::id()));
+        let (img, syn, bare) = (dir.join("img"), dir.join("syn"), dir.join("bare"));
+        for d in [&img, &syn, &bare] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            img.join("calibration.json"),
+            r#"{"version": 1, "source": "images", "detail": "ResNet50_Weights.DEFAULT", "count": 2}"#,
+        )
+        .unwrap();
+        fs::write(
+            syn.join("calibration.json"),
+            r#"{"version": 1, "source": "synthetic", "detail": "random", "count": 1}"#,
+        )
+        .unwrap();
+        let (a, b, c, d) = (
+            img.join("a.npy"),
+            img.join("b.npy"),
+            syn.join("c.npy"),
+            bare.join("d.npy"),
+        );
+        assert_eq!(
+            calibration_source(&[a.clone(), b.clone()]),
+            "images: ResNet50_Weights.DEFAULT"
+        );
+        assert_eq!(calibration_source(&[c.clone()]), "synthetic");
+        assert_eq!(calibration_source(&[d.clone()]), "unmarked");
+        assert_eq!(
+            calibration_source(&[a, c, b, d]),
+            "images: ResNet50_Weights.DEFAULT + synthetic + unmarked"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// The inputs' digest follows their bytes and their order, not their
