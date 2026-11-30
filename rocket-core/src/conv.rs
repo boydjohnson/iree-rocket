@@ -2041,8 +2041,40 @@ impl Shape {
             if self.depthwise { " depthwise" } else { "" }
         );
         debug_assert!(limit.is_multiple_of(OUTPUT_CHANNEL_SLICE_ALIGN));
-        let jobs = self.out_channels.div_ceil(limit);
-        // At most `limit`: `limit` is itself a multiple of the alignment.
+        Ok(self.balanced_channel_slices(self.out_channels.div_ceil(limit)))
+    }
+
+    /// [`Shape::output_channel_slices`], but at least `jobs` slices where
+    /// the channels allow it: the fewest balanced, aligned slices that both
+    /// fit one job each and number at least `jobs`, capped at one slice per
+    /// [`OUTPUT_CHANNEL_SLICE_ALIGN`] channels.
+    ///
+    /// This is a scheduling choice, not a register limit: a matmul whose
+    /// coefficients take longer to stream than a fan-out costs is split so
+    /// each NPU core streams a third of them (ISSUES.md P11,
+    /// [`crate::fc::output_channel_fanout_jobs`]). Every slice is a shape the
+    /// unsplit planner already makes, and the slices are byte ranges of the
+    /// same packed coefficient stream, so the packing does not change.
+    /// `jobs` of 1, or a shape whose precision does not split
+    /// ([`Precision::splits_output_channels`]) or a depthwise one, is
+    /// exactly [`Shape::output_channel_slices`].
+    pub fn output_channel_slices_at_least(
+        &self,
+        jobs: u32,
+    ) -> Result<Vec<ChannelSlice>, PlanError> {
+        let needed = self.output_channel_slices()?;
+        let most = self.out_channels / OUTPUT_CHANNEL_SLICE_ALIGN;
+        let jobs = jobs.min(most);
+        if needed.len() as u32 >= jobs || !self.precision.splits_output_channels() || self.depthwise
+        {
+            return Ok(needed);
+        }
+        Ok(self.balanced_channel_slices(jobs))
+    }
+
+    /// `jobs` slices of one aligned width, the last taking the remainder;
+    /// fewer when the rounded width covers the channels sooner.
+    fn balanced_channel_slices(&self, jobs: u32) -> Vec<ChannelSlice> {
         let width = self
             .out_channels
             .div_ceil(jobs)
@@ -2059,7 +2091,7 @@ impl Shape {
             slices.iter().map(|slice| slice.count).sum::<u32>(),
             self.out_channels
         );
-        Ok(slices)
+        slices
     }
 
     fn whole_channel_slice(&self) -> ChannelSlice {
@@ -3837,6 +3869,18 @@ impl ConvPlan {
         })
     }
 
+    /// This plan re-planned as at least `jobs` output-channel slices
+    /// ([`Shape::output_channel_slices_at_least`]), for spreading over that
+    /// many NPU cores. `self` unchanged (cloned) where the shape cannot be
+    /// split further or already is.
+    pub fn try_split_output_channels(&self, jobs: u32) -> Result<ConvPlan, PlanError> {
+        let slices = self.shape.output_channel_slices_at_least(jobs)?;
+        if slices.len() <= self.channel_slices.len() {
+            return Ok(self.clone());
+        }
+        ConvPlan::plan_channel_slices(self.shape, self.kernels, slices, None)
+    }
+
     fn new_with_cbuf_partition(
         shape: Shape,
         kernels: Kernels,
@@ -4910,6 +4954,61 @@ mod tests {
             assert!(!plan.splits_output_channels());
             assert_eq!(plan.jobs().count(), plan.tiles().len());
         }
+    }
+
+    #[test]
+    fn fanout_slices_are_balanced_and_aligned_inside_one_job() {
+        let counts = |n: u32, jobs: u32| {
+            Shape::try_with_precision(1, 1, 1, 1024, n, Precision::Fp16)
+                .unwrap()
+                .output_channel_slices_at_least(jobs)
+                .unwrap()
+                .iter()
+                .map(|slice| (slice.first, slice.count))
+                .collect::<Vec<_>>()
+        };
+        // Qwen3-0.6B decode's GEMV widths over three cores.
+        assert_eq!(counts(1024, 3), [(0, 352), (352, 352), (704, 320)]);
+        assert_eq!(counts(2048, 3), [(0, 704), (704, 704), (1408, 640)]);
+        assert_eq!(counts(3072, 3), [(0, 1024), (1024, 1024), (2048, 1024)]);
+        // One job asked for is the unsplit shape.
+        assert_eq!(counts(3072, 1), [(0, 3072)]);
+        // Never narrower than one aligned slice.
+        assert_eq!(counts(64, 3), [(0, 32), (32, 32)]);
+        assert_eq!(counts(16, 3), [(0, 16)]);
+        // A shape already past one job keeps its own split when that has
+        // at least as many slices, and is re-balanced when it has fewer.
+        assert_eq!(counts(10000, 3).len(), 3);
+        assert_eq!(counts(10000, 2), counts(10000, 3));
+        assert_eq!(counts(6000, 3), [(0, 2016), (2016, 2016), (4032, 1968)]);
+        // Precisions that never split stay whole.
+        let accumulator =
+            Shape::try_with_precision(1, 1, 1, 1024, 1024, Precision::Fp16Accumulator).unwrap();
+        assert_eq!(
+            accumulator.output_channel_slices_at_least(3).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_fanout_split_plans_each_slice_as_its_own_shape() {
+        let shape = Shape::try_with_precision(1, 1, 1, 1024, 2048, Precision::Fp16).unwrap();
+        let whole = ConvPlan::try_new(shape, [1, 1]).unwrap();
+        assert_eq!(whole.try_split_output_channels(1).unwrap(), whole);
+        let split = whole.try_split_output_channels(3).unwrap();
+        assert_eq!(split.channel_slices().len(), 3);
+        assert_eq!(split.tiles(), whole.tiles());
+        for slice in split.channel_slices() {
+            let own = ConvPlan::try_new(shape.output_channel_slice(*slice), [1, 1]).unwrap();
+            assert_eq!(own.tiles(), split.tiles());
+            assert_eq!(
+                (own.data_banks(), own.weight_banks()),
+                (split.data_banks(), split.weight_banks())
+            );
+        }
+        // Splitting again asks for nothing new.
+        assert_eq!(split.try_split_output_channels(3).unwrap(), split);
+        assert_eq!(split.try_split_output_channels(2).unwrap(), split);
     }
 
     #[test]

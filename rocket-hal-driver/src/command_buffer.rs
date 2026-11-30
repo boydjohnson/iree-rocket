@@ -934,6 +934,110 @@ fn slice_contexts(slices: usize, contexts: usize) -> Vec<usize> {
         .collect()
 }
 
+/// The weight-cache key of context `context`'s coefficient window
+/// `window..end` of the packing `whole` names, and the window's bytes.
+fn window_key(
+    whole: weight_cache::Key,
+    context: usize,
+    window: ChannelSliceOffsets,
+    end: ChannelSliceOffsets,
+) -> (weight_cache::Key, usize) {
+    let bytes = (end.weights - window.weights) as usize;
+    let key = weight_cache::Key {
+        context,
+        window: Some((window.weights as u64, bytes as u64)),
+        ..whole
+    };
+    (key, bytes)
+}
+
+/// Each of `contexts + 1` contexts' window of a split plan's operands
+/// ([`slice_contexts`]): it starts at its first slice's offsets and ends
+/// where the next context's starts, or at `totals`, the whole tensors' end.
+/// Returns `(windows, ends)`, index 0 the home context.
+fn slice_windows(
+    plan: &ConvPlan,
+    contexts: usize,
+    totals: ChannelSliceOffsets,
+) -> (Vec<ChannelSliceOffsets>, Vec<ChannelSliceOffsets>) {
+    let slices = plan.channel_slices();
+    let slice_context = slice_contexts(slices.len(), contexts + 1);
+    let windows: Vec<ChannelSliceOffsets> = (0..=contexts)
+        .map(|context| {
+            let first = slice_context
+                .iter()
+                .position(|&owner| owner == context)
+                .expect("every context runs a slice");
+            plan.channel_slice_offsets(slices[first])
+        })
+        .collect();
+    let ends = (0..=contexts)
+        .map(|context| windows.get(context + 1).copied().unwrap_or(totals))
+        .collect();
+    (windows, ends)
+}
+
+/// `ROCKET_SLICE_SPLIT=0` turns off the fan-out policy's optional channel
+/// splits (`fc::output_channel_fanout_jobs`), leaving only the splits past
+/// one job's channels; `ROCKET_SLICE_SPLIT_MIN_KB` overrides its
+/// coefficient-size floor. `None` when off, else the floor in bytes.
+fn slice_split_floor() -> Option<u64> {
+    static FLOOR: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        if std::env::var("ROCKET_SLICE_SPLIT").is_ok_and(|value| value == "0") {
+            return None;
+        }
+        Some(
+            std::env::var("ROCKET_SLICE_SPLIT_MIN_KB")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map_or(fc::FANOUT_MIN_WEIGHT_BYTES, |kb| kb * 1024),
+        )
+    })
+}
+
+/// `plan` split into one output-channel slice run per context where the
+/// fan-out policy asks for it (`fc::output_channel_fanout_jobs`) and every
+/// sibling's coefficient window is resident or fits the weight cache; `plan`
+/// itself otherwise. An unsplit plan with one context is never touched, so
+/// `ROCKET_NPU_CORES=1` programs are unchanged.
+fn split_for_fanout(
+    cb: &RocketCommandBuffer,
+    plan: fc::Plan,
+    shape: fc::Shape,
+    weights: SliceWeights,
+    totals: ChannelSliceOffsets,
+) -> fc::Plan {
+    let Some(min_weight_bytes) = slice_split_floor() else {
+        return plan;
+    };
+    let available = 1 + cb.fanout_contexts(usize::MAX).len() as u32;
+    let jobs = fc::output_channel_fanout_jobs(shape, available, min_weight_bytes);
+    if jobs as usize <= plan.conv_plan().channel_slices().len() {
+        return plan;
+    }
+    let Ok(split) = plan.try_split_output_channels(jobs) else {
+        return plan;
+    };
+    let contexts = cb.fanout_contexts(split.conv_plan().channel_slices().len());
+    if contexts.is_empty() {
+        return plan;
+    }
+    let (windows, ends) = slice_windows(split.conv_plan(), contexts.len(), totals);
+    let keys: Vec<(weight_cache::Key, usize)> = contexts
+        .iter()
+        .enumerate()
+        .map(|(index, context)| {
+            window_key(weights.key, context.id, windows[index + 1], ends[index + 1])
+        })
+        .collect();
+    if weight_cache::resident_or_room(&keys, weights.generation) {
+        split
+    } else {
+        plan
+    }
+}
+
 /// Bytes allocated past a sibling's window. The jobs read exactly their own
 /// slices (the last slice of a window ends where the next window starts,
 /// the same place the last slice of the tensor ends), so this is margin, not
@@ -994,12 +1098,7 @@ unsafe fn build_slice_replicas(
         .enumerate()
         .map(|(index, context)| {
             let (window, end) = (windows[index + 1], ends[index + 1]);
-            let weight_bytes = (end.weights - window.weights) as usize;
-            let key = weight_cache::Key {
-                context: context.id,
-                window: Some((window.weights as u64, weight_bytes as u64)),
-                ..weights.key
-            };
+            let (key, weight_bytes) = window_key(weights.key, context.id, window, end);
             let weights = match weight_cache::lookup(&key, weights.generation) {
                 Some(buffer) => ReplicaWeights::Packed { buffer, copy: None },
                 None => ReplicaWeights::Packed {
@@ -4313,10 +4412,26 @@ unsafe fn dispatch_impl(
                 }
                 (Some(_), None) => None,
             };
+            let totals = ChannelSliceOffsets {
+                weights: weight_fanout.length as u32,
+                bias: bias_source.1 as u32,
+                output: output_scratch_bytes as u32,
+            };
             let planned = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let plan = row_major_plan
                     .clone()
                     .unwrap_or_else(|| fc::Plan::new(*shape));
+                // A GEMV that streams megabytes of coefficients is split
+                // over the cores even inside one job's channels (P11
+                // fan-out policy, `fc::output_channel_fanout_jobs`) -- when
+                // its slices can fan out and every sibling's window can stay
+                // resident; otherwise the unsplit plan, byte for byte.
+                let plan = match slice_weights {
+                    Some(weights) if slice_fanout_enabled() && weight_cache::enabled() => {
+                        split_for_fanout(cb, plan, *shape, weights, totals)
+                    }
+                    _ => plan,
+                };
                 // The width-1 lowering reads the same input bytes -- M
                 // pixels in raster order -- as a column instead of a row, so
                 // a replica's input bands are bands of rows. That is every
@@ -4354,23 +4469,7 @@ unsafe fn dispatch_impl(
                     let tile_context: Vec<usize> = (0..jobs.len())
                         .map(|job| slice_context[job / tiles])
                         .collect();
-                    // Each context's window starts at its first slice's
-                    // offsets and ends where the next context's starts, or
-                    // at the whole tensor's end.
-                    let windows: Vec<ChannelSliceOffsets> = (0..=contexts.len())
-                        .map(|context| {
-                            let first = first_slice(context).expect("every context runs a slice");
-                            plan.conv_plan().channel_slice_offsets(slices[first])
-                        })
-                        .collect();
-                    let totals = ChannelSliceOffsets {
-                        weights: weight_fanout.length as u32,
-                        bias: bias_source.1 as u32,
-                        output: output_scratch_bytes as u32,
-                    };
-                    let ends: Vec<ChannelSliceOffsets> = (0..=contexts.len())
-                        .map(|context| windows.get(context + 1).copied().unwrap_or(totals))
-                        .collect();
+                    let (windows, ends) = slice_windows(plan.conv_plan(), contexts.len(), totals);
                     let replicas = match slice_weights {
                         Some(weights) if !contexts.is_empty() => unsafe {
                             build_slice_replicas(

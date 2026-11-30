@@ -616,7 +616,7 @@ safe. Three knobs:
 |---|---|
 | `ROCKET_WEIGHT_CACHE=0` | Disable; pack on every dispatch, as before. |
 | `ROCKET_WEIGHT_CACHE=verify` | Pack anyway on a hit and compare against the cached bytes the regcmd reads, failing loudly on any difference. |
-| `ROCKET_WEIGHT_CACHE_MB=N` | Byte budget, default 256 MiB per NPU context. |
+| `ROCKET_WEIGHT_CACHE_MB=N` | Byte budget, default 256 MiB plus 512 MiB per sibling NPU context. |
 
 The driver's host-side work is memory-bound, so on a big.LITTLE part it runs
 several times slower on the little cluster -- 52.4 ms against 13.8 ms for
@@ -650,7 +650,12 @@ and the output is gathered from each context's scratch. A matmul split into
 output-channel slices (ISSUES.md P11) fans out by slice instead: each
 context runs a contiguous run of slices, keeps only those slices'
 coefficients resident (in the weight cache, under that byte window), and
-its output surfaces are copied home before compaction. Driver-private
+its output surfaces are copied home before compaction. At more than one
+context the driver also splits a matmul *inside* one job's channels
+(`fc::output_channel_fanout_jobs`, a policy, not a register limit) into one
+slice run per context when its coefficients are large enough to repay the
+fan-out and every sibling's window fits the weight cache: an LLM decode
+step's GEMVs, for one. At one context nothing is split that was not before. Driver-private
 scratch buffers are pooled across command buffers, which is worth ~1.2x on
 its own at one context.
 
@@ -659,7 +664,9 @@ its own at one context.
 | `ROCKET_NPU_CORES=N` | Worker contexts, 1..=8. Default 1. |
 | `ROCKET_NPU_CORES=auto` | One per NPU core (3 on RK3588). |
 | `ROCKET_FANOUT=0` | Keep every tile of a dispatch on its command buffer's own context. |
-| `ROCKET_SLICE_FANOUT=0` | Keep a channel-split matmul's slices (P11, N past 4096) at home; other fan-out unchanged. |
+| `ROCKET_SLICE_FANOUT=0` | Keep a channel-split matmul's slices (P11, N past 4096) at home; other fan-out unchanged. Also turns off the policy splits below. |
+| `ROCKET_SLICE_SPLIT=0` | Don't split a matmul inside one job's channels just to fan it out (`fc::output_channel_fanout_jobs`); only N past 4096 splits. |
+| `ROCKET_SLICE_SPLIT_MIN_KB=N` | Override the policy's coefficient-size floor, default 1024. |
 | `ROCKET_PLACEMENT=home` | Put every command buffer on context 0; siblings only run fanned-out work. Default is round robin. Use it with N > 1 on compiled models: round robin stages each dispatch's compiled weights onto the sibling every dispatch (Qwen3 decode 362 ms vs 128). |
 | `ROCKET_FANOUT_DIRECT_WEIGHTS=1` | Let tile fan-out copy a compiled (`weights_packed`) coefficient binding to every replica per dispatch, as before P11's fan-out; off by default because it cost ~600 ms on Qwen3 prefill. |
 | `ROCKET_PIN_WORKERS=0` | Let workers float over the big cluster instead of one core each. |

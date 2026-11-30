@@ -60,7 +60,8 @@
 //! ```text
 //! ROCKET_WEIGHT_CACHE=0        disable; pack every dispatch, as before
 //! ROCKET_WEIGHT_CACHE=verify   pack anyway on a hit and compare, loudly
-//! ROCKET_WEIGHT_CACHE_MB=N     cache byte budget, default 256 MiB
+//! ROCKET_WEIGHT_CACHE_MB=N     cache byte budget, default 256 MiB plus
+//!                              512 MiB per sibling context
 //! ```
 
 use std::{
@@ -215,6 +216,12 @@ pub fn verifying() -> bool {
 /// How many NPU contexts share the cache, from `device::create`. Each
 /// context needs its own copy of every packing, so the default budget
 /// scales with it; `ROCKET_WEIGHT_CACHE_MB` overrides the total.
+///
+/// 256 MiB for the home context, as at one context, and 512 MiB for each
+/// sibling: a sibling holds its windows of every channel-split matmul (P11),
+/// which for an LLM decode step is two thirds of the model's projections
+/// spread over two siblings -- 750 MiB for Qwen3-0.6B, head included,
+/// against the 768 MiB that 256 per context allowed.
 pub fn set_contexts(contexts: usize) {
     CONTEXTS.store(contexts.max(1), Ordering::Relaxed);
 }
@@ -227,7 +234,7 @@ fn budget_bytes() -> usize {
         std::env::var("ROCKET_WEIGHT_CACHE_MB")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(256 * CONTEXTS.load(Ordering::Relaxed))
+            .unwrap_or(256 + 512 * (CONTEXTS.load(Ordering::Relaxed) - 1))
             .saturating_mul(1024 * 1024)
     })
 }
@@ -282,6 +289,30 @@ pub fn lookup_other_context(key: &Key, generation: u64) -> Option<Arc<SharedBuff
         cache.copied += 1;
     }
     found
+}
+
+/// Whether every `(key, bytes)` is either resident at `generation` or could
+/// be published alongside the others without passing the budget.
+///
+/// A sibling's window of a fanned-out matmul that the budget refuses is
+/// copied every dispatch instead, which costs more than the fan-out saves,
+/// so the driver's optional channel splits ask first (P11).
+pub fn resident_or_room(keys: &[(Key, usize)], generation: u64) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let cache = lock();
+    let missing: usize = keys
+        .iter()
+        .filter(|(key, _)| {
+            !cache
+                .entries
+                .get(key)
+                .is_some_and(|entry| entry.generation == generation)
+        })
+        .map(|&(_, bytes)| bytes)
+        .sum();
+    cache.bytes.saturating_add(missing) <= budget_bytes()
 }
 
 /// Records a dispatch whose own command buffer already has a recorded write
