@@ -1,8 +1,9 @@
 # One-command int8 compile: the work (2026-11-30)
 
-Status: **issues 1-6 done** (`import_onnx.py --for-int8`,
+Status: **issues 1-7 done** (`import_onnx.py --for-int8`,
 `rocket.source_onnx`, calibration as a library call, `compile --data-type
-int8 --calibration-file`, ranges reuse); the rest planned. This document lists the work needed
+int8 --calibration-file`, ranges reuse, calibration provenance); the rest
+planned. This document lists the work needed
 to make int8 a flag on `compile` instead of a five-command recipe. It
 implements Tier 1 of [onnx-quantization-dx.md](onnx-quantization-dx.md).
 
@@ -235,6 +236,27 @@ file's provenance. `quantize_prepare.py --synthetic-calibration` writes a
 marker the loader recognizes. `compile` prints a warning when calibration
 was synthetic, and `audit` shows it. This is item 2 of the DX doc's
 follow-up list.
+
+**Done (2026-11-30).** The input hash and sample count were already in the
+file (issue 6, and `inputs`). What landed:
+
+- `tools/quantize_prepare.py --calibration-out` writes `calibration.json`
+  beside the `.npy` files for every source: `{"version": 1, "source":
+  "images" | "npy" | "synthetic", "detail": ..., "count": N}`. The
+  accuracy gate's `write_samples` call records `npy: calib.npy`.
+- The calibration reads the manifest in each input's directory and records
+  `calibration_source` in the ranges file, after `inputs_sha256`: `images:
+  <weights>`, `npy: <file>`, `synthetic`, or `unmarked` for a directory
+  with no manifest. Several directories join with ` + `, in order of first
+  use. It is part of the reuse check, so a file from #213 recalibrates.
+- `compile` and `audit` read the summary back from the ranges file they
+  use, whether calibrated in that run or given with `--quantize-ranges`, and
+  print a warning when any part is `synthetic`, including when the file is
+  reused. `audit` prints `Calibration: N input(s) from <source>,
+  onnxruntime <version>` under its quantization section and adds a
+  `calibration` member to `--report-json`.
+- A ranges file from before the field reads as `not recorded` and draws no
+  warning.
 
 ### 8. Errors that say what to do
 

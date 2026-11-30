@@ -379,7 +379,11 @@ logits' spread: int8 moves logits by tenths, not thousandths.
   shape, read in name order. `--calibration-npy` splits an already
   preprocessed `[N, ...]` array, and `--synthetic-calibration N` makes random
   inputs for bring-up only: such a model runs, but its accuracy is
-  meaningless.
+  meaningless. Each source leaves a `calibration.json` beside the `.npy`
+  files; the ranges file records it as `calibration_source` (`images:
+  <weights>`, `npy: <file>`, `synthetic`, or `unmarked` for files written by
+  hand), `audit` prints it, and `compile` and `audit` print a warning for
+  any build whose ranges came from random inputs.
 - **`calibrate` and `compile` take the same `--quantize-*` options.** The
   ranges file holds one range per tap, and which tensors are taps depends on
   `--quantize-residual-skip`, `--quantize-classifier` and

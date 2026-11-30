@@ -386,8 +386,76 @@ pub struct QuantizeDecision {
     pub reason: String,
 }
 
+/// How the ranges a build quantized with were calibrated, read back from
+/// the ranges file (issue 7 of agent-docs/compile-issues.md).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CalibrationSummary {
+    /// Samples onnxruntime ran.
+    pub inputs: u64,
+    /// `calibration_source`, or `not recorded` for a file from before it.
+    pub source: String,
+    pub onnxruntime: String,
+    pub synthetic: bool,
+}
+
+impl CalibrationSummary {
+    /// Reads the summary out of a ranges file; `None` when it cannot be read.
+    pub fn read(ranges: &Path) -> Option<Self> {
+        let text = fs::read_to_string(ranges).ok()?;
+        let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let text = |k: &str| json.get(k).and_then(serde_json::Value::as_str);
+        let source = text("calibration_source")
+            .unwrap_or("not recorded")
+            .to_string();
+        Some(CalibrationSummary {
+            inputs: json
+                .get("inputs")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            synthetic: calibrate::ranges::is_synthetic(&source),
+            source,
+            onnxruntime: text("onnxruntime").unwrap_or("unknown").to_string(),
+        })
+    }
+
+    /// The warning `compile` and `audit` print, when there is one.
+    pub fn warning(&self) -> Option<String> {
+        self.synthetic.then(|| {
+            format!(
+                "WARNING: the int8 ranges were calibrated on random inputs ({}): the module \
+                 runs, but its accuracy is meaningless. Calibrate on a few hundred real \
+                 samples before judging accuracy.",
+                self.source
+            )
+        })
+    }
+}
+
+impl fmt::Display for CalibrationSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Calibration: {} input(s) from {}, onnxruntime {}",
+            self.inputs, self.source, self.onnxruntime
+        )
+    }
+}
+
+/// The calibration summary of the ranges this build quantizes with, if
+/// any, with the synthetic-input warning printed. Call once the ranges
+/// file exists (after a `--calibration-file` calibration).
+pub fn announce_calibration(args: &QuantizeArgs) -> Option<CalibrationSummary> {
+    let summary = CalibrationSummary::read(args.quantize_ranges.as_deref()?)?;
+    if let Some(warning) = summary.warning() {
+        eprintln!("{warning}");
+    }
+    Some(summary)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuantizeRecord {
+    /// How the ranges were calibrated; set by the driver, not the pass.
+    pub calibration: Option<CalibrationSummary>,
     pub decisions: Vec<QuantizeDecision>,
     /// With int8 sections (`rocket.quantize_sections`), what the pass did
     /// with every node, by name; empty when it quantized the whole model.
@@ -474,6 +542,16 @@ impl QuantizeRecord {
             ));
         }
         out.push_str("  ]");
+        if let Some(c) = &self.calibration {
+            out.push_str(&format!(
+                ",\n  \"calibration\": {{\"inputs\": {}, \"source\": {}, \"onnxruntime\": {}, \
+                 \"synthetic\": {}}}",
+                c.inputs,
+                json_string(&c.source),
+                json_string(&c.onnxruntime),
+                c.synthetic
+            ));
+        }
         out
     }
 }
@@ -486,6 +564,12 @@ impl fmt::Display for QuantizeRecord {
             self.count("quantized"),
             self.count("float"),
         )?;
+        if let Some(c) = &self.calibration {
+            writeln!(f, "  {c}")?;
+            if let Some(warning) = c.warning() {
+                writeln!(f, "  {warning}")?;
+            }
+        }
         for d in &self.decisions {
             let node = if d.node.is_empty() {
                 String::new()
@@ -717,6 +801,63 @@ mod tests {
             calibration_inputs(&[dir.join("nope.npy")])
                 .unwrap_err()
                 .contains("no such file")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_calibration_summary_reads_back_and_warns_on_random_inputs() {
+        let dir = scratch("summary");
+        let new = dir.join("new.json");
+        std::fs::write(
+            &new,
+            r#"{"version": 1, "inputs": 8, "onnxruntime": "1.29.0",
+                "calibration_source": "synthetic", "taps": []}"#,
+        )
+        .unwrap();
+        let summary = CalibrationSummary::read(&new).unwrap();
+        assert!(summary.synthetic);
+        assert_eq!(
+            summary.to_string(),
+            "Calibration: 8 input(s) from synthetic, onnxruntime 1.29.0"
+        );
+        assert!(
+            summary
+                .warning()
+                .unwrap()
+                .contains("accuracy is meaningless")
+        );
+
+        // A file from before the field, and one from real images.
+        let old = dir.join("old.json");
+        std::fs::write(
+            &old,
+            r#"{"version": 1, "inputs": 500, "onnxruntime": "1.29.0"}"#,
+        )
+        .unwrap();
+        let summary = CalibrationSummary::read(&old).unwrap();
+        assert_eq!(summary.source, "not recorded");
+        assert_eq!(summary.warning(), None);
+        assert_eq!(CalibrationSummary::read(&dir.join("missing.json")), None);
+
+        // The audit's text and JSON carry it.
+        let record = QuantizeRecord {
+            calibration: CalibrationSummary::read(&new),
+            ..Default::default()
+        };
+        let text = record.to_string();
+        assert!(
+            text.contains("  Calibration: 8 input(s) from synthetic"),
+            "{text}"
+        );
+        assert!(text.contains("  WARNING: the int8 ranges"), "{text}");
+        let json = record.to_json();
+        assert!(
+            json.ends_with(
+                "\"calibration\": {\"inputs\": 8, \"source\": \"synthetic\", \
+                 \"onnxruntime\": \"1.29.0\", \"synthetic\": true}"
+            ),
+            "{json}"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

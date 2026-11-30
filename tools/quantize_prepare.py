@@ -59,6 +59,7 @@ torchvision.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -113,7 +114,16 @@ def refuse_stale(out: Path) -> None:
         raise SystemExit(f"{out} already holds {len(stale)} .npy file(s); calibrate reads them all")
 
 
-def write_samples(samples: np.ndarray, shape: list[int], out: Path) -> None:
+# The manifest `rocket-compiler` reads beside the `.npy` files to record where
+# its calibration inputs came from (`calibration_source` in the ranges file;
+# agent-docs/compile-issues.md issue 7). Its name and `source` values are the
+# contract: `images`, `npy` or `synthetic`.
+MANIFEST = "calibration.json"
+
+
+def write_samples(
+    samples: np.ndarray, shape: list[int], out: Path, source: str, detail: str
+) -> None:
     if list(samples.shape[1:]) != shape[1:]:
         raise SystemExit(
             f"calibration samples are {list(samples.shape[1:])} per sample; "
@@ -124,7 +134,9 @@ def write_samples(samples: np.ndarray, shape: list[int], out: Path) -> None:
     width = max(5, len(str(len(samples) - 1)))
     for i in range(len(samples)):
         np.save(out / f"calib_{i:0{width}d}.npy", samples[i : i + 1].astype(np.float32))
-    print(f"wrote {len(samples)} calibration input(s) to {out}")
+    manifest = {"version": 1, "source": source, "detail": detail, "count": len(samples)}
+    (out / MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n")
+    print(f"wrote {len(samples)} calibration input(s) to {out} ({source})")
 
 
 def onnxruntime_library() -> Path | None:
@@ -215,11 +227,14 @@ def main() -> None:
     if args.calibration_out:
         if args.calibration_dir:
             samples = image_samples(args.calibration_dir, args.calibration_count, args.torchvision_weights)
+            source, detail = "images", args.torchvision_weights
         elif args.calibration_npy:
             samples = np.load(args.calibration_npy)
             print(f"{len(samples)} sample(s) from {args.calibration_npy}")
+            source, detail = "npy", args.calibration_npy.name
         else:
             samples = synthetic_samples(args.synthetic_calibration, shape)
+            source, detail = "synthetic", "random inputs; accuracy is meaningless"
             print(
                 f"WARNING: {len(samples)} RANDOM calibration inputs. The model will run, "
                 "but its accuracy is meaningless.",
@@ -228,7 +243,7 @@ def main() -> None:
         # Without a model (`import_onnx.py --for-int8` prepares it), each
         # sample's shape is its own; `compile --calibration-file` checks it
         # against the model input.
-        write_samples(samples, shape or [1, *samples.shape[1:]], args.calibration_out)
+        write_samples(samples, shape or [1, *samples.shape[1:]], args.calibration_out, source, detail)
 
     lib = onnxruntime_library()
     if lib is not None:
