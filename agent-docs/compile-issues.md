@@ -1,9 +1,9 @@
 # One-command int8 compile: the work (2026-11-30)
 
-Status: **issues 1-7 done** (`import_onnx.py --for-int8`,
+Status: **issues 1-8 done** (`import_onnx.py --for-int8`,
 `rocket.source_onnx`, calibration as a library call, `compile --data-type
-int8 --calibration-file`, ranges reuse, calibration provenance); the rest
-planned. This document lists the work needed
+int8 --calibration-file`, ranges reuse, calibration provenance, errors that
+say what to do); issues 9 and 10 remain. This document lists the work needed
 to make int8 a flag on `compile` instead of a five-command recipe. It
 implements Tier 1 of [onnx-quantization-dx.md](onnx-quantization-dx.md).
 
@@ -269,6 +269,33 @@ file (issue 6, and `inputs`). What landed:
 - **Fewer than about 100 samples:** warn (the accuracy gate calibrates on
   500).
 - **A sample whose shape or dtype doesn't match the input:** name the file.
+
+**Done (2026-11-30).** Each case, as `compile --calibration-file` now
+reports it:
+
+- **No onnxruntime:** unchanged in substance (it already named
+  `--onnxruntime-lib`, `ORT_DYLIB_PATH` and the wheel's copy). It now says
+  `compile --calibration-file` as well as `calibrate`, and names
+  `tools/quantize_prepare.py --print-onnxruntime-lib` and the pip wheel's
+  launcher, which sets `ORT_DYLIB_PATH` itself.
+- **An fp16 import:** was `element type Some(10)`. Now: "this import is
+  fp16 (its input "input" is float16) ... export it as f32
+  (tools/export_onnx.py --precision f32) and import that with
+  tools/import_onnx.py --for-int8".
+- **More than one input:** names the inputs and points a transformer at
+  ORT `quantize_static` (QDQ), compiled without `--data-type`.
+- **Too few samples:** below `calibrate::FEW_SAMPLES` (100), a warning.
+  `compile` and `audit` read it from the ranges file's `inputs`, like the
+  synthetic warning, so it also shows for a reused file or
+  `--quantize-ranges`; `calibrate` prints it after writing.
+- **A bad sample:** shapes print as `[1, 3, 224, 224]` (not
+  `[Some(1), ...]`) with what would fit (`one sample is [1, 3, 224, 224],
+  or a stack of them [N, 3, 224, 224]`), and types by name (`float64 data,
+  but the model input "input" is float32`).
+- **Order:** the model's input, the tap mapping and every `.npy` file are
+  checked before onnxruntime is loaded, so these errors come first even
+  with no onnxruntime on the machine. Each file is read once for both the
+  check and the inputs' hash. A normal build is byte-identical to #214's.
 
 ### 9. Images (deferred)
 

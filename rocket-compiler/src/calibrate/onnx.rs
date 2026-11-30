@@ -14,6 +14,29 @@ use std::{fmt, ops::Range};
 
 /// ONNX `TensorProto.DataType` values this module names.
 pub const FLOAT: i32 = 1;
+pub const FLOAT16: i32 = 10;
+
+/// An ONNX `TensorProto.DataType` by name, for messages.
+pub fn type_name(elem_type: Option<i32>) -> String {
+    let name = match elem_type {
+        None => return "of unknown element type".to_string(),
+        Some(1) => "float32",
+        Some(2) => "uint8",
+        Some(3) => "int8",
+        Some(4) => "uint16",
+        Some(5) => "int16",
+        Some(6) => "int32",
+        Some(7) => "int64",
+        Some(9) => "bool",
+        Some(10) => "float16",
+        Some(11) => "float64",
+        Some(12) => "uint32",
+        Some(13) => "uint64",
+        Some(16) => "bfloat16",
+        Some(other) => return format!("element type {other}"),
+    };
+    name.to_string()
+}
 pub const INT64: i32 = 7;
 
 #[derive(Debug)]

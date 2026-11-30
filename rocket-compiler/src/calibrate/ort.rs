@@ -23,11 +23,12 @@ use crate::ort_bindings::{
     OrtEnv, OrtMemoryInfo, OrtSession, OrtSessionOptions, OrtStatus, OrtValue,
 };
 
-pub const ORT_HELP: &str = "rocket-compiler calibrate runs the model with onnxruntime's shared \
-    library, version 1.23 or later. Pass --onnxruntime-lib or set ORT_DYLIB_PATH to it; the pip \
-    wheel's copy works as is: <site-packages>/onnxruntime/capi/libonnxruntime.so.<version> \
-    (`python -c \"import onnxruntime, os; print(os.path.dirname(onnxruntime.__file__))\"` \
-    prints the directory above capi/)";
+pub const ORT_HELP: &str = "Calibration (`rocket-compiler calibrate`, or `compile \
+    --calibration-file`) runs the model with onnxruntime's shared library, version 1.23 or \
+    later. Pass --onnxruntime-lib or set ORT_DYLIB_PATH to it. \
+    `tools/quantize_prepare.py --print-onnxruntime-lib` prints the one in this Python's \
+    onnxruntime wheel (<site-packages>/onnxruntime/capi/libonnxruntime.so.<version>), and the \
+    rocket-compiler pip wheel's launcher sets ORT_DYLIB_PATH from it itself";
 
 /// The library to load: the flag, then `$ORT_DYLIB_PATH`, then the dynamic
 /// loader's own search (`None`).

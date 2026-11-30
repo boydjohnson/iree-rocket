@@ -275,8 +275,9 @@ pub fn map_tap(graph: &onnx::Graph<'_>, tap: &Tap) -> Result<Mapped, String> {
         && v.elem_type != Some(onnx::FLOAT)
     {
         return Err(format!(
-            "{what}: ONNX tensor {name:?} is element type {:?}, not float",
-            v.elem_type
+            "{what}: ONNX tensor {name:?} is {}, not float32; calibration quantizes from an \
+             f32 model (tools/export_onnx.py --precision f32)",
+            onnx::type_name(v.elem_type)
         ));
     }
     Ok(Mapped { tensor, source })
@@ -473,14 +474,35 @@ fn model_input<'g>(graph: &'g onnx::Graph<'_>) -> Result<&'g onnx::ValueInfo, St
         .iter()
         .filter(|v| graph.initializer(&v.name).is_none())
         .collect();
-    match inputs.as_slice() {
-        [one] => Ok(one),
-        _ => Err(format!(
-            "calibrate feeds one .npy per sample, so it handles single-input models; this one \
-             has {} inputs",
-            inputs.len()
-        )),
+    let [one] = inputs.as_slice() else {
+        let names: Vec<String> = inputs.iter().map(|v| format!("{:?}", v.name)).collect();
+        return Err(format!(
+            "calibration feeds one .npy per sample, so it handles single-input models; this \
+             one has {} inputs ({}). For a transformer, quantize the ONNX model with \
+             onnxruntime's quantize_static (QDQ) and compile that without --data-type \
+             (agent-docs/quantization-byo-measured.md)",
+            inputs.len(),
+            names.join(", ")
+        ));
+    };
+    if one.elem_type == Some(onnx::FLOAT16) {
+        return Err(format!(
+            "this import is fp16 (its input {:?} is float16), and calibration quantizes from \
+             an f32 model: export it as f32 (tools/export_onnx.py --precision f32) and import \
+             that with tools/import_onnx.py --for-int8",
+            one.name
+        ));
     }
+    Ok(one)
+}
+
+/// `[1, 3, 224, 224]`, `?` for a symbolic dimension.
+fn dims_text(dims: &[Option<i64>]) -> String {
+    let parts: Vec<String> = dims
+        .iter()
+        .map(|d| d.map_or("?".to_string(), |d| d.to_string()))
+        .collect();
+    format!("[{}]", parts.join(", "))
 }
 
 /// The samples one `.npy` holds: one array of the input's shape, or a stack
@@ -493,11 +515,12 @@ fn samples(
     let shape = input.shape.as_ref().ok_or("the model input has no shape")?;
     if Some(array.dtype.onnx()) != input.elem_type {
         return Err(format!(
-            "{}: {} data, but the model input {:?} is element type {:?}",
+            "{}: {} data, but the model input {:?} is {}; write the samples as {}",
             path.display(),
             array.dtype,
             input.name,
-            input.elem_type
+            onnx::type_name(input.elem_type),
+            onnx::type_name(input.elem_type),
         ));
     }
     let fits = |dims: &[usize]| {
@@ -518,12 +541,24 @@ fn samples(
             return Ok(array.data.chunks_exact(size).map(<[u8]>::to_vec).collect());
         }
     }
+    let mut stack = shape.clone();
+    if let Some(first) = stack.first_mut() {
+        *first = None;
+    }
     Err(format!(
-        "{}: shape {:?} does not fit the model input {:?} of shape {:?}",
+        "{}: shape {:?} does not fit the model input {:?}: one sample is {}{}",
         path.display(),
         array.shape,
         input.name,
-        shape
+        dims_text(shape),
+        if shape.first() == Some(&Some(1)) {
+            format!(
+                ", or a stack of them {}",
+                dims_text(&stack).replacen('?', "N", 1)
+            )
+        } else {
+            String::new()
+        }
     ))
 }
 
@@ -805,15 +840,35 @@ fn calibration_source(inputs: &[PathBuf]) -> String {
     parts.join(" + ")
 }
 
-/// sha256 (hex) over each input's sha256 (hex), one line each, in order.
-fn inputs_digest(inputs: &[PathBuf]) -> Result<String, String> {
+/// Below this many samples `calibrate` and `compile` warn. The accuracy gate
+/// calibrates on 500 (agent-docs/accuracy-gate-imagenet.md).
+pub const FEW_SAMPLES: usize = 100;
+
+/// The warning for a calibration on `count` samples.
+pub fn few_samples_warning(count: usize) -> String {
+    format!(
+        "WARNING: calibrating on {count} sample(s). Ranges from fewer than {FEW_SAMPLES} can \
+         miss activations the model meets later and clip them; the accuracy gate calibrates \
+         on 500 images from the training distribution."
+    )
+}
+
+/// Reads every input once before onnxruntime is loaded: each must parse and
+/// fit the model input (`samples`), so a bad file is named up front rather
+/// than after hundreds of runs. Returns the inputs' digest -- sha256 (hex)
+/// over each file's sha256 (hex), one line each, in order -- and the number
+/// of samples.
+fn check_inputs(inputs: &[PathBuf], input: &onnx::ValueInfo) -> Result<(String, usize), String> {
     use sha2::{Digest, Sha256};
     let mut all = Sha256::new();
+    let mut count = 0;
     for path in inputs {
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         all.update(format!("{:x}\n", Sha256::digest(&bytes)));
+        let array = npy::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        count += samples(array, input, path)?.len();
     }
-    Ok(format!("{:x}", all.finalize()))
+    Ok((format!("{:x}", all.finalize()), count))
 }
 
 fn run_calibration(
@@ -828,11 +883,39 @@ fn run_calibration(
         return Err("calibrate: no calibration inputs".into());
     }
 
-    // Everything that can fail cheaply first: the tap lists and their
-    // mapping, before onnxruntime is loaded or any input read.
+    // Everything that can fail cheaply first, before onnxruntime is loaded:
+    // the tap lists, the model's one input, the taps' mapping, and every
+    // input file's shape and type.
     let lists = tap_lists(request, library)?;
     let onnx_bytes =
         fs::read(&request.onnx).map_err(|e| format!("--onnx {}: {e}", request.onnx.display()))?;
+    let model = Model::parse(&onnx_bytes).map_err(|e| format!("--onnx: {e}"))?;
+    let input = model_input(&model.graph)?;
+    let model_dir = request
+        .onnx
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut mapped: Vec<Vec<Mapped>> = Vec::new();
+    let mut sources = BTreeSet::new();
+    for list in &lists {
+        let taps = list
+            .taps
+            .iter()
+            .map(|t| map_tap(&model.graph, t))
+            .collect::<Result<Vec<_>, _>>()?;
+        sources.extend(taps.iter().map(|m| m.source.clone()));
+        mapped.push(taps);
+    }
+    let (additions, outputs) = augment(&model, &sources, &model_dir)?;
+    let augmented = model.with_graph_additions(&additions);
+    if let Some(path) = &request.save_augmented {
+        fs::write(path, &augmented)?;
+        eprintln!("calibrate: wrote the augmented model to {}", path.display());
+    }
+    // `compile` warns about too few samples from the ranges file it uses
+    // (`CalibrationSummary`), `calibrate` once it has written its own.
+    let (inputs_sha256, _samples) = check_inputs(&request.inputs, input)?;
 
     // Everything a ranges file records about how it was made, before the
     // expensive part, so an existing file can be checked against it.
@@ -845,7 +928,7 @@ fn run_calibration(
             use sha2::{Digest, Sha256};
             format!("{:x}", Sha256::digest(&onnx_bytes))
         },
-        inputs_sha256: inputs_digest(&request.inputs)?,
+        inputs_sha256,
         calibration_source: calibration_source(&request.inputs),
     };
     if let Some(existing) = reuse
@@ -875,31 +958,6 @@ fn run_calibration(
             ),
         }
     }
-
-    let model = Model::parse(&onnx_bytes).map_err(|e| format!("--onnx: {e}"))?;
-    let model_dir = request
-        .onnx
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
-    let mut mapped: Vec<Vec<Mapped>> = Vec::new();
-    let mut sources = BTreeSet::new();
-    for list in &lists {
-        let taps = list
-            .taps
-            .iter()
-            .map(|t| map_tap(&model.graph, t))
-            .collect::<Result<Vec<_>, _>>()?;
-        sources.extend(taps.iter().map(|m| m.source.clone()));
-        mapped.push(taps);
-    }
-    let (additions, outputs) = augment(&model, &sources, &model_dir)?;
-    let augmented = model.with_graph_additions(&additions);
-    if let Some(path) = &request.save_augmented {
-        fs::write(path, &augmented)?;
-        eprintln!("calibrate: wrote the augmented model to {}", path.display());
-    }
-    let input = model_input(&model.graph)?;
 
     let external = model
         .graph
@@ -1035,6 +1093,9 @@ pub fn run(args: &CalibrateArgs) -> Result<(), Box<dyn Error>> {
     let library = unsafe { Library::load(&lib_path) }?;
     library.setup_global_cl(&[]);
     let calibration = calibrate(&request, &library)?;
+    if calibration.inputs < FEW_SAMPLES {
+        eprintln!("{}", few_samples_warning(calibration.inputs));
+    }
     for (i, variant) in variants.iter().enumerate() {
         fs::write(&variant.output, calibration.to_json(i))
             .map_err(|e| format!("{}: {e}", variant.output.display()))?;
@@ -1235,10 +1296,24 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn float_input(shape: &[i64]) -> onnx::ValueInfo {
+        onnx::ValueInfo {
+            name: "x".to_string(),
+            elem_type: Some(onnx::FLOAT),
+            shape: Some(shape.iter().map(|&d| Some(d)).collect()),
+        }
+    }
+
+    fn f32_npy(shape: &str, values: &[f32]) -> Vec<u8> {
+        let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        npy::tests::npy("<f4", shape, &data)
+    }
+
     /// The inputs' digest follows their bytes and their order, not their
-    /// names, so a renamed copy reuses and a reordered set does not.
+    /// names, so a renamed copy reuses and a reordered set does not; the
+    /// count is of samples, so a stack counts each.
     #[test]
-    fn the_inputs_digest_follows_content_and_order() {
+    fn checked_inputs_digest_by_content_and_order_and_count_samples() {
         let dir = std::env::temp_dir().join(format!("rocket-digest-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let (a, b, c) = (
@@ -1246,17 +1321,76 @@ mod tests {
             dir.join("b.npy"),
             dir.join("copy-of-a.npy"),
         );
-        fs::write(&a, b"first").unwrap();
-        fs::write(&b, b"second").unwrap();
-        fs::write(&c, b"first").unwrap();
-        let ab = inputs_digest(&[a.clone(), b.clone()]).unwrap();
-        assert_eq!(ab, inputs_digest(&[c.clone(), b.clone()]).unwrap());
-        assert_ne!(ab, inputs_digest(&[b.clone(), a.clone()]).unwrap());
-        assert_ne!(ab, inputs_digest(&[a.clone()]).unwrap());
-        fs::write(&b, b"changed").unwrap();
-        assert_ne!(ab, inputs_digest(&[a, b]).unwrap());
-        assert!(inputs_digest(&[dir.join("missing.npy")]).is_err());
+        fs::write(&a, f32_npy("(1, 2)", &[1., 2.])).unwrap();
+        fs::write(&b, f32_npy("(3, 2)", &[3., 4., 5., 6., 7., 8.])).unwrap();
+        fs::write(&c, f32_npy("(1, 2)", &[1., 2.])).unwrap();
+        let input = float_input(&[1, 2]);
+        let (ab, count) = check_inputs(&[a.clone(), b.clone()], &input).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(ab, check_inputs(&[c.clone(), b.clone()], &input).unwrap().0);
+        assert_ne!(ab, check_inputs(&[b.clone(), a.clone()], &input).unwrap().0);
+        assert_ne!(ab, check_inputs(&[a.clone()], &input).unwrap().0);
+        fs::write(&b, f32_npy("(1, 2)", &[9., 9.])).unwrap();
+        assert_ne!(ab, check_inputs(&[a.clone(), b.clone()], &input).unwrap().0);
+        assert!(check_inputs(&[dir.join("missing.npy")], &input).is_err());
+
+        // A bad file is named, with what would have fit.
+        let wide = dir.join("wide.npy");
+        fs::write(&wide, f32_npy("(1, 3)", &[0.; 3])).unwrap();
+        let err = check_inputs(&[a.clone(), wide], &input).unwrap_err();
+        assert!(err.contains("wide.npy: shape [1, 3]"), "{err}");
+        assert!(
+            err.contains("one sample is [1, 2], or a stack of them [N, 2]"),
+            "{err}"
+        );
+        let doubles = dir.join("doubles.npy");
+        fs::write(&doubles, npy::tests::npy("<f8", "(1, 2)", &[0; 16])).unwrap();
+        let err = check_inputs(&[doubles], &input).unwrap_err();
+        assert!(
+            err.contains("doubles.npy: float64 data, but the model input \"x\" is float32; write the samples as float32"),
+            "{err}"
+        );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_model_input_refuses_several_inputs_and_fp16() {
+        let model = |inputs: &[(&str, i32)]| {
+            let mut graph = Vec::new();
+            for (name, t) in inputs {
+                put_value_info(&mut graph, 11, name, *t, &[1, 2]);
+            }
+            let mut model = Vec::new();
+            put_bytes(&mut model, 7, &graph);
+            model
+        };
+        let two = model(&[("input_ids", onnx::INT64), ("attention_mask", onnx::INT64)]);
+        let err = model_input(&Model::parse(&two).unwrap().graph).unwrap_err();
+        assert!(
+            err.contains("this one has 2 inputs (\"input_ids\", \"attention_mask\")"),
+            "{err}"
+        );
+        assert!(err.contains("quantize_static (QDQ)"), "{err}");
+        let half = model(&[("input", onnx::FLOAT16)]);
+        let err = model_input(&Model::parse(&half).unwrap().graph).unwrap_err();
+        assert!(err.contains("this import is fp16"), "{err}");
+        assert!(err.contains("--precision f32"), "{err}");
+        let one = model(&[("input", onnx::FLOAT)]);
+        assert_eq!(
+            model_input(&Model::parse(&one).unwrap().graph)
+                .unwrap()
+                .name,
+            "input"
+        );
+    }
+
+    #[test]
+    fn types_and_shapes_read_as_text() {
+        assert_eq!(onnx::type_name(Some(1)), "float32");
+        assert_eq!(onnx::type_name(Some(10)), "float16");
+        assert_eq!(onnx::type_name(Some(99)), "element type 99");
+        assert_eq!(dims_text(&[Some(1), None, Some(224)]), "[1, ?, 224]");
+        assert!(few_samples_warning(8).contains("calibrating on 8 sample(s)"));
     }
 
     #[test]
