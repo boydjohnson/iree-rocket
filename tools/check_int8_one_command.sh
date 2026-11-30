@@ -11,7 +11,9 @@
 #
 # and a second one-command compile must reuse its ranges file (issue 6) and
 # build the same bytes again. The build must quantize at least one
-# convolution, so a gate that quantized nothing cannot pass.
+# convolution, so a gate that quantized nothing cannot pass. Last,
+# `audit --strict-precision` must report every candidate the quantizer asked
+# for at int8 as running at int8 (agent-docs/onnx-quantization-dx.md).
 #
 # usage: tools/check_int8_one_command.sh ROCKET_COMPILER INPUT.mlir \
 #          [--quantize OPTION]... [-- COMPILE_FLAGS...]
@@ -106,7 +108,14 @@ grep -q '^reusing ' "${work}/again.log" \
 cmp "${work}/first.vmfb" "${work}/one/m.vmfb" \
   || { echo "FAIL: the reused build differs" >&2; status=1; }
 
+log precision "${compiler}" audit --input "${input}" --data-type int8 \
+  --calibration-file "${work}/calib" --ranges-out "${work}/audit.ranges.json" \
+  --strict-precision "${quantize[@]}" "${compile_flags[@]}"
+grep -Eq '^Precision: ([1-9][0-9]*) candidate\(s\) asked for int8; \1 run at int8, 0 do not$' \
+  "${work}/precision.log" \
+  || { echo "FAIL: the audit does not report every int8 candidate at int8" >&2; grep '^Precision' "${work}/precision.log" >&2 || true; status=1; }
+
 if [ "${status}" -eq 0 ]; then
-  echo "ok: one command == calibrate + compile --quantize-ranges ($(grep -o 'rocket-quantize: [^,]*, [^,]*' "${work}/one.log")); reused on the second run"
+  echo "ok: one command == calibrate + compile --quantize-ranges ($(grep -o 'rocket-quantize: [^,]*, [^,]*' "${work}/one.log")); reused on the second run; $(grep '^Precision' "${work}/precision.log")"
 fi
 exit "${status}"

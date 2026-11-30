@@ -1011,6 +1011,7 @@ mod tests {
             operands,
             result_types: vec!["!torch.vtensor<[1,8,4,4],f16>".to_string()],
             outputs: vec![format!("{name}_output_0")],
+            position: String::new(),
         };
         Graph {
             nodes: vec![

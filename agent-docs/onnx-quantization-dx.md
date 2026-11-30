@@ -120,18 +120,38 @@ accuracy gate found one: a per-channel QOperator model verified, compiled
 and ran, with every conv at fp16, because torch-mlir dequantizes a
 per-channel `QLinearConv`. The site counts looked normal.
 
-`rocket-compiler audit` already prints each candidate's actual precision
-(`decisions.rs`). It doesn't print the precision the **source** asked for.
-Proposed:
+**Done (2026-11-30, `rocket-compiler/src/precision.rs`).** The driver
+works out which candidates the model asked to run at int8, from the ONNX
+graph it already reads and the `rocket-quantize` pass's record, with no
+plugin change:
 
-- Each `rocket.plan_decisions` entry gains `source_precision`: the precision
-  the ONNX graph quantized that op to (`int8` when it sits between DQ and Q,
-  otherwise the float type).
-- `audit` flags every candidate where the two differ, with the reason, e.g.
-  `int8 -> fp16: per-channel MatMul weight not claimed` or `int8 -> fp16:
-  Clip between conv and Q not folded`.
-- `--strict-precision` (beside `--strict-offload`) fails the compile on any
-  such downgrade, for users who would rather know than run slow.
+- an integer ONNX op (`QLinearConv`, `QLinearMatMul`, `ConvInteger`,
+  `MatMulInteger`, `QGemm`);
+- a candidate whose activation is a `DequantizeLinear` result, through up to
+  four value-preserving ops (`Pad`, `Reshape`, ...): a QDQ model, or a
+  QOperator one the importer rewrote to QDQ;
+- with `--quantize-ranges`, every node our quantizer quantized: the pass's
+  per-node verdicts with int8 sections, else every named Conv (and the
+  classifier Gemm with `--quantize-classifier`) it did not report float.
+
+It runs at int8 when the planner's rung starts with `int8`. The audit prints
+`Precision: N candidate(s) asked for int8; M run at int8, K do not`, one
+line per downgrade with the planner's status and detail, and a line under
+each downgraded candidate; `--report-json` adds `requested_precision`;
+`--strict-precision` fails `compile` or `audit` on any downgrade. Matching
+is by ONNX node name, or by file position for an import with none.
+
+Measured on the accuracy gate's imports: ORT QDQ ResNet50 (per-tensor and
+per-channel) 54/54 at int8, ORT QDQ MobileNetV2 53/53, our quantizer 53/53,
+and the stale per-channel QOperator imports that silently ran at fp16 --
+the case that motivated this -- 53/53 and 52/52 downgrades, failed by
+`--strict-precision`. Without the flag a module is byte-identical to one
+built before.
+
+What it does not do yet: say *why* a downgrade happened beyond the
+planner's own status (e.g. `per-channel QLinearConv dequantized at
+import`); that would need the import or the matchers to record it. Our
+quantizer's requests need an import with node names.
 
 Same pattern as `--strict-offload`: correct and permissive by default,
 strict on request.
@@ -168,8 +188,8 @@ their scales with our layout, their model as given (least supported).
 The one-command int8 compile that makes tier 1 short is broken into issues
 in [compile-issues.md](compile-issues.md).
 
-1. **`source_precision` in the report + `--strict-precision`.** Small,
-   and it makes every later step measurable. No behaviour change.
+1. **`source_precision` in the report + `--strict-precision`.** Done
+   (requested precision in the audit, `--strict-precision`).
 2. **Synthetic-calibration warning and record.** Done (compile-issues.md
    issue 7).
 3. **int8 MatMul taps in `calibrate`.** Brings transformers onto tier 1;

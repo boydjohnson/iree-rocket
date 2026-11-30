@@ -257,6 +257,15 @@ pub struct CommonArgs {
     #[arg(long)]
     pub strict_offload: bool,
 
+    /// Fail unless every convolution and matmul candidate the model asks to
+    /// run at int8 is planned at an int8 rung. The model asks where a QDQ
+    /// graph feeds the candidate a `DequantizeLinear` (a model quantized
+    /// elsewhere, QOperator included), and wherever `--quantize-ranges`
+    /// quantized it. Without the flag, the audit lists each such downgrade
+    /// (`Precision: ...`) and the build goes on at fp16 or f32.
+    #[arg(long)]
+    pub strict_precision: bool,
+
     /// Fail the compile unless every ONNX node runs on its first-choice
     /// device: the one its `--place` rule names, or, for a node no rule
     /// places, the NPU when the NPU is in the device set. The default policy
