@@ -164,6 +164,9 @@ their scales with our layout, their model as given (least supported).
 
 ## Work this proposes, in order
 
+The one-command int8 compile that makes tier 1 short is broken into issues
+in [compile-issues.md](compile-issues.md).
+
 1. **`source_precision` in the report + `--strict-precision`.** Small,
    and it makes every later step measurable. No behaviour change.
 2. **Synthetic-calibration warning and record.** Small.
