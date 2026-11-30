@@ -1690,6 +1690,10 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
 /// the requantized NPU path, with the bias on the BS plane and `s2 / c` in
 /// the output scale. What stays on the CPU moves bytes.
 ///
+/// Only where the projection may go to the NPU: under `rocket.no_npu`
+/// (`--cpu`, `--no-offload`) or a `--place` rule that keeps it off, the
+/// chain is left as it is, as the other offload-only rewrites leave theirs.
+///
 /// Not bit-exact, by design: the `Q1`/`DQ1` round trip is gone, so the
 /// output is rounded once, to `s2 / c`, instead of first to `s1` and then to
 /// `s2` -- closer to the float model, and away from ORT's emulation of the
@@ -1790,6 +1794,13 @@ struct FoldProjectionBias : public OpRewritePattern<QuantizeAffineOp> {
     if (!matmul || matmul.hasUserDefinedMaps() ||
         productType.getDimSize(0) != 1 ||
         ShapedType::isDynamic(productType.getDimSize(2))) {
+      return failure();
+    }
+    // Offload-only. On the CPU IREE fuses the int8 transpose into the
+    // projection's own dispatch, which then misses the data-tiled int8
+    // ukernel: QDQ BERT `--no-offload --int8-data-tiling all` went 68 ->
+    // 144 ms with the fold.
+    if (rocketSectionRefusal(matmul) || rocketFloatNumerics(matmul)) {
       return failure();
     }
     int64_t channels = productType.getDimSize(2);
