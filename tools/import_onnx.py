@@ -79,10 +79,21 @@ That was ISSUES.md C14, the HuggingFace float16-converter ViT.
 back, and `widen_half_reduce_mean` does the same for any other f16
 `ReduceMean`, which torch-mlir sums in f16; `tools/fixtures/c14_half_layernorm.py`
 reproduces both. The oracle is still built from `<stem>.pinned.onnx`, the
-model as shipped; the rewrite goes to `<stem>.widened.onnx`, written only when
-something was widened, and that is what gets imported. Native
+model as shipped; the rewrite goes to `<stem>.rewritten.onnx`, written only when
+something was rewritten, and that is what gets imported. Native
 `LayerNormalization` is not affected, and no model the survey imports has
 either pattern, so neither rewrite changes their `.mlir`.
+
+**Slice a constant-index `Gather`, don't gather it.** torch-mlir lowers every
+`Gather` to a per-element gather loop, and IREE recomputes each element's
+source offset in it -- with a run-time divide when the data has a symbolic
+dim. A scalar constant index is only a window, so `slice_constant_gathers`
+writes it as `Slice` + `Squeeze`, which IREE folds into the consumer as an
+offset. ISSUES.md P15: BLIP's QKV head split, 36 gathers over a
+`[1, N, 3, 12, 64]` reshape; `tools/fixtures/p15_constant_gather.py`
+reproduces it. Bit-identical (it is a copy either way), and shape arithmetic
+(`Gather(Shape(x), k)`) is left alone. It goes into `<stem>.rewritten.onnx`
+too.
 
 ## ONNX Runtime *optimized* exports (com.microsoft contrib ops)
 
@@ -537,7 +548,7 @@ def widen_half_layernorm(model) -> int:
     The result is for the importer, not for ORT: ORT's LayerNormFusion fuses
     the widened chain, absorbs its input `Cast`, and then refuses the graph
     for mixing f16 and f32. `main` builds the oracle from the unwidened
-    `<stem>.pinned.onnx` and imports `<stem>.widened.onnx`. A chain that does not match exactly is
+    `<stem>.pinned.onnx` and imports `<stem>.rewritten.onnx`. A chain that does not match exactly is
     left alone (and its `ReduceMean`s still go through `widen_half_reduce_mean`).
 
     Needs element types, so call it after shape inference (or with
@@ -706,6 +717,130 @@ def widen_half_reduce_mean(model) -> int:
 def widen_half_precision(model) -> tuple[int, int]:
     """Both rewrites, in the order they must run: (LayerNorms, ReduceMeans)."""
     return widen_half_layernorm(model), widen_half_reduce_mean(model)
+
+
+# Element types a shape computation carries: `Gather(Shape(x), k)` and its
+# kin are scalar extracts that torch-mlir folds into `aten.size.int`, not
+# data movement, and stay as they are.
+INDEX_TYPES = (6, 7)  # TensorProto.INT32, TensorProto.INT64
+
+
+def slice_constant_gathers(model) -> int:
+    """Rewrites `Gather(data, k)` with a constant scalar `k` as `Squeeze(Slice(data, k, k+1))`.
+
+    ISSUES.md P15. torch-mlir lowers every `onnx.Gather` to a gather: a
+    `linalg.generic` over the result that recomputes each element's source
+    offset with `tensor.extract`. IREE names the dispatch
+    `elementwise_broadcast_*` and, when a dim of `data` is not a constant,
+    delinearizes the offset with a run-time divide per element. BLIP's
+    vision attention splits Q, K and V out of a `[1, N, 3, 12, 64]` reshape
+    with three such gathers per layer, and at a symbolic image size N is a
+    run-time value: 46.8 ms of those dispatches at 384, against 12.5 ms with
+    N the constant 577 (where the divides are multiplies). A constant index
+    is only a window, though, and `Slice` + `Squeeze` say so:
+    `tensor.extract_slice` + `tensor.collapse_shape`, which IREE folds into
+    the consumer as an offset -- the same dispatch becomes the transpose
+    after it, with no index arithmetic at all, static or symbolic.
+    `tools/fixtures/p15_constant_gather.py` reproduces both forms.
+
+    The copy is exact either way, so the result is bit-identical. Only a
+    gather whose index is a scalar initializer or `Constant`, on the default
+    domain, whose `data` has a known rank and a non-index element type: a
+    1-element index *tensor* keeps its axis and is left alone, and so is
+    shape arithmetic (`INDEX_TYPES`). A negative index is taken from the end,
+    as Gather does. The `Squeeze` keeps the gather's name and output, so
+    `rocket.onnx.node_outputs` and any `--place` rule naming the tensor still
+    find it; the `Slice` is `<name>/slice`.
+
+    Needs element types and ranks, so call it after shape inference (or with
+    `value_info` pinned); it declares `value_info` for each new edge so the
+    contrib path, which does not re-infer, still types it. Returns the number
+    of gathers rewritten.
+    """
+    from onnx import helper, numpy_helper
+
+    graph = model.graph
+    w = _Widener(model)
+    opset = next(
+        (o.version for o in model.opset_import if o.domain in ("", "ai.onnx")), 0
+    )
+    taken = {i.name for i in graph.initializer} | {o for n in graph.node for o in n.output}
+
+    def fresh(name: str) -> str:
+        base, n = name, 1
+        while name in taken:
+            name, n = f"{base}_{n}", n + 1
+        taken.add(name)
+        return name
+
+    def int64s(name: str, values: list[int]) -> str:
+        name = fresh(name)
+        graph.initializer.append(helper.make_tensor(name, 7, [len(values)], values))
+        return name
+
+    rewritten = []
+    count = 0
+    indices = set()
+    for index, node in enumerate(graph.node):
+        info = w.values.get(node.input[0]) if node.input else None
+        constant = w.constants.get(node.input[1]) if len(node.input) > 1 else None
+        if (
+            node.op_type != "Gather"
+            or node.domain not in ("", "ai.onnx")
+            or constant is None
+            or len(constant.dims) != 0
+            or constant.data_type not in INDEX_TYPES
+            or info is None
+            or not info.type.tensor_type.HasField("shape")
+            or w.types.get(node.input[0]) in INDEX_TYPES
+        ):
+            rewritten.append(node)
+            continue
+        dims = info.type.tensor_type.shape.dim
+        rank = len(dims)
+        axis = next((a.i for a in node.attribute if a.name == "axis"), 0)
+        axis = axis + rank if axis < 0 else axis
+        if not 0 <= axis < rank:
+            rewritten.append(node)
+            continue
+        k = int(numpy_helper.to_array(constant).reshape(-1)[0])
+        # Gather takes k < 0 from the end; so does Slice, but its end bound
+        # k + 1 is 0 at k = -1, which Slice would also count from the end.
+        end = k + 1 if k != -1 else 2**63 - 1
+        count += 1
+        indices.add(node.input[1])
+        name = node.name or f"Gather_{index}"
+        window = fresh(f"{node.output[0]}/slice")
+        axes = int64s(f"{name}/axes", [axis])
+        rewritten.append(
+            helper.make_node(
+                "Slice",
+                [node.input[0], int64s(f"{name}/starts", [k]), int64s(f"{name}/ends", [end]), axes],
+                [window],
+                name=f"{name}/slice",
+            )
+        )
+        if opset >= 13:
+            squeeze = helper.make_node("Squeeze", [window, axes], [node.output[0]], name=name)
+        else:
+            squeeze = helper.make_node("Squeeze", [window], [node.output[0]], name=name, axes=[axis])
+        rewritten.append(squeeze)
+        shaped = type(info)()
+        shaped.CopyFrom(info)
+        shaped.name = window
+        shaped.type.tensor_type.shape.dim[axis].Clear()
+        shaped.type.tensor_type.shape.dim[axis].dim_value = 1
+        graph.value_info.append(shaped)
+    if count:
+        del graph.node[:]
+        graph.node.extend(rewritten)
+        # The index initializers nothing reads any more (a `Constant` node is
+        # left for the importer's dead-code elimination).
+        read = {i for n in graph.node for i in n.input} | {o.name for o in graph.output}
+        unread = [i for i in graph.initializer if i.name in indices and i.name not in read]
+        for initializer in unread:
+            graph.initializer.remove(initializer)
+    return count
 
 
 def infer_symbolic_shapes(model):
@@ -1310,12 +1445,16 @@ def main() -> None:
     # rewrite of it (and ORT cannot load the rewrite anyway -- its
     # LayerNormFusion fuses the widened chain and mistypes the input Cast).
     widened = widen_half_precision(model)
-    imported = pinned
     if any(widened):
         print(
             f"    widened {widened[0]} decomposed f16 LayerNorm(s) and {widened[1]} other "
             "f16 ReduceMean(s) to f32 (ISSUES.md C14)"
         )
+    sliced = slice_constant_gathers(model)
+    if sliced:
+        print(f"    {sliced} constant-index Gather(s) rewritten as Slice + Squeeze (ISSUES.md P15)")
+    imported = pinned
+    if any(widened) or sliced:
         if not contrib:
             # Re-derive the new edges rather than trust the copied value_info.
             del model.graph.value_info[:]
@@ -1323,13 +1462,13 @@ def main() -> None:
             if ranges:
                 model = infer_symbolic_shapes(model)
             onnx.checker.check_model(model)
-        imported = args.out_dir / f"{stem}.widened.onnx"
+        imported = args.out_dir / f"{stem}.rewritten.onnx"
         onnx.save(
             model,
             str(imported),
             save_as_external_data=contrib,
             all_tensors_to_one_file=True,
-            location=f"{stem}.widened.onnx_data" if contrib else None,
+            location=f"{stem}.rewritten.onnx_data" if contrib else None,
         )
 
     samples = {
