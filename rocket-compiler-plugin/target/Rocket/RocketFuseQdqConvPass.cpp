@@ -113,6 +113,7 @@
 #include "RocketSections.h"
 #include "RocketShapeQueries.h"
 #include "iree/compiler/Dialect/LinalgExt/IR/LinalgExtOps.h"
+#include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -1663,6 +1664,64 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
   }
 };
 
+/// `linalg.transpose` of int8 `codes`, moved as 64-bit words when it can be.
+///
+/// A head split that keeps the innermost dimension in place (Q and V,
+/// `[1, M, 12, 64] -> [1, 12, M, 64]`) only moves whole 64-byte rows, but
+/// IREE's CPU codegen moves an i8 transpose a byte at a time: 51 us a call
+/// in QDQ BERT, 80 us standalone. Bitcast to i64, transpose eight times
+/// fewer elements, and bitcast back: 24 us standalone, the same bytes.
+/// `iree_tensor_ext.bitcast` is cloned into the transpose's dispatch, so
+/// it costs no copy of its own. A permutation that moves the innermost
+/// dimension (K, `[1, M, 12, 64] -> [1, 12, 64, M]`) is a real byte
+/// transpose and stays i8.
+static Value transposeCodes(PatternRewriter &rewriter, Location loc,
+                            Value codes, ArrayRef<int64_t> permutation) {
+  auto type = cast<RankedTensorType>(codes.getType());
+  int64_t rank = type.getRank();
+  int64_t inner = rank > 0 ? type.getDimSize(rank - 1) : ShapedType::kDynamic;
+  constexpr int64_t kWordBytes = 8;
+  if (rank == 0 || permutation.back() != rank - 1 ||
+      ShapedType::isDynamic(inner) || inner % kWordBytes != 0) {
+    Value empty = tensor::EmptyOp::create(
+        rewriter, loc, permutedSizes(rewriter, loc, codes, permutation),
+        type.getElementType());
+    return linalg::TransposeOp::create(rewriter, loc, codes, empty, permutation)
+        .getResult()[0];
+  }
+  Type i64 = rewriter.getI64Type();
+  auto dynamicDims = [&](Value value) {
+    SmallVector<Value> dims;
+    auto valueType = cast<RankedTensorType>(value.getType());
+    for (int64_t d = 0; d < valueType.getRank(); ++d) {
+      if (valueType.isDynamicDim(d)) {
+        dims.push_back(tensor::DimOp::create(rewriter, loc, value, d));
+      }
+    }
+    return dims;
+  };
+  SmallVector<int64_t> wordShape(type.getShape());
+  wordShape.back() = inner / kWordBytes;
+  auto wordType = RankedTensorType::get(wordShape, i64);
+  // Only the innermost (static) extent changes, so a bitcast's dynamic
+  // extents are its source's.
+  SmallVector<Value> sourceDims = dynamicDims(codes);
+  Value words = IREE::TensorExt::BitCastOp::create(
+      rewriter, loc, wordType, codes, sourceDims, sourceDims);
+  Value empty = tensor::EmptyOp::create(
+      rewriter, loc, permutedSizes(rewriter, loc, words, permutation), i64);
+  Value moved =
+      linalg::TransposeOp::create(rewriter, loc, words, empty, permutation)
+          .getResult()[0];
+  auto movedType = cast<RankedTensorType>(moved.getType());
+  SmallVector<int64_t> byteShape(movedType.getShape());
+  byteShape.back() = inner;
+  SmallVector<Value> movedDims = dynamicDims(moved);
+  return IREE::TensorExt::BitCastOp::create(
+      rewriter, loc, RankedTensorType::get(byteShape, type.getElementType()),
+      moved, movedDims, movedDims);
+}
+
 /// A QDQ transformer's Q/K/V projection and the head split after it, made
 /// one requantization on the NPU and a layout change on the CPU. ORT's
 /// `quantize_static` adds a projection's bias after the matmul output's own
@@ -1905,14 +1964,8 @@ struct FoldProjectionBias : public OpRewritePattern<QuantizeAffineOp> {
                      withElementType(reshape.getResult().getType(), i8),
                      requant->getResult(0), reshape.getShape())
                      .getResult();
-    Value splitEmpty = tensor::EmptyOp::create(
-        rewriter, loc, permutedSizes(rewriter, loc, codes,
-                                     transpose.getPermutation()),
-        i8);
-    Value heads = linalg::TransposeOp::create(rewriter, loc, codes, splitEmpty,
-                                              transpose.getPermutation())
-                      .getResult()[0];
-    rewriter.replaceOp(quant, heads);
+    rewriter.replaceOp(quant, transposeCodes(rewriter, loc, codes,
+                                             transpose.getPermutation()));
     return success();
   }
 };
@@ -1933,7 +1986,8 @@ struct RocketFuseQdqConvPass
 
   void getDependentDialects(DialectRegistry &registry) const final {
     registry.insert<arith::ArithDialect, linalg::LinalgDialect,
-                    math::MathDialect, tensor::TensorDialect>();
+                    math::MathDialect, tensor::TensorDialect,
+                    IREE::TensorExt::IREETensorExtDialect>();
   }
 
   void runOnOperation() final {
