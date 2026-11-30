@@ -148,6 +148,33 @@ rewrites each of those nodes as the DequantizeLinear -> op -> QuantizeLinear
 it computes, in ONNX Runtime's QDQ shape, which is what the Rocket int8
 rewrites claim. The oracle is built from the rewritten model.
 
+## Preparing for int8: `--for-int8`
+
+`--for-int8` first writes `<out-dir>/<stem>.prepared.onnx`, the model with
+its batch pinned to 1 and onnxruntime's `quant_pre_process` run on it, and
+imports that. `onnx_prepare.py` does it, the same helper
+`quantize_prepare.py --output` calls, so the two write the same bytes.
+Calibration maps its taps to ONNX tensors by op ordinal, so the ranges have
+to come from the graph that was imported, and `quant_pre_process` changes
+the graph. Preparation pins every symbolic dim on the graph boundary to 1,
+so `--for-int8` takes no `--dim`. It is not the default: it changes the
+float graph, and fp16 modules from prepared imports are not yet shown to be
+unchanged (agent-docs/compile-issues.md, issue 1).
+
+## The source ONNX: `rocket.source_onnx`
+
+Every import stamps its module with
+`rocket.source_onnx = {path = "...", sha256 = "..."}`, naming the ONNX file
+the importer read -- `<stem>.pinned.onnx`, or `<stem>.rewritten.onnx` when a
+rewrite above fired -- by its path relative to the `.mlir` and the SHA-256 of
+its bytes (the `.onnx` file only, not an external-data file beside it). That
+is the graph the module's ops came from, op for op, and it lives in the
+out-dir, so the out-dir can be moved as a whole. A shape set's spliced module
+names the model given on the command line instead, the graph every body is
+a pinning of; each body's own import under `<stem>.shapes/<tag>/` keeps the
+exact file it read. `compile` will use it to find the model to calibrate
+(agent-docs/compile-issues.md, issue 2).
+
     tools/import_onnx.py model.onnx --out-dir vit \\
         --dim batch_size=1 --dim num_channels=3 --dim height=224 --dim width=224
 
@@ -164,6 +191,7 @@ or behind an `iree-import-onnx` on PATH.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -1018,6 +1046,70 @@ def bind_symbolic_dims(
 
 
 SHAPE_SET_ATTR = "rocket.shape_set"
+SOURCE_ONNX_ATTR = "rocket.source_onnx"
+
+
+def add_module_attr(module: str, attr: str) -> str:
+    """The top-level `module` line with `attr` added to its attribute dict."""
+    if module.startswith("module attributes {"):
+        return module.replace("module attributes {", f"module attributes {{{attr}, ", 1)
+    if module.rstrip() == "module {":
+        return f"module attributes {{{attr}}} {{"
+    raise SystemExit(f"error: unexpected module header: {module[:80]!r}")
+
+
+def drop_module_attr(module: str, name: str) -> str:
+    """The `module` line without the `name = {...}` entry `add_module_attr` put there.
+
+    Only for a dict value with no dict nested in it, which is what
+    `source_onnx_attr` writes.
+    """
+    entry = re.escape(name) + r' = \{(?:"(?:[^"\\]|\\.)*"|[^"}])*\}'
+    module = re.sub(r"module attributes \{" + entry + r"\} \{", "module {", module, count=1)
+    module = re.sub(entry + ", ", "", module, count=1)
+    return re.sub(", " + entry, "", module, count=1)
+
+
+def mlir_string(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def source_onnx_attr(onnx_path: Path, mlir: Path) -> str:
+    rel = Path(os.path.relpath(Path(onnx_path).resolve(), Path(mlir).resolve().parent)).as_posix()
+    return (
+        f"{SOURCE_ONNX_ATTR} = {{path = {mlir_string(rel)}, "
+        f"sha256 = {mlir_string(file_sha256(onnx_path))}}}"
+    )
+
+
+def stamp_source_onnx(mlir: Path, onnx_path: Path) -> str:
+    """Adds `rocket.source_onnx` naming `onnx_path` to `mlir`'s module, in place.
+
+    Rewrites the one `module` line and streams the rest, since a `.mlir` with
+    its weights inline runs to hundreds of megabytes. Returns the attribute.
+    """
+    attr = source_onnx_attr(onnx_path, mlir)
+    stamped = mlir.with_name(mlir.name + ".stamping")
+    done = False
+    with open(mlir, encoding="utf-8") as src, open(stamped, "w", encoding="utf-8") as dst:
+        for line in src:
+            if not done and line.startswith("module"):
+                line = add_module_attr(drop_module_attr(line.rstrip("\n"), SOURCE_ONNX_ATTR), attr) + "\n"
+                done = True
+            dst.write(line)
+    if not done:
+        stamped.unlink()
+        raise SystemExit(f"error: {mlir}: no top-level module to stamp")
+    os.replace(stamped, mlir)
+    return attr
 
 
 def parse_dim_value(entry: str, value: str):
@@ -1192,14 +1284,8 @@ def splice_shape_set(parts: list[dict], tags: list[str], bodies_attr: str) -> st
         if end is None:
             end = renamed[n_pre + n_body]
         post += [l for l in renamed[n_pre + n_body + 1 :] if l.strip()]
-    module = first["module"]
     attr = f"{SHAPE_SET_ATTR} = {{entry = \"{entry}\", bodies = {bodies_attr}}}"
-    if module.startswith("module attributes {"):
-        module = module.replace("module attributes {", f"module attributes {{{attr}, ", 1)
-    elif module.rstrip() == "module {":
-        module = f"module attributes {{{attr}}} {{"
-    else:
-        raise SystemExit(f"error: unexpected module header: {module[:80]!r}")
+    module = add_module_attr(first["module"], attr)
     return "\n".join(pre + [module] + body + [end] + post + [first["resources"]]) + "\n"
 
 
@@ -1242,7 +1328,11 @@ def import_shape_set(args, varying, shapes) -> None:
         print(f"\n== {shape['tag']}: {' '.join(shape['dims'])}", flush=True)
         subprocess.run(command, check=True)
         mlir = sub / f"{stem}.mlir"
-        parts.append(module_parts(mlir.read_text(), mlir))
+        part = module_parts(mlir.read_text(), mlir)
+        # Each body names the pinned file it read, which differs per shape;
+        # the spliced module gets one attribute of its own below.
+        part["module"] = drop_module_attr(part["module"], SOURCE_ONNX_ATTR)
+        parts.append(part)
         manifest.append({"tag": shape["tag"], "dims": shape["dims"], "dir": str(sub.relative_to(args.out_dir))})
 
     # Which input dims each varying name sits on, from the graph's own inputs.
@@ -1274,6 +1364,7 @@ def import_shape_set(args, varying, shapes) -> None:
         )
     mlir = args.out_dir / f"{stem}.mlir"
     mlir.write_text(splice_shape_set(parts, [s["tag"] for s in shapes], f"[{', '.join(bodies)}]"))
+    stamp_source_onnx(mlir, args.model)
     (args.out_dir / f"{stem}.shapes.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"\nspliced {len(shapes)} specialization(s) -> {mlir} ({mlir.stat().st_size / 1e6:.0f} MB)")
     for m in manifest:
@@ -1315,7 +1406,20 @@ def main() -> None:
         "what an opset-11 export needs for its MaxPool to legalize",
     )
     parser.add_argument("--skip-oracle", action="store_true")
+    parser.add_argument(
+        "--for-int8",
+        action="store_true",
+        help="prepare the model for int8 first (batch pinned to 1, onnxruntime's "
+        "quant_pre_process), write it to <out-dir>/<stem>.prepared.onnx and import that; "
+        "the same bytes as quantize_prepare.py --output",
+    )
     args = parser.parse_args()
+
+    if args.for_int8 and args.dim:
+        raise SystemExit(
+            "error: --for-int8 pins every symbolic dim on the graph boundary to 1 "
+            "(onnxruntime's quantization tools want a static batch); it takes no --dim"
+        )
 
     plan = shape_set_plan(args.dim)
     if plan is not None:
@@ -1362,8 +1466,18 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     stem = args.model.stem
 
-    print(f"[1/3] pinning {args.model}")
-    model = onnx.load(str(args.model))
+    source = args.model
+    if args.for_int8:
+        from onnx_prepare import prepare
+
+        source = args.out_dir / f"{stem}.prepared.onnx"
+        if source.resolve() == args.model.resolve():
+            raise SystemExit(f"error: --for-int8 would overwrite its input {args.model}")
+        print(f"[0/3] preparing for int8 (batch pinned to 1, quant_pre_process) -> {source}")
+        prepare(args.model, source)
+
+    print(f"[1/3] pinning {source}")
+    model = onnx.load(str(source))
     expanded = expand_qoperator_ops(model)
     if expanded:
         drop_unused_microsoft_opset(model)
@@ -1546,6 +1660,7 @@ def main() -> None:
             f"    bound {', '.join(f'{n}={lo}:{hi if hi else chr(63)}' for n, (lo, hi) in sorted(ranges.items()))} "
             f"on {bound} argument(s)"
         )
+    print(f"    {stamp_source_onnx(mlir, imported)}")
     print(f"    {mlir.stat().st_size / 1e6:.0f} MB")
     print(
         f"\nnext: rocket-compiler audit --input {mlir}\n"

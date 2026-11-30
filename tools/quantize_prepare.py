@@ -13,6 +13,8 @@ quantize anything:
   1. **The prepared model.** It pins the batch to 1, then runs onnxruntime's
      `quant_pre_process` (symbolic shape inference and ORT's basic graph
      optimizations). That is the model you import, calibrate and compile.
+     `tools/onnx_prepare.py` does it, the same helper
+     `tools/import_onnx.py --for-int8` calls, so both write the same bytes.
      The output is byte-identical to what
      `tools/quantize_onnx_int8.py --keep-prepared` writes, so ranges and
      modules made from it match the Python-quantized reference.
@@ -49,52 +51,17 @@ from __future__ import annotations
 
 import argparse
 import sys
-import tempfile
 from pathlib import Path
 
 import numpy as np
 import onnx
-from onnx import shape_inference
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+# The model half lives in onnx_prepare, which import_onnx.py --for-int8 shares.
+from onnx_prepare import pin_batch, prepare  # noqa: E402,F401
+
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-
-
-def pin_batch(model: onnx.ModelProto) -> onnx.ModelProto:
-    """Replace every symbolic dim on the graph boundary with 1 and re-infer.
-
-    The same function as `quantize_onnx_int8.pin_batch`, kept separate so
-    the frozen reference script stays self-contained.
-    """
-
-    def pin(values) -> None:
-        for value in values:
-            for dim in value.type.tensor_type.shape.dim:
-                if dim.HasField("dim_param"):
-                    dim.ClearField("dim_param")
-                    dim.dim_value = 1
-
-    pin(model.graph.input)
-    pin(model.graph.output)
-    # Stale value_info carries the old symbolic dims through inference and
-    # produces a model that disagrees with its own inputs.
-    del model.graph.value_info[:]
-    return shape_inference.infer_shapes(model)
-
-
-def prepare(source: Path, out: Path) -> onnx.ModelProto:
-    from onnxruntime.quantization.shape_inference import quant_pre_process
-
-    model = pin_batch(onnx.load(source))
-    with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
-        pinned = Path(scratch) / f"{out.stem}.pinned.onnx"
-        onnx.save(model, pinned)
-        # ORT recommends this before static quantization: without its shape
-        # inference and constant folding the calibrator sees far fewer
-        # tensors, and the taps would index a different graph.
-        quant_pre_process(str(pinned), str(out), skip_symbolic_shape=False)
-    return model
 
 
 def input_shape(model: onnx.ModelProto) -> tuple[str, list[int]]:

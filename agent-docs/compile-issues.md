@@ -1,6 +1,7 @@
 # One-command int8 compile: the work (2026-11-30)
 
-Status: **planned, nothing started.** This document lists the work needed
+Status: **issues 1 and 2 done** (`import_onnx.py --for-int8`,
+`rocket.source_onnx`); the rest planned. This document lists the work needed
 to make int8 a flag on `compile` instead of a five-command recipe. It
 implements Tier 1 of [onnx-quantization-dx.md](onnx-quantization-dx.md).
 
@@ -75,6 +76,14 @@ import that.
 `quantize_prepare.py` keeps its calibration-input half (issue 9) and
 becomes a thin wrapper for the model half, so older recipes still work.
 
+**Done (2026-11-30).** The helper is `tools/onnx_prepare.py`. The prepared
+ONNX is byte-identical across `quantize_prepare.py` at 9a44fab, the
+refactored one and `import_onnx.py --for-int8`, for mnv2, R50 and VGG19 f32
+exports (and independent of the output's file name). None of the rewrites
+fires on the three: no QOperator nodes, no contrib ops, nothing widened, no
+constant-index Gather. `--for-int8` refuses `--dim`, since preparation pins
+every boundary dim to 1.
+
 ### 2. Record the source ONNX in the import
 
 `import_onnx.py` stamps the module with
@@ -89,6 +98,19 @@ imports made elsewhere. An import without the attribute and without
 
 Also add the attribute to `--for-int8`-less imports. It costs nothing, and
 the build record can name the model.
+
+**Done (2026-11-30), the import half.** The recorded file is the one the
+importer read: `<stem>.pinned.onnx`, or `<stem>.rewritten.onnx` when a
+rewrite fired. That is the exact graph, and it lives in the out-dir. It is
+`import_onnx.py`'s own re-save of the prepared model; on the three CNNs it
+has the same nodes, initializers and boundary types as `<stem>.prepared.onnx`,
+and `calibrate` writes byte-identical ranges from either. A shape set's
+spliced module names the model given on the command line instead; each
+body's own import keeps the file it read. One limit: a `.rewritten.onnx`
+from the f16 widens does not load in ORT (its LayerNormFusion), so such an
+import cannot be calibrated from its record. Those are fp16 models. The
+hash covers the `.onnx` file only, not an external-data file beside it.
+`compile` does not read the attribute yet (issues 4 and 5).
 
 ### 3. Make calibration a library call
 
