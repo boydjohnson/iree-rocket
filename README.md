@@ -251,6 +251,7 @@ is the compiler-side plan, with [`DYNAMIC_SHAPES.md`](DYNAMIC_SHAPES.md) and
 [IREE 3.14 bump record](agent-docs/iree-3.14-bump.md) behind the numbers
 above, the [Mali/panvk Vulkan spike](agent-docs/vulkan-panvk-spike.md),
 [bring-your-own quantization, measured](agent-docs/quantization-byo-measured.md),
+[what to expect from ONNX models and quantization](agent-docs/onnx-quantization-dx.md),
 the [ImageNet accuracy gate](agent-docs/accuracy-gate-imagenet.md),
 open questions and dated survey results. They are written for
 contributors rather than for a first read.
