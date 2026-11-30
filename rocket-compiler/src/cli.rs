@@ -440,13 +440,22 @@ pub struct QuantizeArgs {
     #[arg(long, value_name = "N")]
     pub calibration_threads: Option<usize>,
 
-    /// With `--calibration-file`: where to write the ranges. `compile`
+    /// With `--calibration-file`: where to write the ranges, and where a
+    /// previous run's ranges are reused from (see `--recalibrate`). `compile`
     /// defaults to the output's name with `.ranges.json` for its extension;
     /// `audit` defaults to a temporary file it removes. The module's build
     /// record holds the file's hash, as with `--quantize-ranges`, so a
     /// module built from it again with `--quantize-ranges` is identical.
     #[arg(long, value_name = "PATH")]
     pub ranges_out: Option<PathBuf>,
+
+    /// With `--calibration-file`: calibrate even when the ranges file is
+    /// already there and matches. Without it, `compile` reuses a ranges file
+    /// recording the same tap list, options, ONNX model (sha256), inputs
+    /// (sha256 of each, in order), onnxruntime version, machine and thread
+    /// count, and says why when it recalibrates instead.
+    #[arg(long)]
+    pub recalibrate: bool,
 }
 
 /// `--data-type`.

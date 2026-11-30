@@ -162,11 +162,18 @@ pub struct TapRange {
     pub max: f32,
 }
 
-/// How the file was made.
+/// How the file was made. Together with the fingerprint and options, it is
+/// what `compile --calibration-file` compares before reusing a file
+/// (`reuse_mismatch`).
 pub struct Provenance {
     pub onnxruntime: String,
     pub machine: String,
     pub intra_op_threads: usize,
+    /// sha256 (hex) of the ONNX model onnxruntime ran.
+    pub onnx_sha256: String,
+    /// sha256 (hex) over the calibration inputs' own sha256s, one line each,
+    /// in the order they were read.
+    pub inputs_sha256: String,
 }
 
 pub struct RangesFile<'a> {
@@ -228,6 +235,14 @@ impl RangesFile<'_> {
             python_json_string(&p.machine)
         ));
         out.push_str(&format!(" \"intra_op_threads\": {},\n", p.intra_op_threads));
+        out.push_str(&format!(
+            " \"onnx_sha256\": {},\n",
+            python_json_string(&p.onnx_sha256)
+        ));
+        out.push_str(&format!(
+            " \"inputs_sha256\": {},\n",
+            python_json_string(&p.inputs_sha256)
+        ));
         out.push_str(" \"taps\": [");
         let taps: Vec<String> = self
             .taps
@@ -250,6 +265,79 @@ impl RangesFile<'_> {
         });
         out
     }
+}
+
+/// Why an existing ranges file is not the one a calibration with this tap
+/// list, these options and this provenance would write, or `None` when it
+/// is: same taps, same model, same inputs in the same order, same
+/// onnxruntime, machine and thread count. Only the merged ranges are left,
+/// and they follow from those. A file from before the hashes were recorded
+/// never matches.
+pub fn reuse_mismatch(
+    existing: &str,
+    fingerprint: &str,
+    options: &TapOptions,
+    taps: usize,
+    provenance: &Provenance,
+) -> Option<String> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(existing) else {
+        return Some("it is not JSON".to_string());
+    };
+    let text = |key: &str| json.get(key).and_then(serde_json::Value::as_str);
+    let number = |key: &str| json.get(key).and_then(serde_json::Value::as_u64);
+    if number("version") != Some(1) {
+        return Some("its version is not 1".to_string());
+    }
+    if text("fingerprint") != Some(fingerprint) {
+        return Some(
+            "its tap list differs (another import, or other --quantize-* or --place options)"
+                .to_string(),
+        );
+    }
+    let o = json.get("options");
+    let flag = |key: &str| {
+        o.and_then(|o| o.get(key))
+            .and_then(serde_json::Value::as_bool)
+    };
+    let exclude: Option<Vec<&str>> = o
+        .and_then(|o| o.get("exclude"))
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect());
+    if flag("classifier") != Some(options.classifier)
+        || flag("residual_skip") != Some(options.residual_skip)
+        || exclude != Some(options.exclude.iter().map(String::as_str).collect())
+    {
+        return Some("its options differ".to_string());
+    }
+    let p = provenance;
+    for (key, want) in [
+        ("onnx_sha256", p.onnx_sha256.as_str()),
+        ("inputs_sha256", p.inputs_sha256.as_str()),
+        ("onnxruntime", p.onnxruntime.as_str()),
+        ("machine", p.machine.as_str()),
+    ] {
+        match text(key) {
+            None => return Some(format!("it records no {key}")),
+            Some(have) if have != want => {
+                return Some(format!("its {key} is {have:?}, not {want:?}"));
+            }
+            _ => {}
+        }
+    }
+    if number("intra_op_threads") != Some(p.intra_op_threads as u64) {
+        return Some(format!(
+            "it was calibrated on another thread count than {}",
+            p.intra_op_threads
+        ));
+    }
+    let have = json
+        .get("taps")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len);
+    if have != Some(taps) {
+        return Some(format!("it holds {have:?} tap range(s), not {taps}"));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -331,6 +419,8 @@ mod tests {
             onnxruntime: "1.28.0".to_string(),
             machine: "x86_64".to_string(),
             intra_op_threads: 1,
+            onnx_sha256: "ab".to_string(),
+            inputs_sha256: "cd".to_string(),
         };
         let taps = [TapRange {
             index: 0,
@@ -346,13 +436,83 @@ mod tests {
             taps: &taps,
         }
         .to_json();
+        // The file it writes is the one it would reuse; any field changed,
+        // and it is not.
+        assert_eq!(
+            reuse_mismatch(&text, "f52aa24b1f8e3efb", &options, 1, &provenance),
+            None
+        );
+        let other = |f: &dyn Fn(&mut Provenance)| {
+            let mut p = Provenance {
+                onnxruntime: provenance.onnxruntime.clone(),
+                machine: provenance.machine.clone(),
+                intra_op_threads: provenance.intra_op_threads,
+                onnx_sha256: provenance.onnx_sha256.clone(),
+                inputs_sha256: provenance.inputs_sha256.clone(),
+            };
+            f(&mut p);
+            reuse_mismatch(&text, "f52aa24b1f8e3efb", &options, 1, &p)
+        };
+        assert!(
+            other(&|p| p.inputs_sha256 = "ce".into())
+                .unwrap()
+                .contains("inputs_sha256")
+        );
+        assert!(
+            other(&|p| p.onnx_sha256 = "ac".into())
+                .unwrap()
+                .contains("onnx_sha256")
+        );
+        assert!(
+            other(&|p| p.onnxruntime = "1.29.0".into())
+                .unwrap()
+                .contains("onnxruntime")
+        );
+        assert!(
+            other(&|p| p.machine = "aarch64".into())
+                .unwrap()
+                .contains("machine")
+        );
+        assert!(
+            other(&|p| p.intra_op_threads = 0)
+                .unwrap()
+                .contains("thread count")
+        );
+        assert!(
+            reuse_mismatch(&text, "0000000000000000", &options, 1, &provenance)
+                .unwrap()
+                .contains("tap list")
+        );
+        let fewer = TapOptions {
+            exclude: vec![],
+            ..options.clone()
+        };
+        assert!(
+            reuse_mismatch(&text, "f52aa24b1f8e3efb", &fewer, 1, &provenance)
+                .unwrap()
+                .contains("options")
+        );
+        assert!(
+            reuse_mismatch(&text, "f52aa24b1f8e3efb", &options, 2, &provenance)
+                .unwrap()
+                .contains("tap range")
+        );
+        // A file from before the hashes were recorded never matches.
+        let old = text.replace(" \"onnx_sha256\": \"ab\",\n", "");
+        assert!(
+            reuse_mismatch(&old, "f52aa24b1f8e3efb", &options, 1, &provenance)
+                .unwrap()
+                .contains("no onnx_sha256")
+        );
+        assert!(reuse_mismatch("{", "f", &options, 1, &provenance).is_some());
         assert_eq!(
             text,
             "{\n \"version\": 1,\n \"fingerprint\": \"f52aa24b1f8e3efb\",\n \"options\": {\n  \
              \"classifier\": true,\n  \"exclude\": [\n   \"Conv:0\"\n  ],\n  \"residual_skip\": \
              false\n },\n \"source\": \"onnxruntime 1.28.0 MinMax (rocket-compiler calibrate)\",\n \
              \"inputs\": 500,\n \"onnxruntime\": \"1.28.0\",\n \"machine\": \"x86_64\",\n \
-             \"intra_op_threads\": 1,\n \"taps\": [\n  {\n   \"index\": 0,\n   \"tensor\": \
+             \"intra_op_threads\": 1,\n \"onnx_sha256\": \"ab\",\n \"inputs_sha256\": \"cd\",\n \
+             \"taps\": [\n  {\n   \"index\": 0,\n   \"tensor\": \
              \"input\",\n   \"min\": -2.1179039478302,\n   \"max\": 2.640000104904175\n  }\n ]\n}\n"
         );
     }

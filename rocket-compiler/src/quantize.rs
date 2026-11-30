@@ -97,6 +97,7 @@ pub fn validate(args: &QuantizeArgs) -> Result<(), String> {
         ("--onnxruntime-lib", args.onnxruntime_lib.is_some()),
         ("--calibration-threads", args.calibration_threads.is_some()),
         ("--ranges-out", args.ranges_out.is_some()),
+        ("--recalibrate", args.recalibrate),
     ];
     if !calibrating && let Some((flag, _)) = calibration_only.iter().find(|(_, set)| *set) {
         return Err(format!("{flag} goes with --calibration-file"));
@@ -259,6 +260,7 @@ pub struct PendingCalibration {
     request: calibrate::Request,
     ranges: PathBuf,
     temporary: bool,
+    recalibrate: bool,
 }
 
 impl PendingCalibration {
@@ -302,27 +304,37 @@ impl PendingCalibration {
             intra_op_threads: args.calibration_threads.unwrap_or(1),
             save_augmented: None,
         };
+        let recalibrate = args.recalibrate;
         common.quantize.quantize_ranges = Some(ranges.clone());
         Ok(Some(PendingCalibration {
             request,
             ranges,
             temporary,
+            recalibrate,
         }))
     }
 
     /// Calibrates with the library the caller already set up (one per
-    /// process) and writes the ranges file.
+    /// process) and writes the ranges file, or keeps the one already there
+    /// when it records this same calibration (issue 6).
     pub fn run(&self, library: &Library) -> Result<(), Box<dyn Error>> {
-        let calibration = calibrate::calibrate(&self.request, library)?;
-        if calibration.ranges.iter().all(|r| r.taps.is_empty()) {
-            return Err(
-                "--data-type int8: calibration found nothing to quantize in this \
-                        model. It quantizes Conv, max pooling, residual Add and a classifier \
-                        Gemm, and no MatMul, so a transformer has no taps; a model quantized \
-                        elsewhere (QDQ) compiles at int8 without --data-type"
-                    .into(),
-            );
-        }
+        let outcome = if self.recalibrate || self.temporary {
+            calibrate::Outcome::Calibrated(calibrate::calibrate(&self.request, library)?)
+        } else {
+            calibrate::calibrate_or_reuse(&self.request, library, &self.ranges)?
+        };
+        let calibration = match outcome {
+            calibrate::Outcome::Reused { taps, inputs } => {
+                eprintln!(
+                    "reusing {}: {taps} tap range(s) from {inputs} input(s), made by this same \
+                     calibration (--recalibrate to run it again)",
+                    self.ranges.display()
+                );
+                return check_taps(taps);
+            }
+            calibrate::Outcome::Calibrated(calibration) => calibration,
+        };
+        check_taps(calibration.ranges[0].taps.len())?;
         fs::write(&self.ranges, calibration.to_json(0))
             .map_err(|e| format!("{}: {e}", self.ranges.display()))?;
         eprintln!(
@@ -333,6 +345,20 @@ impl PendingCalibration {
         );
         Ok(())
     }
+}
+
+/// A model with no taps would compile float under an int8 label.
+fn check_taps(taps: usize) -> Result<(), Box<dyn Error>> {
+    if taps == 0 {
+        return Err(
+            "--data-type int8: calibration found nothing to quantize in this \
+                    model. It quantizes Conv, max pooling, residual Add and a classifier \
+                    Gemm, and no MatMul, so a transformer has no taps; a model quantized \
+                    elsewhere (QDQ) compiles at int8 without --data-type"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 impl Drop for PendingCalibration {
@@ -595,6 +621,13 @@ mod tests {
                     ..Default::default()
                 },
                 "--ranges-out",
+            ),
+            (
+                QuantizeArgs {
+                    recalibrate: true,
+                    ..legacy.clone()
+                },
+                "--recalibrate",
             ),
         ] {
             assert!(err(&args).starts_with(flag), "{flag}");

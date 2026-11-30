@@ -742,6 +742,52 @@ impl Calibration {
 /// caller's, already set up: there is one per process, and its global
 /// command line can be set only once.
 pub fn calibrate(request: &Request, library: &Library) -> Result<Calibration, Box<dyn Error>> {
+    match run_calibration(request, library, None)? {
+        Outcome::Calibrated(calibration) => Ok(calibration),
+        Outcome::Reused { .. } => unreachable!("nothing to reuse"),
+    }
+}
+
+/// What `calibrate_or_reuse` did.
+pub enum Outcome {
+    Calibrated(Calibration),
+    /// `existing` already holds what this calibration would write.
+    Reused {
+        taps: usize,
+        inputs: usize,
+    },
+}
+
+/// `calibrate`, unless `existing` is a ranges file this same calibration
+/// wrote (`ranges::reuse_mismatch`): then onnxruntime never runs. Says on
+/// stderr why a file that exists is not reused. One option set only.
+pub fn calibrate_or_reuse(
+    request: &Request,
+    library: &Library,
+    existing: &Path,
+) -> Result<Outcome, Box<dyn Error>> {
+    if request.variants.len() != 1 {
+        return Err("calibrate_or_reuse: one tap option set only".into());
+    }
+    run_calibration(request, library, Some(existing))
+}
+
+/// sha256 (hex) over each input's sha256 (hex), one line each, in order.
+fn inputs_digest(inputs: &[PathBuf]) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut all = Sha256::new();
+    for path in inputs {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        all.update(format!("{:x}\n", Sha256::digest(&bytes)));
+    }
+    Ok(format!("{:x}", all.finalize()))
+}
+
+fn run_calibration(
+    request: &Request,
+    library: &Library,
+    reuse: Option<&Path>,
+) -> Result<Outcome, Box<dyn Error>> {
     if request.variants.is_empty() {
         return Err("calibrate: no tap option set to calibrate for".into());
     }
@@ -754,6 +800,48 @@ pub fn calibrate(request: &Request, library: &Library) -> Result<Calibration, Bo
     let lists = tap_lists(request, library)?;
     let onnx_bytes =
         fs::read(&request.onnx).map_err(|e| format!("--onnx {}: {e}", request.onnx.display()))?;
+
+    // Everything a ranges file records about how it was made, before the
+    // expensive part, so an existing file can be checked against it.
+    let ort = ort::Ort::load(ort::resolve(request.onnxruntime_lib.as_deref()).as_deref())?;
+    let provenance = Provenance {
+        onnxruntime: ort.version().to_string(),
+        machine: machine(),
+        intra_op_threads: request.intra_op_threads,
+        onnx_sha256: {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(&onnx_bytes))
+        },
+        inputs_sha256: inputs_digest(&request.inputs)?,
+    };
+    if let Some(existing) = reuse
+        && let Ok(text) = fs::read_to_string(existing)
+    {
+        let list = &lists[0];
+        match ranges::reuse_mismatch(
+            &text,
+            &list.fingerprint,
+            &list.options,
+            list.taps.len(),
+            &provenance,
+        ) {
+            None => {
+                let inputs = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|j| j.get("inputs").and_then(serde_json::Value::as_u64))
+                    .unwrap_or(0) as usize;
+                return Ok(Outcome::Reused {
+                    taps: list.taps.len(),
+                    inputs,
+                });
+            }
+            Some(why) => eprintln!(
+                "calibrate: recalibrating, not reusing {}: {why}",
+                existing.display()
+            ),
+        }
+    }
+
     let model = Model::parse(&onnx_bytes).map_err(|e| format!("--onnx: {e}"))?;
     let model_dir = request
         .onnx
@@ -779,7 +867,6 @@ pub fn calibrate(request: &Request, library: &Library) -> Result<Calibration, Bo
     }
     let input = model_input(&model.graph)?;
 
-    let ort = ort::Ort::load(ort::resolve(request.onnxruntime_lib.as_deref()).as_deref())?;
     let external = model
         .graph
         .initializers
@@ -846,11 +933,7 @@ pub fn calibrate(request: &Request, library: &Library) -> Result<Calibration, Bo
         }
     }
 
-    let provenance = Provenance {
-        onnxruntime: ort.version().to_string(),
-        machine: machine(),
-        intra_op_threads: session.threads,
-    };
+    debug_assert_eq!(session.threads, provenance.intra_op_threads);
     let mut ranges = Vec::new();
     for (list, taps) in lists.into_iter().zip(&mapped) {
         let mut entries = Vec::new();
@@ -879,11 +962,11 @@ pub fn calibrate(request: &Request, library: &Library) -> Result<Calibration, Bo
             taps: entries,
         });
     }
-    Ok(Calibration {
+    Ok(Outcome::Calibrated(Calibration {
         inputs: count,
         provenance,
         ranges,
-    })
+    }))
 }
 
 /// `rocket-compiler calibrate`: one ranges file per option set.
@@ -1080,6 +1163,30 @@ mod tests {
             ..Default::default()
         };
         assert!(taps_pipeline(&bad, Path::new("/tmp/t.json")).is_err());
+    }
+
+    /// The inputs' digest follows their bytes and their order, not their
+    /// names, so a renamed copy reuses and a reordered set does not.
+    #[test]
+    fn the_inputs_digest_follows_content_and_order() {
+        let dir = std::env::temp_dir().join(format!("rocket-digest-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (
+            dir.join("a.npy"),
+            dir.join("b.npy"),
+            dir.join("copy-of-a.npy"),
+        );
+        fs::write(&a, b"first").unwrap();
+        fs::write(&b, b"second").unwrap();
+        fs::write(&c, b"first").unwrap();
+        let ab = inputs_digest(&[a.clone(), b.clone()]).unwrap();
+        assert_eq!(ab, inputs_digest(&[c.clone(), b.clone()]).unwrap());
+        assert_ne!(ab, inputs_digest(&[b.clone(), a.clone()]).unwrap());
+        assert_ne!(ab, inputs_digest(&[a.clone()]).unwrap());
+        fs::write(&b, b"changed").unwrap();
+        assert_ne!(ab, inputs_digest(&[a, b]).unwrap());
+        assert!(inputs_digest(&[dir.join("missing.npy")]).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

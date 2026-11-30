@@ -1,8 +1,8 @@
 # One-command int8 compile: the work (2026-11-30)
 
-Status: **issues 1-5 done** (`import_onnx.py --for-int8`,
+Status: **issues 1-6 done** (`import_onnx.py --for-int8`,
 `rocket.source_onnx`, calibration as a library call, `compile --data-type
-int8 --calibration-file`); the rest planned. This document lists the work needed
+int8 --calibration-file`, ranges reuse); the rest planned. This document lists the work needed
 to make int8 a flag on `compile` instead of a five-command recipe. It
 implements Tier 1 of [onnx-quantization-dx.md](onnx-quantization-dx.md).
 
@@ -207,6 +207,26 @@ Otherwise it recalibrates and overwrites. `--recalibrate` forces a fresh
 run; `--ranges-out PATH` writes the file somewhere else. The build record
 already hashes the ranges file, so a cached and a fresh compile record the
 same thing when the ranges are the same.
+
+**Done (2026-11-30).** Every ranges file, from `calibrate` or `compile`,
+now records `onnx_sha256` and `inputs_sha256` (sha256 over each input's
+sha256, one line each, in order), after `intra_op_threads`. The plugin
+reads the file key by key, so it ignores them. `calibrate::calibrate_or_reuse`
+lists the taps, hashes the model and inputs and loads onnxruntime for its
+version, then compares the existing file (`ranges::reuse_mismatch`): version,
+fingerprint, options, both hashes, onnxruntime version, machine, thread
+count and tap count. On a match onnxruntime never runs and the file is left
+as it is; otherwise stderr says which field differed and it recalibrates.
+
+- The inputs' hash follows content and order, not file names, so the same
+  inputs in another order recalibrate. The ranges come out the same (the
+  merge is order-free), but the file, and so the module, records the order.
+- `machine` includes the CPU count, so a compile under `taskset` with fewer
+  CPUs recalibrates.
+- A file from before the hashes, including #212's, never matches.
+- `audit`'s temporary file is never reused; `calibrate` always calibrates.
+- Modules built from a new ranges file differ from #212's in the record's
+  `ranges` hash only, since the file has two more fields.
 
 ### 7. Record how the module was calibrated
 
