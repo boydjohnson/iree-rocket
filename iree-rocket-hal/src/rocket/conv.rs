@@ -133,41 +133,47 @@
 //! Its geometry registers match the captures exactly; its command sequence
 //! is group 1's.
 
-use crate::rocket::builders::{
-    Bits, RegCmd, Register, RegisterMeta,
-    cna::{
-        CnaCbufCon0, CnaCbufCon1, CnaConvCon1, CnaConvCon2, CnaConvCon3, CnaCvtCon0, CnaCvtCon1,
-        CnaCvtCon2, CnaCvtCon3, CnaCvtCon4, CnaCvtCon5, CnaDataSize0, CnaDataSize1, CnaDataSize2,
-        CnaDataSize3, CnaDcompAddr0, CnaDcompAmount0, CnaDcompAmount1, CnaDcompAmount2,
-        CnaDcompAmount3, CnaDcompAmount4, CnaDcompAmount5, CnaDcompAmount6, CnaDcompAmount7,
-        CnaDcompAmount8, CnaDcompAmount9, CnaDcompAmount10, CnaDcompAmount11, CnaDcompAmount12,
-        CnaDcompAmount13, CnaDcompAmount14, CnaDcompAmount15, CnaDcompCtrl, CnaDcompRegnum,
-        CnaDmaCon0, CnaDmaCon1, CnaDmaCon2, CnaFcCon0, CnaFcCon1, CnaFcCon2, CnaFcDataSize0,
-        CnaFcDataSize1, CnaFeatureDataAddr, CnaPadCon0, CnaPadCon1, CnaWeightSize0, CnaWeightSize1,
-        CnaWeightSize2,
+use crate::rocket::{
+    builders::{
+        Bits, DOMAIN_DPU, RegCmd, Register, RegisterMeta,
+        cna::{
+            CnaCbufCon0, CnaCbufCon1, CnaConvCon1, CnaConvCon2, CnaConvCon3, CnaCvtCon0,
+            CnaCvtCon1, CnaCvtCon2, CnaCvtCon3, CnaCvtCon4, CnaCvtCon5, CnaDataSize0, CnaDataSize1,
+            CnaDataSize2, CnaDataSize3, CnaDcompAddr0, CnaDcompAmount0, CnaDcompAmount1,
+            CnaDcompAmount2, CnaDcompAmount3, CnaDcompAmount4, CnaDcompAmount5, CnaDcompAmount6,
+            CnaDcompAmount7, CnaDcompAmount8, CnaDcompAmount9, CnaDcompAmount10, CnaDcompAmount11,
+            CnaDcompAmount12, CnaDcompAmount13, CnaDcompAmount14, CnaDcompAmount15, CnaDcompCtrl,
+            CnaDcompRegnum, CnaDmaCon0, CnaDmaCon1, CnaDmaCon2, CnaFcCon0, CnaFcCon1, CnaFcCon2,
+            CnaFcDataSize0, CnaFcDataSize1, CnaFeatureDataAddr, CnaPadCon0, CnaPadCon1,
+            CnaWeightSize0, CnaWeightSize1, CnaWeightSize2,
+        },
+        core::{
+            CoreClipTruncate, CoreDataoutSize0, CoreDataoutSize1, CoreMiscCfg, CoreReserved3030,
+        },
+        dpu::{
+            DpuBnAluCfg, DpuBnCfg, DpuBnMulCfg, DpuBnReluxCmpValue, DpuBsAluCfg, DpuBsCfg,
+            DpuBsMulCfg, DpuBsOwCfg, DpuBsOwOp, DpuBsReluxCmpValue, DpuDataCubeChannel,
+            DpuDataCubeHeight, DpuDataCubeNotchAddr, DpuDataCubeWidth, DpuDataFormat,
+            DpuDstBaseAddr, DpuDstSurfStride, DpuEwCfg, DpuEwCvtOffsetValue, DpuEwCvtScaleValue,
+            DpuEwOpValue0, DpuEwOpValue1, DpuEwOpValue2, DpuEwOpValue3, DpuEwOpValue4,
+            DpuEwOpValue5, DpuEwOpValue6, DpuEwOpValue7, DpuEwReluxCmpValue, DpuFeatureModeCfg,
+            DpuLutAccessCfg, DpuLutAccessData, DpuLutCfg, DpuLutInfo, DpuLutLeEnd,
+            DpuLutLeSlopeScale, DpuLutLeSlopeShift, DpuLutLeStart, DpuLutLoEnd, DpuLutLoSlopeScale,
+            DpuLutLoSlopeShift, DpuLutLoStart, DpuOffsetPend, DpuOutCvtOffset, DpuOutCvtScale,
+            DpuOutCvtShift, DpuReserved40c4, DpuSPointer, DpuSurfaceAdd, DpuWdmaSize0,
+            DpuWdmaSize1,
+        },
+        dpu_rdma::{
+            DpuRdmaBnBaseAddr, DpuRdmaBrdmaCfg, DpuRdmaBsBaseAddr, DpuRdmaDataCubeChannel,
+            DpuRdmaDataCubeHeight, DpuRdmaDataCubeWidth, DpuRdmaErdmaCfg, DpuRdmaEwBaseAddr,
+            DpuRdmaEwSurfNotch, DpuRdmaEwSurfStride, DpuRdmaFeatureModeCfg, DpuRdmaNrdmaCfg,
+            DpuRdmaPadCfg, DpuRdmaSPointer, DpuRdmaSrcBaseAddr, DpuRdmaSrcDmaCfg, DpuRdmaSurfNotch,
+            DpuRdmaWeight,
+        },
+        pc::{PCOperationMask, PCRegisterAmounts, PCTrailer},
+        values::{ArgbInputMode, BurstLength, DataPrecision, DpuOutputMode, OutputPrecision},
     },
-    core::{CoreClipTruncate, CoreDataoutSize0, CoreDataoutSize1, CoreMiscCfg, CoreReserved3030},
-    dpu::{
-        DpuBnAluCfg, DpuBnCfg, DpuBnMulCfg, DpuBnReluxCmpValue, DpuBsAluCfg, DpuBsCfg, DpuBsMulCfg,
-        DpuBsOwCfg, DpuBsOwOp, DpuBsReluxCmpValue, DpuDataCubeChannel, DpuDataCubeHeight,
-        DpuDataCubeNotchAddr, DpuDataCubeWidth, DpuDataFormat, DpuDstBaseAddr, DpuDstSurfStride,
-        DpuEwCfg, DpuEwCvtOffsetValue, DpuEwCvtScaleValue, DpuEwOpValue0, DpuEwOpValue1,
-        DpuEwOpValue2, DpuEwOpValue3, DpuEwOpValue4, DpuEwOpValue5, DpuEwOpValue6, DpuEwOpValue7,
-        DpuEwReluxCmpValue, DpuFeatureModeCfg, DpuLutAccessCfg, DpuLutAccessData, DpuLutCfg,
-        DpuLutInfo, DpuLutLeEnd, DpuLutLeSlopeScale, DpuLutLeSlopeShift, DpuLutLeStart,
-        DpuLutLoEnd, DpuLutLoSlopeScale, DpuLutLoSlopeShift, DpuLutLoStart, DpuOffsetPend,
-        DpuOutCvtOffset, DpuOutCvtScale, DpuOutCvtShift, DpuReserved40c4, DpuSPointer,
-        DpuSurfaceAdd, DpuWdmaSize0, DpuWdmaSize1,
-    },
-    dpu_rdma::{
-        DpuRdmaBnBaseAddr, DpuRdmaBrdmaCfg, DpuRdmaBsBaseAddr, DpuRdmaDataCubeChannel,
-        DpuRdmaDataCubeHeight, DpuRdmaDataCubeWidth, DpuRdmaErdmaCfg, DpuRdmaEwBaseAddr,
-        DpuRdmaEwSurfNotch, DpuRdmaEwSurfStride, DpuRdmaFeatureModeCfg, DpuRdmaNrdmaCfg,
-        DpuRdmaPadCfg, DpuRdmaSPointer, DpuRdmaSrcBaseAddr, DpuRdmaSrcDmaCfg, DpuRdmaSurfNotch,
-        DpuRdmaWeight,
-    },
-    pc::{PCOperationMask, PCRegisterAmounts, PCTrailer},
-    values::{ArgbInputMode, BurstLength, DataPrecision, DpuOutputMode, OutputPrecision},
+    registers::REG_DPU_LUT_ACCESS_DATA,
 };
 
 // The planner itself -- descriptors, limits, layout geometry, CBUF
@@ -243,7 +249,74 @@ fn bn_programming(activation: Activation) -> (u32, u32, u32, u32) {
         Activation::None => (1, 1, 0, 0),
         Activation::Relu => (0, 0, 0, 0),
         Activation::Clamped { cmp } => (0, 0, 1, cmp),
+        // The LUT epilogue engages BN for its multiplier alone.
+        Activation::Lut(_) => (0, 1, 0, 0),
     }
+}
+
+/// The LUT block a LUT epilogue writes in place of the twelve zeroed LUT
+/// registers: both banks through the auto-incrementing access port, then
+/// the standalone LUT task's configuration (`activation.rs`), with flat
+/// clamps on both sides of the domain.
+fn push_lut_epilogue_block(commands: &mut Vec<RegCmd>, lut: &LutProgram) {
+    for (table_id, entries) in [(0u32, &lut.le_entries), (1u32, &lut.lo_entries)] {
+        commands.push(
+            Register::<DpuLutAccessCfg>::new()
+                .lut_access_type(Bits::new(1))
+                .lut_table_id(Bits::new(table_id))
+                .lut_addr(Bits::new(0))
+                .build(),
+        );
+        for &entry in entries.iter() {
+            commands.push(RegCmd::new(
+                DOMAIN_DPU,
+                REG_DPU_LUT_ACCESS_DATA,
+                entry as i16 as i32 as u32,
+            ));
+        }
+    }
+    push_lut_epilogue_config(commands);
+}
+
+/// The ten LUT configuration writes that follow the table data.
+fn push_lut_epilogue_config(commands: &mut Vec<RegCmd>) {
+    commands.push(
+        Register::<DpuLutCfg>::new()
+            .lut_hybrid_priority(Bits::new(1))
+            .lut_oflow_priority(Bits::new(1))
+            .lut_lo_le_mux(Bits::new(2))
+            .build(),
+    );
+    commands.push(
+        Register::<DpuLutInfo>::new()
+            .lut_le_index_select(Bits::new(5))
+            .lut_lo_index_select(Bits::new(5))
+            .build(),
+    );
+    commands.push(
+        Register::<DpuLutLeStart>::new()
+            .lut_le_start(Bits::new((-16384i32) as u32))
+            .build(),
+    );
+    commands.push(
+        Register::<DpuLutLeEnd>::new()
+            .lut_le_end(Bits::new(0))
+            .build(),
+    );
+    commands.push(
+        Register::<DpuLutLoStart>::new()
+            .lut_lo_start(Bits::new(0))
+            .build(),
+    );
+    commands.push(
+        Register::<DpuLutLoEnd>::new()
+            .lut_lo_end(Bits::new(16384))
+            .build(),
+    );
+    commands.push(zero::<DpuLutLeSlopeScale>());
+    commands.push(zero::<DpuLutLeSlopeShift>());
+    commands.push(zero::<DpuLutLoSlopeScale>());
+    commands.push(zero::<DpuLutLoSlopeShift>());
 }
 
 /// `CNA_CONV_CON1`, `DPU_FEATURE_MODE_CFG` and
@@ -1559,6 +1632,22 @@ fn conv_2d_tile_program(
     // that is not already a multiple of the granule.
     let padded_out_channels = shape.padded_out_channels();
     let (bn_bypass, bn_relu_bypass, bn_relux_en, bn_relux_cmp) = bn_programming(shape.activation);
+    // A LUT epilogue (`Activation::Lut`): BN maps the BS output into the
+    // LUT's fixed domain, EW looks it up, OUT_CVT requantizes the Q15
+    // result. `Shape::try_with_activation` validated the program already.
+    let lut = match shape.activation {
+        Activation::Lut(epilogue) => Some(
+            epilogue
+                .try_program(
+                    shape
+                        .precision
+                        .quantization()
+                        .map_or(0, |q| q.output_zero_point),
+                )
+                .expect("Shape::try_with_activation validated the LUT epilogue"),
+        ),
+        _ => None,
+    };
 
     // Precision reaches the program in three ways: an enum replicated across
     // eight fields in four blocks, a set of bypasses that the quantized path
@@ -2001,6 +2090,9 @@ fn conv_2d_tile_program(
                     .unwrap_or(u32::from(accumulator_output && shape.depthwise)),
             ))
             .bs_mul_shift_value_neg(Bits::new(bs_mul_shift))
+            .bn_mul_shift_value_neg(Bits::new(
+                lut.as_ref().map_or(0, |lut| lut.bn_multiplier.shift),
+            ))
             .build(),
     );
     commands.push(zero::<DpuOffsetPend>());
@@ -2099,8 +2191,9 @@ fn conv_2d_tile_program(
             .bn_relu_bypass(Bits::new(bn_relu_bypass))
             .bn_relux_en(Bits::new(bn_relux_en))
             // The ALU and MUL halves of the BN stage stay bypassed whatever
-            // the activation; only the relu half is ever used.
-            .bn_mul_bypass(Bits::new(1))
+            // the activation; only the relu half is ever used -- except by
+            // a LUT epilogue, whose domain map is BN's multiplier.
+            .bn_mul_bypass(Bits::new(u32::from(lut.is_none())))
             .bn_alu_bypass(Bits::new(1))
             .bn_bypass(Bits::new(bn_bypass))
             .build(),
@@ -2108,7 +2201,16 @@ fn conv_2d_tile_program(
     // Zero in every capture, activated or not: enabling the relu costs no
     // operand buffer and no DMA (`DPU_RDMA_RDMA_BN_BASE_ADDR` stays zero too).
     commands.push(zero::<DpuBnAluCfg>());
-    commands.push(zero::<DpuBnMulCfg>());
+    match &lut {
+        // The multiplier is a register operand (`bn_mul_src` 0), not a plane.
+        Some(lut) => commands.push(
+            Register::<DpuBnMulCfg>::new()
+                .bn_mul_operand(Bits::new(lut.bn_multiplier.scale))
+                .bn_mul_shift_value(Bits::new(lut.bn_multiplier.shift))
+                .build(),
+        ),
+        None => commands.push(zero::<DpuBnMulCfg>()),
+    }
     commands.push(
         Register::<DpuBnReluxCmpValue>::new()
             .bn_relux_cmp_dat(Bits::new(bn_relux_cmp))
@@ -2118,9 +2220,10 @@ fn conv_2d_tile_program(
         Register::<DpuEwCfg>::new()
             .ew_relu_bypass(Bits::new(1))
             .ew_op_cvt_bypass(Bits::new(1))
-            .ew_lut_bypass(Bits::new(1))
+            // A LUT epilogue engages EW with only its LUT.
+            .ew_lut_bypass(Bits::new(u32::from(lut.is_none())))
             .ew_op_bypass(Bits::new(1))
-            .ew_bypass(Bits::new(1))
+            .ew_bypass(Bits::new(u32::from(lut.is_none())))
             .build(),
     );
     commands.push(zero::<DpuEwCvtOffsetValue>());
@@ -2139,15 +2242,21 @@ fn conv_2d_tile_program(
     } else {
         quantization.map_or(0, |q| q.output_zero_point as u32)
     };
+    // A LUT epilogue's output conversion takes the Q15 table value to the
+    // output's codes instead of the accumulator.
+    let output_multiplier = lut
+        .as_ref()
+        .map(|lut| lut.out_cvt)
+        .or_else(|| quantization.map(|q| q.multiplier));
     let output_scale = if accumulator_output {
         1
     } else {
-        quantization.map_or(1, |q| q.multiplier.scale)
+        output_multiplier.map_or(1, |m| m.scale)
     };
     let output_shift = if accumulator_output {
         0
     } else {
-        quantization.map_or(0, |q| q.multiplier.shift)
+        output_multiplier.map_or(0, |m| m.shift)
     };
     commands.push(
         Register::<DpuOutCvtOffset>::new()
@@ -2231,18 +2340,23 @@ fn conv_2d_tile_program(
             .build(),
     );
     commands.push(zero::<DpuReserved40c4>());
-    commands.push(zero::<DpuLutAccessCfg>());
-    commands.push(zero::<DpuLutAccessData>());
-    commands.push(zero::<DpuLutCfg>());
-    commands.push(zero::<DpuLutInfo>());
-    commands.push(zero::<DpuLutLeStart>());
-    commands.push(zero::<DpuLutLeEnd>());
-    commands.push(zero::<DpuLutLoStart>());
-    commands.push(zero::<DpuLutLoEnd>());
-    commands.push(zero::<DpuLutLeSlopeScale>());
-    commands.push(zero::<DpuLutLeSlopeShift>());
-    commands.push(zero::<DpuLutLoSlopeScale>());
-    commands.push(zero::<DpuLutLoSlopeShift>());
+    match &lut {
+        Some(lut) => push_lut_epilogue_block(&mut commands, lut),
+        None => {
+            commands.push(zero::<DpuLutAccessCfg>());
+            commands.push(zero::<DpuLutAccessData>());
+            commands.push(zero::<DpuLutCfg>());
+            commands.push(zero::<DpuLutInfo>());
+            commands.push(zero::<DpuLutLeStart>());
+            commands.push(zero::<DpuLutLeEnd>());
+            commands.push(zero::<DpuLutLoStart>());
+            commands.push(zero::<DpuLutLoEnd>());
+            commands.push(zero::<DpuLutLeSlopeScale>());
+            commands.push(zero::<DpuLutLeSlopeShift>());
+            commands.push(zero::<DpuLutLoSlopeScale>());
+            commands.push(zero::<DpuLutLoSlopeShift>());
+        }
+    }
 
     // DPU_RDMA. The main feature path is disabled because CNA/CORE feed
     // DPU directly; BRDMA supplies the bias data.
@@ -2307,7 +2421,12 @@ fn conv_2d_tile_program(
     commands.push(PCTrailer::operation_enable(PCOperationMask::CONVOLUTION));
     commands.extend((0..6).map(|_| PCTrailer::alignment_padding()));
 
-    debug_assert_eq!(commands.len(), 136);
+    // A LUT epilogue's block is the two banks' 2 * (1 + 513) writes and ten
+    // configuration words where the plain program has twelve zeroed ones.
+    debug_assert_eq!(
+        commands.len(),
+        136 + if lut.is_some() { 2 * 514 + 10 - 12 } else { 0 }
+    );
     commands
 }
 
@@ -5645,6 +5764,60 @@ mod tests {
                 .count();
             assert_eq!(changed, expected, "{activation:?} changed words");
         }
+    }
+
+    /// A LUT epilogue swaps the twelve zeroed LUT writes for the two banks
+    /// and their configuration, and moves only the BN, EW, DATA_FORMAT and
+    /// OUT_CVT words otherwise (`tests/conv_lut_epilogue_hw.rs` runs it).
+    #[test]
+    fn lut_epilogue_programs_bn_ew_and_the_table() {
+        let precision = Precision::Int8(Quantization {
+            input_zero_point: 0,
+            output_zero_point: -123,
+            weight_zero_point: 0,
+            input_scale: 1.0,
+            weights_scale: 1.0,
+            multiplier: Multiplier::from_ratio(0.01),
+            per_channel_shift: true,
+        });
+        let shape = Shape::with_precision(1, 128, 1, 768, 3072, precision);
+        let epilogue = LutEpilogue::try_new(LutFunction::Gelu, 1.6e-5, 0.0333).unwrap();
+        let tile = Tile::whole(shape, [1, 1]);
+        let plain = conv_2d_tile(shape, [1, 1], &tile);
+        let lut = conv_2d_tile(
+            shape.with_activation(Activation::Lut(epilogue)),
+            [1, 1],
+            &tile,
+        );
+        assert_eq!(lut.len(), plain.len() - 12 + 2 * 514 + 10);
+        let program = epilogue.try_program(-123).unwrap();
+        let value_in = |commands: &[RegCmd], domain: u32, offset: u32| {
+            commands
+                .iter()
+                .find(|c| (c.0 >> 48) as u32 == domain && (c.0 & 0xffff) as u32 == offset)
+                .map(|c| (c.0 >> 16) as u32)
+                .unwrap()
+        };
+        let bn_mul = value_in(
+            &lut,
+            <DpuBnMulCfg as RegisterMeta>::DOMAIN,
+            <DpuBnMulCfg as RegisterMeta>::OFFSET,
+        );
+        assert_eq!(bn_mul >> 16, program.bn_multiplier.scale);
+        assert_eq!(
+            value_in(
+                &lut,
+                <DpuOutCvtShift as RegisterMeta>::DOMAIN,
+                <DpuOutCvtShift as RegisterMeta>::OFFSET
+            ),
+            program.out_cvt.shift
+        );
+        // The LE bank's first entry is GELU at the domain's negative edge.
+        let first_data = lut
+            .iter()
+            .position(|c| (c.0 & 0xffff) as u32 == REG_DPU_LUT_ACCESS_DATA)
+            .unwrap();
+        assert_eq!((lut[first_data].0 >> 16) as u16, program.le_entries[0]);
     }
 
     #[test]

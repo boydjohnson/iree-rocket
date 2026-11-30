@@ -104,7 +104,7 @@ build whose ranges came from random inputs.
 |---|---|
 | ORT `quantize_static`, QDQ, S8S8, per-tensor or per-channel | Fully int8. R50 ~16.5 ms, mnv2 ~8.3 ms. |
 | ORT `quantize_static`, QOperator | Rewritten to QDQ on import (`tools/qoperator_expand.py`). Bit-identical NPU output to the QDQ build. |
-| ORT QDQ transformer (BERT) | MatMuls at int8 (QDQ BERT 48.9 ms). The only int8 route for transformers today. |
+| ORT QDQ transformer (BERT) | MatMuls at int8, GELU in FFN up's DPU pass (QDQ BERT 40.0 ms). The only int8 route for transformers today. |
 | Other quantizers: NNCF, Brevitas, AIMET, TFLite conversions | **Untested.** Expect more fallback: they place Q/DQ differently from ORT, and our matchers are tuned to ORT's shapes. |
 | Weight-only LLM formats (`MatMulNBits`, GPTQ, AWQ) | **Unsupported.** Proposed: dequantize to fp16 at import with a warning, rather than fail. |
 | Types the NPU lacks (uint4 weights, fp8, per-group scales) | Same as above: dequantize, warn. |

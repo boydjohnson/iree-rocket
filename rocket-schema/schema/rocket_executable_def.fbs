@@ -27,6 +27,16 @@ enum Activation : ubyte {
   RELUX = 2,
 }
 
+// A function a requantized int8 Conv2D applies through the DPU LUT, inside
+// its own DPU pass (Conv2DDef.lut_function). The runtime builds the table
+// from the function and the dispatch's scales.
+// Numeric values are wire-format ABI and must not be changed or reused.
+enum LutFunction : ubyte {
+  NONE = 0,
+  // 0.5 * x * (1 + erf(x / sqrt(2))).
+  GELU = 1,
+}
+
 // Conv2D shape fields that may be supplied by dispatch push constants.
 // Numeric values are wire-format ABI and must not be changed or reused.
 //
@@ -172,15 +182,18 @@ enum MatmulDimension : ubyte {
 //
 // Each entry consumes one uint32 push constant, ordered after every
 // runtime_dimensions constant. The payload is a bit pattern, not a number:
-// OUTPUT_SCALE carries the IEEE-754 binary32 encoding of the scale and the
-// zero points carry the two's-complement encoding of an int32, so a negative
-// zero point survives the uint32 field. Both sides read the convention from
-// this comment; rocket-hal-driver's `RuntimeConv2dQuantParam` and
-// RocketTarget.cpp's serializer are the two implementations of it.
+// OUTPUT_SCALE and LUT_INPUT_SCALE carry the IEEE-754 binary32 encoding of
+// the scale and the zero points carry the two's-complement encoding of an
+// int32, so a negative zero point survives the uint32 field. Both sides read
+// the convention from this comment; rocket-hal-driver's
+// `RuntimeConv2dQuantParam` and RocketTarget.cpp's serializer are the two
+// implementations of it.
 enum Conv2DQuantParam : ubyte {
   OUTPUT_SCALE = 0,
   INPUT_ZERO_POINT = 1,
   OUTPUT_ZERO_POINT = 2,
+  // Conv2DDef.lut_input_scale.
+  LUT_INPUT_SCALE = 3,
 }
 
 // The filter a compile-time packed coefficient stream (`weights_packed`) was
@@ -333,6 +346,23 @@ table Conv2DDef {
   // dispatch of the executable. Absent (an older executable) leaves only the
   // binding-length check. Appended last, for the vtable reason above.
   packed_filter:PackedFilter;
+
+  // A LUT epilogue (int8 with runtime_quantization output_scale only): the
+  // DPU applies `lut_function` between the requantized path's BS stage and
+  // its output conversion. BS hands on z = m[c] * (acc + bias), the biased
+  // accumulator times the per-channel factor (1 without
+  // per_channel_scale); the function's argument is x = lut_input_scale * z
+  // and the output is round(f(x) / output_scale) + output_zero_point,
+  // saturated to int8. output_scale is then the real output scale, not the
+  // ratio it is without a LUT: `input_scale` and `weights_scale` still
+  // normalize the bias and nothing else. The runtime accepts it on the
+  // requantized matmul path only -- a 1x1, stride-1, unpadded, dense
+  // convolution of input height 1 -- with no epilogue_add and groups 1.
+  // NONE (or absent, in an older executable) is the plain requantization.
+  // `lut_input_scale` may be listed in runtime_quantization (LUT_INPUT_SCALE),
+  // and must then be zero here. Appended last, for the vtable reason above.
+  lut_function:LutFunction = NONE;
+  lut_input_scale:float = 0.0;
 }
 
 // DEPRECATED: superseded by MatmulDef. Retained because union tags are

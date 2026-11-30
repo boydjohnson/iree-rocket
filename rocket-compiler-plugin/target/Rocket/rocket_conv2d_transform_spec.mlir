@@ -1041,6 +1041,36 @@
   per_channel_scale = true
 }>
 
+// The requantized dense target with GELU in its DPU pass (P14 lever 2b,
+// Conv2DDef.lut_function): BS hands on `m[c] * (acc + bias)`, BN maps it by
+// `lut_input_scale` into the LUT's fixed domain, the LUT returns GELU, and
+// the output conversion requantizes by `output_scale` -- here the GELU
+// output's *real* scale, not a ratio. The runtime builds the table from the
+// two scales and admits it on the requantized matmul line only (a 1x1 of
+// input height 1): `rocket-fuse-qdq-conv` writes it for a QDQ
+// transformer's FFN up and nothing else. Hardware-gated by
+// `iree-rocket-hal/tests/conv_lut_epilogue_hw.rs`.
+#rocket_dynamic_int8_requant_gelu_target = #hal.executable.target<"rocket", "rocket-flatbuffer-v1", {
+  kernel = "conv2d",
+  input_width = 0 : i32, input_height = 0 : i32, input_channels = 0 : i32,
+  output_width = 0 : i32, output_height = 0 : i32, output_channels = 0 : i32,
+  weights_width = 0 : i32, weights_height = 0 : i32, stride = 1 : i32,
+  depthwise = false,
+  runtime_layout = true,
+  input_zero_point = 0 : i32, output_zero_point = 0 : i32, weights_zero_point = 0 : i32,
+  input_scale = 1.0 : f32, weights_scale = 1.0 : f32, output_scale = 0.0 : f32,
+  truncate_bits = 0 : i32,
+  activation = "none", activation_cmp = 0 : i32,
+  precision = "int8",
+  runtime_dimensions = [
+    "input_width", "input_height", "input_channels",
+    "output_channels", "weights_width", "weights_height"
+  ],
+  runtime_quantization = ["output_scale", "output_zero_point", "lut_input_scale"],
+  per_channel_scale = true,
+  lut_function = "gelu", lut_input_scale = 0.0 : f32
+}>
+
 // The stride-2 twin of the requantized dense target. Stride is a static
 // attribute on the executable target, so a second target is the only way to
 // carry it; everything else is identical. Hardware-gated by
@@ -1261,6 +1291,15 @@
 // Input, weights, bias, the per-channel requantization factors
 // (Conv2DDef.per_channel_scale), output.
 #dynamic_requant_pipeline_layout = #hal.pipeline.layout<constants = 9, bindings = [
+  #hal.pipeline.binding<storage_buffer, ReadOnly>,
+  #hal.pipeline.binding<storage_buffer, ReadOnly>,
+  #hal.pipeline.binding<storage_buffer, ReadOnly>,
+  #hal.pipeline.binding<storage_buffer, ReadOnly>,
+  #hal.pipeline.binding<storage_buffer>
+]>
+
+// The GELU target's: one more push constant, `lut_input_scale`.
+#dynamic_requant_gelu_pipeline_layout = #hal.pipeline.layout<constants = 10, bindings = [
   #hal.pipeline.binding<storage_buffer, ReadOnly>,
   #hal.pipeline.binding<storage_buffer, ReadOnly>,
   #hal.pipeline.binding<storage_buffer, ReadOnly>,
@@ -1806,6 +1845,20 @@ module attributes {transform.with_named_sequence} {
   hal.executable private @rocket_dynamic_int8_requant_executable {
     hal.executable.variant public @rocket_dynamic_conv2d_v1 target(#rocket_dynamic_int8_requant_target) {
       hal.executable.export public @rocket_dynamic_conv2d ordinal(0) layout(#dynamic_requant_pipeline_layout) count(%device: !hal.device, %workload: index) -> (index, index, index) {
+        %c1 = arith.constant 1 : index
+        hal.return %c1, %c1, %c1 : index, index, index
+      }
+      builtin.module {
+        func.func @rocket_dynamic_conv2d() {
+          return
+        }
+      }
+    }
+  }
+
+  hal.executable private @rocket_dynamic_int8_requant_gelu_executable {
+    hal.executable.variant public @rocket_dynamic_conv2d_v1 target(#rocket_dynamic_int8_requant_gelu_target) {
+      hal.executable.export public @rocket_dynamic_conv2d ordinal(0) layout(#dynamic_requant_gelu_pipeline_layout) count(%device: !hal.device, %workload: index) -> (index, index, index) {
         %c1 = arith.constant 1 : index
         hal.return %c1, %c1, %c1 : index, index, index
       }
@@ -6298,6 +6351,68 @@ module attributes {transform.with_named_sequence} {
           %input, %filter, %bias, %channel_scale)
         {stream.affinity = #hal.device.affinity<@rocket_device>}
         : (i32, i32, i32, i32, i32, i32, i32, i32, i32,
+           tensor<1x?x?x?xi8>{%input_height, %input_width, %input_channels},
+           tensor<?x?x?x?xi8>{%weights_height, %weights_width, %input_channels, %output_channels},
+           tensor<?xi32>{%output_channels},
+           tensor<?xf32>{%output_channels})
+        -> tensor<1x?x?x?xi8>{%output_height, %output_width, %output_channels}
+
+    util.return %quantized : tensor<1x?x?x?xi8>
+  }
+
+  // @call_rocket_dynamic_conv2d_int8_requant with GELU in the DPU pass
+  // (#rocket_dynamic_int8_requant_gelu_target). The DAG's GELU constants
+  // (sqrt(2), 1, 1/2) arrive as arguments because the matcher maps scalars
+  // as operands; the hardware's table is GELU itself, so they go no
+  // further. `%unit` is the BS output's real unit, `sx * max sw`, and
+  // `%output_scale` the GELU output's real scale: both travel as they are.
+  util.func private @call_rocket_dynamic_conv2d_int8_requant_gelu(
+      %input: tensor<1x?x?x?xi8>,
+      %filter: tensor<?x?x?x?xi8>,
+      %acc_init: tensor<1x?x?x?xi32>,
+      %bias: tensor<?xi32>,
+      %channel_scale: tensor<?xf32>,
+      %unit: f32,
+      %sqrt2: f32,
+      %one: f32,
+      %half: f32,
+      %output_scale: f32,
+      %output_zero_point: i32,
+      %int8_min: f32,
+      %int8_max: f32,
+      %init: tensor<1x?x?x?xi8>) -> tensor<1x?x?x?xi8> {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c3 = arith.constant 3 : index
+
+    %input_height = tensor.dim %input, %c1 : tensor<1x?x?x?xi8>
+    %input_width = tensor.dim %input, %c2 : tensor<1x?x?x?xi8>
+    %input_channels = tensor.dim %input, %c3 : tensor<1x?x?x?xi8>
+    %weights_height = tensor.dim %filter, %c0 : tensor<?x?x?x?xi8>
+    %weights_width = tensor.dim %filter, %c1 : tensor<?x?x?x?xi8>
+    %output_height = tensor.dim %init, %c1 : tensor<1x?x?x?xi8>
+    %output_width = tensor.dim %init, %c2 : tensor<1x?x?x?xi8>
+    %output_channels = tensor.dim %init, %c3 : tensor<1x?x?x?xi8>
+
+    %input_width_i32 = arith.index_cast %input_width : index to i32
+    %input_height_i32 = arith.index_cast %input_height : index to i32
+    %input_channels_i32 = arith.index_cast %input_channels : index to i32
+    %output_channels_i32 = arith.index_cast %output_channels : index to i32
+    %weights_width_i32 = arith.index_cast %weights_width : index to i32
+    %weights_height_i32 = arith.index_cast %weights_height : index to i32
+    %output_scale_i32 = arith.bitcast %output_scale : f32 to i32
+    %unit_i32 = arith.bitcast %unit : f32 to i32
+
+    %layout_i32 = arith.constant 0 : i32
+    %quantized = flow.dispatch
+        @rocket_dynamic_int8_requant_gelu_executable::@rocket_dynamic_conv2d_v1::@rocket_dynamic_conv2d(
+          %input_width_i32, %input_height_i32, %input_channels_i32,
+          %output_channels_i32, %weights_width_i32, %weights_height_i32,
+          %output_scale_i32, %output_zero_point, %unit_i32, %layout_i32,
+          %input, %filter, %bias, %channel_scale)
+        {stream.affinity = #hal.device.affinity<@rocket_device>}
+        : (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
            tensor<1x?x?x?xi8>{%input_height, %input_width, %input_channels},
            tensor<?x?x?x?xi8>{%weights_height, %weights_width, %input_channels, %output_channels},
            tensor<?xi32>{%output_channels},
@@ -11772,6 +11887,88 @@ module attributes {transform.with_named_sequence} {
     transform.yield %ins, %outs : !transform.any_value, !transform.any_value
   }
 
+  // @match_dynamic_conv2d_int8_requant with GELU between the scale and the
+  // rounding: `rocket-fuse-qdq-conv`'s form of a QDQ FFN up
+  // (emitGeluRequantTail). A 1x1 only; the runtime further admits it on
+  // input height 1, which is what that pass writes.
+  transform.named_sequence @match_dynamic_conv2d_int8_requant_gelu(
+      %root: !transform.any_op {transform.readonly})
+      -> (!transform.any_value, !transform.any_value) {
+    transform.match.operation_name %root ["linalg.generic"] : !transform.any_op
+    %conv = transform.get_producer_of_operand %root[0]
+        : (!transform.any_op) -> !transform.any_op
+    transform.match.operation_name %conv ["linalg.conv_2d_nhwc_hwcf"] : !transform.any_op
+    transform.rocket.match.admitted %conv <{precision = "int8_requant"}> : !transform.any_op
+    %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
+        transform.iree.match.convolution %conv,
+          lhs_type = i8, rhs_type = i8, output_type = i32
+          : !transform.any_op -> !transform.param<i64>
+    transform.iree.match.dims_equal %batch, [1] : !transform.param<i64>
+    transform.iree.match.dims_equal %out_img, [-1, -1] : !transform.param<i64>
+    transform.iree.match.dims_equal %out_ch, [-1] : !transform.param<i64>
+    transform.iree.match.dims_equal %filter, [1, 1] : !transform.param<i64>
+    transform.iree.match.dims_equal %in_ch, [-1] : !transform.param<i64>
+    transform.iree.match.dims_equal %depth, [] : !transform.param<i64>
+    transform.iree.match.dims_equal %strides, [1, 1] : !transform.param<i64>
+    transform.iree.match.dims_equal %dilations, [1, 1] : !transform.param<i64>
+
+
+    %ins, %outs = transform.iree.match.cast_compatible_dag_from_root %root {
+      ^bb0(%input: tensor<1x?x?x?xi8>, %weights: tensor<?x?x?x?xi8>,
+           %acc_init: tensor<1x?x?x?xi32>, %bias: tensor<?xi32>,
+           %channel_scale: tensor<?xf32>,
+           %unit: f32, %sqrt2: f32, %one: f32, %half: f32,
+           %output_scale: f32, %output_zero_point: i32,
+           %int8_min: f32, %int8_max: f32,
+           %out_init: tensor<1x?x?x?xi8>):
+        %accumulator = linalg.conv_2d_nhwc_hwcf
+            {dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>}
+            ins(%input, %weights : tensor<1x?x?x?xi8>, tensor<?x?x?x?xi8>)
+            outs(%acc_init : tensor<1x?x?x?xi32>) -> tensor<1x?x?x?xi32>
+        %quantized = linalg.generic {
+            indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+                             affine_map<(d0, d1, d2, d3) -> (d3)>,
+                             affine_map<(d0, d1, d2, d3) -> (d3)>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+            iterator_types = ["parallel", "parallel", "parallel", "parallel"]}
+            ins(%accumulator, %bias, %channel_scale, %unit, %sqrt2, %one, %half,
+                %output_scale, %output_zero_point, %int8_min, %int8_max
+                : tensor<1x?x?x?xi32>, tensor<?xi32>, tensor<?xf32>, f32, f32, f32, f32,
+                  f32, i32, f32, f32)
+            outs(%out_init : tensor<1x?x?x?xi8>) {
+          ^bb1(%raw: i32, %channel_bias: i32, %channel_mul: f32, %unit_scale: f32,
+               %root_two: f32, %unity: f32, %one_half: f32, %scale: f32, %zero_point: i32,
+               %low: f32, %high: f32, %unused: i8):
+            %biased = arith.addi %raw, %channel_bias : i32
+            %real = arith.sitofp %biased : i32 to f32
+            %channel_scaled = arith.mulf %real, %channel_mul : f32
+            %x = arith.mulf %channel_scaled, %unit_scale : f32
+            %t = arith.divf %x, %root_two : f32
+            %e = math.erf %t : f32
+            %p = arith.addf %e, %unity : f32
+            %m = arith.mulf %x, %p : f32
+            %g = arith.mulf %m, %one_half : f32
+            %scaled = arith.divf %g, %scale : f32
+            %rounded = math.roundeven %scaled : f32
+            %zero_point_f32 = arith.sitofp %zero_point : i32 to f32
+            %offset = arith.addf %rounded, %zero_point_f32 : f32
+            %low_clamped = arith.maximumf %offset, %low : f32
+            %clamped = arith.minimumf %low_clamped, %high : f32
+            %narrowed = arith.fptosi %clamped : f32 to i8
+            linalg.yield %narrowed : i8
+        } -> tensor<1x?x?x?xi8>
+    } : (!transform.any_op) -> (!transform.any_value, !transform.any_value)
+    transform.yield %ins, %outs : !transform.any_value, !transform.any_value
+  }
+
   // The stride-2 twin of @match_dynamic_conv2d_int8_requant.
   transform.named_sequence @match_dynamic_conv2d_int8_requant_s2(
       %root: !transform.any_op {transform.readonly})
@@ -12922,6 +13119,24 @@ module attributes {transform.with_named_sequence} {
     transform.yield
   }
 
+  transform.named_sequence @cast_and_call_dynamic_conv2d_int8_requant_gelu(
+      %ins: !transform.any_value {transform.readonly},
+      %out: !transform.any_value {transform.readonly}) {
+    %root = transform.get_defining_op %out : (!transform.any_value) -> !transform.any_op
+    %module = transform.util.get_nearest_symbol_table %root : (!transform.any_op) -> !transform.any_op
+    %topology_attr = transform.param.constant #hal.device.topology<links = [
+        (@rocket_device -> @cpu_device = {transparent_access = true, unified_memory = true}),
+        (@cpu_device -> @rocket_device = {transparent_access = true, unified_memory = true})
+      ]> -> !transform.any_param
+    transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
+    %executable = transform.util.import_symbol @rocket_dynamic_int8_requant_gelu_executable into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %func = transform.util.import_symbol @call_rocket_dynamic_conv2d_int8_requant_gelu into %module if undefined : (!transform.any_op) -> !transform.any_op
+    transform.util.cast_and_call %func(%ins) -> %out after %root {
+          transform.type_conversion.tensor.cast_shape_dynamic_dims
+      } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+
   transform.named_sequence @cast_and_call_dynamic_conv2d_int8_requant_s2(
       %ins: !transform.any_value {transform.readonly},
       %out: !transform.any_value {transform.readonly}) {
@@ -13476,6 +13691,7 @@ module attributes {transform.with_named_sequence} {
             @match_dynamic_conv2d_3x3_pad1_int8_requant -> @cast_and_call_dynamic_conv2d_int8_requant_pad1,
             @match_dynamic_conv2d_3x3_pad1_int8_requant_s2 -> @cast_and_call_dynamic_conv2d_int8_requant_pad1_s2,
             @match_dynamic_conv2d_int8_requant -> @cast_and_call_dynamic_conv2d_int8_requant,
+            @match_dynamic_conv2d_int8_requant_gelu -> @cast_and_call_dynamic_conv2d_int8_requant_gelu,
             @match_dynamic_conv2d_3x3_int8_requant -> @cast_and_call_dynamic_conv2d_int8_requant,
             @match_dynamic_conv2d_int8_requant_s2 -> @cast_and_call_dynamic_conv2d_int8_requant_s2,
             @match_dynamic_conv2d_3x3_int8_requant_s2 -> @cast_and_call_dynamic_conv2d_int8_requant_s2,
