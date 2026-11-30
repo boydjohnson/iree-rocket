@@ -62,8 +62,9 @@ nightly's job.
   It writes 4 seeded calibration inputs, then fails unless `compile
   --data-type int8 --calibration-file` writes the same ranges file and
   `.vmfb`, byte for byte, as `calibrate` then `compile --quantize-ranges`,
-  quantizes at least one conv, and reuses its ranges on a second compile
-  (agent-docs/compile-issues.md, issue 10). onnxruntime comes from pip, in a
+  quantizes at least one conv, reuses its ranges on a second compile
+  (agent-docs/compile-issues.md, issue 10), and `audit --strict-precision`
+  reports every candidate the quantizer asked for at int8 as running at int8. onnxruntime comes from pip, in a
   venv. It needs the nightly's plugin to have `rocket-quantize-taps` (PR
   #176).
   This workflow builds no IREE, so the job downloads `iree-compile-x86_64`

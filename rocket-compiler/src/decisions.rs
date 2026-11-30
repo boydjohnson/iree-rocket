@@ -53,6 +53,9 @@ pub struct Decision {
     pub columns: i64,
     /// `path:line:col`, or `unknown`.
     pub location: String,
+    /// `int8` when the model asked for this candidate at int8 (a QDQ graph,
+    /// or `--quantize-ranges`), else empty; set by `precision::mark_requested`.
+    pub requested: String,
 }
 
 impl Decision {
@@ -578,6 +581,17 @@ impl fmt::Display for Decision {
             writeln!(f, "      {}", self.shape)?;
         } else {
             writeln!(f, "      {} {}", self.layout, self.shape)?;
+        }
+        if crate::precision::is_downgrade(self) {
+            writeln!(
+                f,
+                "      int8 requested by the model; this runs at {}",
+                if self.precision.is_empty() {
+                    "an unrecorded precision"
+                } else {
+                    &self.precision
+                }
+            )?;
         }
         let explanation = self.limit_explanation();
         if !explanation.is_empty() {

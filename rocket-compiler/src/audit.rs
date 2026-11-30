@@ -151,6 +151,12 @@ impl PlacementAudit {
     ///
     /// An empty decision record is itself a failure: with nothing to check
     /// against, a silent pass would be the worst possible answer.
+    /// `--strict-precision`: every candidate the model asked for at int8 must
+    /// be planned at an int8 rung.
+    pub fn strict_precision_failure(&self) -> Option<String> {
+        crate::precision::strict_failure(&self.decisions)
+    }
+
     pub fn strict_offload_failure(&self) -> Option<String> {
         if self.decisions.is_empty() && self.decisions.uncovered.is_empty() {
             return Some(
@@ -238,7 +244,8 @@ impl PlacementAudit {
             out.push_str(&format!(
                 "    {{\"function\": {}, \"kind\": {}, \"layout\": {}, \"shape\": {}, \
                  \"precision\": {}, \"decision\": {}, \"status\": {}, \"limit\": {}, \
-                 \"detail\": {}, \"hardware_jobs\": {}, \"columns\": {}, \"location\": {}}}{comma}\n",
+                 \"detail\": {}, \"hardware_jobs\": {}, \"columns\": {}, \"location\": {}, \
+                 \"requested_precision\": {}}}{comma}\n",
                 json_string(&decision.function),
                 json_string(&decision.kind),
                 json_string(&decision.layout),
@@ -251,6 +258,7 @@ impl PlacementAudit {
                 decision.jobs,
                 decision.columns,
                 json_string(&decision.location),
+                json_string(&decision.requested),
             ));
         }
         out.push_str("  ],\n  \"uncovered\": [\n");
@@ -426,6 +434,9 @@ impl fmt::Display for PlacementAudit {
                 self.decisions.count_of("deferred"),
                 r.hardware_jobs,
             )?;
+            if let Some(summary) = crate::precision::summary(&self.decisions) {
+                write!(f, "{summary}")?;
+            }
         }
         if self.decisions.uncovered.is_empty() {
             if !self.decisions.is_empty() {

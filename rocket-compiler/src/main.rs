@@ -11,6 +11,7 @@ mod layout;
 mod numerics;
 mod ort_bindings;
 mod placement;
+mod precision;
 mod quantize;
 mod report;
 mod sections;
@@ -963,6 +964,7 @@ fn needs_placement_pass(common: &cli::CommonArgs) -> bool {
         || common.strict
         || common.no_offload
         || common.strict_offload
+        || common.strict_precision
         || common.strict_layout
         || common.report_json.is_some()
 }
@@ -980,6 +982,11 @@ fn deliver_audit(
     }
     if common.strict_offload
         && let Some(failure) = audit.strict_offload_failure()
+    {
+        return Err(failure.into());
+    }
+    if common.strict_precision
+        && let Some(failure) = audit.strict_precision_failure()
     {
         return Err(failure.into());
     }
@@ -1259,6 +1266,7 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     if let Some(resolution) = &rules {
         record.mark_placed(&sections::placed_off_npu(graph, resolution));
     }
+    precision::mark_requested(&mut record, graph, &quantized, &common.quantize);
     let layout =
         pin_unclaimed_dispatches(&library, &invocation, common, needs_placement_pass(common))?;
     let dispatches = placed_dispatches(&invocation)?;
@@ -1375,6 +1383,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     // Read at the phase that wrote it, before anything downstream can drop
     // it; see DECISIONS_PHASE.
     let (mut record, quantized) = capture_decisions(&library, &invocation)?;
+    precision::mark_requested(&mut record, graph, &quantized, &common.quantize);
     assign_sections(&invocation, common)?;
     if let Some(resolution) = &rules {
         record.mark_placed(&sections::placed_off_npu(graph, resolution));
@@ -1450,6 +1459,7 @@ mod tests {
             elementwise: false,
             batch_matmul: false,
             strict_offload: false,
+            strict_precision: false,
             strict_layout: false,
             no_pack_weights: false,
             report_json: None,

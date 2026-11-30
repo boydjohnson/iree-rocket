@@ -142,7 +142,10 @@ ran where (the number that answers "how much of the model ran on the NPU"),
 and **hardware jobs** are standalone NPU jobs, since one tiled dispatch
 already runs several. A refusal names its class: `shape`, `semantics`,
 `hardware` (permanent) or `validation` (nobody has measured it yet). Add
-`--strict-offload` to fail the compile rather than fall back.
+`--strict-offload` to fail the compile rather than fall back. For a model
+quantized to int8 (QDQ, QOperator or `--quantize-ranges`), the audit's
+`Precision:` line says how many candidates asked for int8 and lists any that
+will run at fp16 instead; `--strict-precision` fails the compile on one.
 
 To choose where a section runs rather than take the default, use the device
 flags (`--npu`, `--cpu`, `--gpu`) and `--place` rules, and `--strict` to fail

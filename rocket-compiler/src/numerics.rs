@@ -395,6 +395,7 @@ mod tests {
             operands,
             result_types: vec![],
             outputs: vec![],
+            position: String::new(),
         };
         Graph {
             nodes: vec![
@@ -466,6 +467,7 @@ mod tests {
             operands,
             result_types: vec![],
             outputs: vec![],
+            position: String::new(),
         };
         Graph {
             nodes: vec![
