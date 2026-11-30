@@ -136,6 +136,7 @@ set(_ROCKET_DEPS
   iree::compiler::Dialect::HAL::Target
   iree::compiler::Dialect::LinalgExt::IR
   iree::compiler::Dialect::Stream::IR
+  iree::compiler::Dialect::TensorExt::IR
   iree::compiler::PluginAPI
   iree::compiler::Utils
   ::RocketExecutableDef

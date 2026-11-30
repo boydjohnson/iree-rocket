@@ -12,7 +12,9 @@
 > is not bit-identical: it drops one rounding, so the output moves closer to
 > f32 and slightly away from ORT's QDQ. Lever 2b's hardware question is
 > answered ("Lever 2b, step one, measured"): the DPU LUT runs bit-exact inside
-> the requantized convolution; the rest of 2b is planned there. Open: levers 2b, 7. Everything above "Lever 3a, measured"
+> the requantized convolution; the rest of 2b is planned there. The int8
+> head-split transposes now move i64 words: 48.9 -> 48.0 ms, bit-identical
+> ("The head-split transposes, measured"). Open: levers 2b, 7. Everything above "Lever 3a, measured"
 > is the 2026-11-28 profile at 89.8 ms and is **historical**: its 89.8 ms and
 > **7.5x** figures are against a CPU arm without IREE's int8 ukernel. The fair
 > NPU-against-CPU figure is 55.4 ms against 70.1 ms (`--no-offload
@@ -282,7 +284,7 @@ cosine of the CPU arm (0.9878).
 | 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | **Done: -9.0 ms measured, bit-identical** (see "Lever 3, measured" below) |
 | 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | **Done: -3.3 to -4.2 ms measured, bit-identical** (see "Lever 3a, measured" below) |
 | 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | **Done: -2.7 ms measured (-30 ms at 384), bit-identical** (see "Lever 4, measured" below). The table is `[row max x code]`, 256 KiB: a 256-entry one is not bit-exact. 10.4 cycles per element remain |
-| 5 | Fold the Q/K/V bias into the NPU requant; the head split becomes layout only | -3 to -3.5 | 36 dispatches, 3.5 ms [measured] | **Done: -2.0 to -2.5 ms measured (-4 ms at 384)** (see "Lever 5, measured" below). One rounding fewer: cos vs f32 up on every row, vs ORT-QDQ within 0.003. The i8 transposes left cost 1.5 ms |
+| 5 | Fold the Q/K/V bias into the NPU requant; the head split becomes layout only | -3 to -3.5 | 36 dispatches, 3.5 ms [measured] | **Done: -2.0 to -2.5 ms measured (-4 ms at 384)** (see "Lever 5, measured" below). One rounding fewer: cos vs f32 up on every row, vs ORT-QDQ within 0.003. The i8 transposes left cost 1.5 ms; **the Q/V ones now move i64 words: -0.8 ms, bit-exact** (see "The head-split transposes, measured") |
 | 6 | Cache the constant bias pack and the per-site record | -3 to -4 | `pack.bias` 2.0 + `record` 2.8 [measured] | **Done: -2.2 ms measured, bit-identical** (see "Lever 6, measured" below). `record` was 1.7 ms by then, and only its planning is constant |
 | 7 | One dispatch per LayerNorm instead of two | ~-1 | | IREE dispatch formation |
 
@@ -1595,3 +1597,76 @@ fewer, as lever 5 did.
 
 `ROCKET_LUT_DUMP=1` prints the identity and unpatched transfers code by code.
 Board copy: `orangepi:~/p14-2b/lutgelu`.
+
+## The head-split transposes, measured (2026-11-30)
+
+**What was left.** After lever 5 the head split is int8 layout only:
+`transpose_128x12x64_i8` for Q and V (24 dispatches, 1.23 ms of wall) and
+`transpose_128x768_i8` for K (12 dispatches, 0.25 ms). Two ways past them
+were open: the NPU writes the head-split layout, or IREE folds the transpose
+into the attention matmul's pack (`encode_*`).
+
+**Why IREE does not fold it.** `FuseEncodingOpsIntoDispatchRegions` moves a
+`set_encoding` into its producer's dispatch only when the producer has one
+use. Here each transposed tensor has two: the pack, and the zero-point
+row/column sum for `Q·Kᵀ`. IREE has a flag for exactly that,
+`--iree-dispatch-creation-experimental-multi-use-encoding-fusion`. With it
+the Q, V and softmax-output packs fuse into their producers (encode
+executables 4 -> 1). K's stays, because its chain runs through a multi-use
+`expand_shape`, which the flag does not cover. Outputs are byte-identical.
+[measured]:
+
+| family, wall ms per inference (`perf`) | base | flag |
+|---|---|---|
+| Q/V transpose + its pack | 1.23 + 0.42 | 1.31 |
+| softmax + P's pack | 3.00 + 0.99 | 3.76 |
+
+The end-to-end median moved only 48.73 -> 48.58 ms (4 interleaved rounds),
+inside the noise. The fused dispatch still does both jobs.
+
+**Why the transpose is slow.** 51 us for 96 KiB that moves only whole
+64-byte rows. IREE's CPU codegen moves an i8 transpose a byte at a time.
+Standalone on the A76s at 4 workers, `[128, 12, 64] -> [12, 128, 64]` takes
+80 us as i8 and **24 us** as the same move on `i64` words between two
+`iree_tensor_ext.bitcast`s.
+
+**The change.** `FoldProjectionBias` (lever 5) emits its head-split transpose
+through `transposeCodes`. When the permutation keeps the innermost dimension
+in place and that dimension is a whole number of 8-byte words (Q and V,
+head dim 64), the codes are bitcast to `i64`, transposed, and bitcast back.
+The bitcasts are cloned into the transpose's dispatch, so they cost no copy.
+K's permutation moves the innermost dimension, which is a real byte
+transpose, so it stays i8. The fold is offload-only, so the CPU arm is
+untouched. Lit: two cases in `rocket_fuse_qdq_conv.mlir` (head dim 8: Q-like
+goes to words, K-like stays bytes); the plugin suite is 87/87.
+
+**The NPU-writes-the-layout route was not built.** `[12, 128, 64]` puts each
+64-channel head in its own plane. One output surface stride cannot express
+that: it is 16 bytes between the four atoms of a head and 8 KiB between
+heads. It would take 12 channel-slice tasks per projection, each re-reading
+the 96 KiB input and running at Cout 64. K's `[12, 64, 128]` would need a
+transposed write, which the DPU writer cannot do. For a ceiling of 1.2 ms
+that is a poor trade next to a compiler-only change.
+
+**Results** [measured], orangepi, 600 MHz, `performance`, cpus 4-7, `rt/final`,
+interleaved medians:
+
+| module | before (ms) | after (ms) | |
+|---|---|---|---|
+| QDQ BERT static 128 (5 rounds x 10 reps) | 48.9, 48.9, 48.7, 48.7, 48.9 | **47.9, 48.0, 48.0, 48.1, 48.0** | -0.8 ms |
+| symbolic 1:512 at 128 (3 x 10) | 62.8, 62.6, 63.2 | 62.7, 62.9, 62.9 | flat |
+| symbolic at 384 (3 x 5) | 243, 242, 243 | **240, 239, 240** | -3 ms |
+| the i64 build plus the multi-use encoding flag (4 x 10) | 47.8, 48.0, 48.0, 48.1 | 48.0, 48.4, 48.0, 48.0 | nothing more |
+
+From `perf`: `transpose_128x12x64_i8` at 1.23 ms (3.02 CPU-ms) becomes
+`transpose_128x12x8_i64` at **0.24 ms** (0.53 CPU-ms).
+
+**Exact.** Static and symbolic modules give byte-identical outputs to lever
+5's (sha256 over the output, full and partial mask, and 384). Every other
+surveyed module is the same bytes apart from the 70-byte library hash: QDQ
+ResNet50 and MobileNetV2 per-channel, ResNet50 and MobileNetV2 int8, BERT
+f32, ViT-B/16, BLIP, and QDQ BERT `--no-offload --int8-data-tiling all`.
+
+**What is left of the head split:** K's byte transpose (0.25-0.5 ms) and the
+Q/V packs (0.4-0.5 ms). The multi-use encoding flag is a measured
+non-lever.
