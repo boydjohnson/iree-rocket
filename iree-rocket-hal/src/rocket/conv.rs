@@ -871,6 +871,49 @@ pub fn relocate(commands: &mut [RegCmd], buffers: Buffers) {
     relocate_one::<DpuDstBaseAddr>(commands, buffers.output, true);
 }
 
+/// Binds a freshly built program whose coefficient, BS and output buffers
+/// hold only a window of each tensor: the bytes from `windows` onward.
+///
+/// This is how a channel-split plan's jobs run on a context that holds only
+/// its own slices (P11 fan-out): each of those three registers becomes
+/// `buffer + (offset - window start)`, where the offset is what the program
+/// carries (its tile's plus its slice's, [`ConvPlan::channel_slice_offsets`]).
+/// The input is bound as [`relocate`] binds it. Panics if a job reads before
+/// its window starts, which would mean the job was placed on a context that
+/// does not hold its slice.
+pub fn relocate_windowed(commands: &mut [RegCmd], buffers: Buffers, windows: ChannelSliceOffsets) {
+    relocate_one::<CnaFeatureDataAddr>(commands, buffers.input, true);
+    rebase_one::<CnaDcompAddr0>(commands, buffers.weights, windows.weights);
+    rebase_one::<DpuRdmaBsBaseAddr>(commands, buffers.bias, windows.bias);
+    rebase_one::<DpuDstBaseAddr>(commands, buffers.output, windows.output);
+}
+
+fn rebase_one<R: RegisterMeta>(commands: &mut [RegCmd], address: u32, window: u32) {
+    let mut matches = commands
+        .iter_mut()
+        .filter(|command| decode_identity(command) == (R::DOMAIN, R::OFFSET));
+    let command = matches.next().expect("program writes the address register");
+    assert!(
+        matches.next().is_none(),
+        "program writes the address register once"
+    );
+    let offset = (command.0 >> 16) as u32;
+    let local = offset
+        .checked_sub(window)
+        .expect("job reads before its context's window");
+    let bound = address
+        .checked_add(local)
+        .expect("windowed DMA address overflows u32");
+    assert_eq!(
+        bound & 0xf,
+        0,
+        "NPU DMA address for register {:#x}:{:#x} is not 16-byte aligned",
+        R::DOMAIN,
+        R::OFFSET
+    );
+    *command = RegCmd::new(R::DOMAIN, R::OFFSET, bound);
+}
+
 /// Binds one program from [`ConvPlan::staged_accumulator_programs`]: input,
 /// weights and bias keep their tile offsets, and the output is placed at
 /// `buffers.output + tile.scratch_offset`, the tile's own contiguous range.
@@ -5393,6 +5436,59 @@ mod tests {
         assert_eq!(value_of::<CnaDcompAddr0>(&commands), 0x2_0000);
         assert_eq!(value_of::<DpuRdmaBsBaseAddr>(&commands), 0x3_0000);
         assert_eq!(value_of::<DpuDstBaseAddr>(&commands), 0x4_0000);
+    }
+
+    #[test]
+    fn windowed_relocation_moves_a_slice_into_its_contexts_window() {
+        // Three 32-aligned slices of 10000 channels (rocket_core's own
+        // slice-offset test shape). A context holding slices 1.. has
+        // buffers starting at slice 1's offsets; every address a job binds
+        // there must be its whole-tensor address minus that window.
+        let shape = Shape::try_with_precision(12, 3, 1, 40, 10000, Precision::Fp16).unwrap();
+        let plan = ConvPlan::try_new(shape, [3, 3]).unwrap();
+        let slices = plan.channel_slices().to_vec();
+        assert_eq!(slices.len(), 3);
+        let window = plan.channel_slice_offsets(slices[1]);
+        assert!(window.weights > 0 && window.bias > 0 && window.output > 0);
+        let local = Buffers {
+            input: 0x10_0000,
+            weights: 0x20_0000,
+            bias: 0x30_0000,
+            output: 0x40_0000,
+        };
+        for job in plan.jobs().filter(|job| job.slice != slices[0]) {
+            let mut whole = plan.job_program(job);
+            relocate(&mut whole, RELOCATION);
+            let mut windowed = plan.job_program(job);
+            relocate_windowed(&mut windowed, local, window);
+            assert_eq!(
+                value_of::<CnaFeatureDataAddr>(&windowed) - local.input,
+                value_of::<CnaFeatureDataAddr>(&whole) - RELOCATION.input
+            );
+            assert_eq!(
+                value_of::<CnaDcompAddr0>(&windowed) - local.weights,
+                value_of::<CnaDcompAddr0>(&whole) - RELOCATION.weights - window.weights
+            );
+            assert_eq!(
+                value_of::<DpuRdmaBsBaseAddr>(&windowed) - local.bias,
+                value_of::<DpuRdmaBsBaseAddr>(&whole) - RELOCATION.bias - window.bias
+            );
+            assert_eq!(
+                value_of::<DpuDstBaseAddr>(&windowed) - local.output,
+                value_of::<DpuDstBaseAddr>(&whole) - RELOCATION.output - window.output
+            );
+            // Everything else in the program is the same.
+            assert_eq!(windowed.len(), whole.len());
+        }
+        // A job outside the window is a placement bug, not an address.
+        let first = plan.jobs().next().unwrap();
+        let mut outside = plan.job_program(first);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                relocate_windowed(&mut outside, local, window)
+            }))
+            .is_err()
+        );
     }
 
     #[test]

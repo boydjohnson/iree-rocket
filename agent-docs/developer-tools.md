@@ -646,7 +646,11 @@ A dispatch with several CBUF tiles spreads them over the sibling contexts
 (each tile is an independent job): the siblings get a copy of the input
 rows their tiles read, the bias, and the packed coefficients (cached per
 context), the tiles are submitted to all files before any is waited for,
-and the output is gathered from each context's scratch. Driver-private
+and the output is gathered from each context's scratch. A matmul split into
+output-channel slices (ISSUES.md P11) fans out by slice instead: each
+context runs a contiguous run of slices, keeps only those slices'
+coefficients resident (in the weight cache, under that byte window), and
+its output surfaces are copied home before compaction. Driver-private
 scratch buffers are pooled across command buffers, which is worth ~1.2x on
 its own at one context.
 
@@ -655,6 +659,9 @@ its own at one context.
 | `ROCKET_NPU_CORES=N` | Worker contexts, 1..=8. Default 1. |
 | `ROCKET_NPU_CORES=auto` | One per NPU core (3 on RK3588). |
 | `ROCKET_FANOUT=0` | Keep every tile of a dispatch on its command buffer's own context. |
+| `ROCKET_SLICE_FANOUT=0` | Keep a channel-split matmul's slices (P11, N past 4096) at home; other fan-out unchanged. |
+| `ROCKET_PLACEMENT=home` | Put every command buffer on context 0; siblings only run fanned-out work. Default is round robin. Use it with N > 1 on compiled models: round robin stages each dispatch's compiled weights onto the sibling every dispatch (Qwen3 decode 362 ms vs 128). |
+| `ROCKET_FANOUT_DIRECT_WEIGHTS=1` | Let tile fan-out copy a compiled (`weights_packed`) coefficient binding to every replica per dispatch, as before P11's fan-out; off by default because it cost ~600 ms on Qwen3 prefill. |
 | `ROCKET_PIN_WORKERS=0` | Let workers float over the big cluster instead of one core each. |
 | `ROCKET_SCRATCH_POOL=0` | Allocate and free every scratch buffer instead of pooling. |
 | `ROCKET_SCRATCH_POOL_MB=N` | Bytes the scratch free lists may hold, default 256 per context. |
