@@ -5,7 +5,12 @@ implemented** (§10-§12: the worker pool in `src/pool.rs`, per-context scratch
 in `src/scratch_pool.rs`, tile fan-out in `src/command_buffer.rs`). The
 default is still one context, `ROCKET_NPU_CORES=1`; set `3` for a ViT-shaped
 model, where fan-out measured 1.22x/1.34x at four/eight CPU cores (§12).
-`ROCKET_FANOUT=0` turns fan-out off at N>1. Only M3, kernel-side placement
+`ROCKET_FANOUT=0` turns fan-out off at N>1. Since 2026-11-29 (ISSUES.md
+P11) a channel-split matmul fans out by slice with per-context resident
+coefficient windows, tile fan-out skips dispatches whose coefficients are a
+compiled binding (it copied them whole per dispatch), and
+`ROCKET_PLACEMENT=home` keeps command buffers on context 0, which every
+compiled model measured there needs at N>1. Only M3, kernel-side placement
 (§7), is open. Resolves ISSUES.md P1 ("one fd is one scheduler entity is one
 core"). Sections 2-9 are the original proposal and its measurements, kept
 as the design record.
