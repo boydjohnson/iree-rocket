@@ -1041,6 +1041,214 @@ static Value emitRequantTail(PatternRewriter &rewriter, Location loc,
   return result;
 }
 
+/// A scalar f32 constant operand of an elementwise op: an `f32` or a rank-0
+/// (or splat) tensor, as the importer writes ONNX's scalar initializers.
+static std::optional<double> scalarConstant(Value value) {
+  Attribute attr;
+  if (!matchPattern(value, m_Constant(&attr))) {
+    return std::nullopt;
+  }
+  if (auto dense = dyn_cast<DenseFPElementsAttr>(attr)) {
+    if (dense.isSplat() && dense.getElementType().isF32()) {
+      return dense.getSplatValue<APFloat>().convertToDouble();
+    }
+    return std::nullopt;
+  }
+  if (auto scalar = dyn_cast<FloatAttr>(attr)) {
+    return scalar.getValueAsDouble();
+  }
+  return std::nullopt;
+}
+
+/// `op` as `<kind>(x, c)` with `c` a scalar constant: identity maps on `x`
+/// and the result, a rank-0 map (or none, for an `f32`) on `c`. `c` may be
+/// either operand when `commutative`.
+static std::optional<std::pair<Value, double>>
+matchScalarOperand(linalg::ElementwiseOp op, linalg::ElementwiseKind kind,
+                   bool commutative) {
+  if (!op || op.getKind() != kind || op.getNumDpsInputs() != 2) {
+    return std::nullopt;
+  }
+  int64_t rank = cast<RankedTensorType>(op->getResult(0).getType()).getRank();
+  AffineMap identity = AffineMap::getMultiDimIdentityMap(rank, op.getContext());
+  SmallVector<AffineMap> maps = op.getIndexingMapsArray();
+  for (int scalarIndex : {1, 0}) {
+    if (scalarIndex == 0 && !commutative) {
+      break;
+    }
+    if (maps[1 - scalarIndex] != identity || maps[2] != identity ||
+        maps[scalarIndex].getNumResults() != 0) {
+      continue;
+    }
+    if (std::optional<double> c =
+            scalarConstant(op.getDpsInputs()[scalarIndex])) {
+      return std::make_pair(op.getDpsInputs()[1 - scalarIndex], *c);
+    }
+  }
+  return std::nullopt;
+}
+
+static bool nearly(double value, double want) {
+  return std::abs(value - want) <= 1e-6 * std::abs(want);
+}
+
+/// The exact GELU an ONNX export writes, `x * (erf(x / sqrt(2)) + 1) * 0.5`,
+/// as five elementwise ops (the importer's `Div, Erf, Add, Mul, Mul`):
+///
+///   %t = elementwise <div>(%x, 1.4142135)      // or <mul> by 0.70710677
+///   %e = elementwise <erf>(%t)
+///   %p = elementwise <add>(%e, 1.0)
+///   %m = elementwise <mul>(%x, %p)             // either order
+///   %g = elementwise <mul>(%m, 0.5)
+///
+/// Returns `%x` when `value` is `%g`, every intermediate has one use, and
+/// `%x` is used by `%t` and `%m` alone; null otherwise.
+static Value matchGeluChain(Value value) {
+  using linalg::ElementwiseKind;
+  using linalg::ElementwiseOp;
+  auto half = matchScalarOperand(value.getDefiningOp<ElementwiseOp>(),
+                                 ElementwiseKind::mul, /*commutative=*/true);
+  if (!half || !nearly(half->second, 0.5) ||
+      !rocket_shape::hasOneDataUse(half->first)) {
+    return Value();
+  }
+  auto product = half->first.getDefiningOp<ElementwiseOp>();
+  if (!product || product.getKind() != ElementwiseKind::mul ||
+      product.getNumDpsInputs() != 2 ||
+      !llvm::all_of(product.getIndexingMapsArray(),
+                    [](AffineMap map) { return map.isIdentity(); })) {
+    return Value();
+  }
+  for (int xIndex : {0, 1}) {
+    Value x = product.getDpsInputs()[xIndex];
+    Value p = product.getDpsInputs()[1 - xIndex];
+    auto plusOne = matchScalarOperand(p.getDefiningOp<ElementwiseOp>(),
+                                      ElementwiseKind::add, true);
+    if (!plusOne || !nearly(plusOne->second, 1.0) ||
+        !rocket_shape::hasOneDataUse(p) ||
+        !rocket_shape::hasOneDataUse(plusOne->first)) {
+      continue;
+    }
+    auto erf = plusOne->first.getDefiningOp<ElementwiseOp>();
+    if (!erf || erf.getKind() != ElementwiseKind::erf ||
+        erf.getNumDpsInputs() != 1 ||
+        !rocket_shape::hasOneDataUse(erf.getDpsInputs()[0])) {
+      continue;
+    }
+    auto scaled = erf.getDpsInputs()[0].getDefiningOp<ElementwiseOp>();
+    std::optional<std::pair<Value, double>> divided =
+        matchScalarOperand(scaled, ElementwiseKind::div, false);
+    bool exact = divided && nearly(divided->second, std::sqrt(2.0));
+    if (!exact) {
+      divided = matchScalarOperand(scaled, ElementwiseKind::mul, true);
+      exact = divided && nearly(divided->second, 1.0 / std::sqrt(2.0));
+    }
+    if (!exact || divided->first != x) {
+      continue;
+    }
+    // `x` feeds the division and the product, and nothing else.
+    unsigned uses = 0;
+    for (OpOperand &use : x.getUses()) {
+      if (use.getOwner() != scaled && use.getOwner() != product) {
+        return Value();
+      }
+      ++uses;
+    }
+    if (uses != 2) {
+      return Value();
+    }
+    return x;
+  }
+  return Value();
+}
+
+/// The canonical requantization with GELU between the scale and the
+/// rounding, the form `@match_dynamic_conv2d_int8_requant_gelu` claims:
+///
+///   x = (acc + bias[c]) * m[c] * unit
+///   y = round(x * (erf(x / sqrt2) + 1) * 0.5 / s_out) + zp, clamped
+///
+/// `unit` is `sx * max_c sw[c]` (`RequantScales::outputScale` computed
+/// against an output scale of 1) and `s_out` the GELU output's real scale.
+/// Every scalar is an operand, for the reason `rocket_int8_requant_match.mlir`
+/// pins. On the NPU the DPU looks GELU up in its LUT between BS and the
+/// output conversion (`Conv2DDef.lut_function`); a CPU that keeps the
+/// generic computes it as written.
+static Value emitGeluRequantTail(PatternRewriter &rewriter, Location loc,
+                                 Value integerAcc, Value bias,
+                                 const RequantScales &scales,
+                                 const Affine8 &output) {
+  ArrayRef<int64_t> accShape =
+      cast<RankedTensorType>(integerAcc.getType()).getShape();
+  Type f32 = rewriter.getF32Type();
+  auto channelScaleType = RankedTensorType::get(
+      {static_cast<int64_t>(scales.channelScales.size())}, f32);
+  Value channelScaleValue = arith::ConstantOp::create(
+      rewriter, loc,
+      DenseElementsAttr::get(channelScaleType,
+                             ArrayRef<float>(scales.channelScales)));
+  auto scalar = [&](double value) -> Value {
+    return arith::ConstantOp::create(
+        rewriter, loc, rewriter.getF32FloatAttr(static_cast<float>(value)));
+  };
+  Value unitValue = scalar(scales.outputScale);
+  Value sqrt2Value = scalar(std::sqrt(2.0));
+  Value oneValue = scalar(1.0);
+  Value halfValue = scalar(0.5);
+  Value outputScaleValue = scalar(output.scale);
+  Value zeroPointValue = arith::ConstantOp::create(
+      rewriter, loc, rewriter.getI32IntegerAttr(output.zeroPoint));
+  Value lowValue = scalar(kSignedLow);
+  Value highValue = scalar(kSignedHigh);
+  auto int8Type = RankedTensorType::get(accShape, rewriter.getI8Type());
+  Value outEmpty = tensor::EmptyOp::create(
+      rewriter, loc, tensor::getMixedSizes(rewriter, loc, integerAcc),
+      rewriter.getI8Type());
+  unsigned rank = static_cast<unsigned>(accShape.size());
+  AffineMap identity = rewriter.getMultiDimIdentityMap(rank);
+  AffineMap channel = AffineMap::get(
+      rank, 0, {rewriter.getAffineDimExpr(rank - 1)}, rewriter.getContext());
+  AffineMap scalarMap = AffineMap::get(rank, 0, {}, rewriter.getContext());
+  SmallVector<AffineMap> maps{identity, channel, channel};
+  maps.append(8, scalarMap);
+  maps.push_back(identity);
+  SmallVector<utils::IteratorType> iterators(rank,
+                                             utils::IteratorType::parallel);
+  Value result =
+      linalg::GenericOp::create(
+          rewriter, loc, TypeRange{int8Type},
+          ValueRange{integerAcc, bias, channelScaleValue, unitValue, sqrt2Value,
+                     oneValue, halfValue, outputScaleValue, zeroPointValue,
+                     lowValue, highValue},
+          ValueRange{outEmpty}, maps, iterators,
+          [&](OpBuilder &b, Location nested, ValueRange args) {
+            Value biased = arith::AddIOp::create(b, nested, args[0], args[1]);
+            Value real =
+                arith::SIToFPOp::create(b, nested, b.getF32Type(), biased);
+            Value channelScaled =
+                arith::MulFOp::create(b, nested, real, args[2]);
+            Value x = arith::MulFOp::create(b, nested, channelScaled, args[3]);
+            Value t = arith::DivFOp::create(b, nested, x, args[4]);
+            Value e = math::ErfOp::create(b, nested, t);
+            Value p = arith::AddFOp::create(b, nested, e, args[5]);
+            Value m = arith::MulFOp::create(b, nested, x, p);
+            Value g = arith::MulFOp::create(b, nested, m, args[6]);
+            Value scaled = arith::DivFOp::create(b, nested, g, args[7]);
+            Value rounded = math::RoundEvenOp::create(b, nested, scaled);
+            Value zeroPointReal =
+                arith::SIToFPOp::create(b, nested, b.getF32Type(), args[8]);
+            Value offset =
+                arith::AddFOp::create(b, nested, rounded, zeroPointReal);
+            Value low = arith::MaximumFOp::create(b, nested, offset, args[9]);
+            Value clamped = arith::MinimumFOp::create(b, nested, low, args[10]);
+            Value narrowed =
+                arith::FPToSIOp::create(b, nested, b.getI8Type(), clamped);
+            linalg::YieldOp::create(b, nested, narrowed);
+          })
+          .getResult(0);
+  return result;
+}
+
 /// Anchored on the QuantizeLinear: the rewrite replaces the quantization's
 /// result, and every operand of the new chain is defined before it.
 struct FuseQdqConv : public OpRewritePattern<QuantizeAffineOp> {
@@ -1449,6 +1657,15 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
     }
     MLIRContext *context = rewriter.getContext();
 
+    // A GELU between the bias add and the quantization (what
+    // `FoldGeluEpilogue` leaves of a QDQ FFN up): the requantization looks
+    // it up in the DPU's LUT. Offload-only, like the fold.
+    bool gelu = false;
+    if (Value x = matchGeluChain(value)) {
+      value = x;
+      gelu = true;
+    }
+
     // The optional bias add: the matmul result plus a rank-1 DQ'd bias
     // broadcast over rows.
     DequantizeAffineOp biasDequant;
@@ -1457,10 +1674,12 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
       AffineMap identity = AffineMap::getMultiDimIdentityMap(rank, context);
       AffineMap row = AffineMap::get(
           rank, 0, {getAffineDimExpr(rank - 1, context)}, context);
+      // Under a GELU the sum feeds the chain's division and product, which
+      // `matchGeluChain` checked are its only uses.
       if (add.getKind() != linalg::ElementwiseKind::add ||
           add.getNumDpsInputs() != 2 || maps.size() != 3 ||
           maps[0] != identity || maps[1] != row || maps[2] != identity ||
-          !rocket_shape::hasOneDataUse(value)) {
+          (!gelu && !rocket_shape::hasOneDataUse(value))) {
         return rewriter.notifyMatchFailure(quant, "not a matmul + bias");
       }
       biasDequant = add.getDpsInputs()[1].getDefiningOp<DequantizeAffineOp>();
@@ -1496,6 +1715,10 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
     }
     if (std::optional<std::string> section = rocketFloatNumerics(matmul)) {
       return rewriter.notifyMatchFailure(quant, *section);
+    }
+    if (gelu && (!biasDequant || rocketSectionRefusal(matmul))) {
+      return rewriter.notifyMatchFailure(
+          quant, "a GELU epilogue is offload-only and follows a bias");
     }
     Value initValue = matmul.getDpsInits()[0];
     if (Value source = unitBatchSource(initValue)) {
@@ -1579,12 +1802,18 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
          !biasScaleMatches(biasDequant, input->scale, *weights, channels))) {
       return rewriter.notifyMatchFailure(quant, "bias scale is not sx * sw");
     }
+    // Under a GELU the per-tensor half is the BS unit `sx * max sw`, which
+    // the LUT's domain map takes, not the ratio to the output scale.
     std::optional<RequantScales> scales = computeRequantScales(
-        *input, *weights, biasDequant, output->scale, channels);
+        *input, *weights, biasDequant, gelu ? 1.0 : output->scale, channels);
     if (!scales) {
       return rewriter.notifyMatchFailure(
           quant, "requantization ratio out of range, or a live channel's "
                  "factor below what the BS lanes carry");
+    }
+    // A dead channel's refolded bias is a linear output code.
+    if (gelu && !scales->deadChannels.empty()) {
+      return rewriter.notifyMatchFailure(quant, "dead channel under a GELU");
     }
     // The dead-channel fold reads and rewrites a filter channel-major, which
     // a [K, N] weight is not: with a channel that needs it, the layer stays
@@ -1652,8 +1881,14 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
             .getResult(0);
     Value bias = emitFoldedBias(rewriter, loc, biasCodes, filter,
                                 input->zeroPoint, channels);
-    Value result = emitRequantTail(rewriter, loc, integerAcc, bias, *scales,
-                                   *output, ArrayRef<int64_t>{});
+    Value result = gelu
+                       ? emitGeluRequantTail(rewriter, loc, integerAcc, bias,
+                                             *scales, *output)
+                       : emitRequantTail(rewriter, loc, integerAcc, bias,
+                                         *scales, *output, ArrayRef<int64_t>{});
+    if (gelu && output->isUnsigned) {
+      result = emitShift(rewriter, loc, result);
+    }
     SmallVector<ReassociationIndices> toMatrix =
         rank == 2 ? SmallVector<ReassociationIndices>{{0, 1, 2}, {3}}
                   : SmallVector<ReassociationIndices>{{0, 1}, {2}, {3}};
@@ -1720,6 +1955,171 @@ static Value transposeCodes(PatternRewriter &rewriter, Location loc,
   return IREE::TensorExt::BitCastOp::create(
       rewriter, loc, RankedTensorType::get(byteShape, type.getElementType()),
       moved, movedDims, movedDims);
+}
+
+/// What `FoldProjectionBias` and `FoldGeluEpilogue` both start from: a QDQ
+/// transformer projection's bias add, which ORT's `quantize_static` puts
+/// after the matmul output's own Q/DQ round trip,
+///
+///   %q1 = quantize_affine(expand(%mm) : [1, M, N], s1, z1)
+///   %a  = elementwise <add>(%b : [N] f32 const, dequantize_affine(%q1))
+///
+/// (either operand order), over a matmul `DQ(x) @ DQ(w)` with a `[K, N]`
+/// weight broadcast to the unit batch (FuseQdqMatmul's MatMul form), with
+/// the bias already on the accumulator's grid `sx * sw[n]`.
+struct ProjectionBias {
+  linalg::ElementwiseOp add;
+  /// `expand(%mm)`, the f32 `[1, M, N]` projection.
+  Value product;
+  linalg::MatmulOp matmul;
+  QuantizeAffineOp roundTrip;
+  SmallVector<int32_t> biasCodes;
+  SmallVector<float> biasScales;
+  int64_t channels = 0;
+};
+
+/// Matches the bias add `biased` is (see `ProjectionBias`); null when the
+/// chain is not that, or the projection may not go to the NPU. The caller
+/// checks `biased`'s own uses.
+static std::optional<ProjectionBias> matchProjectionBias(Value biased) {
+  MLIRContext *context = biased.getContext();
+  auto add = biased.getDefiningOp<linalg::ElementwiseOp>();
+  if (!add || add.getKind() != linalg::ElementwiseKind::add ||
+      add.getNumDpsInputs() != 2 ||
+      cast<RankedTensorType>(biased.getType()).getRank() != 3) {
+    return std::nullopt;
+  }
+  AffineMap identity3 = AffineMap::getMultiDimIdentityMap(3, context);
+  AffineMap column =
+      AffineMap::get(3, 0, {getAffineDimExpr(2, context)}, context);
+  SmallVector<AffineMap> addMaps = add.getIndexingMapsArray();
+  int biasIndex = addMaps[0] == column ? 0 : 1;
+  if (addMaps[biasIndex] != column || addMaps[1 - biasIndex] != identity3 ||
+      addMaps[2] != identity3) {
+    return std::nullopt;
+  }
+  Value projected = add.getDpsInputs()[1 - biasIndex];
+  auto dequant = projected.getDefiningOp<DequantizeAffineOp>();
+  std::optional<Affine8> middle = matchActivationDequant(dequant);
+  if (!middle || middle->isUnsigned ||
+      !rocket_shape::hasOneDataUse(projected)) {
+    return std::nullopt;
+  }
+  auto roundTrip = middle->codes.getDefiningOp<QuantizeAffineOp>();
+  std::optional<Affine8> rounded =
+      roundTrip ? matchOutputQuant(roundTrip) : std::nullopt;
+  if (!rounded || rounded->isUnsigned || rounded->scale != middle->scale ||
+      rounded->zeroPoint != middle->zeroPoint ||
+      !rocket_shape::hasOneDataUse(middle->codes) ||
+      !roundTrip.getZeroPoint()) {
+    return std::nullopt;
+  }
+  // The projection: a matmul's [1, M, N] result, `DQ(x) @ DQ(w)` with a
+  // [K, N] weight broadcast to the unit batch (FuseQdqMatmul's MatMul form).
+  Value product = rounded->codes;
+  auto productType = cast<RankedTensorType>(product.getType());
+  auto productExpand = product.getDefiningOp<tensor::ExpandShapeOp>();
+  auto matmul = productExpand
+                    ? productExpand.getSrc().getDefiningOp<linalg::MatmulOp>()
+                    : nullptr;
+  if (!matmul || matmul.hasUserDefinedMaps() ||
+      productType.getDimSize(0) != 1 ||
+      ShapedType::isDynamic(productType.getDimSize(2))) {
+    return std::nullopt;
+  }
+  // Offload-only. On the CPU IREE fuses the int8 transpose into the
+  // projection's own dispatch, which then misses the data-tiled int8
+  // ukernel: QDQ BERT `--no-offload --int8-data-tiling all` went 68 ->
+  // 144 ms with the fold.
+  if (rocketSectionRefusal(matmul) || rocketFloatNumerics(matmul)) {
+    return std::nullopt;
+  }
+  int64_t channels = productType.getDimSize(2);
+  Value lhs = matmul.getDpsInputs()[0];
+  if (Value source = unitBatchSource(lhs)) {
+    lhs = source;
+  }
+  if (auto cast = lhs.getDefiningOp<tensor::CastOp>()) {
+    lhs = cast.getSource();
+  }
+  std::optional<Affine8> input =
+      matchActivationDequant(lhs.getDefiningOp<DequantizeAffineOp>());
+  Value rhs = matmul.getDpsInputs()[1];
+  Value rhsSource = unitBatchSource(rhs);
+  auto broadcast =
+      rhsSource ? rhsSource.getDefiningOp<linalg::BroadcastOp>() : nullptr;
+  if (!input || !broadcast ||
+      broadcast.getDimensions() != ArrayRef<int64_t>{0}) {
+    return std::nullopt;
+  }
+  std::optional<WeightDequant> weights = matchWeightDequant(
+      broadcast.getInput().getDefiningOp<DequantizeAffineOp>(), 1);
+  if (!weights || (weights->scales.size() != 1 &&
+                   static_cast<int64_t>(weights->scales.size()) != channels)) {
+    return std::nullopt;
+  }
+  std::optional<SmallVector<double>> bias =
+      constantF32Vector(add.getDpsInputs()[biasIndex], channels);
+  if (!bias) {
+    return std::nullopt;
+  }
+  // The bias on the accumulator's grid, and the grid as its scale.
+  ProjectionBias result;
+  result.add = add;
+  result.product = product;
+  result.matmul = matmul;
+  result.roundTrip = roundTrip;
+  result.channels = channels;
+  for (int64_t n = 0; n < channels; ++n) {
+    double grid = input->scale * weightScaleOf(*weights, n);
+    double code = std::nearbyint((*bias)[n] / grid);
+    if (!(std::abs(code) < 2147483647.0)) {
+      return std::nullopt;
+    }
+    result.biasCodes.push_back(static_cast<int32_t>(code));
+    result.biasScales.push_back(static_cast<float>(grid));
+  }
+  return result;
+}
+
+/// `expand(%mm) + DQ(round(b / (sx * sw[n])), sx * sw[n])`: the `Q(matmul +
+/// DQ(bias))` operand FuseQdqMatmul's Gemm-bias path takes, the bias on the
+/// BS plane.
+static Value emitGridBias(PatternRewriter &rewriter, Location loc,
+                          const ProjectionBias &projection) {
+  MLIRContext *context = rewriter.getContext();
+  int64_t channels = projection.channels;
+  Type i32 = rewriter.getI32Type();
+  auto biasType = RankedTensorType::get({channels}, i32);
+  auto scaleType = RankedTensorType::get({channels}, rewriter.getF32Type());
+  Value biasConst = arith::ConstantOp::create(
+      rewriter, loc, biasType,
+      DenseElementsAttr::get(biasType,
+                             ArrayRef<int32_t>(projection.biasCodes)));
+  Value scaleConst = arith::ConstantOp::create(
+      rewriter, loc, scaleType,
+      DenseElementsAttr::get(scaleType,
+                             ArrayRef<float>(projection.biasScales)));
+  Value biasEmpty =
+      tensor::EmptyOp::create(rewriter, loc, {channels}, rewriter.getF32Type());
+  AffineMap identity1 = AffineMap::getMultiDimIdentityMap(1, context);
+  Value biasValue =
+      DequantizeAffineOp::create(
+          rewriter, loc, TypeRange{biasEmpty.getType()}, biasConst, scaleConst,
+          Value(), biasEmpty,
+          rewriter.getAffineMapArrayAttr({identity1, identity1, identity1}),
+          IntegerAttr(), IntegerAttr(), /*input_unsigned=*/false,
+          /*zp_unsigned=*/false)
+          ->getResult(0);
+  AffineMap identity3 = AffineMap::getMultiDimIdentityMap(3, context);
+  AffineMap column =
+      AffineMap::get(3, 0, {getAffineDimExpr(2, context)}, context);
+  return linalg::ElementwiseOp::create(
+             rewriter, loc, ValueRange{projection.product, biasValue},
+             ValueRange{linalg::ElementwiseOp(projection.add).getDpsInits()[0]},
+             linalg::ElementwiseKind::add,
+             rewriter.getAffineMapArrayAttr({identity3, column, identity3}))
+      ->getResult(0);
 }
 
 /// A QDQ transformer's Q/K/V projection and the head split after it, made
@@ -1812,96 +2212,12 @@ struct FoldProjectionBias : public OpRewritePattern<QuantizeAffineOp> {
       return failure();
     }
     // The bias add, on the [1, M, N] dequantized projection.
-    auto add = biased.getDefiningOp<linalg::ElementwiseOp>();
-    if (!add || add.getKind() != linalg::ElementwiseKind::add ||
-        add.getNumDpsInputs() != 2 || !rocket_shape::hasOneDataUse(biased)) {
+    if (!rocket_shape::hasOneDataUse(biased)) {
       return failure();
     }
-    AffineMap identity3 = AffineMap::getMultiDimIdentityMap(3, context);
-    AffineMap column = AffineMap::get(3, 0, {getAffineDimExpr(2, context)},
-                                      context);
-    SmallVector<AffineMap> addMaps = add.getIndexingMapsArray();
-    int biasIndex = addMaps[0] == column ? 0 : 1;
-    if (addMaps[biasIndex] != column || addMaps[1 - biasIndex] != identity3 ||
-        addMaps[2] != identity3) {
+    std::optional<ProjectionBias> projection = matchProjectionBias(biased);
+    if (!projection) {
       return failure();
-    }
-    Value projected = add.getDpsInputs()[1 - biasIndex];
-    auto dequant = projected.getDefiningOp<DequantizeAffineOp>();
-    std::optional<Affine8> middle = matchActivationDequant(dequant);
-    if (!middle || middle->isUnsigned ||
-        !rocket_shape::hasOneDataUse(projected)) {
-      return failure();
-    }
-    auto roundTrip = middle->codes.getDefiningOp<QuantizeAffineOp>();
-    std::optional<Affine8> rounded =
-        roundTrip ? matchOutputQuant(roundTrip) : std::nullopt;
-    if (!rounded || rounded->isUnsigned || rounded->scale != middle->scale ||
-        rounded->zeroPoint != middle->zeroPoint ||
-        !rocket_shape::hasOneDataUse(middle->codes) ||
-        !roundTrip.getZeroPoint()) {
-      return failure();
-    }
-    // The projection: a matmul's [1, M, N] result, `DQ(x) @ DQ(w)` with a
-    // [K, N] weight broadcast to the unit batch (FuseQdqMatmul's MatMul form).
-    Value product = rounded->codes;
-    auto productType = cast<RankedTensorType>(product.getType());
-    auto productExpand = product.getDefiningOp<tensor::ExpandShapeOp>();
-    auto matmul = productExpand
-                      ? productExpand.getSrc().getDefiningOp<linalg::MatmulOp>()
-                      : nullptr;
-    if (!matmul || matmul.hasUserDefinedMaps() ||
-        productType.getDimSize(0) != 1 ||
-        ShapedType::isDynamic(productType.getDimSize(2))) {
-      return failure();
-    }
-    // Offload-only. On the CPU IREE fuses the int8 transpose into the
-    // projection's own dispatch, which then misses the data-tiled int8
-    // ukernel: QDQ BERT `--no-offload --int8-data-tiling all` went 68 ->
-    // 144 ms with the fold.
-    if (rocketSectionRefusal(matmul) || rocketFloatNumerics(matmul)) {
-      return failure();
-    }
-    int64_t channels = productType.getDimSize(2);
-    Value lhs = matmul.getDpsInputs()[0];
-    if (Value source = unitBatchSource(lhs)) {
-      lhs = source;
-    }
-    if (auto cast = lhs.getDefiningOp<tensor::CastOp>()) {
-      lhs = cast.getSource();
-    }
-    std::optional<Affine8> input =
-        matchActivationDequant(lhs.getDefiningOp<DequantizeAffineOp>());
-    Value rhs = matmul.getDpsInputs()[1];
-    Value rhsSource = unitBatchSource(rhs);
-    auto broadcast =
-        rhsSource ? rhsSource.getDefiningOp<linalg::BroadcastOp>() : nullptr;
-    if (!input || !broadcast ||
-        broadcast.getDimensions() != ArrayRef<int64_t>{0}) {
-      return failure();
-    }
-    std::optional<WeightDequant> weights = matchWeightDequant(
-        broadcast.getInput().getDefiningOp<DequantizeAffineOp>(), 1);
-    if (!weights || (weights->scales.size() != 1 &&
-                     static_cast<int64_t>(weights->scales.size()) != channels)) {
-      return failure();
-    }
-    std::optional<SmallVector<double>> bias =
-        constantF32Vector(add.getDpsInputs()[biasIndex], channels);
-    if (!bias) {
-      return failure();
-    }
-    // The bias on the accumulator's grid, and the grid as its scale.
-    SmallVector<int32_t> biasCodes(channels);
-    SmallVector<float> biasScales(channels);
-    for (int64_t n = 0; n < channels; ++n) {
-      double grid = input->scale * weightScaleOf(*weights, n);
-      double code = std::nearbyint((*bias)[n] / grid);
-      if (!(std::abs(code) < 2147483647.0)) {
-        return failure();
-      }
-      biasCodes[n] = static_cast<int32_t>(code);
-      biasScales[n] = static_cast<float>(grid);
     }
     double newScale = output->scale / factor;
     if (!isPositiveFinite(newScale) ||
@@ -1911,34 +2227,10 @@ struct FoldProjectionBias : public OpRewritePattern<QuantizeAffineOp> {
 
     Location loc = quant.getLoc();
     rewriter.setInsertionPoint(quant);
-    Type i32 = rewriter.getI32Type();
-    auto biasType = RankedTensorType::get({channels}, i32);
-    auto scaleType = RankedTensorType::get({channels}, rewriter.getF32Type());
-    Value biasConst = arith::ConstantOp::create(
-        rewriter, loc, biasType,
-        DenseElementsAttr::get(biasType, ArrayRef<int32_t>(biasCodes)));
-    Value scaleConst = arith::ConstantOp::create(
-        rewriter, loc, scaleType,
-        DenseElementsAttr::get(scaleType, ArrayRef<float>(biasScales)));
-    Value biasEmpty =
-        tensor::EmptyOp::create(rewriter, loc, {channels}, rewriter.getF32Type());
-    AffineMap identity1 = AffineMap::getMultiDimIdentityMap(1, context);
-    Value biasValue =
-        DequantizeAffineOp::create(
-            rewriter, loc, TypeRange{biasEmpty.getType()}, biasConst,
-            scaleConst, Value(), biasEmpty,
-            rewriter.getAffineMapArrayAttr({identity1, identity1, identity1}),
-            IntegerAttr(), IntegerAttr(), /*input_unsigned=*/false,
-            /*zp_unsigned=*/false)
-            ->getResult(0);
-    Value sum =
-        linalg::ElementwiseOp::create(
-            rewriter, loc, ValueRange{product, biasValue},
-            ValueRange{add.getDpsInits()[0]}, linalg::ElementwiseKind::add,
-            rewriter.getAffineMapArrayAttr({identity3, column, identity3}))
-            ->getResult(0);
+    Value sum = emitGridBias(rewriter, loc, *projection);
     // The round trip's quantization, cloned onto the sum at the final scale
     // and zero point: same [1, M, N] shape, maps and range.
+    QuantizeAffineOp roundTrip = projection->roundTrip;
     auto requant = cast<QuantizeAffineOp>(rewriter.clone(*roundTrip));
     Value scaleValue = arith::ConstantOp::create(
         rewriter, loc, rewriter.getF32FloatAttr(static_cast<float>(newScale)));
@@ -1966,6 +2258,63 @@ struct FoldProjectionBias : public OpRewritePattern<QuantizeAffineOp> {
                      .getResult();
     rewriter.replaceOp(quant, transposeCodes(rewriter, loc, codes,
                                              transpose.getPermutation()));
+    return success();
+  }
+};
+
+/// A QDQ transformer's FFN up and the GELU after it, made one requantization
+/// on the NPU with GELU in its DPU pass (P14 lever 2b). ORT's
+/// `quantize_static` adds the bias after the matmul output's own Q/DQ, and
+/// quantizes again after the GELU:
+///
+///   %q1 = quantize_affine(expand(%mm) : [1, M, N], s1, z1)
+///   %a  = elementwise <add>(%b : [N] f32 const, dequantize_affine(%q1))
+///   %g  = GELU(%a)                          // `matchGeluChain`'s five ops
+///   %q2 = quantize_affine(%g, s2, z2)
+///
+/// On the CPU that is lever 2's `[N x 256]` GELU table, its own dispatch
+/// between FFN up and FFN down. Rewritten, as `FoldProjectionBias` rewrites
+/// a Q/K/V projection:
+///
+///   %a' = elementwise <add>(expand(%mm), dequantize_affine(round(%b[n] /
+///         (sx * sw[n])), sx * sw[n]))
+///   %q2 = quantize_affine(GELU(%a'), s2, z2)
+///
+/// which `FuseQdqMatmul` then puts on the requantized NPU path with a LUT
+/// epilogue: the bias on the BS plane, GELU in the DPU's LUT, `s2` in the
+/// output conversion. FFN up writes GELU's codes and FFN down reads them,
+/// with no CPU dispatch between.
+///
+/// Only where the projection may go to the NPU: under `rocket.no_npu`
+/// (`--cpu`, `--no-offload`) or a `--place` rule that keeps it off, the
+/// chain is left to lever 2's table (`rocket-tabulate-int8-elementwise`),
+/// which needs the `Q1`/`DQ1` codes this removes.
+///
+/// Not bit-exact, by design: `Q1` is gone, so GELU sees `x @ W + b`
+/// unrounded instead of rounded to `s1` -- closer to the float model. The
+/// LUT's own error is under 0.01 of an output step
+/// (`iree-rocket-hal/tests/conv_lut_epilogue_hw.rs`).
+struct FoldGeluEpilogue : public OpRewritePattern<QuantizeAffineOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(QuantizeAffineOp quant,
+                                PatternRewriter &rewriter) const override {
+    std::optional<Affine8> output = matchOutputQuant(quant);
+    if (!output || output->isUnsigned) {
+      return failure();
+    }
+    Value biased = matchGeluChain(output->codes);
+    if (!biased) {
+      return failure();
+    }
+    std::optional<ProjectionBias> projection = matchProjectionBias(biased);
+    if (!projection) {
+      return failure();
+    }
+    rewriter.setInsertionPoint(quant);
+    Value sum = emitGridBias(rewriter, quant.getLoc(), *projection);
+    // The chain reads the sum where it read the round trip's bias add.
+    rewriter.replaceAllUsesWith(biased, sum);
     return success();
   }
 };
@@ -1998,7 +2347,7 @@ struct RocketFuseQdqConvPass
     // Q/DQ round trip, which FuseQdqMatmul would otherwise claim as it is.
     {
       RewritePatternSet fold(context);
-      fold.add<FoldProjectionBias>(context);
+      fold.add<FoldProjectionBias, FoldGeluEpilogue>(context);
       if (failed(applyPatternsGreedily(getOperation(), std::move(fold),
                                        config))) {
         return signalPassFailure();

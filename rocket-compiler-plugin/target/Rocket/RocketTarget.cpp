@@ -264,6 +264,12 @@ struct RocketConv2dConfig {
   // Conv2DDef.packed_filter: [Cin, Cout, KH, KW] the packed stream was
   // packed for, set by rocket-pack-weights beside weights_packed.
   std::optional<std::array<uint32_t, 4>> packedFilter;
+  // Conv2DDef.lut_function/lut_input_scale: a function the DPU applies
+  // through its LUT between BS and the output conversion (P14 lever 2b).
+  // Requantized int8 with a runtime output scale only.
+  iree_hal_rocket_LutFunction_enum_t lutFunction =
+      iree_hal_rocket_LutFunction_NONE;
+  float lutInputScale = 0.0f;
 };
 
 struct RocketFullyConnectedConfig {
@@ -728,7 +734,7 @@ std::optional<RocketConv2dConfig> buildRocketConv2dConfigFromTarget(
   // Conv2DQuantParam in rocket_executable_def.fbs, which is the one statement
   // of that convention; this serializer and rocket-hal-driver's
   // RuntimeConv2dQuantParam are its two implementations.
-  std::array<bool, 3> isRuntimeQuantParam = {};
+  std::array<bool, 4> isRuntimeQuantParam = {};
   if (Attribute runtimeQuantizationAttr = config.get("runtime_quantization")) {
     auto runtimeQuantization =
         llvm::dyn_cast<ArrayAttr>(runtimeQuantizationAttr);
@@ -762,6 +768,8 @@ std::optional<RocketConv2dConfig> buildRocketConv2dConfigFromTarget(
         param = iree_hal_rocket_Conv2DQuantParam_INPUT_ZERO_POINT;
       } else if (name == "output_zero_point") {
         param = iree_hal_rocket_Conv2DQuantParam_OUTPUT_ZERO_POINT;
+      } else if (name == "lut_input_scale") {
+        param = iree_hal_rocket_Conv2DQuantParam_LUT_INPUT_SCALE;
       } else {
         // 'input_scale'/'weights_scale' are deliberately absent. They reach
         // the hardware only through pack_int8_bias_to_bs's bias
@@ -802,6 +810,53 @@ std::optional<RocketConv2dConfig> buildRocketConv2dConfigFromTarget(
   if (shape.perChannelScale && shape.epilogueAdd) {
     diagFn() << "rocket backend: 'per_channel_scale' and 'epilogue_add' each "
                 "take the fourth binding";
+    return std::nullopt;
+  }
+
+  // A LUT epilogue: `lut_function = "gelu"`, with `lut_input_scale` static or
+  // listed in 'runtime_quantization' (and then 0 here). Its output scale is
+  // the function's real output scale, which only a runtime 'output_scale'
+  // carries (Conv2DDef.lut_function in rocket_executable_def.fbs).
+  bool runtimeLutInputScale = isRuntimeQuantParam[static_cast<size_t>(
+      iree_hal_rocket_Conv2DQuantParam_LUT_INPUT_SCALE)];
+  if (Attribute attr = config.get("lut_function")) {
+    auto function = llvm::dyn_cast<StringAttr>(attr);
+    if (!function ||
+        (function.getValue() != "none" && function.getValue() != "gelu")) {
+      diagFn() << "rocket backend: optional 'lut_function' config value must "
+                  "be \"none\" or \"gelu\"";
+      return std::nullopt;
+    }
+    if (function.getValue() == "gelu") {
+      shape.lutFunction = iree_hal_rocket_LutFunction_GELU;
+    }
+  }
+  if (Attribute attr = config.get("lut_input_scale")) {
+    auto scale = llvm::dyn_cast<FloatAttr>(attr);
+    if (!scale) {
+      diagFn() << "rocket backend: optional 'lut_input_scale' config value "
+                  "must be a float";
+      return std::nullopt;
+    }
+    shape.lutInputScale = static_cast<float>(scale.getValueAsDouble());
+  }
+  if (shape.lutFunction != iree_hal_rocket_LutFunction_NONE) {
+    if (shape.precision != iree_hal_rocket_Precision_INT8 ||
+        !isRuntimeQuantParam[static_cast<size_t>(
+            iree_hal_rocket_Conv2DQuantParam_OUTPUT_SCALE)] ||
+        shape.epilogueAdd || shape.depthwise) {
+      diagFn() << "rocket backend: 'lut_function' needs a dense requantized "
+                  "int8 convolution with a runtime 'output_scale' and no "
+                  "'epilogue_add'";
+      return std::nullopt;
+    }
+    if (runtimeLutInputScale != (shape.lutInputScale == 0.0f)) {
+      diagFn() << "rocket backend: 'lut_input_scale' is either listed in "
+                  "'runtime_quantization' with 0 here, or static and nonzero";
+      return std::nullopt;
+    }
+  } else if (runtimeLutInputScale || shape.lutInputScale != 0.0f) {
+    diagFn() << "rocket backend: 'lut_input_scale' needs a 'lut_function'";
     return std::nullopt;
   }
 
@@ -2118,8 +2173,7 @@ public:
            iree_hal_rocket_Conv2DDef_runtime_dimensions_add(
                builder, runtimeDimensionsRef)) ||
           iree_hal_rocket_Conv2DDef_pad_top_add(builder, convShape->padTop) ||
-          iree_hal_rocket_Conv2DDef_pad_left_add(builder,
-                                                 convShape->padLeft) ||
+          iree_hal_rocket_Conv2DDef_pad_left_add(builder, convShape->padLeft) ||
           (runtimeQuantizationRef &&
            iree_hal_rocket_Conv2DDef_runtime_quantization_add(
                builder, runtimeQuantizationRef)) ||
@@ -2138,8 +2192,13 @@ public:
               builder, convShape->perChannelScale) ||
           (convShape->packedFilter &&
            iree_hal_rocket_Conv2DDef_packed_filter_create(
-               builder, (*convShape->packedFilter)[0], (*convShape->packedFilter)[1],
-               (*convShape->packedFilter)[2], (*convShape->packedFilter)[3]))) {
+               builder, (*convShape->packedFilter)[0],
+               (*convShape->packedFilter)[1], (*convShape->packedFilter)[2],
+               (*convShape->packedFilter)[3])) ||
+          iree_hal_rocket_Conv2DDef_lut_function_add(builder,
+                                                     convShape->lutFunction) ||
+          iree_hal_rocket_Conv2DDef_lut_input_scale_add(
+              builder, convShape->lutInputScale)) {
         return variantOp.emitOpError()
                << "failed to populate Rocket convolution definition";
       }
