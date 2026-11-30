@@ -62,6 +62,7 @@
 //! identical requirement.
 
 use std::{
+    collections::HashMap,
     os::fd::{AsRawFd, BorrowedFd, RawFd},
     sync::Arc,
 };
@@ -89,8 +90,9 @@ use iree_rocket_hal::rocket::{
     activation::{LutBuffers, build_lut_regcmd},
     builders::RegCmd,
     conv::{
-        AccumulatorOutputTile, Activation, Buffers, ChannelSliceOffsets, ConvPlan, FeatureLayout,
-        Precision, relocate, relocate_staged_accumulator, relocate_windowed,
+        self as conv, AccumulatorOutputTile, Activation, Buffers, ChannelSliceOffsets, ConvPlan,
+        FeatureLayout, Kernels, Precision, relocate, relocate_staged_accumulator,
+        relocate_windowed,
     },
     device::{OwnedBuffer as RocketGemBuffer, fini_bo},
     elementwise::{
@@ -245,7 +247,7 @@ pub struct Replica {
     pub context: Arc<crate::pool::NpuContext>,
     pub input: ReplicaCopy,
     pub weights: ReplicaWeights,
-    pub bias: ReplicaCopy,
+    pub bias: ReplicaBias,
     pub output: RocketOwnedBuffer,
 }
 
@@ -254,8 +256,106 @@ impl Replica {
         Buffers {
             input: self.input.buffer.dma_address,
             weights: self.weights.dma_address(),
-            bias: self.bias.buffer.dma_address,
+            bias: self.bias.dma_address(),
             output: self.output.dma_address,
+        }
+    }
+}
+
+/// A sibling context's bias block: copied from the home context every
+/// dispatch, or -- when the home block is cached (`stage_bias`) -- this
+/// context's own window of it, resident in `weight_cache` under the
+/// sibling's key (P14 lever 6). A tile fan-out's window is the whole block;
+/// a channel-split fan-out's is its slices' BS entries only, so each
+/// context holds only what its own jobs read.
+pub enum ReplicaBias {
+    Copy(ReplicaCopy),
+    Cached {
+        buffer: Arc<weight_cache::SharedBuffer>,
+        /// On a miss: the source, its length, and the key and record-time
+        /// generations it is published under once copied and flushed.
+        copy: Option<BiasWindowCopy>,
+    },
+}
+
+/// What a sibling's bias window miss copies, and where it is published.
+pub struct BiasWindowCopy {
+    pub source: ReplicaSource,
+    pub length: usize,
+    pub key: weight_cache::BiasKey,
+    pub generations: weight_cache::BiasGenerations,
+}
+
+impl ReplicaBias {
+    fn dma_address(&self) -> u32 {
+        match self {
+            ReplicaBias::Copy(copy) => copy.buffer.dma_address,
+            ReplicaBias::Cached { buffer, .. } => buffer.dma_address,
+        }
+    }
+
+    fn handle(&self) -> u32 {
+        match self {
+            ReplicaBias::Copy(copy) => copy.buffer.handle,
+            ReplicaBias::Cached { buffer, .. } => buffer.handle,
+        }
+    }
+
+    /// Bytes this dispatch copies for it.
+    fn copied_bytes(&self) -> usize {
+        match self {
+            ReplicaBias::Copy(copy) => copy.length,
+            ReplicaBias::Cached { copy, .. } => copy.as_ref().map_or(0, |copy| copy.length),
+        }
+    }
+
+    /// The sibling's bias: its cached window of the home block when that is
+    /// cacheable (`home` carries the home key and generations), else a
+    /// pooled copy made every dispatch. `window` is the byte range of the
+    /// home block this context reads, `allocate` the bytes to allocate.
+    ///
+    /// # Safety
+    ///
+    /// `context`'s file must stay open for the command buffer's life.
+    unsafe fn new(
+        context: &Arc<crate::pool::NpuContext>,
+        source: ReplicaSource,
+        window: (usize, usize),
+        allocate: usize,
+        home: Option<(weight_cache::BiasKey, weight_cache::BiasGenerations)>,
+    ) -> ReplicaBias {
+        let fd = context.file.as_raw_fd();
+        let (start, length) = window;
+        let source = source.advanced(start);
+        let Some((home_key, generations)) = home else {
+            return ReplicaBias::Copy(ReplicaCopy {
+                buffer: unsafe {
+                    RocketOwnedBuffer::new(fd, allocate.max(1), BorrowedFd::borrow_raw(fd))
+                },
+                source,
+                length,
+                geometry: None,
+                bands: Vec::new(),
+            });
+        };
+        let key = weight_cache::BiasKey {
+            context: context.id,
+            window: Some((start as u64, length as u64)),
+            ..home_key
+        };
+        if let Some(buffer) = weight_cache::lookup_bias(&key, generations) {
+            return ReplicaBias::Cached { buffer, copy: None };
+        }
+        ReplicaBias::Cached {
+            buffer: weight_cache::SharedBuffer::new(unsafe {
+                RocketGemBuffer::new(fd, allocate.max(1), BorrowedFd::borrow_raw(fd))
+            }),
+            copy: Some(BiasWindowCopy {
+                source,
+                length,
+                key,
+                generations,
+            }),
         }
     }
 }
@@ -327,6 +427,187 @@ fn matmul_packed_input_forced() -> bool {
 fn matmul_cube_output_forced() -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FORCED.get_or_init(|| std::env::var("ROCKET_MATMUL_OUTPUT").is_ok_and(|value| value == "cube"))
+}
+
+/// A site's register programs as the planner emits them: tile offsets in
+/// the address registers, not addresses. Each dispatch copies them and binds
+/// its own buffers (`relocate`); see `plan_memo`.
+enum SitePrograms {
+    /// `ConvPlan::programs` / `fc::Plan::programs`.
+    Plain(Vec<Vec<RegCmd>>),
+    /// `ConvPlan::staged_accumulator_programs`, for an accumulator output.
+    Staged {
+        programs: Vec<Vec<RegCmd>>,
+        tiles: Arc<[AccumulatorOutputTile]>,
+        scratch_bytes: usize,
+    },
+}
+
+impl SitePrograms {
+    fn plain(&self) -> &[Vec<RegCmd>] {
+        match self {
+            SitePrograms::Plain(programs) => programs,
+            SitePrograms::Staged { .. } => {
+                unreachable!("an accumulator site is relocated through its staged layout")
+            }
+        }
+    }
+}
+
+/// Everything a convolution dispatch's recording derives from its
+/// executable and push constants alone, memoized per executable
+/// (`plan_memo`, P14 lever 6). The record path reads these instead of
+/// re-resolving and re-planning; what depends on buffers stays there.
+struct ConvSite {
+    shape: conv::Shape,
+    kernels: Kernels,
+    programmed_shape: conv::Shape,
+    grouped: Option<GroupedConv>,
+    row_major_plan: Option<fc::Plan>,
+    /// `None` when the planner panicked, which `dispatch_impl` reports as
+    /// INTERNAL at the point where it used to plan.
+    planned: Option<(ConvPlan, SitePrograms)>,
+}
+
+/// A matmul dispatch's executable-and-push-constant part, as [`ConvSite`].
+struct MatmulSite {
+    shape: fc::Shape,
+    row_major_plan: Option<fc::Plan>,
+    /// `None` when the planner panicked.
+    planned: Option<(fc::Plan, Vec<Vec<RegCmd>>)>,
+    /// The fan-out policy's splits of `planned` by job count
+    /// (`split_for_fanout`), each planned once; `None` where the planner
+    /// refuses that split.
+    splits: std::sync::Mutex<HashMap<u32, Option<Arc<SplitPlan>>>>,
+}
+
+/// A matmul plan split into output-channel jobs, with its programs.
+type SplitPlan = (fc::Plan, Vec<Vec<RegCmd>>);
+
+impl MatmulSite {
+    /// `planned` split into `jobs` output-channel jobs, planned on first
+    /// use and kept: a pure function of the site and the count.
+    fn split(&self, jobs: u32) -> Option<Arc<SplitPlan>> {
+        let (plan, _) = self.planned.as_ref()?;
+        let mut splits = self
+            .splits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        splits
+            .entry(jobs)
+            .or_insert_with(|| {
+                let split = plan.try_split_output_channels(jobs).ok()?;
+                let programs = split.programs();
+                Some(Arc::new((split, programs)))
+            })
+            .clone()
+    }
+}
+
+/// Plans a matmul site; `Err` is the status code to return.
+fn matmul_site(
+    executable: &crate::executable::MatmulExecutable,
+    constants: &[u8],
+) -> Result<MatmulSite, u32> {
+    let shape = executable
+        .resolve_shape(constants)
+        .map_err(|_| crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT)?;
+    // A result no Rocket dispatch reads in place is written row-major; see
+    // the comment where `dispatch_impl` reads it.
+    let layout = executable.layout(constants);
+    let row_major_plan = (layout.packed_readers == 0
+        && shape.precision == Precision::Fp16
+        && !matmul_cube_output_forced())
+    .then(|| fc::Plan::try_new_row_major_output(shape))
+    .flatten();
+    let planned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let plan = row_major_plan
+            .clone()
+            .unwrap_or_else(|| fc::Plan::new(shape));
+        let programs = plan.programs();
+        (plan, programs)
+    }))
+    .ok();
+    Ok(MatmulSite {
+        shape,
+        row_major_plan,
+        planned,
+        splits: Default::default(),
+    })
+}
+
+/// Plans a convolution site; `Err` is the status code to return. This is
+/// the record path's own resolve-and-plan sequence, moved here unchanged so
+/// both the first recording and every memo hit see the same values.
+fn conv_site(
+    executable: &crate::executable::Conv2dExecutable,
+    constants: &[u8],
+) -> Result<ConvSite, u32> {
+    const INVALID: u32 = crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT;
+    let (shape, kernels) = executable.resolve_shape(constants).map_err(|_| INVALID)?;
+    let programmed_shape = shape.parity_padded_shape(kernels).map_err(|_| INVALID)?;
+    // A grouped convolution (`Conv2DDef.groups`, rocket_core::grouped)
+    // runs as one job of dense per-channel-slice tasks over the full
+    // input and output cubes. Its weights binding is the grouped
+    // packed stream, so it must be packed at compile time; it has no
+    // residual epilogue and reads feature surfaces, which is all
+    // `rocket-pack-weights` ever marks.
+    let grouped = if executable.groups > 1 {
+        match GroupedConv::try_new(shape, kernels, executable.groups) {
+            Ok(grouped)
+                if executable.weights_packed
+                    && !executable.epilogue_add
+                    && shape.layout() == FeatureLayout::Surfaces =>
+            {
+                Some(grouped)
+            }
+            _ => return Err(INVALID),
+        }
+    } else {
+        None
+    };
+    let slice_programmed_shape = grouped
+        .map(|grouped| grouped.slice_shape().parity_padded_shape(kernels))
+        .transpose()
+        .map_err(|_| INVALID)?;
+    // The row-major lowering of a pointwise requantized line (QDQ BERT's
+    // projections); see the comment where `dispatch_impl` reads it.
+    let layout = executable.layout(constants);
+    let row_major_plan = (grouped.is_none()
+        && !executable.epilogue_add
+        && programmed_shape.height == 1
+        && layout.packed_readers == 0
+        && matches!(programmed_shape.precision, Precision::Int8(_))
+        && !matmul_cube_output_forced())
+    .then(|| fc::Shape::from_pointwise_conv(programmed_shape, kernels))
+    .flatten()
+    .and_then(fc::Plan::try_new_row_major_output);
+    let planned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let plan = match &row_major_plan {
+            Some(plan) => plan.conv_plan().clone(),
+            None => ConvPlan::new(slice_programmed_shape.unwrap_or(programmed_shape), kernels),
+        };
+        let programs = if programmed_shape.precision.writes_accumulators() {
+            let staged = plan.staged_accumulator_programs();
+            SitePrograms::Staged {
+                programs: staged.programs,
+                tiles: Arc::from(staged.tiles),
+                scratch_bytes: staged.scratch_bytes,
+            }
+        } else {
+            SitePrograms::Plain(plan.programs())
+        };
+        (plan, programs)
+    }))
+    .ok();
+    Ok(ConvSite {
+        shape,
+        kernels,
+        programmed_shape,
+        grouped,
+        row_major_plan,
+        planned,
+    })
 }
 
 /// The one rule that decides whether a dispatch's dense output write can be
@@ -813,6 +1094,7 @@ unsafe fn build_replicas(
         WeightFanoutSource,
     ),
     bias: (ReplicaSource, usize),
+    bias_cache: Option<(weight_cache::BiasKey, weight_cache::BiasGenerations)>,
     output_bytes: usize,
     input_read_bytes: usize,
 ) -> Vec<Replica> {
@@ -882,13 +1164,8 @@ unsafe fn build_replicas(
                         .collect(),
                 },
                 weights,
-                bias: ReplicaCopy {
-                    buffer: alloc(context, bias.1),
-                    source: bias.0,
-                    length: bias.1,
-                    geometry: None,
-                    bands: Vec::new(),
-                },
+                // Every tile reads every channel, so the window is the block.
+                bias: unsafe { ReplicaBias::new(context, bias.0, (0, bias.1), bias.1, bias_cache) },
                 output: alloc(context, output_bytes),
             }
         })
@@ -998,30 +1275,30 @@ fn slice_split_floor() -> Option<u64> {
 
 /// `plan` split into one output-channel slice run per context where the
 /// fan-out policy asks for it (`fc::output_channel_fanout_jobs`) and every
-/// sibling's coefficient window is resident or fits the weight cache; `plan`
-/// itself otherwise. An unsplit plan with one context is never touched, so
-/// `ROCKET_NPU_CORES=1` programs are unchanged.
+/// sibling's coefficient window is resident or fits the weight cache; `None`
+/// (keep `plan`) otherwise. An unsplit plan with one context is never
+/// touched, so `ROCKET_NPU_CORES=1` programs are unchanged. `split_into`
+/// gives the plan split into that many jobs, with its programs -- the site's
+/// memoized split (`MatmulSite::split`).
 fn split_for_fanout(
     cb: &RocketCommandBuffer,
-    plan: fc::Plan,
+    plan: &fc::Plan,
     shape: fc::Shape,
     weights: SliceWeights,
     totals: ChannelSliceOffsets,
-) -> fc::Plan {
-    let Some(min_weight_bytes) = slice_split_floor() else {
-        return plan;
-    };
+    split_into: impl FnOnce(u32) -> Option<Arc<SplitPlan>>,
+) -> Option<Arc<SplitPlan>> {
+    let min_weight_bytes = slice_split_floor()?;
     let available = 1 + cb.fanout_contexts(usize::MAX).len() as u32;
     let jobs = fc::output_channel_fanout_jobs(shape, available, min_weight_bytes);
     if jobs as usize <= plan.conv_plan().channel_slices().len() {
-        return plan;
+        return None;
     }
-    let Ok(split) = plan.try_split_output_channels(jobs) else {
-        return plan;
-    };
+    let split_plan = split_into(jobs)?;
+    let split = &split_plan.0;
     let contexts = cb.fanout_contexts(split.conv_plan().channel_slices().len());
     if contexts.is_empty() {
-        return plan;
+        return None;
     }
     let (windows, ends) = slice_windows(split.conv_plan(), contexts.len(), totals);
     let keys: Vec<(weight_cache::Key, usize)> = contexts
@@ -1031,11 +1308,7 @@ fn split_for_fanout(
             window_key(weights.key, context.id, windows[index + 1], ends[index + 1])
         })
         .collect();
-    if weight_cache::resident_or_room(&keys, weights.generation) {
-        split
-    } else {
-        plan
-    }
+    weight_cache::resident_or_room(&keys, weights.generation).then_some(split_plan)
 }
 
 /// Bytes allocated past a sibling's window. The jobs read exactly their own
@@ -1073,18 +1346,21 @@ impl ReplicaSource {
 /// The coefficients are the expensive part -- a third of Qwen3's 311 MB head
 /// per core -- so they live in `weight_cache` under the window's key and are
 /// copied (and synced) once per generation, like the home context's own
-/// constant (P3). The BS window and the input are copied per dispatch. The
+/// constant (P3). So does the BS window when the home block is cached
+/// (`ReplicaBias`, P14 lever 6). The input is copied per dispatch. The
 /// output is the window on the cube writer; on the row-major writer a slice
 /// is a column range of every row, so it is the whole tensor's size there.
 ///
 /// # Safety
 ///
 /// As [`build_replicas`].
+#[allow(clippy::too_many_arguments)]
 unsafe fn build_slice_replicas(
     contexts: &[Arc<crate::pool::NpuContext>],
     input: (ReplicaSource, usize),
     weights: SliceWeights,
     bias: ReplicaSource,
+    bias_cache: Option<(weight_cache::BiasKey, weight_cache::BiasGenerations)>,
     windows: &[ChannelSliceOffsets],
     ends: &[ChannelSliceOffsets],
     row_major_output_bytes: Option<usize>,
@@ -1133,12 +1409,14 @@ unsafe fn build_slice_replicas(
                     bands: Vec::new(),
                 },
                 weights,
-                bias: ReplicaCopy {
-                    buffer: alloc(context, bias_bytes + SLICE_WINDOW_SLACK),
-                    source: bias.advanced(window.bias as usize),
-                    length: bias_bytes,
-                    geometry: None,
-                    bands: Vec::new(),
+                bias: unsafe {
+                    ReplicaBias::new(
+                        context,
+                        bias,
+                        (window.bias as usize, bias_bytes),
+                        bias_bytes + SLICE_WINDOW_SLACK,
+                        bias_cache,
+                    )
                 },
                 output: alloc(context, output_bytes),
             }
@@ -1461,6 +1739,199 @@ pub struct BiasPacking {
     pub input_scale: f32,
     pub weights_scale: f32,
     pub weight_zero_point: i8,
+    /// `ROCKET_BIAS_CACHE=verify` on a hit: the cached block the regcmd
+    /// reads, which this packing (into a private probe) must reproduce.
+    pub verify_against: Option<*const u8>,
+}
+
+impl BiasPacking {
+    /// The template [`stage_bias`] completes: everything but where it packs.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        bias: &iree_hal_buffer_ref_t,
+        scales: Option<&iree_hal_buffer_ref_t>,
+        scratch_length: usize,
+        output_channels: usize,
+        padded_output_channels: usize,
+        int8: bool,
+        input_scale: f32,
+        weights_scale: f32,
+        weight_zero_point: i8,
+    ) -> BiasPacking {
+        BiasPacking {
+            bias_buffer: bias.buffer,
+            bias_offset: bias.offset,
+            bias_length: bias.length,
+            scratch_ptr: std::ptr::null_mut(),
+            scratch_length,
+            scratch_handle: 0,
+            output_channels,
+            padded_output_channels,
+            int8,
+            scales_buffer: scales.map_or(std::ptr::null_mut(), |r| r.buffer),
+            scales_offset: scales.map_or(0, |r| r.offset),
+            scales_length: scales.map_or(0, |r| r.length),
+            input_scale,
+            weights_scale,
+            weight_zero_point,
+            verify_against: None,
+        }
+    }
+
+    fn key(&self, context: usize) -> weight_cache::BiasKey {
+        weight_cache::BiasKey {
+            bias: weight_cache::Source {
+                buffer: self.bias_buffer as usize,
+                offset: self.bias_offset as u64,
+                length: self.bias_length as u64,
+            },
+            scales: (!self.scales_buffer.is_null()).then_some(weight_cache::Source {
+                buffer: self.scales_buffer as usize,
+                offset: self.scales_offset as u64,
+                length: self.scales_length as u64,
+            }),
+            geometry: weight_cache::BiasGeometry {
+                output_channels: self.output_channels,
+                padded_output_channels: self.padded_output_channels,
+                int8: self.int8,
+                input_scale_bits: self.input_scale.to_bits(),
+                weights_scale_bits: self.weights_scale.to_bits(),
+                weight_zero_point: self.weight_zero_point,
+                scratch_length: self.scratch_length,
+            },
+            context,
+            window: None,
+        }
+    }
+
+    /// The write counters of the two bindings the block is packed from.
+    ///
+    /// # Safety
+    ///
+    /// Both bindings must be live `RocketBuffer`s.
+    unsafe fn generations(&self) -> weight_cache::BiasGenerations {
+        let scales = if self.scales_buffer.is_null() {
+            0
+        } else {
+            unsafe { crate::buffer::generation(self.scales_buffer) }
+        };
+        (
+            unsafe { crate::buffer::generation(self.bias_buffer) },
+            scales,
+        )
+    }
+}
+
+/// Where a dispatch's packed bias block comes from (P14 lever 6).
+///
+/// The block -- fp16 bias widened to BRDMA's 32-bit operands, or the int8
+/// BS plane with its per-channel multiplier and shift lanes -- depends only
+/// on constant bindings and the shape, so it is packed once per site and
+/// context and kept in `weight_cache` beside the coefficients. A hit binds
+/// that block and runs no packer, and its handle needs no `FINI_BO` either:
+/// it was flushed once, by the dispatch that packed it, and nothing writes
+/// it after publication. What still runs per dispatch is the lookup: one
+/// hash of the key under the cache's mutex, and the generation reads that
+/// make a rewritten binding miss.
+struct StagedBias {
+    addr: u32,
+    handle: u32,
+    /// Host view of the block the regcmd reads, for a sibling's copy.
+    host_ptr: *mut u8,
+    /// `None` on a hit (outside verify mode).
+    packing: Option<BiasPacking>,
+    /// Pooled scratch this dispatch owns: the uncached block, or the verify
+    /// probe.
+    pooled: Option<RocketOwnedBuffer>,
+    /// The cached block, held so it outlives this command buffer.
+    shared: Option<Arc<weight_cache::SharedBuffer>>,
+    /// Set on a miss that may be cached: `apply_ops` publishes the block
+    /// under this key once it is packed and flushed.
+    publish: Option<weight_cache::BiasKey>,
+    /// The home key and record-time generations whenever the block is
+    /// cacheable (hit or publishable miss): what a sibling context's window
+    /// is keyed on. `None` when nothing may be cached.
+    cache: Option<(weight_cache::BiasKey, weight_cache::BiasGenerations)>,
+}
+
+/// Binds this dispatch's bias block: the cached packing when the bindings
+/// are unchanged since it was made, else a fresh one packed in `apply_ops`.
+///
+/// Nothing is cached when the cache is off (`ROCKET_BIAS_CACHE=0`) or when
+/// an operation already recorded on this command buffer writes the bias or
+/// scale binding: the generation check cannot see a write that has not run
+/// yet, exactly as for the coefficients (`weight_cache`'s third rule).
+///
+/// # Safety
+///
+/// The template's bindings must be live `RocketBuffer`s and `cb.fd` a live
+/// Rocket DRM file description.
+unsafe fn stage_bias(cb: &RocketCommandBuffer, template: BiasPacking) -> StagedBias {
+    let bytes = template.scratch_length.max(1);
+    let pooled = || unsafe { RocketOwnedBuffer::new(cb.fd, bytes, BorrowedFd::borrow_raw(cb.fd)) };
+    let pending_writer = cb
+        .ops
+        .iter()
+        .filter_map(recorded_write_target)
+        .any(|target| target == template.bias_buffer || target == template.scales_buffer);
+    if pending_writer {
+        weight_cache::note_bias_recorded_writer();
+    }
+    if pending_writer || !weight_cache::bias_enabled() {
+        let scratch = pooled();
+        return StagedBias {
+            addr: scratch.dma_address,
+            handle: scratch.handle,
+            host_ptr: scratch.host_ptr,
+            packing: Some(BiasPacking {
+                scratch_ptr: scratch.host_ptr,
+                scratch_handle: scratch.handle,
+                ..template
+            }),
+            pooled: Some(scratch),
+            shared: None,
+            publish: None,
+            cache: None,
+        };
+    }
+    let key = template.key(cb.context.id);
+    let generations = unsafe { template.generations() };
+    if let Some(cached) = weight_cache::lookup_bias(&key, generations) {
+        let probe = weight_cache::bias_verifying().then(pooled);
+        let packing = probe.as_ref().map(|probe| BiasPacking {
+            scratch_ptr: probe.host_ptr,
+            scratch_handle: probe.handle,
+            verify_against: Some(cached.host_ptr as *const u8),
+            ..template
+        });
+        return StagedBias {
+            addr: cached.dma_address,
+            handle: cached.handle,
+            host_ptr: cached.host_ptr,
+            packing,
+            pooled: probe,
+            shared: Some(cached),
+            publish: None,
+            cache: Some((key, generations)),
+        };
+    }
+    let shared = weight_cache::SharedBuffer::new(unsafe {
+        RocketGemBuffer::new(cb.fd, bytes, BorrowedFd::borrow_raw(cb.fd))
+    });
+    StagedBias {
+        addr: shared.dma_address,
+        handle: shared.handle,
+        host_ptr: shared.host_ptr,
+        packing: Some(BiasPacking {
+            scratch_ptr: shared.host_ptr,
+            scratch_handle: shared.handle,
+            ..template
+        }),
+        pooled: None,
+        shared: Some(shared),
+        publish: Some(key),
+        cache: Some((key, generations)),
+    }
 }
 
 /// Bridges the RK3588 DPU's atomic-slot output write-back (16-byte-aligned
@@ -1653,6 +2124,14 @@ pub enum RecordedOp {
         /// values are widened to BRDMA's FP32 operands and the physical tail
         /// is zero-padded to the DPU's programmed output-channel count.
         bias_packing: Option<BiasPacking>,
+        /// The packed bias block shared with `weight_cache` (see
+        /// [`StagedBias`]): held so it outlives this command buffer whether
+        /// this dispatch reused it or packs it. Already flushed for the
+        /// device, so the pre-submit sync skips its handle.
+        bias_scratch: Option<Arc<weight_cache::SharedBuffer>>,
+        /// Set when this dispatch packs a block that may be cached:
+        /// published once the packing has succeeded, as `weight_publish`.
+        bias_publish: Option<weight_cache::BiasKey>,
         /// Set only for `Conv2d` -- see `OutputCompaction`'s own doc comment.
         /// `None` for `Pooling` (unaffected today, flagged as a follow-up
         /// risk -- same DPU write-back stage almost certainly has the same
@@ -1938,6 +2417,8 @@ pub unsafe fn apply_ops_until_dispatch(
                 operand_packing,
                 weight_packing,
                 bias_packing,
+                bias_scratch,
+                bias_publish,
                 output_compaction,
                 profile_label,
                 weight_scratch,
@@ -2085,8 +2566,18 @@ pub unsafe fn apply_ops_until_dispatch(
                         );
                     }
                 }
+                // The generations a fresh home pack read, which a sibling's
+                // copy of it is published under.
+                let mut bias_generations = None;
                 if let Some(packing) = bias_packing {
                     let timer = profile::start();
+                    // Read before packing, as for the coefficients: a write
+                    // racing the pack lands on a later generation than the
+                    // entry is published under.
+                    let generations = unsafe { packing.generations() };
+                    if packing.verify_against.is_none() {
+                        bias_generations = Some(generations);
+                    }
                     let dense_len = packing
                         .output_channels
                         .checked_mul(if packing.int8 { 4 } else { 2 })
@@ -2165,6 +2656,37 @@ pub unsafe fn apply_ops_until_dispatch(
                         profile_label,
                         packing.scratch_length,
                     );
+                    // Verify mode: the regcmd reads the cached block, so a
+                    // fresh pack must reproduce it byte for byte.
+                    if let Some(expected) = packing.verify_against {
+                        let packed = unsafe {
+                            std::slice::from_raw_parts(packing.scratch_ptr, packing.scratch_length)
+                        };
+                        let cached =
+                            unsafe { std::slice::from_raw_parts(expected, packing.scratch_length) };
+                        if let Some(index) = packed.iter().zip(cached).position(|(a, b)| a != b) {
+                            eprintln!(
+                                "rocket: ROCKET_BIAS_CACHE=verify mismatch at byte {index} of {} \
+                                 for `{profile_label}`: cached {:#04x}, freshly packed {:#04x}. \
+                                 The cached bias block does not match this dispatch's bias or \
+                                 scales; run with ROCKET_BIAS_CACHE=0 to confirm.",
+                                packing.scratch_length, cached[index], packed[index],
+                            );
+                            return Err(status::from_code(
+                                crate::bindings::iree_status_code_e_IREE_STATUS_DATA_LOSS,
+                            ));
+                        }
+                    }
+                    // Only now, packed and flushed, may another command
+                    // buffer bind it.
+                    if let (Some(key), Some(shared)) = (bias_publish, bias_scratch) {
+                        weight_cache::publish_bias(
+                            *key,
+                            generations,
+                            Arc::clone(shared),
+                            packing.scratch_length,
+                        );
+                    }
                 }
                 // Fan-out: the sibling contexts' copies of every operand,
                 // taken now that the home packing has produced them. A
@@ -2173,9 +2695,34 @@ pub unsafe fn apply_ops_until_dispatch(
                 for replica in replicas {
                     let timer = profile::start();
                     let fd = replica.context.file.as_raw_fd();
-                    let mut bytes = replica.input.length + replica.bias.length;
+                    let mut bytes = replica.input.length + replica.bias.copied_bytes();
                     unsafe { apply_replica_copy(fd, &replica.input)? };
-                    unsafe { apply_replica_copy(fd, &replica.bias)? };
+                    match &replica.bias {
+                        ReplicaBias::Copy(copy) => unsafe { apply_replica_copy(fd, copy)? },
+                        ReplicaBias::Cached {
+                            buffer,
+                            copy: Some(copy),
+                        } => {
+                            unsafe {
+                                apply_replica_bytes(
+                                    fd,
+                                    copy.source,
+                                    copy.length,
+                                    buffer.host_ptr,
+                                    buffer.handle,
+                                )?
+                            };
+                            // The home block was packed at `bias_generations`
+                            // this dispatch, or hit at the record-time ones.
+                            weight_cache::publish_bias(
+                                copy.key,
+                                bias_generations.unwrap_or(copy.generations),
+                                Arc::clone(buffer),
+                                copy.length,
+                            );
+                        }
+                        ReplicaBias::Cached { copy: None, .. } => {}
+                    }
                     match &replica.weights {
                         ReplicaWeights::Direct(copy) => {
                             bytes += copy.length;
@@ -2256,7 +2803,13 @@ pub unsafe fn apply_ops_until_dispatch(
                 // synced once per write instead -- see
                 // `buffer::constant_sync_due` for why that is safe.
                 let timer = profile::start();
+                // A cached bias block was flushed once, by the dispatch that
+                // packed it (above, on a miss), and nothing writes it since.
+                let presynced_bias = bias_scratch.as_ref().map(|shared| shared.handle);
                 for &input_handle in in_bo_handles.iter() {
+                    if presynced_bias == Some(input_handle) {
+                        continue;
+                    }
                     let constant = retained_bindings.iter().find_map(|&buffer| {
                         unsafe {
                             crate::buffer::constant_sync_due(
@@ -2296,7 +2849,7 @@ pub unsafe fn apply_ops_until_dispatch(
                                 in_bo_handles: vec![
                                     replica.input.buffer.handle,
                                     replica.weights.handle(),
-                                    replica.bias.buffer.handle,
+                                    replica.bias.handle(),
                                 ],
                                 out_bo_handles: vec![replica.output.handle],
                             }
@@ -2945,6 +3498,7 @@ unsafe fn dispatch_impl(
     _flags: iree_hal_dispatch_flags_t,
 ) -> iree_status_t {
     let cb = unsafe { &mut *cast(command_buffer) };
+    let plans = unsafe { &*crate::executable::plans(executable) };
     let shape = unsafe { &*crate::executable::shape(executable) };
     let constants = if constants.data_length == 0 {
         &[]
@@ -3011,58 +3565,16 @@ unsafe fn dispatch_impl(
     // placeholder.
     match shape {
         UkernelShape::Conv2d(executable) => {
-            let (resolved_shape, kernels) = match executable.resolve_shape(constants) {
-                Ok(resolved) => resolved,
-                Err(_) => {
-                    return status::from_code(
-                        crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT,
-                    );
-                }
+            // Shape, plan and register programs: constant per push-constant
+            // word, so planned once per executable (`plan_memo`).
+            let site = match plans.get_or_build(constants, || conv_site(executable, constants)) {
+                Ok(site) => site,
+                Err(code) => return status::from_code(code),
             };
-            let shape = &resolved_shape;
-            let programmed_shape = match shape.parity_padded_shape(kernels) {
-                Ok(programmed_shape) => programmed_shape,
-                Err(_) => {
-                    return status::from_code(
-                        crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT,
-                    );
-                }
-            };
-            // A grouped convolution (`Conv2DDef.groups`, rocket_core::grouped)
-            // runs as one job of dense per-channel-slice tasks over the full
-            // input and output cubes. Its weights binding is the grouped
-            // packed stream, so it must be packed at compile time; it has no
-            // residual epilogue and reads feature surfaces, which is all
-            // `rocket-pack-weights` ever marks.
-            let grouped = if executable.groups > 1 {
-                match GroupedConv::try_new(*shape, kernels, executable.groups) {
-                    Ok(grouped)
-                        if executable.weights_packed
-                            && !executable.epilogue_add
-                            && shape.layout() == FeatureLayout::Surfaces =>
-                    {
-                        Some(grouped)
-                    }
-                    _ => {
-                        return status::from_code(
-                            crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT,
-                        );
-                    }
-                }
-            } else {
-                None
-            };
-            let slice_programmed_shape = match grouped
-                .map(|grouped| grouped.slice_shape().parity_padded_shape(kernels))
-                .transpose()
-            {
-                Ok(slice) => slice,
-                Err(_) => {
-                    return status::from_code(
-                        crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT,
-                    );
-                }
-            };
+            let shape = &site.shape;
+            let kernels = site.kernels;
+            let programmed_shape = site.programmed_shape;
+            let grouped = site.grouped;
             // With a residual epilogue the bindings are input, weights, bias,
             // residual, output; with per-channel scales input, weights,
             // bias, scales, output; otherwise input, weights, bias, output.
@@ -3163,15 +3675,8 @@ unsafe fn dispatch_impl(
             // roughly cancels the compaction it saves, and the board could
             // not resolve the sum (agent-docs/qdq-bert-profile.md, "Lever 3,
             // measured").
-            let row_major_plan = (grouped.is_none()
-                && !executable.epilogue_add
-                && programmed_shape.height == 1
-                && layout.packed_readers == 0
-                && matches!(programmed_shape.precision, Precision::Int8(_))
-                && !matmul_cube_output_forced())
-            .then(|| fc::Shape::from_pointwise_conv(programmed_shape, kernels))
-            .flatten()
-            .and_then(fc::Plan::try_new_row_major_output);
+            // (Planned in `conv_site`.)
+            let row_major_plan = site.row_major_plan.clone();
             // ...and, where `Cin` is whole atoms, it reads the dense input in
             // place (`fc::Plan::place_row_major_input`): the packing is then
             // one contiguous copy into scratch. A chained input stays the
@@ -3400,7 +3905,10 @@ unsafe fn dispatch_impl(
             if let Some(probe) = weight_probe {
                 scratch_buffers.push(probe);
             }
-            let (bias_addr, bias_handle, bias_packing) = if shape.precision == Precision::Fp16 {
+            // Fp16 widens the bias to BRDMA's 32-bit operands and int8 packs
+            // the BS plane; either is a constant block, cached per site
+            // (`stage_bias`). Anything else reads the binding directly.
+            let bias_template = if shape.precision == Precision::Fp16 {
                 let output_channels = shape.out_channels as usize;
                 let padded_output_channels = programmed_shape.padded_out_channels() as usize;
                 if !matches!(
@@ -3419,36 +3927,17 @@ unsafe fn dispatch_impl(
                         );
                     }
                 };
-                let scratch = unsafe {
-                    RocketOwnedBuffer::new(
-                        cb.fd,
-                        scratch_bytes.max(1),
-                        BorrowedFd::borrow_raw(cb.fd),
-                    )
-                };
-                let packed = (
-                    scratch.dma_address,
-                    scratch.handle,
-                    Some(BiasPacking {
-                        bias_buffer: refs[2].buffer,
-                        bias_offset: refs[2].offset,
-                        bias_length: refs[2].length,
-                        scratch_ptr: scratch.host_ptr,
-                        scratch_length: scratch_bytes,
-                        scratch_handle: scratch.handle,
-                        output_channels,
-                        padded_output_channels,
-                        int8: false,
-                        scales_buffer: std::ptr::null_mut(),
-                        scales_offset: 0,
-                        scales_length: 0,
-                        input_scale: 1.0,
-                        weights_scale: 1.0,
-                        weight_zero_point: 0,
-                    }),
-                );
-                scratch_buffers.push(scratch);
-                packed
+                Some(BiasPacking::new(
+                    &refs[2],
+                    None,
+                    scratch_bytes,
+                    output_channels,
+                    padded_output_channels,
+                    false,
+                    1.0,
+                    1.0,
+                    0,
+                ))
             } else if let Precision::Int8(q) | Precision::Int8Accumulator(q) = shape.precision {
                 let output_channels = shape.out_channels as usize;
                 let padded_output_channels = programmed_shape.padded_out_channels() as usize;
@@ -3464,42 +3953,48 @@ unsafe fn dispatch_impl(
                         crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT,
                     );
                 }
-                let scratch_bytes = programmed_shape.bs_buffer_bytes();
-                let scratch = unsafe {
-                    RocketOwnedBuffer::new(
-                        cb.fd,
-                        scratch_bytes.max(1),
-                        BorrowedFd::borrow_raw(cb.fd),
-                    )
-                };
-                let packed = (
-                    scratch.dma_address,
-                    scratch.handle,
-                    Some(BiasPacking {
-                        bias_buffer: refs[2].buffer,
-                        bias_offset: refs[2].offset,
-                        bias_length: refs[2].length,
-                        scratch_ptr: scratch.host_ptr,
-                        scratch_length: scratch_bytes,
-                        scratch_handle: scratch.handle,
-                        output_channels,
-                        padded_output_channels,
-                        int8: true,
-                        scales_buffer: scales_ref.map_or(std::ptr::null_mut(), |r| r.buffer),
-                        scales_offset: scales_ref.map_or(0, |r| r.offset),
-                        scales_length: scales_ref.map_or(0, |r| r.length),
-                        input_scale: q.input_scale,
-                        weights_scale: q.weights_scale,
-                        weight_zero_point: q.weight_zero_point as i8,
-                    }),
-                );
-                scratch_buffers.push(scratch);
-                packed
+                Some(BiasPacking::new(
+                    &refs[2],
+                    scales_ref,
+                    programmed_shape.bs_buffer_bytes(),
+                    output_channels,
+                    padded_output_channels,
+                    true,
+                    q.input_scale,
+                    q.weights_scale,
+                    q.weight_zero_point as i8,
+                ))
             } else {
-                let (addr, handle) = unsafe {
-                    stage_direct(cb, &refs[2], 0, &mut scratch_buffers, &mut staged_copies)
-                };
-                (addr, handle, None)
+                None
+            };
+            let (
+                bias_addr,
+                bias_handle,
+                bias_packing,
+                bias_scratch,
+                bias_publish,
+                bias_host,
+                bias_cache,
+            ) = match bias_template {
+                Some(template) => {
+                    let staged = unsafe { stage_bias(cb, template) };
+                    scratch_buffers.extend(staged.pooled);
+                    (
+                        staged.addr,
+                        staged.handle,
+                        staged.packing,
+                        staged.shared,
+                        staged.publish,
+                        Some((staged.host_ptr, template.scratch_length)),
+                        staged.cache,
+                    )
+                }
+                None => {
+                    let (addr, handle) = unsafe {
+                        stage_direct(cb, &refs[2], 0, &mut scratch_buffers, &mut staged_copies)
+                    };
+                    (addr, handle, None, None, None, None, None)
+                }
             };
             // DPU output write-back (16-byte slots normally, 128-byte native
             // accumulator blocks for bypassed int32) doesn't match IREE's
@@ -3549,11 +4044,10 @@ unsafe fn dispatch_impl(
                     refs[0].length as usize,
                 ),
             };
-            let bias_source = match &bias_packing {
-                Some(packing) => (
-                    ReplicaSource::Host(packing.scratch_ptr as *const u8),
-                    packing.scratch_length,
-                ),
+            // The block the regcmd reads -- cached or about to be packed --
+            // is what a sibling copies, never a verify probe.
+            let bias_source = match bias_host {
+                Some((host_ptr, length)) => (ReplicaSource::Host(host_ptr as *const u8), length),
                 None => (
                     ReplicaSource::Binding {
                         buffer: refs[2].buffer,
@@ -3616,12 +4110,13 @@ unsafe fn dispatch_impl(
             let output_surface_bytes =
                 (shape.output_width(kernels) * shape.output_height(kernels)) as usize * 16;
             let planned = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let plan = match &row_major_plan {
-                    Some(plan) => plan.conv_plan().clone(),
-                    None => {
-                        ConvPlan::new(slice_programmed_shape.unwrap_or(programmed_shape), kernels)
-                    }
-                };
+                // Planned once in `conv_site`; a planner panic there left
+                // `None`, which panics here into the INTERNAL below as the
+                // planning itself used to.
+                let (plan, site_programs) = site
+                    .planned
+                    .as_ref()
+                    .expect("the convolution planner panicked for this site");
                 // `validate_conv_shape` refuses a convolution past one job's
                 // output channels: only the matmul arm runs channel slices.
                 assert!(!plan.splits_output_channels());
@@ -3662,6 +4157,7 @@ unsafe fn dispatch_impl(
                             weight_fanout,
                         ),
                         bias_source,
+                        bias_cache,
                         scratch_bytes,
                         dense_read_bytes,
                     )
@@ -3670,23 +4166,24 @@ unsafe fn dispatch_impl(
                     0 => bufs,
                     index => replicas[index - 1].buffers(),
                 };
-                let (programs, source_tiles) = if programmed_shape.precision.writes_accumulators() {
-                    let staged = plan.staged_accumulator_programs();
-                    assert_eq!(staged.scratch_bytes, scratch_bytes);
-                    let programs: Vec<Vec<RegCmd>> = staged
-                        .programs
-                        .into_iter()
-                        .zip(&staged.tiles)
+                let (programs, source_tiles) = if let SitePrograms::Staged {
+                    programs,
+                    tiles,
+                    scratch_bytes: staged_bytes,
+                } = site_programs
+                {
+                    assert_eq!(*staged_bytes, scratch_bytes);
+                    let programs: Vec<Vec<RegCmd>> = programs
+                        .iter()
+                        .zip(tiles.iter())
                         .enumerate()
-                        .map(|(tile, (mut program, layout))| {
+                        .map(|(tile, (program, layout))| {
+                            let mut program = program.clone();
                             relocate_staged_accumulator(&mut program, buffers_for(tile), layout);
                             program
                         })
                         .collect();
-                    (
-                        programs,
-                        Some(Arc::<[AccumulatorOutputTile]>::from(staged.tiles)),
-                    )
+                    (programs, Some(Arc::clone(tiles)))
                 } else if let Some(grouped) = grouped {
                     // Slice `s`: the same tile programs, at that slice's
                     // input and output surfaces, packed-weight chunk and
@@ -3706,18 +4203,20 @@ unsafe fn dispatch_impl(
                                 + (grouped.output_surface(slice) as usize * output_surface_bytes)
                                     as u32,
                         };
-                        for mut program in plan.programs() {
+                        for program in site_programs.plain() {
+                            let mut program = program.clone();
                             relocate(&mut program, buffers);
                             programs.push(program);
                         }
                     }
                     (programs, None)
                 } else {
-                    let programs: Vec<Vec<RegCmd>> = plan
-                        .programs()
-                        .into_iter()
+                    let programs: Vec<Vec<RegCmd>> = site_programs
+                        .plain()
+                        .iter()
                         .enumerate()
-                        .map(|(tile, mut program)| {
+                        .map(|(tile, program)| {
+                            let mut program = program.clone();
                             let buffers = buffers_for(tile);
                             relocate(&mut program, buffers);
                             if let Some(row_major) = &row_major_plan {
@@ -3975,6 +4474,8 @@ unsafe fn dispatch_impl(
                 operand_packing,
                 weight_packing,
                 bias_packing,
+                bias_scratch,
+                bias_publish,
                 output_compaction,
                 profile_label,
                 weight_scratch,
@@ -3986,15 +4487,13 @@ unsafe fn dispatch_impl(
             });
         }
         UkernelShape::Matmul(executable) => {
-            let resolved = match executable.resolve_shape(constants) {
-                Ok(resolved) => resolved,
-                Err(_) => {
-                    return status::from_code(
-                        crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT,
-                    );
-                }
+            // Shape, plan and register programs, planned once per
+            // push-constant word (`plan_memo`).
+            let site = match plans.get_or_build(constants, || matmul_site(executable, constants)) {
+                Ok(site) => site,
+                Err(code) => return status::from_code(code),
             };
-            let shape = &resolved;
+            let shape = &site.shape;
             if bindings.count < 4 {
                 return status::from_code(
                     crate::bindings::iree_status_code_e_IREE_STATUS_INVALID_ARGUMENT,
@@ -4086,11 +4585,8 @@ unsafe fn dispatch_impl(
             // from.
             // fp16 only on this arm: the int8 row-major writer was measured
             // on the requantized convolution arm's BS stage, not this one's.
-            let row_major_plan = (layout.packed_readers == 0
-                && shape.precision == Precision::Fp16
-                && !matmul_cube_output_forced())
-            .then(|| fc::Plan::try_new_row_major_output(*shape))
-            .flatten();
+            // (Planned in `matmul_site`.)
+            let row_major_plan = site.row_major_plan.clone();
             let chained_input = if matches!(input_layout, InputPackingLayout::Nc1hwc2) {
                 match chainable_cube(
                     cb,
@@ -4231,9 +4727,17 @@ unsafe fn dispatch_impl(
                 }
             };
 
-            let (bias_addr, bias_handle, bias_packing, bias_scratch) = if shape.precision
-                == Precision::Fp16
-            {
+            // The fp16 bias block is constant per site, so it is cached like
+            // the convolution arm's (`stage_bias`).
+            let (
+                bias_addr,
+                bias_handle,
+                bias_packing,
+                bias_scratch,
+                bias_publish,
+                bias_host,
+                bias_cache,
+            ) = if shape.precision == Precision::Fp16 {
                 let padded_output_channels = shape.as_conv_shape().padded_out_channels() as usize;
                 let bias_scratch_bytes = match rocket_fp16_bias_storage_size(padded_output_channels)
                 {
@@ -4244,41 +4748,37 @@ unsafe fn dispatch_impl(
                         );
                     }
                 };
-                let scratch = unsafe {
-                    RocketOwnedBuffer::new(
-                        cb.fd,
-                        bias_scratch_bytes.max(1),
-                        BorrowedFd::borrow_raw(cb.fd),
+                let staged = unsafe {
+                    stage_bias(
+                        cb,
+                        BiasPacking::new(
+                            &refs[2],
+                            None,
+                            bias_scratch_bytes,
+                            n,
+                            padded_output_channels,
+                            false,
+                            1.0,
+                            1.0,
+                            0,
+                        ),
                     )
                 };
-                let packing = BiasPacking {
-                    bias_buffer: refs[2].buffer,
-                    bias_offset: refs[2].offset,
-                    bias_length: refs[2].length,
-                    scratch_ptr: scratch.host_ptr,
-                    scratch_length: bias_scratch_bytes,
-                    scratch_handle: scratch.handle,
-                    output_channels: n,
-                    padded_output_channels,
-                    int8: false,
-                    scales_buffer: std::ptr::null_mut(),
-                    scales_offset: 0,
-                    scales_length: 0,
-                    input_scale: 1.0,
-                    weights_scale: 1.0,
-                    weight_zero_point: 0,
-                };
+                staged_scratch.extend(staged.pooled);
                 (
-                    scratch.dma_address,
-                    scratch.handle,
-                    Some(packing),
-                    Some(scratch),
+                    staged.addr,
+                    staged.handle,
+                    staged.packing,
+                    staged.shared,
+                    staged.publish,
+                    Some((staged.host_ptr, bias_scratch_bytes)),
+                    staged.cache,
                 )
             } else {
                 let (addr, handle) = unsafe {
                     stage_direct(cb, &refs[2], 0, &mut staged_scratch, &mut staged_copies)
                 };
-                (addr, handle, None, None)
+                (addr, handle, None, None, None, None, None)
             };
 
             let output_scratch_bytes = if row_major_plan.is_some() {
@@ -4327,11 +4827,10 @@ unsafe fn dispatch_impl(
                     refs[0].length as usize,
                 ),
             };
-            let bias_source = match &bias_packing {
-                Some(packing) => (
-                    ReplicaSource::Host(packing.scratch_ptr as *const u8),
-                    packing.scratch_length,
-                ),
+            // The block the regcmd reads -- cached or about to be packed --
+            // is what a sibling copies, never a verify probe.
+            let bias_source = match bias_host {
+                Some((host_ptr, length)) => (ReplicaSource::Host(host_ptr as *const u8), length),
                 None => (
                     ReplicaSource::Binding {
                         buffer: refs[2].buffer,
@@ -4418,19 +4917,30 @@ unsafe fn dispatch_impl(
                 output: output_scratch_bytes as u32,
             };
             let planned = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let plan = row_major_plan
-                    .clone()
-                    .unwrap_or_else(|| fc::Plan::new(*shape));
+                // Planned once in `matmul_site`; a planner panic there left
+                // `None`, which panics here into the INTERNAL below.
+                let (unsplit, unsplit_programs) = site
+                    .planned
+                    .as_ref()
+                    .expect("the matmul planner panicked for this site");
                 // A GEMV that streams megabytes of coefficients is split
                 // over the cores even inside one job's channels (P11
                 // fan-out policy, `fc::output_channel_fanout_jobs`) -- when
                 // its slices can fan out and every sibling's window can stay
-                // resident; otherwise the unsplit plan, byte for byte.
-                let plan = match slice_weights {
+                // resident; otherwise the unsplit plan, byte for byte. The
+                // split itself is memoized with the site; only the choice
+                // depends on this dispatch's contexts and cache.
+                let split = match slice_weights {
                     Some(weights) if slice_fanout_enabled() && weight_cache::enabled() => {
-                        split_for_fanout(cb, plan, *shape, weights, totals)
+                        split_for_fanout(cb, unsplit, *shape, weights, totals, |jobs| {
+                            site.split(jobs)
+                        })
                     }
-                    _ => plan,
+                    _ => None,
+                };
+                let (plan, plan_programs) = match &split {
+                    Some(split) => (&split.0, split.1.as_slice()),
+                    None => (unsplit, unsplit_programs.as_slice()),
                 };
                 // The width-1 lowering reads the same input bytes -- M
                 // pixels in raster order -- as a column instead of a row, so
@@ -4477,6 +4987,7 @@ unsafe fn dispatch_impl(
                                 input_source,
                                 weights,
                                 bias_source.0,
+                                bias_cache,
                                 &windows,
                                 &ends,
                                 plan.row_major_output().then_some(output_scratch_bytes),
@@ -4484,11 +4995,11 @@ unsafe fn dispatch_impl(
                         },
                         _ => Vec::new(),
                     };
-                    let programs: Vec<Vec<RegCmd>> = plan
-                        .programs()
-                        .into_iter()
+                    let programs: Vec<Vec<RegCmd>> = plan_programs
+                        .iter()
                         .enumerate()
-                        .map(|(job, mut program)| {
+                        .map(|(job, program)| {
+                            let mut program = program.clone();
                             let buffers = match tile_context[job] {
                                 0 => {
                                     relocate(&mut program, bufs);
@@ -4592,15 +5103,16 @@ unsafe fn dispatch_impl(
                             weight_fanout,
                         ),
                         bias_source,
+                        bias_cache,
                         output_scratch_bytes,
                         0,
                     )
                 };
-                let programs: Vec<Vec<RegCmd>> = plan
-                    .programs()
-                    .into_iter()
+                let programs: Vec<Vec<RegCmd>> = plan_programs
+                    .iter()
                     .enumerate()
-                    .map(|(job, mut program)| {
+                    .map(|(job, program)| {
+                        let mut program = program.clone();
                         let buffers = match tile_context[job] {
                             0 => bufs,
                             index => replicas[index - 1].buffers(),
@@ -4730,9 +5242,6 @@ unsafe fn dispatch_impl(
             if let Some(probe) = weight_probe {
                 scratch_buffers.push(probe);
             }
-            if let Some(scratch) = bias_scratch {
-                scratch_buffers.push(scratch);
-            }
             // Weights and bias are read from their dense buffers whatever
             // happened to the input.
             unsafe {
@@ -4754,6 +5263,8 @@ unsafe fn dispatch_impl(
                 operand_packing: None,
                 weight_packing,
                 bias_packing,
+                bias_scratch,
+                bias_publish,
                 output_compaction,
                 profile_label,
                 weight_scratch,
@@ -4992,6 +5503,8 @@ unsafe fn dispatch_impl(
                 operand_packing: None,
                 weight_packing: None,
                 bias_packing: None,
+                bias_scratch: None,
+                bias_publish: None,
                 output_compaction,
                 profile_label,
                 weight_scratch: None,
@@ -5069,6 +5582,8 @@ unsafe fn dispatch_impl(
                 operand_packing: None,
                 weight_packing: None,
                 bias_packing: None,
+                bias_scratch: None,
+                bias_publish: None,
                 output_compaction: Some(output_compaction),
                 profile_label,
                 weight_scratch: None,
@@ -5169,6 +5684,8 @@ unsafe fn dispatch_impl(
                 operand_packing: operand.packing,
                 weight_packing: None,
                 bias_packing: None,
+                bias_scratch: None,
+                bias_publish: None,
                 output_compaction: Some(output_compaction),
                 profile_label,
                 weight_scratch: None,
@@ -5241,6 +5758,8 @@ unsafe fn dispatch_impl(
                 operand_packing: None,
                 weight_packing: None,
                 bias_packing: None,
+                bias_scratch: None,
+                bias_publish: None,
                 output_compaction: Some(output_compaction),
                 profile_label,
                 weight_scratch: None,
@@ -5691,5 +6210,162 @@ mod packed_weights_tests {
         assert!(!packed_weights_match(Some(wide), narrow, "Conv2D"));
         // A shape that does not pack at all.
         assert!(!packed_weights_match(None, wide, "matmul"));
+    }
+}
+
+#[cfg(test)]
+mod record_memo_tests {
+    use std::sync::Arc;
+
+    use super::{BiasPacking, ConvSite, SitePrograms, conv_site};
+    use crate::{
+        bindings::{iree_hal_buffer_ref_t, iree_hal_buffer_t},
+        executable::{Conv2dExecutable, RuntimeConv2dDimension},
+        plan_memo::PlanMemo,
+    };
+    use iree_rocket_hal::rocket::conv::{self, Activation, ConvPlan, Precision};
+
+    fn dynamic_executable() -> Conv2dExecutable {
+        let mut executable = Conv2dExecutable::new_static(
+            conv::Shape {
+                width: 0,
+                height: 0,
+                stride: 1,
+                in_channels: 32,
+                out_channels: 16,
+                precision: Precision::Fp16,
+                padding: Some([0, 0]),
+                activation: Activation::None,
+                depthwise: false,
+            },
+            [1, 1],
+        );
+        executable.runtime_dimensions = vec![
+            RuntimeConv2dDimension::InputHeight,
+            RuntimeConv2dDimension::InputWidth,
+        ];
+        executable
+    }
+
+    fn words(height: u32, width: u32) -> Vec<u8> {
+        [height.to_ne_bytes(), width.to_ne_bytes()].concat()
+    }
+
+    fn plain(site: &ConvSite) -> &[Vec<iree_rocket_hal::rocket::builders::RegCmd>] {
+        match &site.planned.as_ref().expect("planned").1 {
+            SitePrograms::Plain(programs) => programs,
+            SitePrograms::Staged { .. } => panic!("fp16 output is not staged"),
+        }
+    }
+
+    // P14 lever 6: a site is planned once per push-constant word. The same
+    // word is answered from the memo; a runtime shape change is another
+    // word, so it is planned afresh, and what the memo holds is exactly
+    // what planning that shape emits.
+    #[test]
+    fn a_runtime_shape_change_replans_the_site() {
+        let executable = dynamic_executable();
+        let memo = PlanMemo::default();
+        let site = |height, width| {
+            let constants = words(height, width);
+            memo.get_or_build(&constants, || conv_site(&executable, &constants))
+                .unwrap()
+        };
+        let small = site(8, 8);
+        let again = memo
+            .get_or_build::<ConvSite, u32>(&words(8, 8), || panic!("planned twice"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&small, &again));
+        let tall = site(16, 8);
+        assert!(!Arc::ptr_eq(&small, &tall));
+        assert_eq!((small.shape.height, small.shape.width), (8, 8));
+        assert_eq!((tall.shape.height, tall.shape.width), (16, 8));
+        for planned in [&small, &tall] {
+            let fresh = ConvPlan::new(planned.programmed_shape, planned.kernels).programs();
+            assert!(fresh.as_slice() == plain(planned));
+        }
+        assert!(plain(&small) != plain(&tall));
+        // A word the executable refuses is an error, and is not memoized.
+        assert!(
+            memo.get_or_build(&words(0, 8), || conv_site(&executable, &words(0, 8)))
+                .is_err()
+        );
+    }
+
+    fn binding(address: usize, offset: usize, length: usize) -> iree_hal_buffer_ref_t {
+        // SAFETY: a plain C struct; only `buffer`, `offset` and `length`
+        // are read, and the address is never dereferenced by `key`.
+        let mut binding: iree_hal_buffer_ref_t = unsafe { std::mem::zeroed() };
+        binding.buffer = address as *mut iree_hal_buffer_t;
+        binding.offset = offset;
+        binding.length = length;
+        binding
+    }
+
+    // Every argument the BS packer reads is part of the cache key, so no two
+    // dispatches that would pack different bytes can share a block.
+    #[test]
+    fn every_bs_packing_argument_reaches_the_bias_key() {
+        let bias = binding(0x1000, 64, 3072);
+        let scales = binding(0x2000, 0, 3072);
+        let packing = |bias: &iree_hal_buffer_ref_t,
+                       scales: Option<&iree_hal_buffer_ref_t>,
+                       channels: usize,
+                       padded: usize,
+                       input_scale: f32,
+                       weights_scale: f32,
+                       zero_point: i8| {
+            BiasPacking::new(
+                bias,
+                scales,
+                12288,
+                channels,
+                padded,
+                true,
+                input_scale,
+                weights_scale,
+                zero_point,
+            )
+            .key(0)
+        };
+        let base = packing(&bias, Some(&scales), 768, 768, 0.02, 0.01, 0);
+        assert_eq!(base, packing(&bias, Some(&scales), 768, 768, 0.02, 0.01, 0));
+        let variants = [
+            packing(
+                &binding(0x1000, 128, 3072),
+                Some(&scales),
+                768,
+                768,
+                0.02,
+                0.01,
+                0,
+            ),
+            packing(
+                &bias,
+                Some(&binding(0x2000, 4, 3072)),
+                768,
+                768,
+                0.02,
+                0.01,
+                0,
+            ),
+            packing(&bias, None, 768, 768, 0.02, 0.01, 0),
+            packing(&bias, Some(&scales), 760, 768, 0.02, 0.01, 0),
+            packing(&bias, Some(&scales), 768, 784, 0.02, 0.01, 0),
+            packing(&bias, Some(&scales), 768, 768, 0.021, 0.01, 0),
+            packing(&bias, Some(&scales), 768, 768, 0.02, 0.011, 0),
+            packing(&bias, Some(&scales), 768, 768, 0.02, 0.01, 3),
+        ];
+        for variant in variants {
+            assert_ne!(variant, base);
+        }
+        assert_ne!(
+            BiasPacking::new(&bias, None, 12288, 768, 768, false, 1.0, 1.0, 0).key(0),
+            BiasPacking::new(&bias, None, 12288, 768, 768, true, 1.0, 1.0, 0).key(0),
+        );
+        assert_ne!(
+            base,
+            BiasPacking::new(&bias, Some(&scales), 12288, 768, 768, true, 0.02, 0.01, 0).key(2)
+        );
     }
 }

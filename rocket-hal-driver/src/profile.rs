@@ -547,7 +547,22 @@ pub fn report() {
             cache.peak_bytes as f64 / (1024.0 * 1024.0),
         );
     }
+    // `pack.bias` above is paid only on a miss: a hit binds the packed block
+    // a previous inference left in the cache (P14 lever 6).
+    if cache.bias_hits + cache.bias_misses_absent + cache.bias_misses_stale > 0 {
+        eprintln!(
+            "  bias cache: {} hit, {} miss (new), {} miss (rewritten), {} refused (recorded writer)",
+            cache.bias_hits,
+            cache.bias_misses_absent,
+            cache.bias_misses_stale,
+            cache.bias_recorded_writers,
+        );
+    }
 
+    let (hits, built) = crate::plan_memo::stats();
+    if hits + built > 0 {
+        eprintln!("  plan memo: {hits} hit, {built} planned");
+    }
     let (reused, allocated) = crate::scratch_pool::stats();
     if reused + allocated > 0 {
         eprintln!("  scratch pool: {reused} reused, {allocated} allocated");
