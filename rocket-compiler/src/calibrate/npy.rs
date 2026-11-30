@@ -186,7 +186,7 @@ fn dict_value<'h>(header: &'h str, key: &str) -> Result<&'h str, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// What `np.save` writes: version 1, header padded so the data starts on

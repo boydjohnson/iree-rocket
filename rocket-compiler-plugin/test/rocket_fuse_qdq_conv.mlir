@@ -1343,3 +1343,151 @@ func.func @qdq_projection_head_split_bytes(%x: tensor<1x4x16xi8>) -> tensor<1x2x
       ins(%t, %s2, %z2 : tensor<1x2x8x4xf32>, f32, i64) outs(%e7 : tensor<1x2x8x4xi8>) -> tensor<1x2x8x4xi8>
   return %q2 : tensor<1x2x8x4xi8>
 }
+
+// -----
+
+// A QDQ transformer's FFN up and the GELU after it (P14 lever 2b): the
+// projection's Q/DQ round trip, the f32 bias, the exported GELU's five ops,
+// the quantization FFN down reads. The fold drops the round trip and puts
+// the bias on the accumulator's grid as lever 5 does; the matmul rewrite
+// then emits the requantization with GELU between the scale and the
+// rounding: unit = sx * max sw = 0.25 * 0.016, the factors sw / max sw, and
+// the GELU output's own scale 1/32.
+
+#map2 = affine_map<(d0, d1) -> (d0, d1)>
+#col2 = affine_map<(d0, d1) -> (d1)>
+#map3 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#scalar3 = affine_map<(d0, d1, d2) -> ()>
+#bias3 = affine_map<(d0, d1, d2) -> (d2)>
+
+// CHECK-LABEL: func.func @qdq_ffn_up_gelu
+// CHECK-DAG:   %[[UNIT:.+]] = arith.constant 4.000000e-03 : f32
+// CHECK-DAG:   %[[ROOT2:.+]] = arith.constant 1.41421354 : f32
+// CHECK-DAG:   %[[S2:.+]] = arith.constant 3.125000e-02 : f32
+// CHECK-DAG:   %[[ZP:.+]] = arith.constant -123 : i32
+// CHECK-DAG:   %[[FACTORS:.+]] = arith.constant dense<[2.500000e-01, 5.000000e-01, 7.500000e-01, 1.000000e+00, 2.500000e-01, 5.000000e-01, 7.500000e-01, 1.000000e+00]> : tensor<8xf32>
+// CHECK-DAG:   arith.constant dense<[10, -10, 1, 1, 0, 500, -167, 62]> : tensor<8xi32>
+// CHECK:       %[[ACC:.+]] = linalg.conv_2d_nhwc_hwcf {{.*}} -> tensor<1x1x4x8xi32>
+// CHECK:       %[[Q:.+]] = linalg.generic {{.*}}ins(%[[ACC]], %{{.+}}, %[[FACTORS]], %[[UNIT]], %[[ROOT2]], %{{.+}}, %{{.+}}, %[[S2]], %[[ZP]], %{{.+}}, %{{.+}} : tensor<1x1x4x8xi32>, tensor<8xi32>, tensor<8xf32>, f32, f32, f32, f32, f32, i32, f32, f32)
+// CHECK:         arith.mulf
+// CHECK:         arith.mulf
+// CHECK:         arith.divf
+// CHECK:         math.erf
+// CHECK:         math.roundeven
+// CHECK:       %[[ROWS:.+]] = tensor.collapse_shape %[[Q]] {{\[}}[0, 1], [2], [3]] : tensor<1x1x4x8xi8> into tensor<1x4x8xi8>
+// CHECK-NOT:   linalg.matmul
+// CHECK-NOT:   iree_linalg_ext.quantize_affine
+// CHECK-NOT:   linalg.elementwise
+// CHECK:       return %[[ROWS]]
+func.func @qdq_ffn_up_gelu(%x: tensor<1x4x16xi8>) -> tensor<1x4x8xi8> {
+  %wq = arith.constant dense<3> : tensor<16x8xi8>
+  %sw = arith.constant dense<[4.000000e-03, 8.000000e-03, 1.200000e-02, 1.600000e-02, 4.000000e-03, 8.000000e-03, 1.200000e-02, 1.600000e-02]> : tensor<8xf32>
+  %bias = arith.constant dense<[1.000000e-02, -2.000000e-02, 3.000000e-03, 4.500000e-03, 0.000000e+00, 1.000000e+00, -5.000000e-01, 2.500000e-01]> : tensor<8xf32>
+  %sx = arith.constant 2.500000e-01 : f32
+  %s1 = arith.constant 1.250000e-01 : f32
+  %s2 = arith.constant 3.125000e-02 : f32
+  %root2 = arith.constant dense<1.41421354> : tensor<f32>
+  %one = arith.constant dense<1.000000e+00> : tensor<f32>
+  %half = arith.constant dense<5.000000e-01> : tensor<f32>
+  %zx = arith.constant -128 : i64
+  %z1 = arith.constant 4 : i64
+  %z2 = arith.constant -123 : i64
+  %zero = arith.constant 0.000000e+00 : f32
+  %e0 = tensor.empty() : tensor<1x4x16xf32>
+  %xf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%x, %sx, %zx : tensor<1x4x16xi8>, f32, i64) outs(%e0 : tensor<1x4x16xf32>) -> tensor<1x4x16xf32>
+  %e1 = tensor.empty() : tensor<16x8xf32>
+  %wf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map2, #col2, #map2], quant_min = -128, quant_max = 127>
+      ins(%wq, %sw : tensor<16x8xi8>, tensor<8xf32>) outs(%e1 : tensor<16x8xf32>) -> tensor<16x8xf32>
+  %e2 = tensor.empty() : tensor<1x16x8xf32>
+  %wb = linalg.broadcast ins(%wf : tensor<16x8xf32>) outs(%e2 : tensor<1x16x8xf32>) dimensions = [0]
+  %e3 = tensor.empty() : tensor<1x4x8xf32>
+  %init = linalg.fill ins(%zero : f32) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %xc = tensor.collapse_shape %xf [[0, 1], [2]] : tensor<1x4x16xf32> into tensor<4x16xf32>
+  %wc = tensor.collapse_shape %wb [[0, 1], [2]] : tensor<1x16x8xf32> into tensor<16x8xf32>
+  %ic = tensor.collapse_shape %init [[0, 1], [2]] : tensor<1x4x8xf32> into tensor<4x8xf32>
+  %y = linalg.matmul ins(%xc, %wc : tensor<4x16xf32>, tensor<16x8xf32>) outs(%ic : tensor<4x8xf32>) -> tensor<4x8xf32>
+  %ye = tensor.expand_shape %y [[0, 1], [2]] output_shape [1, 4, 8] : tensor<4x8xf32> into tensor<1x4x8xf32>
+  %e5 = tensor.empty() : tensor<1x4x8xi8>
+  %q1 = iree_linalg_ext.quantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%ye, %s1, %z1 : tensor<1x4x8xf32>, f32, i64) outs(%e5 : tensor<1x4x8xi8>) -> tensor<1x4x8xi8>
+  %d1 = iree_linalg_ext.dequantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%q1, %s1, %z1 : tensor<1x4x8xi8>, f32, i64) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %a = linalg.elementwise <add> indexing_maps = [#bias3, #map3, #map3] ins(%bias, %d1 : tensor<8xf32>, tensor<1x4x8xf32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %t = linalg.elementwise <div> indexing_maps = [#map3, #scalar3, #map3] ins(%a, %root2 : tensor<1x4x8xf32>, tensor<f32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %e = linalg.elementwise <erf> ins(%t : tensor<1x4x8xf32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %p = linalg.elementwise <add> indexing_maps = [#map3, #scalar3, #map3] ins(%e, %one : tensor<1x4x8xf32>, tensor<f32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %m = linalg.elementwise <mul> ins(%a, %p : tensor<1x4x8xf32>, tensor<1x4x8xf32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %g = linalg.elementwise <mul> indexing_maps = [#map3, #scalar3, #map3] ins(%m, %half : tensor<1x4x8xf32>, tensor<f32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %q2 = iree_linalg_ext.quantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%g, %s2, %z2 : tensor<1x4x8xf32>, f32, i64) outs(%e5 : tensor<1x4x8xi8>) -> tensor<1x4x8xi8>
+  return %q2 : tensor<1x4x8xi8>
+}
+
+// -----
+
+// The same chain without the NPU (`rocket.no_npu`): the fold stands down and
+// the GELU keeps the round trip's codes, which lever 2's
+// `rocket-tabulate-int8-elementwise` turns into a table. The projection's
+// own round trip is still fused.
+
+#map2 = affine_map<(d0, d1) -> (d0, d1)>
+#col2 = affine_map<(d0, d1) -> (d1)>
+#map3 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#scalar3 = affine_map<(d0, d1, d2) -> ()>
+#bias3 = affine_map<(d0, d1, d2) -> (d2)>
+
+// CHECK-LABEL: func.func @qdq_ffn_up_gelu_no_npu
+// CHECK:       linalg.conv_2d_nhwc_hwcf
+// CHECK:       iree_linalg_ext.dequantize_affine
+// CHECK:       linalg.elementwise <add>
+// CHECK:       linalg.elementwise <div>
+// CHECK:       linalg.elementwise <erf>
+// CHECK:       iree_linalg_ext.quantize_affine
+// CHECK-NOT:   math.erf
+module attributes {rocket.no_npu} {
+func.func @qdq_ffn_up_gelu_no_npu(%x: tensor<1x4x16xi8>) -> tensor<1x4x8xi8> {
+  %wq = arith.constant dense<3> : tensor<16x8xi8>
+  %sw = arith.constant dense<[4.000000e-03, 8.000000e-03, 1.200000e-02, 1.600000e-02, 4.000000e-03, 8.000000e-03, 1.200000e-02, 1.600000e-02]> : tensor<8xf32>
+  %bias = arith.constant dense<[1.000000e-02, -2.000000e-02, 3.000000e-03, 4.500000e-03, 0.000000e+00, 1.000000e+00, -5.000000e-01, 2.500000e-01]> : tensor<8xf32>
+  %sx = arith.constant 2.500000e-01 : f32
+  %s1 = arith.constant 1.250000e-01 : f32
+  %s2 = arith.constant 3.125000e-02 : f32
+  %root2 = arith.constant dense<1.41421354> : tensor<f32>
+  %one = arith.constant dense<1.000000e+00> : tensor<f32>
+  %half = arith.constant dense<5.000000e-01> : tensor<f32>
+  %zx = arith.constant -128 : i64
+  %z1 = arith.constant 4 : i64
+  %z2 = arith.constant -123 : i64
+  %zero = arith.constant 0.000000e+00 : f32
+  %e0 = tensor.empty() : tensor<1x4x16xf32>
+  %xf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%x, %sx, %zx : tensor<1x4x16xi8>, f32, i64) outs(%e0 : tensor<1x4x16xf32>) -> tensor<1x4x16xf32>
+  %e1 = tensor.empty() : tensor<16x8xf32>
+  %wf = iree_linalg_ext.dequantize_affine <indexing_maps = [#map2, #col2, #map2], quant_min = -128, quant_max = 127>
+      ins(%wq, %sw : tensor<16x8xi8>, tensor<8xf32>) outs(%e1 : tensor<16x8xf32>) -> tensor<16x8xf32>
+  %e2 = tensor.empty() : tensor<1x16x8xf32>
+  %wb = linalg.broadcast ins(%wf : tensor<16x8xf32>) outs(%e2 : tensor<1x16x8xf32>) dimensions = [0]
+  %e3 = tensor.empty() : tensor<1x4x8xf32>
+  %init = linalg.fill ins(%zero : f32) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %xc = tensor.collapse_shape %xf [[0, 1], [2]] : tensor<1x4x16xf32> into tensor<4x16xf32>
+  %wc = tensor.collapse_shape %wb [[0, 1], [2]] : tensor<1x16x8xf32> into tensor<16x8xf32>
+  %ic = tensor.collapse_shape %init [[0, 1], [2]] : tensor<1x4x8xf32> into tensor<4x8xf32>
+  %y = linalg.matmul ins(%xc, %wc : tensor<4x16xf32>, tensor<16x8xf32>) outs(%ic : tensor<4x8xf32>) -> tensor<4x8xf32>
+  %ye = tensor.expand_shape %y [[0, 1], [2]] output_shape [1, 4, 8] : tensor<4x8xf32> into tensor<1x4x8xf32>
+  %e5 = tensor.empty() : tensor<1x4x8xi8>
+  %q1 = iree_linalg_ext.quantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%ye, %s1, %z1 : tensor<1x4x8xf32>, f32, i64) outs(%e5 : tensor<1x4x8xi8>) -> tensor<1x4x8xi8>
+  %d1 = iree_linalg_ext.dequantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%q1, %s1, %z1 : tensor<1x4x8xi8>, f32, i64) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %a = linalg.elementwise <add> indexing_maps = [#bias3, #map3, #map3] ins(%bias, %d1 : tensor<8xf32>, tensor<1x4x8xf32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %t = linalg.elementwise <div> indexing_maps = [#map3, #scalar3, #map3] ins(%a, %root2 : tensor<1x4x8xf32>, tensor<f32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %e = linalg.elementwise <erf> ins(%t : tensor<1x4x8xf32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %p = linalg.elementwise <add> indexing_maps = [#map3, #scalar3, #map3] ins(%e, %one : tensor<1x4x8xf32>, tensor<f32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %m = linalg.elementwise <mul> ins(%a, %p : tensor<1x4x8xf32>, tensor<1x4x8xf32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %g = linalg.elementwise <mul> indexing_maps = [#map3, #scalar3, #map3] ins(%m, %half : tensor<1x4x8xf32>, tensor<f32>) outs(%e3 : tensor<1x4x8xf32>) -> tensor<1x4x8xf32>
+  %q2 = iree_linalg_ext.quantize_affine <indexing_maps = [#map3, #scalar3, #scalar3, #map3], quant_min = -128, quant_max = 127>
+      ins(%g, %s2, %z2 : tensor<1x4x8xf32>, f32, i64) outs(%e5 : tensor<1x4x8xi8>) -> tensor<1x4x8xi8>
+  return %q2 : tensor<1x4x8xi8>
+}
+}

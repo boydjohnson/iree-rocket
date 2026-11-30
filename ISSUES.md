@@ -49,12 +49,11 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
-| 1 | [P14](#p14-s3--qdq-bert-lever-2b-still-open-of-480) | S3 | QDQ BERT lever 2b | 2026-11-30: levers 6, 4, 5 and the i64 head-split transposes took 55.5 -> 48.0 ms (5 drops one rounding, cos vs f32 up); lever 7 is a measured non-lever. 2b step one done: the DPU LUT runs bit-exact inside the requantized conv. Next: the rest of 2b (-5 to -6 ms), multi-day and planned in qdq-bert-profile.md |
-| 2 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
-| 3 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
-| 4 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); the default core count is still 1 | Since P11 closed (2026-11-30), N = 3 with the default `home` placement is level or faster on 7 of 8 models (ViT 1.13x, Qwen3 decode 1.78x) and within noise on MobileNetV2 QDQ. Before defaulting to `auto`: the HAL CTS and the conv and pooling e2e gates at N = 3, and the memory cost of resident sibling windows |
-| 5 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
-| 6 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
+| 1 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
+| 2 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
+| 3 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); the default core count is still 1 | Since P11 closed (2026-11-30), N = 3 with the default `home` placement is level or faster on 7 of 8 models (ViT 1.13x, Qwen3 decode 1.78x) and within noise on MobileNetV2 QDQ. Before defaulting to `auto`: the HAL CTS and the conv and pooling e2e gates at N = 3, and the memory cost of resident sibling windows |
+| 4 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
+| 5 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
 
 **What the ranking assumes.** The offload now beats a fair `--no-offload` arm
 on every surveyed model, so a new offload's bar is "does this op do more work
@@ -101,6 +100,7 @@ means the same-named section of that file.
 | P11 | S3 | Matmuls past 4096 M or N: M is policy (plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096); N splits into 4096-channel jobs, every LM head offloads, and at N > 1 matmuls of 1 MiB+ split one slice run per core (#196/#201/#202). `home` is now the default placement at N > 1 (round robin was 1.13-8.3x slower); the default core count stays 1. At N = 3: Qwen3 decode 147 -> 83 ms, prefill 717 -> 618, BLIP 742 -> 699, ViT 186 -> 164, bit-exact | 2026-11-30 |
 | P12 | S3 | `Conv1d` lowers through the H = 1 2-D path: Whisper-tiny's stem convs on the NPU, bit-exact, 625 -> 592 ms; the placement report names every contraction that was never a candidate. Kernels above 3 at stride > 1 (wav2vec2) still need admission work | 2026-11-29 |
 | P13 | S3 | SmolLM2 prefill was slower than Qwen3's because its 49152-wide `lm_head` ran on the CPU (1.39 s of 1.77 s); offloaded by P11 it is 376 ms at N = 1 and 348 ms on three cores, about half of Qwen3's. Its eager attention and `slow_memcpy` sites stay on the CPU, a property of the export | 2026-11-30 |
+| P14 | S3 | QDQ BERT-base 128 went 55.5 -> 40.0 ms through levers 6, 4, 5, the i64 head-split transposes and 2b (GELU in FFN up's DPU pass through the LUT; FFN up and FFN down chain on the NPU); 1.70x the fair CPU arm. Levers 5 and 2b drop one rounding each (cos vs f32 up); lever 7 is a measured non-lever | 2026-11-30 |
 | P15 | S3 | A constant-index `Gather` compiled to a per-element gather dividing by a runtime N; written as `Slice` + `Squeeze` at import (#199). Symbolic BLIP 384 791-799 -> 737-748 ms against static's 723, bit-exact; static models flat, ViT-L ~1% slower | 2026-11-29 |
 | M1, M3 | S2, S3 | Applied, measured not to bind | 2026-09-03 |
 | M2 | S3 | The NPU ran at 200 MHz; it runs at 600 (a driver patch that was already built) | 2026-09-09 |
@@ -476,146 +476,6 @@ Same phenomenon, two independent derivations, both HW-backed. Reconciling them
 is cheap and would either raise confidence in the CBUF planner or find a gap in
 one of them — this repo's rule is width-dependent while the notes' is a flat +1,
 so they must disagree somewhere.
-
----
-
-## P14 (S3) — QDQ BERT lever 2b still open, of 48.0
-
-QDQ BERT-base at 128 went 89.8 -> 55.4 ms through levers 3a, 2, 3 and 1,
--> 53.4 ms through lever 6, -> 50.9 ms through lever 4, -> 48.9 ms
-through lever 5 and -> 48.0 ms through the i64 head-split transposes
-([qdq-bert-profile.md](agent-docs/qdq-bert-profile.md), final state at the
-top). Its fair CPU baseline, which lever 4 speeds as well, is 67.9 ms, a
-1.41x lead. The levers, with the table's own estimates:
-
-| lever | est. | basis | note |
-|---|---|---|---|
-| 6. Cache the constant bias pack and the per-site record | -3 to -4 ms | `pack.bias` 2.0 + `record` 2.8 ms [measured] | **Done 2026-11-30: -2.2 ms, bit-exact** (below) |
-| 4. Softmax with an int8 exp table | -3 to -4 ms | 20 cycles per element today -> ~8 [projection] | **Done 2026-11-30: -2.7 ms (-30 ms at 384), bit-exact** (below) |
-| 5. Fold the Q/K/V bias into the NPU requant | -3 to -3.5 ms | 36 dispatches, 3.5 ms [measured] | **Done 2026-11-30: -2.0 to -2.5 ms (-4 at 384), one rounding fewer** (below) |
-| Head-split transposes left by 5 | -1.5 ms | 36 dispatches [measured] | **Done 2026-11-30: -0.8 ms (-3 at 384), bit-exact**: Q/V moved as i64 words (below) |
-| 2b. GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18 ms; -5 to -6 at 48.9 ms | [projection] | **Step one done 2026-11-30: the LUT runs bit-exact inside the requantized convolution** (below). The rest is multi-day and planned |
-| 7. One dispatch per LayerNorm instead of two | about -1 ms | | **Measured non-lever 2026-11-30**: IREE's fused LayerNorm is slower (below) |
-
-**Lever 6, done (2026-11-30).** Measured in
-[qdq-bert-profile.md](agent-docs/qdq-bert-profile.md), "Lever 6, measured".
-- **Bias block.** Each site's packed bias block (fp16 widened, or the int8 BS
-  plane with its per-channel lanes) is cached per context in `weight_cache`.
-  The key is every packer argument plus both source bindings; a hit needs
-  both bindings' generations unchanged, and destroying either binding drops
-  it. A hit is flushed once, not every dispatch.
-- **Fan-out windows.** Each fan-out sibling holds its own window of the block.
-- **Plan memo.** Each executable memoizes its sites' plans and unrelocated
-  programs by push-constant word (`plan_memo.rs`).
-- **Results.** QDQ BERT goes 55.5 -> 53.4 ms: `pack.bias` 2.0 ms -> ~0, and
-  `record` 0.023 -> 0.017 ms a call. Outputs are byte-identical over three
-  in-process calls on BERT, ResNet50 QDQ (per-tensor and per-channel),
-  MobileNetV2 QDQ, ResNet50 fp16, BLIP and Qwen3 decode at N=3. MobileNetV2
-  int8 and Qwen3 decode read about 0.5 and 3 ms faster, inside their spread;
-  ResNet50 fp16 and BLIP are flat. Their host phases fell by under 1 ms.
-- **Why the estimate was high.** By `528d36e` `record` was 1.8 ms, not 2.8,
-  and only about a fifth of it (the planning) is constant. The rest depends
-  on this dispatch's buffers.
-- **Open finding.** On Qwen3, BLIP and part of ResNet50 fp16 the bias binding
-  is written by an op recorded earlier on the same command buffer (likely a
-  per-inference zero fill), so the cache refuses those sites and they still
-  pack every dispatch.
-
-**Lever 4, done (2026-11-30).** Measured in
-[qdq-bert-profile.md](agent-docs/qdq-bert-profile.md), "Lever 4, measured".
-- **Premise held.** The softmax input is `DQ(s) + select(mask, 0, -inf)`,
-  with `s` the int8 `Q·Kᵀ` requantization. IREE re-raised it into one
-  `linalg.softmax` dispatch per layer: 5.95 ms of wall, 19.7 cycles per
-  element.
-- **The pass.** `rocket-tabulate-int8-softmax` takes the row max on the
-  int8 codes (`maxsi`, masked codes out). It replaces the `exp` with a gather
-  from a `[256 x 256]` f32 table indexed by (row max, code); a masked position
-  reads 0. The sum, division, NaN guard and quantize are unchanged.
-- **Why `[256 x 256]`.** The table has to be 2-D: `fl(g(a) - g(b))` is not a
-  function of `a - b`, so a 256-entry table is not bit-exact. Its `exp` is a
-  replica of MLIR's Cephes approximation, the one IREE's CPU backend uses, so
-  every entry is the old value.
-- **Results.** QDQ BERT 128: 53.6 -> 50.9 ms. Symbolic 1:512: 69.1 -> 65.9 ms
-  at 128 and 276 -> 247 ms at 384. The fair CPU arm goes 71.6 -> 67.9 ms. All
-  byte-identical, with both a full and a partial attention mask.
-- **Other models.** ResNet50/MobileNetV2 int8, BERT f32, ViT, BLIP and Qwen3
-  decode compile to the same bytes apart from the build record's hashes.
-- **What is left.** The softmax is now 3.2 ms, 10.4 cycles per element. That
-  is two `fdiv`s and two scalar gathers per element, plus a separate
-  code-max dispatch (0.21 ms) that IREE will not fuse into the
-  sum's dispatch.
-
-**Lever 5, done (2026-11-30).** Measured in
-[qdq-bert-profile.md](agent-docs/qdq-bert-profile.md), "Lever 5, measured".
-- **The fold.** `FoldProjectionBias` (in `rocket-fuse-qdq-conv`, ahead of
-  `FuseQdqMatmul`) rewrites `Q2(c * T(DQ1(Q1(x @ W)) + b))` as
-  `T(Q_{s2/c}(x @ W + DQ(round(b / (sx * sw)))))`. The bias rides the NPU's
-  BS plane, the scale folds into the output scale, and the head split is an
-  int8 reshape plus transpose. It accepts a `tensor.reshape` head split, so
-  symbolic imports get it too.
-- **Offload-only.** Under `rocket.no_npu` it stands down: on the CPU, IREE
-  fused the int8 transpose into the matmul dispatch and lost the data-tiled
-  ukernel (68 -> 144 ms).
-- **Results.** QDQ BERT 128 goes 50.9 -> 48.9 ms (-2.0; -2.5 in a second
-  run). Symbolic goes 65.8 -> 63.2 ms at 128 and 248 -> 244 at 384. The
-  head split costs 3.6 -> 1.5 ms of wall.
-- **Not bit-exact.** One rounding fewer: cos against f32 rises on every
-  row, and against ORT-QDQ it is within 0.003 (0.9895 at 128).
-- **Other models.** QDQ and int8 CNNs, BERT f32, ViT and BLIP build to the
-  same bytes apart from the library hash.
-- **What was left.** The int8 transposes, 1.5 ms; the Q/V ones now move
-  i64 words (below).
-
-**Head-split transposes (2026-11-30).** Measured in
-[qdq-bert-profile.md](agent-docs/qdq-bert-profile.md), "The head-split
-transposes, measured".
-- **Moved as i64.** The Q/V transposes only move whole 64-byte rows, but
-  IREE's CPU codegen moved them a byte at a time. `FoldProjectionBias` now
-  bitcasts the codes to i64, transposes and bitcasts back. QDQ BERT 128 goes
-  48.9 -> 48.0 ms, symbolic 384 243 -> 240 ms, symbolic 128 flat. Outputs
-  are byte-identical; every other surveyed module is the same bytes.
-- **Not built.** The NPU writing `[12, 128, 64]` needs 12 channel-slice
-  tasks per projection, and K a transposed write the DPU cannot do. The
-  multi-use encoding fusion flag, which folds the packs into the
-  transposes, is in the noise.
-
-**Lever 7, not a lever (2026-11-30).** Measured in
-[qdq-bert-profile.md](agent-docs/qdq-bert-profile.md), "Lever 7, measured:
-not a lever". IREE fuses the LayerNorm pair only under
-`--iree-dispatch-creation-enable-aggressive-fusion`. That flag is
-module-wide, and under it the embedding LayerNorm overflows the 32 KiB stack
-limit and an attention zero-point sum trips the large-vector check. The
-fused LayerNorm it builds is also slower: 0.200 ms standalone against 0.175
-for the pair. A one-pass `E[x^2] - mean^2` form would fuse by default, but
-it changes the numerics for well under 1 ms.
-
-**Lever 2b, step one (2026-11-30).** Measured in
-[qdq-bert-profile.md](agent-docs/qdq-bert-profile.md), "Lever 2b, step one,
-measured".
-- **The hypothesis holds.** `conv_requant_lut_gelu_hw.rs` patches the
-  shipped requantized 1x1 program so that BN maps the biased accumulator
-  into the LUT's fixed domain, EW runs the LUT, and OUT_CVT requantizes the
-  Q15 result. Run with BERT's 12 GELU quantizations, a table whose nodes sit
-  on the input codes reproduces lever 2's CPU table on all 3072 codes
-  (atol = rtol = 0). A continuous table is off by one on 8 codes, each within
-  0.0086 of a rounding boundary.
-- **Worth less now.** Levers 2 and 3 have taken most of the projected 16-18
-  ms. What is left is the 4.7 ms GELU dispatch plus one submission per
-  layer, about -5 to -6 ms.
-- **Stopped at the plan.** The rest is an ABI change, a compiler fold
-  shaped like lever 5's, a HAL builder change and a library rebuild:
-  multi-day. The plan is in the profile section. The fused form drops `Q1`
-  as lever 5 dropped one rounding, so it is gated against f32 and ORT, not
-  bit-exactly.
-
-**Measured non-levers** (do not retry): one dispatch per LayerNorm
-(lever 7, above); IREE's multi-use encoding fusion; `ROCKET_NPU_CORES=3`
-is +9 ms under round robin (every dispatch is serial), and flat (53.5 vs 53.4 ms)
-under the `home` placement that is the default since 2026-11-30 (P11);
-`cortex-a76` alone is in the noise once lever 1
-is on; int8 attention on the NPU loses; and projections on the CPU's int8
-ukernel lose for every family (+2.2 to +6.7 ms per family). The A76 has no
-i8mm.
 
 ---
 

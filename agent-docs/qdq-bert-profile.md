@@ -1,21 +1,23 @@
 # QDQ BERT-base at 128: where the 90 ms went, and the levers measured since
 
-> **Final state (2026-11-30): 48.9 ms, and a fair CPU baseline of 1.39x.**
+> **Final state (2026-11-30): 40.0 ms, and a fair CPU baseline of 1.70x.**
 > Levers 3a, 2, 3 and 1 are done (89.8 -> ~55.5 ms; each lever's section
 > says what it was gated against), and "Projection placement, measured"
 > keeps all 72 projections on the NPU. Lever 6 (the cached bias block and
 > plan, "Lever 6, measured") took 55.5 to 53.4 ms, bit-identical. Lever 4
-> (the softmax as a code max and an exp table, "Lever 4, measured" at the
-> end) took 53.6 to 50.9 ms, bit-identical. It speeds the fair CPU arm too,
-> from 71.6 to 67.9 ms. Lever 5 (the Q/K/V bias and head-split scale folded
-> into the NPU requantization, "Lever 5, measured") took 50.9 to 48.9 ms. It
-> is not bit-identical: it drops one rounding, so the output moves closer to
-> f32 and slightly away from ORT's QDQ. Lever 2b's hardware question is
-> answered ("Lever 2b, step one, measured"): the DPU LUT runs bit-exact inside
-> the requantized convolution; the rest of 2b is planned there. The int8
-> head-split transposes now move i64 words: 48.9 -> 48.0 ms, bit-identical
-> ("The head-split transposes, measured"). Lever 7 is a measured non-lever:
-> the fused LayerNorm IREE builds is slower than the pair. Open: the rest of 2b. Everything above "Lever 3a, measured"
+> (the softmax as a code max and an exp table, "Lever 4, measured") took
+> 53.6 to 50.9 ms, bit-identical. It speeds the fair CPU arm too, from 71.6
+> to 67.9 ms. Lever 5 (the Q/K/V bias and head-split scale folded into the
+> NPU requantization, "Lever 5, measured") took 50.9 to 48.9 ms. It is not
+> bit-identical: it drops one rounding, so the output moves closer to f32
+> and slightly away from ORT's QDQ. The int8 head-split transposes now move
+> i64 words: 48.9 -> 48.0 ms, bit-identical ("The head-split transposes,
+> measured"). Lever 2b puts GELU into FFN up's own DPU pass through the
+> DPU's LUT, so FFN up and FFN down are consecutive NPU dispatches: 48.0 ->
+> 40.0 ms, symbolic 384 239 -> 190 ms, one rounding fewer like lever 5
+> ("Lever 2b, measured", at the end). Lever 7 is a measured non-lever: the
+> fused LayerNorm IREE builds is slower than the pair. Nothing on the lever
+> list is open. Everything above "Lever 3a, measured"
 > is the 2026-11-28 profile at 89.8 ms and is **historical**: its 89.8 ms and
 > **7.5x** figures are against a CPU arm without IREE's int8 ukernel. The fair
 > NPU-against-CPU figure is 55.4 ms against 70.1 ms (`--no-offload
@@ -281,7 +283,7 @@ cosine of the CPU arm (0.9878).
 |---|---|---|---|---|
 | 1 | Attention matmuls on IREE's data-tiled int8 ukernel (`+dotprod`) | **-11 to -13** | 3.9x standalone [measured] on 18.4 ms | **Done: -14.4 ms measured, bit-identical** (see "Lever 1, measured" below). Data tiling was off, and `generic` has no int8 tile |
 | 2 | GELU as an int8 lookup table (CPU) | -9 to -10 | LUT dispatch 0.195 vs 1.04 ms per call [measured] | **Done, per-channel table: -8.9 ms measured** (see "Lever 2, measured" below) |
-| 2b | ...or GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18; **-5 to -6 at 48.9 ms** | 12.5 + FFN-up `compact` 3.2 + FFN-down `pack.input` 3.0 + 12 crossings [projection]; levers 2 and 3 have since taken most of it | **Step one done: the LUT runs inside the requantized convolution's DPU pass, bit-exact against the CPU table with node-aligned tables, < 0.01 of a step off between nodes** (see "Lever 2b, step one, measured" below). The rest (ABI, compiler fold, driver) is multi-day and is planned there |
+| 2b | ...or GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18; **-5 to -6 at 48.9 ms** | 12.5 + FFN-up `compact` 3.2 + FFN-down `pack.input` 3.0 + 12 crossings [projection]; levers 2 and 3 have since taken most of it | **Done: -8.0 ms measured (48.0 -> 40.0; symbolic 384 -49 ms)** (see "Lever 2b, measured" at the end). GELU runs in FFN up's DPU pass through the LUT, and FFN down reads FFN up's cube: the GELU dispatch, 12 submissions, FFN up's compaction and FFN down's input pack go. One rounding fewer, as lever 5: cos vs f32 up, vs ORT-QDQ within 0.001 at 128. Step one: "Lever 2b, step one, measured" |
 | 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | **Done: -9.0 ms measured, bit-identical** (see "Lever 3, measured" below) |
 | 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | **Done: -3.3 to -4.2 ms measured, bit-identical** (see "Lever 3a, measured" below) |
 | 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | **Done: -2.7 ms measured (-30 ms at 384), bit-identical** (see "Lever 4, measured" below). The table is `[row max x code]`, 256 KiB: a 256-entry one is not bit-exact. 10.4 cycles per element remain |
@@ -1621,6 +1623,10 @@ small. What 2b can still remove:
 
 So about -5 to -6 ms, 48.9 -> about 43-44 ms.
 
+*Built the same day; see "Lever 2b, measured" at the end, which also
+records the one place it departs from this plan (the table is built at run
+time).*
+
 **Why it stops here.** The rest is multi-day: an ABI change, a compiler
 pattern with a compile-time table, a driver builder change, and a compiler
 library rebuild. The plan, in order:
@@ -1787,3 +1793,154 @@ below the 1 ms estimate. It is not worth that.
 Reproducing: `ln.mlir` (this section's body) compiled with and without
 `--iree-dispatch-creation-enable-aggressive-fusion=true`, then
 `iree-benchmark-module --device=local-task --task_topology_cpu_ids=4,5,6,7`.
+
+## Lever 2b, measured (2026-11-30)
+
+**Result.** QDQ BERT 128 goes **48.0 -> 40.0 ms**. Symbolic 1:512 goes
+62.4 -> 45.8 ms at 128 and 239 -> 190 ms at 384. FFN up now writes GELU's
+int8 codes from its own DPU pass, and FFN down reads them in place. The fair
+CPU arm is unchanged (67.9 ms, the same module bytes), so the lead is
+**1.70x**. The projection was -5 to -6 ms. The rest came from dropping FFN
+up's compaction and FFN down's input pack, and from FFN down reading a cube
+(below).
+
+**What was built.** Three commits, in the order of the plan in "Lever 2b,
+step one, measured".
+- **HAL.** `rocket_core::conv::Activation::Lut(LutEpilogue)` carries the
+  function (GELU) and two real scales. `LutEpilogue::try_program` derives
+  the rest, so equal epilogues build equal programs:
+  - the domain is `[-edge, edge]`, where `edge = 1.02 * max((127 - zp) *
+    s_out, 4.0)`. That is the largest output the int8 range holds; past it
+    the output saturates whatever GELU does. The floor of 4.0 keeps the flat
+    underflow clamp at GELU's tail;
+  - two 513-entry Q15 banks of `GELU(x) / (1.001 * edge)`;
+  - a BN multiplier `input_scale * 16384 / edge` and an OUT_CVT multiplier
+    `ceiling / (32768 * s_out)`.
+  
+  `conv_2d_tile` writes BN-mul, EW-LUT and the table block where the plain
+  program has twelve zeroed LUT writes. rocket-core has its own f64 `erf`.
+- **Schema and driver.** `Conv2DDef.lut_function` (`LutFunction`: NONE,
+  GELU) and `lut_input_scale` are appended. `Conv2DQuantParam.
+  LUT_INPUT_SCALE` (3) makes the input scale a push constant. With a
+  function set, `output_scale` is the function's real output scale. The
+  driver builds `Activation::Lut` in `resolve_shape`. It admits the epilogue
+  only on the requantized matmul line: a dense, unpadded, stride-1 1x1 of
+  input height 1, with no residual epilogue and groups 1.
+- **Compiler.** `FoldGeluEpilogue` sits in `rocket-fuse-qdq-conv`'s first
+  greedy run, beside lever 5's `FoldProjectionBias`; the two share
+  `matchProjectionBias` and `emitGridBias`. It rewrites `Q2(GELU(DQ1(Q1(x @
+  W)) + b))` to `Q2(GELU(x @ W + DQ(round(b / (sx * sw[c])))))`.
+  `FuseQdqMatmul` then peels the GELU (`matchGeluChain`: the exported `Div,
+  Erf, Add, Mul, Mul`, constants checked). It emits the requantization with
+  GELU between the scale and the rounding (`emitGeluRequantTail`), and
+  `@match_dynamic_conv2d_int8_requant_gelu` claims that into
+  `@rocket_dynamic_int8_requant_gelu_executable`.
+  
+  Offload-only, like lever 5: under `rocket.no_npu` the chain keeps its
+  Q1/DQ1 codes, and lever 2's table takes it as before. Lever 2's pass
+  never sees the folded form, because its GELU input is the i32
+  accumulator.
+
+**One departure from the plan: the table is built at run time.** The plan
+had `Conv2DDef` carry the 1026 entries, computed at compile time. But the
+requantized executable is shared by every layer, and the scales are push
+constants. A compile-time table would need one executable clone per layer.
+The table is a pure function of the function, the two scales and the output
+zero point. So the definition carries the function and the input scale, and
+the driver builds the table once per site; the plan memo (lever 6) keys it
+on the push constants.
+
+**Hardware** [measured], `iree-rocket-hal/tests/conv_lut_epilogue_hw.rs`,
+the production builder with no patching:
+
+| test | result |
+|---|---|
+| every int8 code through each of BERT's 12 FFN-up/GELU quantizations | 9 of 3072 differ from lever 2's CPU table, each by one code, each within **0.0075** of a rounding boundary |
+| FFN up on the row-major `M x 1` path, 128/77/384 x 768 -> 3072 and 1 x 768 -> 768, per-channel lanes and per-tensor | cube, rm out and rm in+out **byte-identical**; at most one code from an f64 reference (0.3-0.4% of outputs) |
+| the same jobs with the tables stripped from every task but the first | **0 differ**: the table survives from one task to the next within a job |
+
+Every task still carries the table: FFN up at 128 is one task, and at 384
+two.
+
+**Chaining (step 4)** [measured]. rocket-assign-layout now packs 12
+NPU->NPU edges, where the 48.0 ms module had none: FFN up -> FFN down. At
+run time every FFN-up dense write is skipped ("every reader chained"). The
+`ROCKET_PROFILE` phases per inference, base -> 2b:
+
+| | base | 2b |
+|---|---|---|
+| submissions (`execute`) | 48 | **36** |
+| `outside` (CPU between NPU work) | 22.4 ms | **16.1 ms** |
+| `wait.npu` | 21.7 ms | 20.6 ms |
+| `pack.input` | 1.87 ms | 1.52 ms |
+| `compact` | 1.22 ms | 0.72 ms |
+| FFN up NPU (12 calls) | 5.49 ms, rm in+out | 5.24 ms, cube out |
+| FFN down NPU (12 calls) | 7.53 ms, rm in+out | **6.67 ms**, cube in, rm out |
+
+`outside` falls by the GELU dispatch. FFN down's NPU time falls 0.86 ms
+because reading a cube is cheaper than lever 3's in-place row-major read.
+The LUT itself costs FFN up nothing measurable.
+
+**End to end** [measured], orangepi, 600 MHz, governor `performance`,
+`--task_topology_cpu_ids=4,5,6,7`, interleaved medians, idle board before
+each run:
+
+| arm | base | 2b |
+|---|---|---|
+| static 128 (4 x 10), new runtime | 47.9, 47.9, 47.8, 48.0 | **39.9, 40.1, 40.0, 39.7** |
+| static 128 base on the old runtime | 48.4, 48.2, 48.1, 48.3 | |
+| symbolic 1:512 at 128 (3 x 10) | 62.1, 62.5, 62.6 | **45.6, 45.7, 46.0** |
+| symbolic at 384 (3 x 5) | 238, 239, 241 | **190, 190, 190** |
+
+**Why symbolic gains more.** Lever 2's GELU table never applied to the
+symbolic import: `rocket-tabulate-int8-elementwise` replaced 12 chains in
+the static build and none in `bq_r512`. The symbolic CPU GELU therefore
+evaluated `erf` per element. 2b removes it from the NPU arm. A symbolic
+`--no-offload` build still computes `erf`, which is a follow-up.
+
+**Accuracy** [measured], cos over the `last_hidden_state`:
+
+| arm | vs f32 base -> 2b | vs ORT-QDQ base -> 2b |
+|---|---|---|
+| static 128, full mask | 0.98051 -> **0.98230** | 0.98949 -> 0.98857 |
+| static 128, partial mask (100) | 0.98596 -> **0.98615** | 0.98939 -> **0.99027** |
+| symbolic 128, full mask | 0.98013 -> **0.98223** | 0.98969 -> 0.98861 |
+| symbolic 128, partial mask | 0.98597 -> 0.98593 | 0.98942 -> **0.99024** |
+| symbolic 384, full mask | 0.62624 -> **0.63319** | 0.96418 -> 0.95499 |
+
+Against f32 it rises or holds on every row. Against ORT-QDQ it is within
+0.001 at 128, the same size of move as lever 5's. Outputs are identical over
+three in-process calls, and the new runtime gives the base module's output
+byte for byte.
+
+**384 needs care.**
+- **There is an f32 reference at 384.** An earlier note said
+  `ref/f32.384.npy` was not the QDQ model's source. It is: the QDQ model with
+  every activation Q/DQ pair bypassed agrees with it at cos **0.99925** (as
+  at 128, 0.99915).
+- **No quantized arm is accurate at 384.** The model was calibrated at 128,
+  and at 384 every quantized arm is about 0.63 from float: ORT's own QDQ run
+  (0.611), the base (0.626) and 2b (0.633).
+- **The ORT-QDQ drop is the removed rounding, not the LUT.** The same fold
+  with the GELU left on the CPU in exact f32 (the matcher removed from the
+  spec) is 0.9494 against ORT-QDQ, below the LUT's 0.9550. At 384 the
+  output moves by about 0.01 cos for any change in rounding. Against float,
+  2b is the closest of the three.
+
+**Other models.** These build to the same bytes apart from the build
+record's hashes: QDQ ResNet50 and MobileNetV2 per-channel, ResNet50 and
+MobileNetV2 int8, BERT f32, ViT-B/16, BLIP, and QDQ BERT `--no-offload
+--int8-data-tiling all`. That leaves 8 bytes, the zip CRC of the member
+that holds the hashes. Lit 87/87.
+
+**Reproducing.**
+- Compiler: the relink recipe of the earlier sections (B = the
+  runtime-symbolic-shapes-survey scratch build, patches 0003/0005 swapped
+  in), with this branch as W.
+- Board: `orangepi:~/p14-2b/` holds `bert.{base,g}.vmfb`,
+  `bqsym.{base,g,cpugelu}.vmfb`. `~/p14-lever4/rt/g2b` is the new runtime;
+  `ab5.sh` is `ab4.sh` with a runtime per arm, and `g2.sh` is the
+  three-call gate.
+- The float-activation reference: bypass every activation
+  `QuantizeLinear -> DequantizeLinear` pair of `bert_qdq_dyn.onnx` and run it
+  under ORT 1.29.

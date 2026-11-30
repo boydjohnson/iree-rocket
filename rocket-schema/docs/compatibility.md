@@ -88,6 +88,20 @@ exactly the stream the dispatch's shape packs to. An older reader ignores the
 field. A producer gives each packed filter shape its own executable, so one
 value holds for every dispatch of it.
 
+`Conv2DDef.lut_function` (enum `LutFunction`, `NONE` or `GELU`) and
+`lut_input_scale` were added compatibly as trailing fields, with
+`Conv2DQuantParam.LUT_INPUT_SCALE` appended as value 3. `GELU` puts the
+function into the requantized convolution's own DPU pass through the LUT:
+the argument is `lut_input_scale` times the BS stage's output and the
+`output_scale` push constant becomes the function's real output scale, not a
+ratio. A reader that has the field accepts it on the requantized matmul path
+only (a dense, unpadded, stride-1 1x1 convolution of input height 1, with
+runtime output scale) and refuses an unknown function. **An older reader
+ignores the field and runs the plain requantization at the wrong scale**, so a
+producer must not emit `GELU` for a runtime that predates it; it also lists
+`LUT_INPUT_SCALE`, which an older reader refuses outright, so in practice the
+executable fails to load there rather than computing the wrong thing.
+
 `ElementwiseUnaryDef`, `ElementwiseLutDef` and `ElementwiseBinaryDef` were
 appended to `KernelDef` as union tags 5, 6 and 7. Same rule as tags 3 and 4:
 the members must never be reordered, and `kernel_union_tags_are_stable` says

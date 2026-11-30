@@ -217,6 +217,93 @@ impl<'a> flatbuffers::Verifiable for Activation {
 
 impl flatbuffers::SimpleToVerifyInSlice for Activation {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MIN_LUT_FUNCTION: u8 = 0;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MAX_LUT_FUNCTION: u8 = 1;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+#[allow(non_camel_case_types)]
+pub const ENUM_VALUES_LUT_FUNCTION: [LutFunction; 2] = [
+  LutFunction::NONE,
+  LutFunction::GELU,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct LutFunction(pub u8);
+#[allow(non_upper_case_globals)]
+impl LutFunction {
+  pub const NONE: Self = Self(0);
+  pub const GELU: Self = Self(1);
+
+  pub const ENUM_MIN: u8 = 0;
+  pub const ENUM_MAX: u8 = 1;
+  pub const ENUM_VALUES: &'static [Self] = &[
+    Self::NONE,
+    Self::GELU,
+  ];
+  /// Returns the variant's name or "" if unknown.
+  pub fn variant_name(self) -> Option<&'static str> {
+    match self {
+      Self::NONE => Some("NONE"),
+      Self::GELU => Some("GELU"),
+      _ => None,
+    }
+  }
+}
+impl core::fmt::Debug for LutFunction {
+  fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+    if let Some(name) = self.variant_name() {
+      f.write_str(name)
+    } else {
+      f.write_fmt(format_args!("<UNKNOWN {:?}>", self.0))
+    }
+  }
+}
+impl<'a> flatbuffers::Follow<'a> for LutFunction {
+  type Inner = Self;
+  #[inline]
+  fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    let b = unsafe {
+      flatbuffers::read_scalar_at::<u8>(buf, loc)
+    };
+    Self(b)
+  }
+}
+
+impl flatbuffers::Push for LutFunction {
+    type Output = LutFunction;
+    #[inline]
+    fn push(&self, dst: &mut [u8], _rest: &[u8]) {
+        unsafe { flatbuffers::emplace_scalar::<u8>(dst, self.0); }
+    }
+}
+
+impl flatbuffers::EndianScalar for LutFunction {
+  #[inline]
+  fn to_little_endian(self) -> Self {
+    let b = u8::to_le(self.0);
+    Self(b)
+  }
+  #[inline]
+  #[allow(clippy::wrong_self_convention)]
+  fn from_little_endian(self) -> Self {
+    let b = u8::from_le(self.0);
+    Self(b)
+  }
+}
+
+impl<'a> flatbuffers::Verifiable for LutFunction {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    u8::run_verifier(v, pos)
+  }
+}
+
+impl flatbuffers::SimpleToVerifyInSlice for LutFunction {}
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_CONV_2DDIMENSION: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MAX_CONV_2DDIMENSION: u8 = 7;
@@ -1118,13 +1205,14 @@ impl flatbuffers::SimpleToVerifyInSlice for MatmulDimension {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_CONV_2DQUANT_PARAM: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MAX_CONV_2DQUANT_PARAM: u8 = 2;
+pub const ENUM_MAX_CONV_2DQUANT_PARAM: u8 = 3;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 #[allow(non_camel_case_types)]
-pub const ENUM_VALUES_CONV_2DQUANT_PARAM: [Conv2DQuantParam; 3] = [
+pub const ENUM_VALUES_CONV_2DQUANT_PARAM: [Conv2DQuantParam; 4] = [
   Conv2DQuantParam::OUTPUT_SCALE,
   Conv2DQuantParam::INPUT_ZERO_POINT,
   Conv2DQuantParam::OUTPUT_ZERO_POINT,
+  Conv2DQuantParam::LUT_INPUT_SCALE,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -1135,13 +1223,15 @@ impl Conv2DQuantParam {
   pub const OUTPUT_SCALE: Self = Self(0);
   pub const INPUT_ZERO_POINT: Self = Self(1);
   pub const OUTPUT_ZERO_POINT: Self = Self(2);
+  pub const LUT_INPUT_SCALE: Self = Self(3);
 
   pub const ENUM_MIN: u8 = 0;
-  pub const ENUM_MAX: u8 = 2;
+  pub const ENUM_MAX: u8 = 3;
   pub const ENUM_VALUES: &'static [Self] = &[
     Self::OUTPUT_SCALE,
     Self::INPUT_ZERO_POINT,
     Self::OUTPUT_ZERO_POINT,
+    Self::LUT_INPUT_SCALE,
   ];
   /// Returns the variant's name or "" if unknown.
   pub fn variant_name(self) -> Option<&'static str> {
@@ -1149,6 +1239,7 @@ impl Conv2DQuantParam {
       Self::OUTPUT_SCALE => Some("OUTPUT_SCALE"),
       Self::INPUT_ZERO_POINT => Some("INPUT_ZERO_POINT"),
       Self::OUTPUT_ZERO_POINT => Some("OUTPUT_ZERO_POINT"),
+      Self::LUT_INPUT_SCALE => Some("LUT_INPUT_SCALE"),
       _ => None,
     }
   }
@@ -1545,6 +1636,8 @@ impl<'a> Conv2DDef<'a> {
   pub const VT_GROUPS: flatbuffers::VOffsetT = 62;
   pub const VT_PER_CHANNEL_SCALE: flatbuffers::VOffsetT = 64;
   pub const VT_PACKED_FILTER: flatbuffers::VOffsetT = 66;
+  pub const VT_LUT_FUNCTION: flatbuffers::VOffsetT = 68;
+  pub const VT_LUT_INPUT_SCALE: flatbuffers::VOffsetT = 70;
 
   #[inline]
   pub fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -1556,6 +1649,7 @@ impl<'a> Conv2DDef<'a> {
     args: &'args Conv2DDefArgs<'args>
   ) -> flatbuffers::WIPOffset<Conv2DDef<'bldr>> {
     let mut builder = Conv2DDefBuilder::new(_fbb);
+    builder.add_lut_input_scale(args.lut_input_scale);
     if let Some(x) = args.packed_filter { builder.add_packed_filter(x); }
     builder.add_groups(args.groups);
     if let Some(x) = args.runtime_quantization { builder.add_runtime_quantization(x); }
@@ -1579,6 +1673,7 @@ impl<'a> Conv2DDef<'a> {
     builder.add_input_channels(args.input_channels);
     builder.add_input_height(args.input_height);
     builder.add_input_width(args.input_width);
+    builder.add_lut_function(args.lut_function);
     builder.add_per_channel_scale(args.per_channel_scale);
     builder.add_runtime_layout(args.runtime_layout);
     builder.add_weights_packed(args.weights_packed);
@@ -1720,6 +1815,14 @@ impl<'a> Conv2DDef<'a> {
   pub fn packed_filter(&self) -> Option<&'a PackedFilter> {
     self._tab.get::<PackedFilter>(Conv2DDef::VT_PACKED_FILTER, None)
   }
+  #[inline]
+  pub fn lut_function(&self) -> LutFunction {
+    self._tab.get::<LutFunction>(Conv2DDef::VT_LUT_FUNCTION, Some(LutFunction::NONE)).unwrap()
+  }
+  #[inline]
+  pub fn lut_input_scale(&self) -> f32 {
+    self._tab.get::<f32>(Conv2DDef::VT_LUT_INPUT_SCALE, Some(0.0)).unwrap()
+  }
 }
 
 impl flatbuffers::Verifiable for Conv2DDef<'_> {
@@ -1761,6 +1864,8 @@ impl flatbuffers::Verifiable for Conv2DDef<'_> {
      .visit_field::<u32>("groups", Self::VT_GROUPS, false)?
      .visit_field::<bool>("per_channel_scale", Self::VT_PER_CHANNEL_SCALE, false)?
      .visit_field::<PackedFilter>("packed_filter", Self::VT_PACKED_FILTER, false)?
+     .visit_field::<LutFunction>("lut_function", Self::VT_LUT_FUNCTION, false)?
+     .visit_field::<f32>("lut_input_scale", Self::VT_LUT_INPUT_SCALE, false)?
      .finish();
     Ok(())
   }
@@ -1798,6 +1903,8 @@ pub struct Conv2DDefArgs<'a> {
     pub groups: u32,
     pub per_channel_scale: bool,
     pub packed_filter: Option<&'a PackedFilter>,
+    pub lut_function: LutFunction,
+    pub lut_input_scale: f32,
 }
 impl<'a> Default for Conv2DDefArgs<'a> {
   #[inline]
@@ -1835,6 +1942,8 @@ impl<'a> Default for Conv2DDefArgs<'a> {
       groups: 1,
       per_channel_scale: false,
       packed_filter: None,
+      lut_function: LutFunction::NONE,
+      lut_input_scale: 0.0,
     }
   }
 }
@@ -1973,6 +2082,14 @@ impl<'a: 'b, 'b> Conv2DDefBuilder<'a, 'b> {
     self.fbb_.push_slot_always::<&PackedFilter>(Conv2DDef::VT_PACKED_FILTER, packed_filter);
   }
   #[inline]
+  pub fn add_lut_function(&mut self, lut_function: LutFunction) {
+    self.fbb_.push_slot::<LutFunction>(Conv2DDef::VT_LUT_FUNCTION, lut_function, LutFunction::NONE);
+  }
+  #[inline]
+  pub fn add_lut_input_scale(&mut self, lut_input_scale: f32) {
+    self.fbb_.push_slot::<f32>(Conv2DDef::VT_LUT_INPUT_SCALE, lut_input_scale, 0.0);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a>) -> Conv2DDefBuilder<'a, 'b> {
     let start = _fbb.start_table();
     Conv2DDefBuilder {
@@ -2022,6 +2139,8 @@ impl core::fmt::Debug for Conv2DDef<'_> {
       ds.field("groups", &self.groups());
       ds.field("per_channel_scale", &self.per_channel_scale());
       ds.field("packed_filter", &self.packed_filter());
+      ds.field("lut_function", &self.lut_function());
+      ds.field("lut_input_scale", &self.lut_input_scale());
       ds.finish()
   }
 }
