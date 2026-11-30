@@ -903,6 +903,27 @@ fn slice_fanout_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("ROCKET_SLICE_FANOUT").map_or(true, |value| value != "0"))
 }
 
+/// Whether a tile fan-out's replicas can reach this dispatch's coefficients
+/// without copying them every dispatch: through `weight_cache` (a packing
+/// the driver made), not as a copy of a compiled, already-packed binding.
+///
+/// Every tile reads every coefficient, so a replica needs the whole stream.
+/// A compiled binding (`weights_packed`, COMPILER_ROADMAP 6.3) has no cache
+/// key, and the replica copied all of it per dispatch: measured on Qwen3
+/// prefill-128 at three contexts, that `stage` cost about 300 ms an
+/// inference and replica allocation another 300 ms in `record`, against
+/// tiles that run a few milliseconds (943 ms against 700 at one context).
+/// Such a dispatch keeps its tiles at home; a channel-split matmul fans out
+/// by slice instead, with resident windows (`build_slice_replicas`).
+/// `ROCKET_FANOUT_DIRECT_WEIGHTS=1` restores the copy, for A/B.
+fn tile_fanout_weights_ok(weights: &WeightFanoutSource) -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    weights.key.is_some()
+        || *FORCED.get_or_init(|| {
+            std::env::var("ROCKET_FANOUT_DIRECT_WEIGHTS").is_ok_and(|value| value == "1")
+        })
+}
+
 /// Which context runs each of `slices` output-channel slices over
 /// `contexts` contexts: contiguous runs of whole slices, as even as the
 /// count allows, so each context's coefficients, BS entries and output
@@ -3510,7 +3531,10 @@ unsafe fn dispatch_impl(
                 // and reads the whole cube, so its dispatch stays on one
                 // in-order queue: no fan-out. A grouped one's slices all
                 // write the one output cube; fan-out is not built for them.
-                let contexts = if executable.epilogue_add || grouped.is_some() {
+                let contexts = if executable.epilogue_add
+                    || grouped.is_some()
+                    || !tile_fanout_weights_ok(&weight_fanout)
+                {
                     &[][..]
                 } else {
                     cb.fanout_contexts(tiles)
@@ -4438,7 +4462,11 @@ unsafe fn dispatch_impl(
                         .collect();
                     return (programs, replicas, tile_context, Vec::new(), slice_gather);
                 }
-                let contexts = cb.fanout_contexts(jobs.len());
+                let contexts = if tile_fanout_weights_ok(&weight_fanout) {
+                    cb.fanout_contexts(jobs.len())
+                } else {
+                    &[]
+                };
                 let tile_context = tile_contexts(jobs.len(), contexts.len());
                 let tile_bands: Vec<InputBand> = jobs
                     .iter()
