@@ -244,7 +244,7 @@ with `soc->num_clks`) and loaded with `rocket_npu_clk_hz=600000000`; so is
 every board model bit-identical to its 200 MHz output, ResNet50-224 fp16
 ~105 -> 45 ms and int8 150 -> 125 ms (cpu 4-7, `#60` build), MobileNetV2
 fp16 63 -> 55.5 ms. The rebased patches are vendored in
-[`kernel-patches/`](../kernel-patches/README.md), carried to Armbian 7.3.6
+[`kernel-patches/7.3/`](../kernel-patches/7.3/README.md), carried to Armbian 7.3.6
 (the board's kernel since 2026-11-27).
 
 - 2.6.1 Is NPU devfreq (OPP table plus governor) the right upstream shape for

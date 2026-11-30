@@ -3894,7 +3894,7 @@ in its kernel log; nobody had checked.
   (reset, then detach) ported to that module
   (`~/projects/patches/rocket/088-rocket-drv-reset-before-iommu-detach-armbian-7.3.5.patch`
   at the time; the repo now carries it, carried to 7.3.6, as
-  [`kernel-patches/088-rocket-drv-reset-before-iommu-detach-armbian-7.3.6.patch`](../kernel-patches/088-rocket-drv-reset-before-iommu-detach-armbian-7.3.6.patch),
+  [`kernel-patches/7.3/088-rocket-drv-reset-before-iommu-detach-armbian-7.3.6.patch`](../kernel-patches/7.3/088-rocket-drv-reset-before-iommu-detach-armbian-7.3.6.patch),
   #103, #108):
   dozens of deliberate hangs afterwards, every one recovered with a bare
   `NPU job timed out` and nothing else.
@@ -4100,7 +4100,7 @@ need an uninterrupted job.
 lever was a driver patch that was already built.** `scmi_clk_npu` boots pinned
 at 200 MHz (the vendor's idle `POWER_DOWN_FREQ`) because mainline `rocket` has
 no NPU devfreq and the DT sets `assigned-clock-rates = <200000000>`. A patched
-`rocket.ko` ([`kernel-patches/081-rocket-drv-npu-clk-armbian-7.3.6.patch`](../kernel-patches/081-rocket-drv-npu-clk-armbian-7.3.6.patch)) — `clk_set_rate` plus a coupled `regulator_set_voltage` in
+`rocket.ko` ([`kernel-patches/7.3/081-rocket-drv-npu-clk-armbian-7.3.6.patch`](../kernel-patches/7.3/081-rocket-drv-npu-clk-armbian-7.3.6.patch)) — `clk_set_rate` plus a coupled `regulator_set_voltage` in
 runtime-resume, exposed as the module parameters `rocket_npu_clk_hz` and
 `rocket_npu_uv` — is installed on `planck` and the board now defaults to
 600 MHz at 0.80 V. Measured, bit-identical output, zero faults:
