@@ -1,7 +1,8 @@
 # One-command int8 compile: the work (2026-11-30)
 
-Status: **issues 1 and 2 done** (`import_onnx.py --for-int8`,
-`rocket.source_onnx`); the rest planned. This document lists the work needed
+Status: **issues 1-5 done** (`import_onnx.py --for-int8`,
+`rocket.source_onnx`, calibration as a library call, `compile --data-type
+int8 --calibration-file`); the rest planned. This document lists the work needed
 to make int8 a flag on `compile` instead of a five-command recipe. It
 implements Tier 1 of [onnx-quantization-dx.md](onnx-quantization-dx.md).
 
@@ -159,6 +160,37 @@ accepted too, read in name order, for compatibility with `calibrate
 
 Also take `--onnxruntime-lib` and `--calibration-threads` (default 1, as in
 `calibrate --intra-op-threads`, because thread count changes the ranges).
+
+**Done (issues 4 and 5, 2026-11-30).** What landed, and where it differs
+from the plan above:
+
+- `--data-type {fp16,int8}`, `--calibration-file FILE...` (files or
+  directories), `--onnx`, `--onnxruntime-lib`, `--calibration-threads` and
+  `--ranges-out` are on `compile` and `audit` (`QuantizeArgs`). The rules
+  are in `quantize::validate`; `--calibration-file` needs `--data-type
+  int8`.
+- The calibration sets `--quantize-ranges` to the file it will write
+  (`<output>.ranges.json`, a removed temporary for `audit`, or
+  `--ranges-out`), so everything after it is the `--quantize-ranges` path
+  and the module is byte-identical to a separate `calibrate` then
+  `compile --quantize-ranges` build. `--ranges-out` is the one piece of
+  issue 6 that landed; there is no reuse yet.
+- **One `libIREECompiler` per process.** `calibrate()` takes the caller's
+  `Library`: its global command line can be set only once, and a second
+  `Library` would shut the compiler down underneath the first. So `compile`
+  sets up the library, calibrates, and only then builds the record, which
+  hashes the ranges file. The ranges path reaches the plugin flags before
+  the file exists, so the plugin flag uses `std::path::absolute` for a file
+  not yet written.
+- `rocket.source_onnx` holds the bare hex sha256; `identity::sha256_file`
+  returns `sha256:<hex>`.
+- A model with no taps (a transformer: no MatMul taps yet) is refused
+  rather than compiled float under an int8 label.
+- `--place` rules go to the calibration as they do to `calibrate --place`;
+  their scoping is the existing Phase 3 path, not tested separately here.
+- `tools/quantize_prepare.py` without `--input`/`--output` writes only the
+  calibration inputs (issue 9's model-free mode), since `--for-int8`
+  prepares the model.
 
 ### 6. Cache the ranges
 

@@ -527,18 +527,16 @@ fn samples(
     ))
 }
 
-fn npy_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// The `.npy` files in `dir`, in name order.
+pub fn npy_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| format!("--calibration-inputs {}: {e}", dir.display()))?
+        .map_err(|e| format!("{}: {e}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "npy") && p.is_file())
         .collect();
     files.sort();
     if files.is_empty() {
-        return Err(format!(
-            "--calibration-inputs {}: no .npy files",
-            dir.display()
-        ));
+        return Err(format!("{}: no .npy files", dir.display()));
     }
     Ok(files)
 }
@@ -650,11 +648,8 @@ fn place_sections(request: &Request, invocation: &Invocation) -> Result<(), Box<
     Ok(())
 }
 
-fn tap_lists(request: &Request) -> Result<Vec<TapList>, Box<dyn Error>> {
-    let lib_path = crate::resolve_lib_path(request.iree_compiler_lib.as_deref())?;
-    let library = unsafe { Library::load(&lib_path) }?;
-    library.setup_global_cl(&[]);
-    let session = Session::create(&library);
+fn tap_lists(request: &Request, library: &Library) -> Result<Vec<TapList>, Box<dyn Error>> {
+    let session = Session::create(library);
     let source = Source::open_file(&session, &request.import)?;
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
@@ -703,7 +698,6 @@ pub struct Request {
     /// listed.
     pub place: Vec<String>,
     pub devices: DeviceSet,
-    pub iree_compiler_lib: Option<PathBuf>,
     pub onnxruntime_lib: Option<PathBuf>,
     pub intra_op_threads: usize,
     /// Also write the augmented ONNX model here.
@@ -744,8 +738,10 @@ impl Calibration {
 }
 
 /// Lists the taps, maps them to the ONNX model, and runs onnxruntime over
-/// the inputs. Writes nothing but `save_augmented`.
-pub fn calibrate(request: &Request) -> Result<Calibration, Box<dyn Error>> {
+/// the inputs. Writes nothing but `save_augmented`. `library` is the
+/// caller's, already set up: there is one per process, and its global
+/// command line can be set only once.
+pub fn calibrate(request: &Request, library: &Library) -> Result<Calibration, Box<dyn Error>> {
     if request.variants.is_empty() {
         return Err("calibrate: no tap option set to calibrate for".into());
     }
@@ -755,7 +751,7 @@ pub fn calibrate(request: &Request) -> Result<Calibration, Box<dyn Error>> {
 
     // Everything that can fail cheaply first: the tap lists and their
     // mapping, before onnxruntime is loaded or any input read.
-    let lists = tap_lists(request)?;
+    let lists = tap_lists(request, library)?;
     let onnx_bytes =
         fs::read(&request.onnx).map_err(|e| format!("--onnx {}: {e}", request.onnx.display()))?;
     let model = Model::parse(&onnx_bytes).map_err(|e| format!("--onnx: {e}"))?;
@@ -914,12 +910,14 @@ pub fn run(args: &CalibrateArgs) -> Result<(), Box<dyn Error>> {
             cpu: args.cpu,
             gpu: args.gpu,
         },
-        iree_compiler_lib: args.iree_compiler_lib.clone(),
         onnxruntime_lib: args.onnxruntime_lib.clone(),
         intra_op_threads: args.intra_op_threads,
         save_augmented: args.save_augmented.clone(),
     };
-    let calibration = calibrate(&request)?;
+    let lib_path = crate::resolve_lib_path(args.iree_compiler_lib.as_deref())?;
+    let library = unsafe { Library::load(&lib_path) }?;
+    library.setup_global_cl(&[]);
+    let calibration = calibrate(&request, &library)?;
     for (i, variant) in variants.iter().enumerate() {
         fs::write(&variant.output, calibration.to_json(i))
             .map_err(|e| format!("{}: {e}", variant.output.display()))?;

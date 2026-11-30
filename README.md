@@ -129,9 +129,11 @@ Without it, those Python packages go in a venv you set up yourself. See
 [`pip/`](pip).
 
 **int8.** The compiler quantizes a float model itself, from ranges it
-calibrates with onnxruntime: `tools/quantize_prepare.py` prepares the model
-and writes the calibration images as `.npy`, then `rocket-compiler calibrate`
-and `rocket-compiler compile --quantize-ranges` do the rest. The recipe is
+calibrates with onnxruntime: import the f32 model with
+`tools/import_onnx.py --for-int8`, then `rocket-compiler compile --data-type
+int8 --calibration-file <.npy files or directory>` calibrates and compiles in
+one run (`tools/quantize_prepare.py --calibration-out` turns images into
+`.npy`). The recipe is
 [step 9 of the walkthrough](agent-docs/onnx-to-numbers.md#9-int8-quantize-inside-the-compiler),
 and the ImageNet cost of each option is in the
 [accuracy gate](agent-docs/accuracy-gate-imagenet.md). A model onnxruntime

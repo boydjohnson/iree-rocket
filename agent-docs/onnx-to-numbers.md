@@ -298,7 +298,41 @@ closes.
 ## 9. int8: quantize inside the compiler
 
 The steps above compile a float model; the NPU runs it at fp16. To run it at
-int8, quantize it inside the compiler from calibrated ranges. One Python step
+int8, import the f32 model with `--for-int8` and let `compile` calibrate it:
+
+```sh
+C=iree-compile-x86_64/bin/rocket-compiler
+tools/export_onnx.py resnet50 --out-dir models --precision f32
+tools/quantize_prepare.py --calibration-dir calib-images/ \
+    --torchvision-weights ResNet50_Weights.DEFAULT --calibration-out r50/calib
+tools/import_onnx.py models/resnet50.f32.onnx --out-dir r50 --for-int8
+export ORT_DYLIB_PATH=$(tools/quantize_prepare.py --print-onnxruntime-lib)
+"$C" compile --input r50/resnet50.f32.mlir --output r50/resnet50.int8.npu.vmfb \
+    --data-type int8 --calibration-file r50/calib \
+    --quantize-residual-skip --quantize-classifier \
+    --llvmcpu-target-triple aarch64-linux-gnu
+```
+
+`--for-int8` prepares the model before importing it (batch pinned,
+onnxruntime's `quant_pre_process`) and records the ONNX file it imported in
+the module (`rocket.source_onnx`, with its sha256). `compile
+--calibration-file` runs that file through onnxruntime over the given `.npy`
+files (or directories of them), writes the ranges next to the module
+(`resnet50.int8.npu.ranges.json`, or `--ranges-out`), and compiles with
+them. The `--quantize-*` and `--place` options are the compile's own, so the
+ranges always match the compile. The module is byte-identical to the
+separate `calibrate` then `compile --quantize-ranges` build below, and a
+`--no-offload` arm built with `--quantize-ranges` from that ranges file
+quantizes the same way without calibrating again.
+`quantize_prepare.py` here only writes the calibration inputs; with your
+own `.npy` files, skip it. `compile` loads onnxruntime only when given
+`--calibration-file`.
+
+### Calibrating separately
+
+The same build as separate steps, for reusing one ranges file across
+option sets (`calibrate --also-output`) or keeping calibration off the
+compile machine. One Python step
 stays, because it is tensor I/O rather than quantization: pinning the batch,
 running onnxruntime's `quant_pre_process`, and writing the calibration inputs
 as `.npy`. Then `rocket-compiler calibrate` runs the model through

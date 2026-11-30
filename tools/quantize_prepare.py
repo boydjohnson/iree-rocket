@@ -28,8 +28,17 @@ quantize anything:
      - random inputs (`--synthetic-calibration`), for bring-up only.
      Any other preprocessing can write the `.npy` files itself: one float32
      sample per file, of the model's input shape, read in name order.
+     Without `--input`/`--output` it writes only these, for `rocket-compiler
+     compile --data-type int8 --calibration-file` on an
+     `import_onnx.py --for-int8` import, which prepares the model itself:
 
-The whole recipe:
+    tools/quantize_prepare.py --calibration-dir images/ \\
+      --torchvision-weights ResNet50_Weights.DEFAULT --calibration-out m/calib
+    tools/import_onnx.py m.f32.onnx --out-dir m --for-int8
+    rocket-compiler compile --input m/m.f32.mlir --output m.int8.vmfb \\
+      --data-type int8 --calibration-file m/calib --llvmcpu-target-triple aarch64-linux-gnu
+
+The whole recipe with calibration as its own step:
 
     tools/quantize_prepare.py --input m.f32.onnx --output m/m.prepared.onnx \\
       --calibration-dir images/ --torchvision-weights ResNet50_Weights.DEFAULT \\
@@ -177,8 +186,13 @@ def main() -> None:
             raise SystemExit("this onnxruntime has no libonnxruntime.so under capi/")
         print(lib)
         return
-    if not (args.input and args.output):
-        parser.error("--input and --output are required")
+    inputs_only = not (args.input or args.output)
+    if inputs_only and not args.calibration_out:
+        parser.error("--input and --output are required, unless --calibration-out only writes the calibration inputs")
+    if bool(args.input) != bool(args.output):
+        parser.error("--input and --output go together")
+    if inputs_only and args.synthetic_calibration:
+        parser.error("--synthetic-calibration takes its shape from the model: pass --input and --output")
     has_source = args.calibration_dir or args.calibration_npy or args.synthetic_calibration
     if bool(args.calibration_out) != bool(has_source):
         parser.error("--calibration-out goes with one of --calibration-dir, --calibration-npy, --synthetic-calibration")
@@ -190,11 +204,13 @@ def main() -> None:
 
     if args.calibration_out:
         refuse_stale(args.calibration_out)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    print(f"pinning batch to 1 and running quant_pre_process: {args.input} -> {args.output}")
-    model = prepare(args.input, args.output)
-    name, shape = input_shape(model)
-    print(f"input {name}: {shape}")
+    shape = None
+    if not inputs_only:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        print(f"pinning batch to 1 and running quant_pre_process: {args.input} -> {args.output}")
+        model = prepare(args.input, args.output)
+        name, shape = input_shape(model)
+        print(f"input {name}: {shape}")
 
     if args.calibration_out:
         if args.calibration_dir:
@@ -209,7 +225,10 @@ def main() -> None:
                 "but its accuracy is meaningless.",
                 file=sys.stderr,
             )
-        write_samples(samples, shape, args.calibration_out)
+        # Without a model (`import_onnx.py --for-int8` prepares it), each
+        # sample's shape is its own; `compile --calibration-file` checks it
+        # against the model input.
+        write_samples(samples, shape or [1, *samples.shape[1:]], args.calibration_out)
 
     lib = onnxruntime_library()
     if lib is not None:

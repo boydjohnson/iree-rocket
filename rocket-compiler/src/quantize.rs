@@ -8,13 +8,25 @@
 //! module. This module reads that back from the same preprocessing-phase IR
 //! dump `decisions.rs` reads its record from, with that module's scanner.
 
-use std::{collections::BTreeMap, fmt, path::Path};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt, fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+};
 
 use crate::{
     audit::json_string,
-    cli::QuantizeArgs,
-    compiler::mlir::{MlirApi, MlirOperation, MlirStringRef},
+    calibrate::{self, ranges::TapOptions},
+    cli::{CommonArgs, DataType, QuantizeArgs},
+    compiler::{
+        Library,
+        mlir::{MlirApi, MlirOperation, MlirStringRef},
+    },
     decisions::{balanced, leading_integer, top_level_groups, top_level_split, unquote},
+    devices::DeviceSet,
+    identity,
 };
 
 const DECISIONS_ATTR: &str = "rocket.quantize_decisions";
@@ -63,9 +75,272 @@ pub fn plugin_flags(args: &QuantizeArgs) -> Result<Vec<String>, String> {
     Ok(flags)
 }
 
-fn absolute(path: &Path) -> Result<std::path::PathBuf, String> {
-    std::fs::canonicalize(path)
-        .map_err(|err| format!("--quantize-ranges {}: {err}", path.display()))
+/// The ranges path as the plugin gets it. A file `--calibration-file` is
+/// about to write does not exist yet when the flags are made, so only an
+/// existing one is canonicalized; `validate` has already refused a
+/// `--quantize-ranges` that names nothing.
+fn absolute(path: &Path) -> Result<PathBuf, String> {
+    if path.exists() {
+        fs::canonicalize(path)
+    } else {
+        std::path::absolute(path)
+    }
+    .map_err(|err| format!("--quantize-ranges {}: {err}", path.display()))
+}
+
+/// Checks the `--data-type`, `--calibration-file` and `--quantize-*`
+/// combinations before anything is loaded.
+pub fn validate(args: &QuantizeArgs) -> Result<(), String> {
+    let calibrating = !args.calibration_file.is_empty();
+    let calibration_only = [
+        ("--onnx", args.onnx.is_some()),
+        ("--onnxruntime-lib", args.onnxruntime_lib.is_some()),
+        ("--calibration-threads", args.calibration_threads.is_some()),
+        ("--ranges-out", args.ranges_out.is_some()),
+    ];
+    if !calibrating && let Some((flag, _)) = calibration_only.iter().find(|(_, set)| *set) {
+        return Err(format!("{flag} goes with --calibration-file"));
+    }
+    if calibrating && args.quantize_ranges.is_some() {
+        return Err(
+            "--calibration-file calibrates the ranges --quantize-ranges would read; \
+                    pass one or the other"
+                .to_string(),
+        );
+    }
+    match args.data_type {
+        Some(DataType::Int8) if !calibrating && args.quantize_ranges.is_none() => {
+            return Err(
+                "--data-type int8 needs ranges: --calibration-file FILE... to \
+                        calibrate them in this run, or --quantize-ranges from `rocket-compiler \
+                        calibrate`"
+                    .to_string(),
+            );
+        }
+        Some(DataType::Fp16) if calibrating || args.quantize_ranges.is_some() => {
+            return Err("--data-type fp16 quantizes nothing, so it takes no \
+                        --calibration-file or --quantize-ranges"
+                .to_string());
+        }
+        None if calibrating => {
+            return Err("--calibration-file calibrates for an int8 compile: add \
+                        --data-type int8"
+                .to_string());
+        }
+        _ => {}
+    }
+    if let Some(ranges) = &args.quantize_ranges
+        && !ranges.is_file()
+    {
+        return Err(format!(
+            "--quantize-ranges {}: no such file",
+            ranges.display()
+        ));
+    }
+    if !calibrating
+        && args.quantize_ranges.is_none()
+        && (args.quantize_residual_skip
+            || args.quantize_classifier
+            || args.quantize_per_tensor
+            || !args.quantize_exclude.is_empty())
+    {
+        // `plugin_flags` words this one.
+        plugin_flags(args)?;
+    }
+    Ok(())
+}
+
+/// The ONNX file an import names in `rocket.source_onnx`, with its
+/// recorded sha256, resolved against the import's directory. `None` when
+/// the module has no such attribute.
+pub fn source_onnx(mlir: &Path) -> Result<Option<(PathBuf, String)>, String> {
+    let file = fs::File::open(mlir).map_err(|e| format!("{}: {e}", mlir.display()))?;
+    // `tools/import_onnx.py` writes the attribute on the `module` line, and
+    // an import can run to hundreds of megabytes, so stop there.
+    let line = BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .find(|l| l.starts_with("module"))
+        .unwrap_or_default();
+    let Some(at) = line.find(SOURCE_ONNX_ATTR) else {
+        return Ok(None);
+    };
+    let rest = &line[at + SOURCE_ONNX_ATTR.len()..];
+    let field = |name: &str| -> Result<String, String> {
+        let key = format!("{name} = \"");
+        let start = rest
+            .find(&key)
+            .ok_or_else(|| format!("{}: {SOURCE_ONNX_ATTR} has no {name}", mlir.display()))?
+            + key.len();
+        let mut out = String::new();
+        let mut chars = rest[start..].chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Ok(out),
+                '\\' => out.push(chars.next().unwrap_or('\\')),
+                c => out.push(c),
+            }
+        }
+        Err(format!(
+            "{}: {SOURCE_ONNX_ATTR}'s {name} is unterminated",
+            mlir.display()
+        ))
+    };
+    let path = PathBuf::from(field("path")?);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        mlir.parent().unwrap_or(Path::new("")).join(path)
+    };
+    Ok(Some((path, field("sha256")?)))
+}
+
+/// `tools/import_onnx.py`'s module attribute naming the ONNX it imported.
+const SOURCE_ONNX_ATTR: &str = "rocket.source_onnx";
+
+/// The ONNX model `--calibration-file` runs: `--onnx`, else the import's
+/// `rocket.source_onnx`. Either way, a recorded hash must match.
+fn calibration_onnx(args: &QuantizeArgs, input: &Path) -> Result<PathBuf, String> {
+    let recorded = source_onnx(input)?;
+    let (path, expected) = match (&args.onnx, recorded) {
+        (Some(onnx), recorded) => (onnx.clone(), recorded.map(|(_, hash)| hash)),
+        (None, Some((path, hash))) => (path, Some(hash)),
+        (None, None) => {
+            return Err(format!(
+                "--calibration-file: {} does not say which ONNX model it was imported from \
+                 (no {SOURCE_ONNX_ATTR}); re-import it with tools/import_onnx.py, or pass \
+                 --onnx with the model it was made from",
+                input.display()
+            ));
+        }
+    };
+    if let Some(expected) = expected {
+        // The record's form is `sha256:<hex>`; `tools/import_onnx.py`
+        // writes the bare hex.
+        let actual = identity::sha256_file(&path)?;
+        let actual = actual
+            .strip_prefix("sha256:")
+            .unwrap_or(&actual)
+            .to_string();
+        if actual != expected {
+            return Err(format!(
+                "--calibration-file: {} has changed since {} was imported from it \
+                 (sha256 {actual}, recorded {expected}); re-import the model",
+                path.display(),
+                input.display()
+            ));
+        }
+    }
+    Ok(path)
+}
+
+/// The `.npy` files `--calibration-file` names, directories expanded.
+fn calibration_inputs(files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for file in files {
+        if file.is_dir() {
+            out.extend(calibrate::npy_files(file)?);
+        } else if file.is_file() {
+            out.push(file.clone());
+        } else {
+            return Err(format!(
+                "--calibration-file {}: no such file",
+                file.display()
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// A calibration `compile` or `audit` will run once the compiler library is
+/// set up. Making it points `--quantize-ranges` at the file it will write,
+/// so everything after it is the `--quantize-ranges` path.
+pub struct PendingCalibration {
+    request: calibrate::Request,
+    ranges: PathBuf,
+    temporary: bool,
+}
+
+impl PendingCalibration {
+    /// `None` without `--calibration-file`. `output` is the module `compile`
+    /// writes; `audit` has none and gets a temporary file.
+    pub fn plan(
+        common: &mut CommonArgs,
+        output: Option<&Path>,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        let args = &common.quantize;
+        if args.calibration_file.is_empty() {
+            return Ok(None);
+        }
+        let onnx = calibration_onnx(args, &common.input)?;
+        let inputs = calibration_inputs(&args.calibration_file)?;
+        let (ranges, temporary) = match (&args.ranges_out, output) {
+            (Some(path), _) => (path.clone(), false),
+            (None, Some(output)) => (output.with_extension("ranges.json"), false),
+            (None, None) => (
+                std::env::temp_dir()
+                    .join(format!("rocket-audit-{}.ranges.json", std::process::id())),
+                true,
+            ),
+        };
+        let request = calibrate::Request {
+            import: common.input.clone(),
+            onnx,
+            inputs,
+            variants: vec![TapOptions {
+                classifier: args.quantize_classifier,
+                residual_skip: args.quantize_residual_skip,
+                exclude: args.quantize_exclude.clone(),
+            }],
+            place: common.place.clone(),
+            devices: DeviceSet {
+                npu: common.npu,
+                cpu: common.cpu,
+                gpu: common.gpu,
+            },
+            onnxruntime_lib: args.onnxruntime_lib.clone(),
+            intra_op_threads: args.calibration_threads.unwrap_or(1),
+            save_augmented: None,
+        };
+        common.quantize.quantize_ranges = Some(ranges.clone());
+        Ok(Some(PendingCalibration {
+            request,
+            ranges,
+            temporary,
+        }))
+    }
+
+    /// Calibrates with the library the caller already set up (one per
+    /// process) and writes the ranges file.
+    pub fn run(&self, library: &Library) -> Result<(), Box<dyn Error>> {
+        let calibration = calibrate::calibrate(&self.request, library)?;
+        if calibration.ranges.iter().all(|r| r.taps.is_empty()) {
+            return Err(
+                "--data-type int8: calibration found nothing to quantize in this \
+                        model. It quantizes Conv, max pooling, residual Add and a classifier \
+                        Gemm, and no MatMul, so a transformer has no taps; a model quantized \
+                        elsewhere (QDQ) compiles at int8 without --data-type"
+                    .into(),
+            );
+        }
+        fs::write(&self.ranges, calibration.to_json(0))
+            .map_err(|e| format!("{}: {e}", self.ranges.display()))?;
+        eprintln!(
+            "calibrated {} tap range(s) from {} input(s) into {}",
+            calibration.ranges[0].taps.len(),
+            calibration.inputs,
+            self.ranges.display()
+        );
+        Ok(())
+    }
+}
+
+impl Drop for PendingCalibration {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = fs::remove_file(&self.ranges);
+        }
+    }
 }
 
 /// One line of the quantization report: a tap and the scale it was given,
@@ -221,6 +496,198 @@ pub fn remove_decisions(api: &MlirApi, module: MlirOperation) {
 mod tests {
     use super::*;
 
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rocket-quantize-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn data_type_and_calibration_flags_are_checked_together() {
+        let ok = |args: &QuantizeArgs| validate(args).unwrap();
+        let err = |args: &QuantizeArgs| validate(args).unwrap_err();
+        let base = QuantizeArgs::default();
+        assert!(validate(&base).is_ok());
+
+        // int8 needs ranges from somewhere.
+        let int8 = QuantizeArgs {
+            data_type: Some(DataType::Int8),
+            ..Default::default()
+        };
+        assert!(err(&int8).contains("needs ranges"));
+        let calibrating = QuantizeArgs {
+            calibration_file: vec![PathBuf::from("a.npy")],
+            ..int8.clone()
+        };
+        ok(&calibrating);
+        // The quantize-* options are satisfied by a calibration too.
+        ok(&QuantizeArgs {
+            quantize_classifier: true,
+            quantize_residual_skip: true,
+            ..calibrating.clone()
+        });
+
+        // --calibration-file needs --data-type int8, and not fp16.
+        assert!(
+            err(&QuantizeArgs {
+                data_type: None,
+                ..calibrating.clone()
+            })
+            .contains("add --data-type int8")
+        );
+        assert!(
+            err(&QuantizeArgs {
+                data_type: Some(DataType::Fp16),
+                ..calibrating.clone()
+            })
+            .contains("quantizes nothing")
+        );
+
+        // Not both sources of ranges.
+        let dir = scratch("validate");
+        let ranges = dir.join("r.json");
+        std::fs::write(&ranges, "{}").unwrap();
+        assert!(
+            err(&QuantizeArgs {
+                quantize_ranges: Some(ranges.clone()),
+                ..calibrating.clone()
+            })
+            .contains("one or the other")
+        );
+        // --quantize-ranges alone keeps working, with or without int8.
+        let legacy = QuantizeArgs {
+            quantize_ranges: Some(ranges.clone()),
+            ..Default::default()
+        };
+        ok(&legacy);
+        ok(&QuantizeArgs {
+            data_type: Some(DataType::Int8),
+            ..legacy.clone()
+        });
+        assert!(
+            err(&QuantizeArgs {
+                quantize_ranges: Some(dir.join("missing.json")),
+                ..Default::default()
+            })
+            .contains("no such file")
+        );
+
+        // Calibration settings without a calibration.
+        for (args, flag) in [
+            (
+                QuantizeArgs {
+                    onnx: Some(PathBuf::from("m.onnx")),
+                    ..legacy.clone()
+                },
+                "--onnx",
+            ),
+            (
+                QuantizeArgs {
+                    calibration_threads: Some(2),
+                    ..legacy.clone()
+                },
+                "--calibration-threads",
+            ),
+            (
+                QuantizeArgs {
+                    ranges_out: Some(PathBuf::from("r.json")),
+                    ..Default::default()
+                },
+                "--ranges-out",
+            ),
+        ] {
+            assert!(err(&args).starts_with(flag), "{flag}");
+        }
+        // The old rule still holds without either source.
+        assert!(
+            err(&QuantizeArgs {
+                quantize_classifier: true,
+                ..Default::default()
+            })
+            .contains("without it")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_source_onnx_attribute_reads_back_and_is_checked() {
+        let dir = scratch("source");
+        std::fs::create_dir_all(dir.join("m")).unwrap();
+        let onnx = dir.join("m/model \"q\".pinned.onnx");
+        std::fs::write(&onnx, b"not really onnx").unwrap();
+        // Bare hex, as `tools/import_onnx.py`'s `file_sha256` writes it.
+        let hash = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(b"not really onnx"))
+        };
+        let mlir = dir.join("m/model.mlir");
+        std::fs::write(
+            &mlir,
+            format!(
+                "#loc = loc(unknown)\nmodule attributes {{{SOURCE_ONNX_ATTR} = {{path = \
+                 \"model \\\"q\\\".pinned.onnx\", sha256 = \"{hash}\"}}, torch.x = 1}} {{\n}}\n"
+            ),
+        )
+        .unwrap();
+        let (path, recorded) = source_onnx(&mlir).unwrap().unwrap();
+        assert_eq!(path, onnx);
+        assert_eq!(recorded, hash);
+        let args = QuantizeArgs::default();
+        assert_eq!(calibration_onnx(&args, &mlir).unwrap(), onnx);
+
+        // A changed model is refused, by its recorded hash, even via --onnx.
+        let other = dir.join("other.onnx");
+        std::fs::write(&other, b"something else").unwrap();
+        let named = QuantizeArgs {
+            onnx: Some(other.clone()),
+            ..Default::default()
+        };
+        assert!(
+            calibration_onnx(&named, &mlir)
+                .unwrap_err()
+                .contains("has changed")
+        );
+        std::fs::write(&onnx, b"edited").unwrap();
+        assert!(
+            calibration_onnx(&args, &mlir)
+                .unwrap_err()
+                .contains("re-import")
+        );
+
+        // No attribute: --onnx is taken as given, and its absence is an error.
+        let plain = dir.join("plain.mlir");
+        std::fs::write(&plain, "module {\n}\n").unwrap();
+        assert_eq!(source_onnx(&plain).unwrap(), None);
+        assert!(
+            calibration_onnx(&args, &plain)
+                .unwrap_err()
+                .contains("--onnx")
+        );
+        assert_eq!(calibration_onnx(&named, &plain).unwrap(), other);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn calibration_inputs_keep_order_and_expand_directories() {
+        let dir = scratch("inputs");
+        let sub = dir.join("calib");
+        std::fs::create_dir_all(&sub).unwrap();
+        for name in ["b.npy", "a.npy", "notes.txt"] {
+            std::fs::write(sub.join(name), b"").unwrap();
+        }
+        let single = dir.join("z.npy");
+        std::fs::write(&single, b"").unwrap();
+        let got = calibration_inputs(&[single.clone(), sub.clone()]).unwrap();
+        assert_eq!(got, [single, sub.join("a.npy"), sub.join("b.npy")]);
+        assert!(
+            calibration_inputs(&[dir.join("nope.npy")])
+                .unwrap_err()
+                .contains("no such file")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn options_without_ranges_are_refused_and_no_ranges_means_no_flags() {
         let mut args = QuantizeArgs::default();
@@ -242,6 +709,7 @@ mod tests {
             quantize_classifier: true,
             quantize_per_tensor: true,
             quantize_exclude: vec!["Conv:0".to_string()],
+            ..Default::default()
         };
         let flags = plugin_flags(&args).unwrap();
         assert!(flags[0].starts_with(RANGES_FLAG) && flags[0].ends_with("ranges.json"));
