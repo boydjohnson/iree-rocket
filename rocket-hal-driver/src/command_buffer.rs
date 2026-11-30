@@ -89,8 +89,8 @@ use iree_rocket_hal::rocket::{
     activation::{LutBuffers, build_lut_regcmd},
     builders::RegCmd,
     conv::{
-        AccumulatorOutputTile, Activation, Buffers, ConvPlan, FeatureLayout, Precision, relocate,
-        relocate_staged_accumulator,
+        AccumulatorOutputTile, Activation, Buffers, ChannelSliceOffsets, ConvPlan, FeatureLayout,
+        Precision, relocate, relocate_staged_accumulator, relocate_windowed,
     },
     device::{OwnedBuffer as RocketGemBuffer, fini_bo},
     elementwise::{
@@ -895,6 +895,137 @@ unsafe fn build_replicas(
         .collect()
 }
 
+/// Whether a channel-split matmul (P11) spreads its slices over the sibling
+/// contexts. `ROCKET_SLICE_FANOUT=0` keeps every slice at home, for A/B on
+/// one binary; `ROCKET_FANOUT=0` turns it off with every other fan-out.
+fn slice_fanout_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("ROCKET_SLICE_FANOUT").map_or(true, |value| value != "0"))
+}
+
+/// Which context runs each of `slices` output-channel slices over
+/// `contexts` contexts: contiguous runs of whole slices, as even as the
+/// count allows, so each context's coefficients, BS entries and output
+/// surfaces are one byte range of the whole tensor's.
+fn slice_contexts(slices: usize, contexts: usize) -> Vec<usize> {
+    (0..slices)
+        .map(|slice| slice * contexts / slices.max(1))
+        .collect()
+}
+
+/// Bytes allocated past a sibling's window. The jobs read exactly their own
+/// slices (the last slice of a window ends where the next window starts,
+/// the same place the last slice of the tensor ends), so this is margin, not
+/// a measured over-fetch.
+const SLICE_WINDOW_SLACK: usize = 4096;
+
+/// A sibling's resident coefficients for a split plan: its window of the
+/// packed stream, read from `source` (the home packing or the compiled
+/// binding) and cached under `key` with that window.
+#[derive(Clone, Copy)]
+struct SliceWeights {
+    source: ReplicaSource,
+    key: weight_cache::Key,
+    generation: u64,
+}
+
+impl ReplicaSource {
+    fn advanced(self, bytes: usize) -> ReplicaSource {
+        match self {
+            ReplicaSource::Host(ptr) => ReplicaSource::Host(ptr.wrapping_add(bytes)),
+            ReplicaSource::Binding { buffer, offset } => ReplicaSource::Binding {
+                buffer,
+                offset: offset + bytes,
+            },
+        }
+    }
+}
+
+/// Allocates one [`Replica`] per sibling for a channel-split plan whose
+/// slices fan out (P11): `windows[i + 1]..ends[i + 1]` is sibling `i`'s byte
+/// range of the coefficients, BS entries and output cube.
+///
+/// The coefficients are the expensive part -- a third of Qwen3's 311 MB head
+/// per core -- so they live in `weight_cache` under the window's key and are
+/// copied (and synced) once per generation, like the home context's own
+/// constant (P3). The BS window and the input are copied per dispatch. The
+/// output is the window on the cube writer; on the row-major writer a slice
+/// is a column range of every row, so it is the whole tensor's size there.
+///
+/// # Safety
+///
+/// As [`build_replicas`].
+unsafe fn build_slice_replicas(
+    contexts: &[Arc<crate::pool::NpuContext>],
+    input: (ReplicaSource, usize),
+    weights: SliceWeights,
+    bias: ReplicaSource,
+    windows: &[ChannelSliceOffsets],
+    ends: &[ChannelSliceOffsets],
+    row_major_output_bytes: Option<usize>,
+) -> Vec<Replica> {
+    let alloc = |context: &Arc<crate::pool::NpuContext>, bytes: usize| unsafe {
+        let fd = context.file.as_raw_fd();
+        RocketOwnedBuffer::new(fd, bytes.max(1), BorrowedFd::borrow_raw(fd))
+    };
+    contexts
+        .iter()
+        .enumerate()
+        .map(|(index, context)| {
+            let (window, end) = (windows[index + 1], ends[index + 1]);
+            let weight_bytes = (end.weights - window.weights) as usize;
+            let key = weight_cache::Key {
+                context: context.id,
+                window: Some((window.weights as u64, weight_bytes as u64)),
+                ..weights.key
+            };
+            let weights = match weight_cache::lookup(&key, weights.generation) {
+                Some(buffer) => ReplicaWeights::Packed { buffer, copy: None },
+                None => ReplicaWeights::Packed {
+                    buffer: weight_cache::SharedBuffer::new(unsafe {
+                        let fd = context.file.as_raw_fd();
+                        RocketGemBuffer::new(
+                            fd,
+                            weight_bytes + SLICE_WINDOW_SLACK,
+                            BorrowedFd::borrow_raw(fd),
+                        )
+                    }),
+                    copy: Some((
+                        weights.source.advanced(window.weights as usize),
+                        weight_bytes,
+                        Some(WeightPublish {
+                            key,
+                            bytes: weight_bytes,
+                        }),
+                    )),
+                },
+            };
+            let bias_bytes = (end.bias - window.bias) as usize;
+            let output_bytes = row_major_output_bytes
+                .unwrap_or((end.output - window.output) as usize + SLICE_WINDOW_SLACK);
+            Replica {
+                context: Arc::clone(context),
+                input: ReplicaCopy {
+                    buffer: alloc(context, input.1),
+                    source: input.0,
+                    length: input.1,
+                    geometry: None,
+                    bands: Vec::new(),
+                },
+                weights,
+                bias: ReplicaCopy {
+                    buffer: alloc(context, bias_bytes + SLICE_WINDOW_SLACK),
+                    source: bias.advanced(window.bias as usize),
+                    length: bias_bytes,
+                    geometry: None,
+                    bands: Vec::new(),
+                },
+                output: alloc(context, output_bytes),
+            }
+        })
+        .collect()
+}
+
 /// Tile `t` of a dispatch with `replicas` siblings runs on context index
 /// `t % (replicas + 1)`: tiles in order alternate over every context, so a
 /// dispatch with more tiles than contexts keeps every core busy and one
@@ -1077,6 +1208,7 @@ unsafe fn stage_weights(
         length: weight_ref.length as u64,
         geometry,
         context: cb.context.id,
+        window: None,
     };
     let generation = unsafe { crate::buffer::generation(weight_ref.buffer) };
     let pending_writer = cb
@@ -1247,6 +1379,22 @@ pub struct OutputCompaction {
     pub replica_scratch: Vec<(usize, usize)>,
     pub tile_context: Vec<usize>,
     pub tile_rects: Vec<TileRect>,
+    /// Channel-split fan-out (P11): byte runs a sibling context wrote that
+    /// are copied into `scratch_ptr` before compaction, which then runs as
+    /// if every job had run at home. Empty unless a split plan fanned out.
+    pub slice_gather: Vec<SliceGather>,
+}
+
+/// One run of a sibling's output that belongs in the home scratch: the
+/// whole NC1HWC2 surfaces of its slices, or on the row-major writer one
+/// row's channels of them.
+#[derive(Clone, Copy, Debug)]
+pub struct SliceGather {
+    /// The sibling's output buffer, as a host address.
+    pub source: usize,
+    pub source_offset: usize,
+    pub scratch_offset: usize,
+    pub bytes: usize,
 }
 
 /// A dispatch's NC1HWC2 output cube, offered to whichever later dispatch in
@@ -3536,6 +3684,7 @@ unsafe fn dispatch_impl(
                 replica_scratch,
                 tile_context: tile_context.clone(),
                 tile_rects,
+                slice_gather: Vec::new(),
             });
             let output_handle = scratch.handle;
             let conv_output_addr = scratch.dma_address;
@@ -4098,6 +4247,48 @@ unsafe fn dispatch_impl(
                 }),
                 (None, None) => None,
             };
+            // Where a split plan's siblings copy their coefficient windows
+            // from (P11): the home packing, or the compiled binding the home
+            // context reads directly. `None` when a recorded op writes the
+            // binding first, so no window of it may be cached.
+            let slice_weights = match (weight_fanout.key, weight_scratch.as_ref()) {
+                (Some(key), Some(home)) => weight_fanout.publishable.then_some(SliceWeights {
+                    source: ReplicaSource::Host(home.host_ptr as *const u8),
+                    key,
+                    generation: weight_fanout.generation,
+                }),
+                (None, _) => {
+                    let written = cb
+                        .ops
+                        .iter()
+                        .filter_map(recorded_write_target)
+                        .any(|target| target == refs[1].buffer);
+                    (!written).then(|| SliceWeights {
+                        source: weight_binding_source,
+                        key: weight_cache::Key {
+                            buffer: refs[1].buffer as usize,
+                            offset: refs[1].offset as u64,
+                            length: refs[1].length as u64,
+                            geometry: weight_cache::Geometry {
+                                filter_height: 1,
+                                filter_width: 1,
+                                input_channels: k,
+                                output_channels: n,
+                                programmed_output_channels: n,
+                                element_size,
+                                depthwise: false,
+                                padded_channels: 0,
+                                weight_zero_point: None,
+                                scratch_length: refs[1].length as usize,
+                            },
+                            context: cb.context.id,
+                            window: None,
+                        },
+                        generation: unsafe { crate::buffer::generation(refs[1].buffer) },
+                    })
+                }
+                (Some(_), None) => None,
+            };
             let planned = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let plan = row_major_plan
                     .clone()
@@ -4117,17 +4308,137 @@ unsafe fn dispatch_impl(
                     input_geometry
                 };
                 // One program per job: every tile once per output-channel
-                // slice of a head past one job's channels (P11). A split
-                // plan stays on the home context: a replica would copy the
-                // whole coefficient stream (311 MB for Qwen3's head) to
-                // run its share of the slices, and its compaction would
-                // need channel ranges the tile rects do not carry.
+                // slice of a head past one job's channels (P11).
                 let jobs = plan.jobs();
-                let contexts = if plan.conv_plan().splits_output_channels() {
-                    cb.fanout_contexts(1)
-                } else {
-                    cb.fanout_contexts(jobs.len())
-                };
+                if plan.conv_plan().splits_output_channels() {
+                    // A split plan fans out by slice, not by tile: each
+                    // context runs a contiguous run of whole slices and
+                    // holds only their coefficient window, resident in
+                    // `weight_cache`. Without the cache that window would be
+                    // copied every dispatch, so the split stays home then.
+                    let slices = plan.conv_plan().channel_slices();
+                    let contexts = match slice_weights {
+                        Some(_) if slice_fanout_enabled() && weight_cache::enabled() => {
+                            cb.fanout_contexts(slices.len())
+                        }
+                        _ => &[],
+                    };
+                    let slice_context = slice_contexts(slices.len(), contexts.len() + 1);
+                    let first_slice =
+                        |context: usize| slice_context.iter().position(|&owner| owner == context);
+                    let tiles = plan.conv_plan().tiles().len();
+                    let tile_context: Vec<usize> = (0..jobs.len())
+                        .map(|job| slice_context[job / tiles])
+                        .collect();
+                    // Each context's window starts at its first slice's
+                    // offsets and ends where the next context's starts, or
+                    // at the whole tensor's end.
+                    let windows: Vec<ChannelSliceOffsets> = (0..=contexts.len())
+                        .map(|context| {
+                            let first = first_slice(context).expect("every context runs a slice");
+                            plan.conv_plan().channel_slice_offsets(slices[first])
+                        })
+                        .collect();
+                    let totals = ChannelSliceOffsets {
+                        weights: weight_fanout.length as u32,
+                        bias: bias_source.1 as u32,
+                        output: output_scratch_bytes as u32,
+                    };
+                    let ends: Vec<ChannelSliceOffsets> = (0..=contexts.len())
+                        .map(|context| windows.get(context + 1).copied().unwrap_or(totals))
+                        .collect();
+                    let replicas = match slice_weights {
+                        Some(weights) if !contexts.is_empty() => unsafe {
+                            build_slice_replicas(
+                                contexts,
+                                input_source,
+                                weights,
+                                bias_source.0,
+                                &windows,
+                                &ends,
+                                plan.row_major_output().then_some(output_scratch_bytes),
+                            )
+                        },
+                        _ => Vec::new(),
+                    };
+                    let programs: Vec<Vec<RegCmd>> = plan
+                        .programs()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(job, mut program)| {
+                            let buffers = match tile_context[job] {
+                                0 => {
+                                    relocate(&mut program, bufs);
+                                    bufs
+                                }
+                                index => {
+                                    let buffers = replicas[index - 1].buffers();
+                                    let window = windows[index];
+                                    // The row-major writer's output is
+                                    // placed below, at the whole row's
+                                    // offsets in a whole-size buffer.
+                                    let output = if plan.row_major_output() {
+                                        0
+                                    } else {
+                                        window.output
+                                    };
+                                    relocate_windowed(
+                                        &mut program,
+                                        buffers,
+                                        ChannelSliceOffsets { output, ..window },
+                                    );
+                                    buffers
+                                }
+                            };
+                            if plan.row_major_output() {
+                                plan.place_row_major_output(&mut program, job, buffers.output);
+                            }
+                            if row_major_input {
+                                plan.place_row_major_input(&mut program, job, buffers.input);
+                            }
+                            program
+                        })
+                        .collect();
+                    // What each sibling wrote, brought home before the
+                    // compaction: its window of whole surfaces, or on the
+                    // row-major writer its channels of every row.
+                    let slice_gather: Vec<SliceGather> = replicas
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(index, replica)| {
+                            let context = index + 1;
+                            let source = replica.output.host_ptr as usize;
+                            if plan.row_major_output() {
+                                let channel = |context: usize| {
+                                    first_slice(context)
+                                        .map_or(n, |slice| slices[slice].first as usize)
+                                };
+                                let (from, to) = (channel(context), channel(context + 1));
+                                (0..m)
+                                    .map(|row| {
+                                        let offset = (row * n + from) * element_size;
+                                        SliceGather {
+                                            source,
+                                            source_offset: offset,
+                                            scratch_offset: offset,
+                                            bytes: (to - from) * element_size,
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                            } else {
+                                let (from, to) = (windows[context].output, ends[context].output);
+                                vec![SliceGather {
+                                    source,
+                                    source_offset: 0,
+                                    scratch_offset: from as usize,
+                                    bytes: (to - from) as usize,
+                                }]
+                            }
+                        })
+                        .collect();
+                    return (programs, replicas, tile_context, Vec::new(), slice_gather);
+                }
+                let contexts = cb.fanout_contexts(jobs.len());
                 let tile_context = tile_contexts(jobs.len(), contexts.len());
                 let tile_bands: Vec<InputBand> = jobs
                     .iter()
@@ -4210,7 +4521,7 @@ unsafe fn dispatch_impl(
                         })
                         .collect()
                 };
-                (programs, replicas, tile_context, tile_rects)
+                (programs, replicas, tile_context, tile_rects, Vec::new())
             })) {
                 Ok(planned) => planned,
                 Err(_) => {
@@ -4219,7 +4530,7 @@ unsafe fn dispatch_impl(
                     );
                 }
             };
-            let (regcmd_tasks, replicas, tile_context, tile_rects) = planned;
+            let (regcmd_tasks, replicas, tile_context, tile_rects, slice_gather) = planned;
             let replica_scratch: Vec<(usize, usize)> = replicas
                 .iter()
                 .map(|replica| (replica.output.host_ptr as usize, replica.output.size))
@@ -4237,7 +4548,7 @@ unsafe fn dispatch_impl(
             // offered when the tiles fanned out (each context holds its own
             // rows) or the write-out is the accumulator's 128-byte block.
             let output_block_bytes = shape.as_conv_shape().output_channel_block_bytes() as usize;
-            let output_cube = (tile_rects.is_empty()
+            let output_cube = (replicas.is_empty()
                 && row_major_plan.is_none()
                 && output_block_bytes == 16
                 && output_geometry.is_whole_atom())
@@ -4269,6 +4580,7 @@ unsafe fn dispatch_impl(
                 replica_scratch,
                 tile_context: tile_context.clone(),
                 tile_rects,
+                slice_gather,
             });
             let retained_bindings = unsafe { retain_direct_bindings(refs) };
             let profile_label = profile::label(|| {
@@ -4500,6 +4812,7 @@ unsafe fn dispatch_impl(
                 replica_scratch: Vec::new(),
                 tile_context: Vec::new(),
                 tile_rects: Vec::new(),
+                slice_gather: Vec::new(),
             });
 
             let bufs = PoolingBuffers {
@@ -5038,6 +5351,7 @@ fn compact_elementwise_output(
         replica_scratch: Vec::new(),
         tile_context: Vec::new(),
         tile_rects: Vec::new(),
+        slice_gather: Vec::new(),
     };
     Some((scratch, compaction))
 }
@@ -5181,6 +5495,31 @@ mod lazy_compaction_tests {
         assert!(!compaction_elidable(1, 2, false));
         assert!(compaction_elidable(1, 1, false));
         assert!(compaction_elidable(2, 2, false));
+    }
+}
+
+#[cfg(test)]
+mod slice_fanout_tests {
+    use super::slice_contexts;
+
+    #[test]
+    fn slices_split_into_contiguous_even_runs() {
+        // Qwen3's head is 38 slices: 13 / 13 / 12 over three cores.
+        let owners = slice_contexts(38, 3);
+        assert!(owners.windows(2).all(|pair| pair[0] <= pair[1]));
+        let count = |context| owners.iter().filter(|&&owner| owner == context).count();
+        assert_eq!([count(0), count(1), count(2)], [13, 13, 12]);
+        // Every context gets a slice whenever there are at least as many
+        // slices as contexts, which `fanout_contexts` guarantees.
+        for slices in 2..=40 {
+            for contexts in 1..=slices.min(4) {
+                let owners = slice_contexts(slices, contexts);
+                assert_eq!(owners[0], 0);
+                assert!((0..contexts).all(|context| owners.contains(&context)));
+                assert!(owners.windows(2).all(|pair| pair[1] - pair[0] <= 1));
+            }
+        }
+        assert_eq!(slice_contexts(8, 1), vec![0; 8]);
     }
 }
 

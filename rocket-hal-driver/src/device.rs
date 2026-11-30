@@ -669,7 +669,7 @@ pub unsafe fn create(
     }
     crate::weight_cache::set_contexts(contexts.len());
     crate::scratch_pool::set_contexts(contexts.len());
-    let pool = crate::pool::WorkerPool::new(contexts, Box::new(crate::pool::RoundRobin::new()));
+    let pool = crate::pool::WorkerPool::new(contexts, crate::pool::requested_placement());
 
     let device_allocator = crate::allocator::create(allocator_file, host_allocator);
 
@@ -2207,6 +2207,22 @@ unsafe extern "C" fn queue_execute(
                             if expected_bytes as u64 > oc.output_length as u64 {
                                 break 'result status::from_code(
                                     iree_status_code_e_IREE_STATUS_INTERNAL,
+                                );
+                            }
+                            // A channel-split matmul fanned out (P11): each
+                            // sibling wrote its own slices' channels. Bring
+                            // them home first, so the compaction below reads
+                            // one scratch whichever core ran a job.
+                            for run in &oc.slice_gather {
+                                if run.scratch_offset + run.bytes > oc.scratch_length {
+                                    break 'result status::from_code(
+                                        iree_status_code_e_IREE_STATUS_INTERNAL,
+                                    );
+                                }
+                                std::ptr::copy_nonoverlapping(
+                                    (run.source as *const u8).add(run.source_offset),
+                                    oc.scratch_ptr.add(run.scratch_offset),
+                                    run.bytes,
                                 );
                             }
                             let scratch =

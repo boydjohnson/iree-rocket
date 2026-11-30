@@ -104,6 +104,33 @@ impl Placement for RoundRobin {
     }
 }
 
+/// Every unit goes to context 0, and the sibling contexts only run the
+/// tasks a dispatch fans out to them (`ROCKET_PLACEMENT=home`).
+///
+/// A command buffer placed on a sibling stages every directly bound
+/// operand into that sibling's scratch (`command_buffer::stage_direct`),
+/// and since compile-time packing (COMPILER_ROADMAP 6.3) that includes each
+/// dispatch's whole coefficient binding, every dispatch. Placement itself
+/// buys no overlap: IREE orders a device's command buffers on one timeline
+/// (MULTICORE.md §11). Fan-out is what puts work on several cores at once,
+/// and it runs from whichever context the command buffer is on.
+pub struct Home;
+
+impl Placement for Home {
+    fn place(&self, _workers: usize) -> usize {
+        0
+    }
+}
+
+/// The placement `ROCKET_PLACEMENT` names: `home` ([`Home`]), or round
+/// robin (the default, and M1's behaviour).
+pub fn requested_placement() -> Box<dyn Placement> {
+    match std::env::var("ROCKET_PLACEMENT").as_deref() {
+        Ok("home") => Box::new(Home),
+        _ => Box::new(RoundRobin::new()),
+    }
+}
+
 /// One queued piece of work: wait for `wait`, run `work` on the worker's
 /// context, then signal (or fail) `signal`.
 struct Unit {
@@ -341,5 +368,10 @@ mod tests {
     fn a_single_worker_is_always_chosen() {
         let placement = RoundRobin::new();
         assert!((0..5).all(|_| placement.place(1) == 0));
+    }
+
+    #[test]
+    fn home_placement_never_leaves_context_zero() {
+        assert!((0..5).all(|_| Home.place(3) == 0));
     }
 }
