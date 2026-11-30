@@ -1663,6 +1663,235 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
   }
 };
 
+/// A QDQ transformer's Q/K/V projection and the head split after it, made
+/// one requantization on the NPU and a layout change on the CPU. ORT's
+/// `quantize_static` adds a projection's bias after the matmul output's own
+/// Q/DQ, and the head split then reshapes, transposes, scales (Q and K, by
+/// `1/sqrt(sqrt(head_dim))`) and quantizes again:
+///
+///   %q1 = quantize_affine(expand(%mm) : [1, M, N], s1, z1)
+///   %d1 = dequantize_affine(%q1, s1, z1)
+///   %a  = elementwise <add>(%b : [N] f32 const, %d1)  // either order
+///   %e  = expand_shape(%a) : [1, M, H, D]
+///   %t  = transpose(%e)
+///   %m  = elementwise <mul>(%t, %c : f32 scalar)       // optional, c > 0
+///   %q2 = quantize_affine(%m, s2, z2)
+///
+/// On the CPU that is a dequantize, a bias add, a scale and a quantize per
+/// element, 36 dispatches and 3.5 ms of QDQ BERT-base
+/// (agent-docs/qdq-bert-profile.md lever 5). Rewritten:
+///
+///   %bq  = round(%b[n] / (sx * sw[n])) : [N] i32 const
+///   %a'  = elementwise <add>(expand(%mm), dequantize_affine(%bq, sx * sw[n]))
+///   %q'  = quantize_affine(%a', s2 / c, z2) : [1, M, N] i8
+///   %q2' = transpose(expand_shape(%q'))               // i8, layout only
+///
+/// `%q'` is exactly the `Q(matmul + DQ(bias))` form `FuseQdqMatmul` puts on
+/// the requantized NPU path, with the bias on the BS plane and `s2 / c` in
+/// the output scale. What stays on the CPU moves bytes.
+///
+/// Not bit-exact, by design: the `Q1`/`DQ1` round trip is gone, so the
+/// output is rounded once, to `s2 / c`, instead of first to `s1` and then to
+/// `s2` -- closer to the float model, and away from ORT's emulation of the
+/// QDQ graph by up to one code. The bias is rounded to the accumulator's
+/// grid `sx * sw[n]`, as `quantize_static` rounds a convolution's bias.
+struct FoldProjectionBias : public OpRewritePattern<QuantizeAffineOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(QuantizeAffineOp quant,
+                                PatternRewriter &rewriter) const override {
+    std::optional<Affine8> output = matchOutputQuant(quant);
+    if (!output || output->isUnsigned) {
+      return failure();
+    }
+    MLIRContext *context = rewriter.getContext();
+    Value value = output->codes;
+    // The optional scale by a positive scalar constant.
+    double factor = 1.0;
+    if (auto mul = value.getDefiningOp<linalg::ElementwiseOp>()) {
+      SmallVector<AffineMap> maps = mul.getIndexingMapsArray();
+      int64_t rank = cast<RankedTensorType>(value.getType()).getRank();
+      AffineMap identity = AffineMap::getMultiDimIdentityMap(rank, context);
+      if (mul.getKind() != linalg::ElementwiseKind::mul ||
+          mul.getNumDpsInputs() != 2 || maps.size() != 3 ||
+          maps[0] != identity || maps[1].getNumResults() != 0 ||
+          maps[2] != identity || !rocket_shape::hasOneDataUse(value)) {
+        return failure();
+      }
+      Attribute attr;
+      auto dense = matchPattern(mul.getDpsInputs()[1], m_Constant(&attr))
+                       ? dyn_cast<DenseFPElementsAttr>(attr)
+                       : nullptr;
+      if (!dense || !dense.isSplat() || !dense.getElementType().isF32()) {
+        return failure();
+      }
+      factor = dense.getSplatValue<APFloat>().convertToDouble();
+      if (!isPositiveFinite(factor)) {
+        return failure();
+      }
+      value = mul.getDpsInputs()[0];
+    }
+    auto transpose = value.getDefiningOp<linalg::TransposeOp>();
+    if (!transpose || !rocket_shape::hasOneDataUse(value)) {
+      return failure();
+    }
+    auto expand = transpose.getInput().getDefiningOp<tensor::ExpandShapeOp>();
+    if (!expand || !rocket_shape::hasOneDataUse(transpose.getInput()) ||
+        expand.getSrcType().getRank() != 3) {
+      return failure();
+    }
+    // The bias add, on the [1, M, N] dequantized projection.
+    Value biased = expand.getSrc();
+    auto add = biased.getDefiningOp<linalg::ElementwiseOp>();
+    if (!add || add.getKind() != linalg::ElementwiseKind::add ||
+        add.getNumDpsInputs() != 2 || !rocket_shape::hasOneDataUse(biased)) {
+      return failure();
+    }
+    AffineMap identity3 = AffineMap::getMultiDimIdentityMap(3, context);
+    AffineMap column = AffineMap::get(3, 0, {getAffineDimExpr(2, context)},
+                                      context);
+    SmallVector<AffineMap> addMaps = add.getIndexingMapsArray();
+    int biasIndex = addMaps[0] == column ? 0 : 1;
+    if (addMaps[biasIndex] != column || addMaps[1 - biasIndex] != identity3 ||
+        addMaps[2] != identity3) {
+      return failure();
+    }
+    Value projected = add.getDpsInputs()[1 - biasIndex];
+    auto dequant = projected.getDefiningOp<DequantizeAffineOp>();
+    std::optional<Affine8> middle = matchActivationDequant(dequant);
+    if (!middle || middle->isUnsigned ||
+        !rocket_shape::hasOneDataUse(projected)) {
+      return failure();
+    }
+    auto roundTrip = middle->codes.getDefiningOp<QuantizeAffineOp>();
+    std::optional<Affine8> rounded =
+        roundTrip ? matchOutputQuant(roundTrip) : std::nullopt;
+    if (!rounded || rounded->isUnsigned || rounded->scale != middle->scale ||
+        rounded->zeroPoint != middle->zeroPoint ||
+        !rocket_shape::hasOneDataUse(middle->codes) ||
+        !roundTrip.getZeroPoint()) {
+      return failure();
+    }
+    // The projection: a matmul's [1, M, N] result, `DQ(x) @ DQ(w)` with a
+    // [K, N] weight broadcast to the unit batch (FuseQdqMatmul's MatMul form).
+    Value product = rounded->codes;
+    auto productType = cast<RankedTensorType>(product.getType());
+    auto productExpand = product.getDefiningOp<tensor::ExpandShapeOp>();
+    auto matmul = productExpand
+                      ? productExpand.getSrc().getDefiningOp<linalg::MatmulOp>()
+                      : nullptr;
+    if (!matmul || matmul.hasUserDefinedMaps() ||
+        productType.getDimSize(0) != 1 ||
+        ShapedType::isDynamic(productType.getDimSize(2))) {
+      return failure();
+    }
+    int64_t channels = productType.getDimSize(2);
+    Value lhs = matmul.getDpsInputs()[0];
+    if (Value source = unitBatchSource(lhs)) {
+      lhs = source;
+    }
+    if (auto cast = lhs.getDefiningOp<tensor::CastOp>()) {
+      lhs = cast.getSource();
+    }
+    std::optional<Affine8> input =
+        matchActivationDequant(lhs.getDefiningOp<DequantizeAffineOp>());
+    Value rhs = matmul.getDpsInputs()[1];
+    Value rhsSource = unitBatchSource(rhs);
+    auto broadcast =
+        rhsSource ? rhsSource.getDefiningOp<linalg::BroadcastOp>() : nullptr;
+    if (!input || !broadcast ||
+        broadcast.getDimensions() != ArrayRef<int64_t>{0}) {
+      return failure();
+    }
+    std::optional<WeightDequant> weights = matchWeightDequant(
+        broadcast.getInput().getDefiningOp<DequantizeAffineOp>(), 1);
+    if (!weights || (weights->scales.size() != 1 &&
+                     static_cast<int64_t>(weights->scales.size()) != channels)) {
+      return failure();
+    }
+    std::optional<SmallVector<double>> bias =
+        constantF32Vector(add.getDpsInputs()[biasIndex], channels);
+    if (!bias) {
+      return failure();
+    }
+    // The bias on the accumulator's grid, and the grid as its scale.
+    SmallVector<int32_t> biasCodes(channels);
+    SmallVector<float> biasScales(channels);
+    for (int64_t n = 0; n < channels; ++n) {
+      double grid = input->scale * weightScaleOf(*weights, n);
+      double code = std::nearbyint((*bias)[n] / grid);
+      if (!(std::abs(code) < 2147483647.0)) {
+        return failure();
+      }
+      biasCodes[n] = static_cast<int32_t>(code);
+      biasScales[n] = static_cast<float>(grid);
+    }
+    double newScale = output->scale / factor;
+    if (!isPositiveFinite(newScale) ||
+        !std::isfinite(static_cast<float>(newScale))) {
+      return failure();
+    }
+
+    Location loc = quant.getLoc();
+    rewriter.setInsertionPoint(quant);
+    Type i32 = rewriter.getI32Type();
+    auto biasType = RankedTensorType::get({channels}, i32);
+    auto scaleType = RankedTensorType::get({channels}, rewriter.getF32Type());
+    Value biasConst = arith::ConstantOp::create(
+        rewriter, loc, biasType,
+        DenseElementsAttr::get(biasType, ArrayRef<int32_t>(biasCodes)));
+    Value scaleConst = arith::ConstantOp::create(
+        rewriter, loc, scaleType,
+        DenseElementsAttr::get(scaleType, ArrayRef<float>(biasScales)));
+    Value biasEmpty =
+        tensor::EmptyOp::create(rewriter, loc, {channels}, rewriter.getF32Type());
+    AffineMap identity1 = AffineMap::getMultiDimIdentityMap(1, context);
+    Value biasValue =
+        DequantizeAffineOp::create(
+            rewriter, loc, TypeRange{biasEmpty.getType()}, biasConst,
+            scaleConst, Value(), biasEmpty,
+            rewriter.getAffineMapArrayAttr({identity1, identity1, identity1}),
+            IntegerAttr(), IntegerAttr(), /*input_unsigned=*/false,
+            /*zp_unsigned=*/false)
+            ->getResult(0);
+    Value sum =
+        linalg::ElementwiseOp::create(
+            rewriter, loc, ValueRange{product, biasValue},
+            ValueRange{add.getDpsInits()[0]}, linalg::ElementwiseKind::add,
+            rewriter.getAffineMapArrayAttr({identity3, column, identity3}))
+            ->getResult(0);
+    // The round trip's quantization, cloned onto the sum at the final scale
+    // and zero point: same [1, M, N] shape, maps and range.
+    auto requant = cast<QuantizeAffineOp>(rewriter.clone(*roundTrip));
+    Value scaleValue = arith::ConstantOp::create(
+        rewriter, loc, rewriter.getF32FloatAttr(static_cast<float>(newScale)));
+    Value zeroValue = arith::ConstantOp::create(
+        rewriter, loc,
+        rewriter.getIntegerAttr(roundTrip.getZeroPoint().getType(),
+                                output->zeroPoint));
+    rewriter.modifyOpInPlace(requant, [&] {
+      requant.getInputMutable().assign(sum);
+      requant.getScaleMutable().assign(scaleValue);
+      requant.getZeroPointMutable().assign(zeroValue);
+    });
+    // The head split, on the codes.
+    Type i8 = rewriter.getI8Type();
+    Value codes = tensor::ExpandShapeOp::create(
+        rewriter, loc, withElementType(expand.getResultType(), i8),
+        requant->getResult(0), expand.getReassociationIndices(),
+        expand.getMixedOutputShape());
+    Value splitEmpty = tensor::EmptyOp::create(
+        rewriter, loc, permutedSizes(rewriter, loc, codes,
+                                     transpose.getPermutation()),
+        i8);
+    Value split = linalg::TransposeOp::create(rewriter, loc, codes, splitEmpty,
+                                              transpose.getPermutation())
+                      .getResult()[0];
+    rewriter.replaceOp(quant, split);
+    return success();
+  }
+};
+
 struct RocketFuseQdqConvPass
     : public PassWrapper<RocketFuseQdqConvPass, OperationPass<>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RocketFuseQdqConvPass)
@@ -1684,6 +1913,18 @@ struct RocketFuseQdqConvPass
 
   void runOnOperation() final {
     MLIRContext *context = &getContext();
+    GreedyRewriteConfig config;
+    config.enableFolding(false);
+    // First, on its own: the head-split fold needs the projection's output
+    // Q/DQ round trip, which FuseQdqMatmul would otherwise claim as it is.
+    {
+      RewritePatternSet fold(context);
+      fold.add<FoldProjectionBias>(context);
+      if (failed(applyPatternsGreedily(getOperation(), std::move(fold),
+                                       config))) {
+        return signalPassFailure();
+      }
+    }
     RewritePatternSet patterns(context);
     patterns.add<FuseQdqConv, FuseQdqDepthwiseConv, FuseQdqMatmul>(context);
     // Retire the shape queries the patterns skip, so the f32 chain a rewrite
@@ -1692,8 +1933,6 @@ struct RocketFuseQdqConvPass
     // No folding, as in the other int8 fusions: the folder would hoist the
     // canonical generic's scalar operands and fold its transposes before
     // the matchers see them.
-    GreedyRewriteConfig config;
-    config.enableFolding(false);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
                                      config))) {
       return signalPassFailure();
