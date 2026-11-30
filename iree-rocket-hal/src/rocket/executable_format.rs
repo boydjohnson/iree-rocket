@@ -102,6 +102,9 @@ pub fn encode_conv_shape_v1(shape: &conv::Shape, kernels: Kernels) -> Vec<u8> {
         Activation::None => (0u32, 0u32),
         Activation::Relu => (1u32, 0u32),
         Activation::Clamped { cmp } => (2u32, cmp),
+        // A LUT epilogue travels only in `Conv2DDef` (`epilogue_lut`); this
+        // fixed-size format predates it and has no field for its scales.
+        Activation::Lut(_) => panic!("the conv shape v1 format cannot carry a LUT epilogue"),
     };
     let (
         precision_tag,
