@@ -1672,7 +1672,7 @@ struct FuseQdqMatmul : public OpRewritePattern<QuantizeAffineOp> {
 ///   %q1 = quantize_affine(expand(%mm) : [1, M, N], s1, z1)
 ///   %d1 = dequantize_affine(%q1, s1, z1)
 ///   %a  = elementwise <add>(%b : [N] f32 const, %d1)  // either order
-///   %e  = expand_shape(%a) : [1, M, H, D]
+///   %e  = expand_shape(%a) : [1, M, H, D]          // or tensor.reshape
 ///   %t  = transpose(%e)
 ///   %m  = elementwise <mul>(%t, %c : f32 scalar)       // optional, c > 0
 ///   %q2 = quantize_affine(%m, s2, z2)
@@ -1735,13 +1735,20 @@ struct FoldProjectionBias : public OpRewritePattern<QuantizeAffineOp> {
     if (!transpose || !rocket_shape::hasOneDataUse(value)) {
       return failure();
     }
-    auto expand = transpose.getInput().getDefiningOp<tensor::ExpandShapeOp>();
-    if (!expand || !rocket_shape::hasOneDataUse(transpose.getInput()) ||
-        expand.getSrcType().getRank() != 3) {
+    // The split into heads: an `expand_shape`, or, on a model imported with
+    // a symbolic sequence length, a `tensor.reshape` to extents computed at
+    // run time. Either means the same on the codes.
+    Operation *split = transpose.getInput().getDefiningOp();
+    auto expand = dyn_cast_or_null<tensor::ExpandShapeOp>(split);
+    auto reshape = dyn_cast_or_null<tensor::ReshapeOp>(split);
+    Value biased = expand    ? expand.getSrc()
+                   : reshape ? reshape.getSource()
+                             : Value();
+    if (!biased || !rocket_shape::hasOneDataUse(transpose.getInput()) ||
+        cast<RankedTensorType>(biased.getType()).getRank() != 3) {
       return failure();
     }
     // The bias add, on the [1, M, N] dequantized projection.
-    Value biased = expand.getSrc();
     auto add = biased.getDefiningOp<linalg::ElementwiseOp>();
     if (!add || add.getKind() != linalg::ElementwiseKind::add ||
         add.getNumDpsInputs() != 2 || !rocket_shape::hasOneDataUse(biased)) {
@@ -1876,18 +1883,25 @@ struct FoldProjectionBias : public OpRewritePattern<QuantizeAffineOp> {
     });
     // The head split, on the codes.
     Type i8 = rewriter.getI8Type();
-    Value codes = tensor::ExpandShapeOp::create(
-        rewriter, loc, withElementType(expand.getResultType(), i8),
-        requant->getResult(0), expand.getReassociationIndices(),
-        expand.getMixedOutputShape());
+    Value codes =
+        expand ? tensor::ExpandShapeOp::create(
+                     rewriter, loc, withElementType(expand.getResultType(), i8),
+                     requant->getResult(0), expand.getReassociationIndices(),
+                     expand.getMixedOutputShape())
+                     .getResult()
+               : tensor::ReshapeOp::create(
+                     rewriter, loc,
+                     withElementType(reshape.getResult().getType(), i8),
+                     requant->getResult(0), reshape.getShape())
+                     .getResult();
     Value splitEmpty = tensor::EmptyOp::create(
         rewriter, loc, permutedSizes(rewriter, loc, codes,
                                      transpose.getPermutation()),
         i8);
-    Value split = linalg::TransposeOp::create(rewriter, loc, codes, splitEmpty,
+    Value heads = linalg::TransposeOp::create(rewriter, loc, codes, splitEmpty,
                                               transpose.getPermutation())
                       .getResult()[0];
-    rewriter.replaceOp(quant, split);
+    rewriter.replaceOp(quant, heads);
     return success();
   }
 };
