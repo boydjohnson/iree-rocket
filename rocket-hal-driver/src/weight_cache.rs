@@ -140,6 +140,11 @@ pub struct Key {
     /// for command buffers on the same context; [`lookup_other_context`]
     /// finds one to copy from instead of re-packing (MULTICORE.md §5.5).
     pub context: usize,
+    /// `Some((start, bytes))` for a context that holds only that byte range
+    /// of the packed stream: a channel-split matmul's slices fanned out over
+    /// the cores (P11), each context resident with its own slices' bytes.
+    /// `None` is the whole packing.
+    pub window: Option<(u64, u64)>,
 }
 
 struct Entry {
@@ -423,6 +428,7 @@ mod tests {
             length: 4096,
             geometry: geometry(),
             context: 0,
+            window: None,
         };
         let mut depthwise = base;
         depthwise.geometry.depthwise = true;
@@ -435,6 +441,10 @@ mod tests {
         let mut quantized = base;
         quantized.geometry.weight_zero_point = Some(0);
         assert_ne!(base, quantized);
+
+        let mut window = base;
+        window.window = Some((0, 2048));
+        assert_ne!(base, window);
     }
 
     #[test]
