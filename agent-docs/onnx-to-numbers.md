@@ -328,6 +328,12 @@ quantizes the same way without calibrating again.
 own `.npy` files, skip it. `compile` loads onnxruntime only when given
 `--calibration-file`.
 
+The next compile with the same import, options and inputs reuses that
+ranges file instead of running onnxruntime again: the file records the
+ONNX model's and the inputs' sha256 along with the onnxruntime version,
+machine and thread count, and any difference recalibrates, with the reason
+on stderr. `--recalibrate` forces a fresh run.
+
 ### Calibrating separately
 
 The same build as separate steps, for reusing one ranges file across
