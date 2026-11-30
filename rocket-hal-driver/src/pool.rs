@@ -38,6 +38,10 @@
 //!                         cores fills each core's submit bubble (§9).
 //! ROCKET_NPU_CORES=auto   one per NPU core (counted under
 //!                         /sys/bus/platform/devices/*.npu).
+//! ROCKET_PLACEMENT=home   every command buffer on context 0; the siblings
+//!                         run only fanned-out work. The default.
+//! ROCKET_PLACEMENT=round-robin
+//!                         command buffers to contexts in turn (M1).
 //! ```
 
 use std::{
@@ -78,8 +82,8 @@ pub trait Placement: Send + Sync {
     fn place(&self, workers: usize) -> usize;
 }
 
-/// Units go to workers in turn. With one worker this is the only policy
-/// there is.
+/// Units go to workers in turn (M1; `ROCKET_PLACEMENT=round-robin`). With
+/// one worker it is the same as [`Home`].
 pub struct RoundRobin {
     next: AtomicUsize,
 }
@@ -105,7 +109,7 @@ impl Placement for RoundRobin {
 }
 
 /// Every unit goes to context 0, and the sibling contexts only run the
-/// tasks a dispatch fans out to them (`ROCKET_PLACEMENT=home`).
+/// tasks a dispatch fans out to them. The default ([`parse_placement`]).
 ///
 /// A command buffer placed on a sibling stages every directly bound
 /// operand into that sibling's scratch (`command_buffer::stage_direct`),
@@ -122,12 +126,41 @@ impl Placement for Home {
     }
 }
 
-/// The placement `ROCKET_PLACEMENT` names: `home` ([`Home`]), or round
-/// robin (the default, and M1's behaviour).
+/// Which [`Placement`] a `ROCKET_PLACEMENT` value names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementKind {
+    /// [`Home`], the default.
+    Home,
+    /// [`RoundRobin`], M1's behaviour and the default until 2026-11-30.
+    RoundRobin,
+}
+
+/// Parses a `ROCKET_PLACEMENT` value; `None` (unset) is [`Home`].
+///
+/// `home` is the default at every context count. On eight models at N = 3,
+/// round robin was never faster than home beyond noise, and was up to 8.3x
+/// slower (Qwen3 decode), because a sibling `stage_direct`s each dispatch's
+/// compiled coefficients every dispatch (ISSUES.md P11, "home is the default
+/// placement at N > 1"). With one context the two are the same. `round-robin` (or `rr`) keeps M1's policy
+/// for an A/B.
+pub fn parse_placement(value: Option<&str>) -> PlacementKind {
+    match value {
+        None | Some("home") => PlacementKind::Home,
+        Some("round-robin" | "rr") => PlacementKind::RoundRobin,
+        Some(other) => {
+            eprintln!(
+                "rocket: ROCKET_PLACEMENT={other:?} is not `home` or `round-robin`; using home"
+            );
+            PlacementKind::Home
+        }
+    }
+}
+
+/// The placement `ROCKET_PLACEMENT` names; see [`parse_placement`].
 pub fn requested_placement() -> Box<dyn Placement> {
-    match std::env::var("ROCKET_PLACEMENT").as_deref() {
-        Ok("home") => Box::new(Home),
-        _ => Box::new(RoundRobin::new()),
+    match parse_placement(std::env::var("ROCKET_PLACEMENT").ok().as_deref()) {
+        PlacementKind::Home => Box::new(Home),
+        PlacementKind::RoundRobin => Box::new(RoundRobin::new()),
     }
 }
 
@@ -373,5 +406,17 @@ mod tests {
     #[test]
     fn home_placement_never_leaves_context_zero() {
         assert!((0..5).all(|_| Home.place(3) == 0));
+    }
+
+    #[test]
+    fn placement_defaults_to_home_and_round_robin_is_opt_in() {
+        assert_eq!(parse_placement(None), PlacementKind::Home);
+        assert_eq!(parse_placement(Some("home")), PlacementKind::Home);
+        assert_eq!(
+            parse_placement(Some("round-robin")),
+            PlacementKind::RoundRobin
+        );
+        assert_eq!(parse_placement(Some("rr")), PlacementKind::RoundRobin);
+        assert_eq!(parse_placement(Some("bogus")), PlacementKind::Home);
     }
 }

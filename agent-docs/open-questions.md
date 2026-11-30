@@ -299,12 +299,16 @@ raise shrinks exactly that term. The one 600 MHz measurement is a
 non-lever: QDQ BERT at `ROCKET_NPU_CORES=3` ran +9 ms (99.2 against 90.1 ms,
 bit-identical), because every dispatch there is serial (`stage` +16 ms,
 `wait.npu` -2.6 ms, jobs overlap 4%). The ViT-shaped fan-out numbers behind
-the current advice are still the 200 MHz ones (5.1.1). [MULTICORE §12, ISSUES M2, qdq-bert-profile.md "Ranked levers"]
+the current advice are still the 200 MHz ones (5.1.1). Partly answered
+2026-11-30 (ISSUES.md P11): BERT's +9 ms was round-robin placement; under
+`home` (now the default) it is flat, and ViT-B fp16 is 186 -> 164 ms at N = 3. [MULTICORE §12, ISSUES M2, qdq-bert-profile.md "Ranked levers"]
 
 3.2.2 Should `ROCKET_NPU_CORES` be chosen per model, or per dispatch from
 its hardware time, instead of as a process-wide setting? The current advice
-is "1 by default, 3 for ViT-shaped models", and QDQ BERT (+9 ms at 3, see
-3.2.1) is a model where it is wrong. [MULTICORE §12, qdq-bert-profile.md]
+is "1 by default, 3 for ViT-shaped models". Since the 2026-11-30
+re-measure (ISSUES.md P11), N = 3 at `home` placement is level or faster on
+7 of 8 models and within noise on MobileNetV2 QDQ, so the question is now
+whether `auto` should be the default, not which models need 1. [MULTICORE §12, qdq-bert-profile.md]
 
 3.2.3 Who owns a packed tensor when there are N contexts? Fan-out and
 compile-time packed IREE buffers are in tension, and the second form of

@@ -9,8 +9,10 @@ model, where fan-out measured 1.22x/1.34x at four/eight CPU cores (§12).
 P11) a channel-split matmul fans out by slice with per-context resident
 coefficient windows, tile fan-out skips dispatches whose coefficients are a
 compiled binding (it copied them whole per dispatch), and
-`ROCKET_PLACEMENT=home` keeps command buffers on context 0, which every
-compiled model measured there needs at N>1. Only M3, kernel-side placement
+`ROCKET_PLACEMENT=home` keeps command buffers on context 0. Since
+2026-11-30 `home` is the default placement (M1's round robin is
+`ROCKET_PLACEMENT=round-robin`): on eight models at N=3 round robin was
+1.13-8.3x slower than home and never faster beyond noise. Only M3, kernel-side placement
 (§7), is open. Resolves ISSUES.md P1 ("one fd is one scheduler entity is one
 core"). Sections 2-9 are the original proposal and its measurements, kept
 as the design record.
