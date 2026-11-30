@@ -126,6 +126,8 @@ pub enum RuntimeConv2dQuantParam {
     OutputScale,
     InputZeroPoint,
     OutputZeroPoint,
+    /// A LUT epilogue's input scale (`Conv2DDef.lut_input_scale`).
+    LutInputScale,
 }
 
 impl RuntimeConv2dQuantParam {
@@ -134,6 +136,7 @@ impl RuntimeConv2dQuantParam {
             Self::OutputScale => 0,
             Self::InputZeroPoint => 1,
             Self::OutputZeroPoint => 2,
+            Self::LutInputScale => 3,
         }
     }
 
@@ -148,6 +151,9 @@ impl RuntimeConv2dQuantParam {
             Self::OutputScale => true,
             Self::InputZeroPoint => quantization.input_zero_point == 0,
             Self::OutputZeroPoint => quantization.output_zero_point == 0,
+            // Checked against the executable's own LUT template instead
+            // (`Conv2dExecutable::validate_lut`).
+            Self::LutInputScale => true,
         }
     }
 
@@ -156,6 +162,7 @@ impl RuntimeConv2dQuantParam {
             Self::OutputScale => "output_scale",
             Self::InputZeroPoint => "input_zero_point",
             Self::OutputZeroPoint => "output_zero_point",
+            Self::LutInputScale => "lut_input_scale",
         }
     }
 }
@@ -257,6 +264,19 @@ pub struct Conv2dExecutable {
     /// kernel the stream was packed for. `None` in an executable built
     /// before the field, which leaves only the record path's length check.
     pub packed_filter: Option<PackedFilter>,
+    /// `Conv2DDef.lut_function` and `lut_input_scale`: a LUT epilogue, built
+    /// into the shape's `Activation::Lut` by [`Self::resolve_shape`] once the
+    /// dispatch's scales are known.
+    pub lut: Option<LutTemplate>,
+}
+
+/// A Conv2D executable's LUT epilogue before its dispatch supplies the
+/// scales.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LutTemplate {
+    pub function: conv::LutFunction,
+    /// The static `lut_input_scale`; zero when it is a runtime parameter.
+    pub input_scale: f32,
 }
 
 impl Conv2dExecutable {
@@ -274,6 +294,7 @@ impl Conv2dExecutable {
             groups: 1,
             per_channel_scale: false,
             packed_filter: None,
+            lut: None,
         }
     }
 
@@ -306,7 +327,7 @@ impl Conv2dExecutable {
             }
         }
 
-        let mut seen_quantization = [false; 3];
+        let mut seen_quantization = [false; 4];
         for param in &self.runtime_quantization {
             let index = param.index();
             if seen_quantization[index] {
@@ -348,10 +369,69 @@ impl Conv2dExecutable {
             return Err("a packed filter is only meaningful with packed weights");
         }
 
+        if let Some(lut) = self.lut {
+            // `output_scale` is the LUT's real output scale, which only a
+            // dispatch-supplied scale carries: the template's static field
+            // is folded into a multiplier at decode.
+            if !matches!(self.shape_template.precision, Precision::Int8(_))
+                || !self
+                    .runtime_quantization
+                    .contains(&RuntimeConv2dQuantParam::OutputScale)
+            {
+                return Err("a Conv2D LUT epilogue requires int8 runtime quantization");
+            }
+            let runtime_input_scale = self
+                .runtime_quantization
+                .contains(&RuntimeConv2dQuantParam::LutInputScale);
+            if runtime_input_scale != (lut.input_scale == 0.0) {
+                return Err(
+                    "a Conv2D LUT input scale is either listed in runtime_quantization and zero \
+                     in the template, or static and nonzero",
+                );
+            }
+            self.validate_lut(&self.shape_template, self.kernels, true)?;
+        } else if self
+            .runtime_quantization
+            .contains(&RuntimeConv2dQuantParam::LutInputScale)
+        {
+            return Err("a runtime LUT input scale requires a LUT epilogue");
+        }
+
         if self.runtime_dimensions.is_empty() && self.runtime_quantization.is_empty() {
             validate_conv_shape(&self.shape_template, self.kernels).map_err(plan_refusal)?;
             self.validate_epilogue(&self.shape_template, self.kernels)?;
             self.check_packed_filter(&self.shape_template, self.kernels)?;
+        }
+        Ok(())
+    }
+
+    /// Admission of a LUT epilogue: the requantized matmul path only, the
+    /// `1 x M` line QDQ BERT's projections run on (lever 3's row-major
+    /// lowering), which is the only place it is measured. A runtime extent
+    /// is still zero in the template, so `template` skips those.
+    fn validate_lut(
+        &self,
+        shape: &conv::Shape,
+        kernels: Kernels,
+        template: bool,
+    ) -> Result<(), &'static str> {
+        if self.lut.is_none() {
+            return Ok(());
+        }
+        let static_or = |value: usize, want: usize| (template && value == 0) || value == want;
+        if !static_or(kernels[0], 1)
+            || !static_or(kernels[1], 1)
+            || !static_or(shape.height as usize, 1)
+            || shape.stride != 1
+            || shape.depthwise
+            || shape.padding.is_some_and(|padding| padding != [0, 0])
+            || self.epilogue_add
+            || self.groups != 1
+        {
+            return Err(
+                "a Conv2D LUT epilogue is admitted on the requantized matmul path only: a dense, \
+                 unpadded, stride-1 1x1 convolution of input height 1",
+            );
         }
         Ok(())
     }
@@ -451,6 +531,7 @@ impl Conv2dExecutable {
             // `input_scale`/`weights_scale` stay static, which is what lets a
             // single output scale carry the whole ratio.
             let mut output_scale = None;
+            let mut lut_input_scale = self.lut.map(|lut| lut.input_scale);
             for param in &self.runtime_quantization {
                 let bytes = words
                     .next()
@@ -465,6 +546,9 @@ impl Conv2dExecutable {
                     }
                     RuntimeConv2dQuantParam::OutputZeroPoint => {
                         quantization.output_zero_point = value as i32;
+                    }
+                    RuntimeConv2dQuantParam::LutInputScale => {
+                        lut_input_scale = Some(f32::from_bits(value));
                     }
                 }
             }
@@ -484,8 +568,20 @@ impl Conv2dExecutable {
                 quantization.multiplier = Multiplier::try_from_ratio(ratio)?;
             }
             shape.precision = Precision::Int8(quantization);
+            // With a LUT epilogue the output scale is the function's real
+            // output scale, and the multiplier above is never programmed.
+            if let (Some(lut), Some(input_scale), Some(output_scale)) =
+                (self.lut, lut_input_scale, output_scale)
+            {
+                let epilogue = conv::LutEpilogue::try_new(lut.function, input_scale, output_scale)
+                    .map_err(|_| "Conv2D LUT epilogue scales must be finite and positive")?;
+                shape = shape
+                    .try_with_activation(conv::Activation::Lut(epilogue))
+                    .map_err(|_| "Conv2D LUT epilogue is not programmable at these scales")?;
+            }
         }
 
+        self.validate_lut(&shape, kernels, false)?;
         self.check_packed_filter(&shape, kernels)?;
         validate_conv_shape(&shape, kernels).map_err(plan_refusal)?;
         self.validate_epilogue(&shape, kernels)?;
@@ -1521,6 +1617,7 @@ mod tests {
             groups: 1,
             per_channel_scale: false,
             packed_filter: None,
+            lut: None,
         }
     }
 
@@ -1591,6 +1688,7 @@ mod tests {
             groups: 1,
             per_channel_scale: false,
             packed_filter: None,
+            lut: None,
         };
         assert!(executable.resolve_shape(&constants(&[99, 99])).is_err());
     }

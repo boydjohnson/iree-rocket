@@ -1276,6 +1276,202 @@ pub enum Activation {
     /// [`Activation::clamped_fp16`] or [`Activation::clamped_int8`] rather
     /// than by hand; the two precisions encode it completely differently.
     Clamped { cmp: u32 },
+    /// A function looked up in the DPU's LUT inside the convolution's own
+    /// DPU pass: BN maps the BS output into the LUT's fixed domain, EW runs
+    /// the table, and `DPU_OUT_CVT` requantizes the Q15 result. Requantized
+    /// int8 only ([`Shape::try_with_activation`]); see [`LutEpilogue`].
+    Lut(LutEpilogue),
+}
+
+/// A function a requantized int8 convolution can apply through the DPU LUT
+/// ([`Activation::Lut`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LutFunction {
+    /// `0.5 * x * (1 + erf(x / sqrt(2)))`: ONNX `Gelu`, and what the
+    /// `Div, Erf, Add, Mul, Mul` chain of an exported BERT computes.
+    Gelu,
+}
+
+impl LutFunction {
+    /// The real-valued function, in f64.
+    pub fn eval(self, x: f64) -> f64 {
+        match self {
+            LutFunction::Gelu => 0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2)),
+        }
+    }
+}
+
+/// `erf` to about 1e-15, for building LUT tables: Rust's `std` has none.
+///
+/// `erf(x) = 2/sqrt(pi) * exp(-x^2) * sum_n 2^n x^(2n+1) / (2n+1)!!`, whose
+/// terms are all positive, so nothing cancels. Past `|x| = 6` erf is 1 to
+/// double precision.
+pub fn erf(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    let a = x.abs();
+    if a >= 6.0 {
+        return x.signum();
+    }
+    let x2 = a * a;
+    let mut term = a;
+    let mut sum = a;
+    let mut n = 0.0;
+    while term > sum * 1e-17 {
+        n += 1.0;
+        term *= 2.0 * x2 / (2.0 * n + 1.0);
+        sum += term;
+    }
+    let value = 2.0 / std::f64::consts::PI.sqrt() * (-x2).exp() * sum;
+    value.min(1.0).copysign(x)
+}
+
+/// Entries per LUT bank: the LE half covers `[-16384, 0]` and the LO half
+/// `[0, 16384]` of the fixed domain in steps of 32 (`activation.rs`'s
+/// vendor-captured recipe).
+pub const LUT_TABLE_ENTRIES: usize = 513;
+
+/// One edge of the LUT's fixed-point input domain.
+pub const LUT_DOMAIN_EDGE: f64 = 16384.0;
+
+/// The real input below which a table must already return its function's
+/// value at `-infinity` to within a quarter of an output code. GELU there
+/// is under `1.3e-4` in magnitude.
+const LUT_NEGATIVE_REACH: f64 = 4.0;
+
+/// [`Activation::Lut`]'s parameters: the function and the two real scales
+/// around it. Everything the hardware is programmed with -- the domain map,
+/// the two tables and both multipliers -- is derived from these and the
+/// output zero point by [`LutEpilogue::try_program`], so equal epilogues
+/// always build equal programs.
+///
+/// The convolution's BS stage hands BN `z = m[c] * (acc + bias)`, the
+/// requantized path's biased accumulator scaled by the per-channel factor.
+/// `input_scale` is the real value of one unit of `z`, so the function's
+/// argument is `x = z * input_scale`; the output is
+/// `round(f(x) / output_scale) + output_zero_point`, saturated to int8.
+///
+/// The scales are kept as f32 bit patterns so the type stays `Eq`, as
+/// [`Activation::Clamped`] keeps its ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LutEpilogue {
+    pub function: LutFunction,
+    input_scale: u32,
+    output_scale: u32,
+}
+
+/// The register-level form of a [`LutEpilogue`] (`iree-rocket-hal`'s
+/// `conv_2d_tile` writes it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LutProgram {
+    /// `DPU_BN_MUL_CFG`: `input_scale * k`, landing `x` at `x * k` in the
+    /// fixed domain.
+    pub bn_multiplier: Multiplier,
+    /// `DPU_OUT_CVT_SCALE/SHIFT`: `ceiling / (32768 * output_scale)`.
+    pub out_cvt: Multiplier,
+    /// The `x < 0` bank, LUT table 0, raw 16-bit Q15 entries.
+    pub le_entries: [u16; LUT_TABLE_ENTRIES],
+    /// The `x >= 0` bank, LUT table 1.
+    pub lo_entries: [u16; LUT_TABLE_ENTRIES],
+}
+
+impl LutEpilogue {
+    /// Validates the two scales; a table is only built by
+    /// [`LutEpilogue::try_program`].
+    pub fn try_new(
+        function: LutFunction,
+        input_scale: f32,
+        output_scale: f32,
+    ) -> Result<LutEpilogue, PlanError> {
+        refuse_unless!(
+            input_scale.is_finite() && input_scale > 0.0,
+            PlanErrorCode::InvalidShape,
+            "LUT epilogue input scale must be finite and positive, got {input_scale}"
+        );
+        refuse_unless!(
+            output_scale.is_finite() && output_scale > 0.0,
+            PlanErrorCode::InvalidShape,
+            "LUT epilogue output scale must be finite and positive, got {output_scale}"
+        );
+        Ok(LutEpilogue {
+            function,
+            input_scale: input_scale.to_bits(),
+            output_scale: output_scale.to_bits(),
+        })
+    }
+
+    /// The real value of one unit of the BS stage's output.
+    pub fn input_scale(&self) -> f32 {
+        f32::from_bits(self.input_scale)
+    }
+
+    /// The output quantization scale.
+    pub fn output_scale(&self) -> f32 {
+        f32::from_bits(self.output_scale)
+    }
+
+    /// The real half-width of the table's domain: the largest real output
+    /// the int8 range can hold, `(127 - zp) * output_scale` (past it the
+    /// output saturates whatever the function does), but never less than
+    /// [`LUT_NEGATIVE_REACH`], so the flat underflow clamp below the domain
+    /// returns the function's tail. 2% of margin keeps the top code inside.
+    pub fn domain_edge(&self, output_zero_point: i32) -> f64 {
+        let y_max = f64::from(127 - output_zero_point) * f64::from(self.output_scale());
+        y_max.max(LUT_NEGATIVE_REACH) * 1.02
+    }
+
+    /// The fixed-domain map, the two Q15 tables and both multipliers.
+    ///
+    /// The domain `[-edge, edge]` maps onto `[-16384, 16384]` (`k = 16384 /
+    /// edge`); the tables hold `round(f(x) / ceiling * 32768)` at every
+    /// 32nd fixed-domain point, with `ceiling = edge * 1.001` (GELU never
+    /// exceeds `|x|`, so every entry fits Q15). Measured on RK3588 with
+    /// QDQ BERT's 12 GELU quantizations: 8 of 3072 codes differ from the
+    /// CPU's f32 GELU table, each by one code and each within 0.0086 of a
+    /// rounding boundary (`tests/conv_requant_lut_gelu_hw.rs`).
+    pub fn try_program(&self, output_zero_point: i32) -> Result<LutProgram, PlanError> {
+        refuse_unless!(
+            (-128..=127).contains(&output_zero_point),
+            PlanErrorCode::InvalidShape,
+            "LUT epilogue output zero point {output_zero_point} is not an int8 code"
+        );
+        let edge = self.domain_edge(output_zero_point);
+        let k = LUT_DOMAIN_EDGE / edge;
+        let ceiling = edge * 1.001;
+        let bn_multiplier =
+            Multiplier::try_from_ratio(f64::from(self.input_scale()) * k).map_err(|reason| {
+                PlanError::new(
+                    PlanErrorCode::HardwareLimit,
+                    format!("LUT epilogue BN multiplier: {reason}"),
+                )
+            })?;
+        let out_cvt =
+            Multiplier::try_from_ratio(ceiling / (32768.0 * f64::from(self.output_scale())))
+                .map_err(|reason| {
+                    PlanError::new(
+                        PlanErrorCode::HardwareLimit,
+                        format!("LUT epilogue output conversion: {reason}"),
+                    )
+                })?;
+        let entry = |x_fixed: f64| {
+            let y = self.function.eval(x_fixed / k) / ceiling * 32768.0;
+            (y.round().clamp(-32768.0, 32767.0) as i32) as i16 as u16
+        };
+        let mut le_entries = [0u16; LUT_TABLE_ENTRIES];
+        let mut lo_entries = [0u16; LUT_TABLE_ENTRIES];
+        for i in 0..LUT_TABLE_ENTRIES {
+            let step = 32.0 * i as f64;
+            le_entries[i] = entry(-LUT_DOMAIN_EDGE + step);
+            lo_entries[i] = entry(step);
+        }
+        Ok(LutProgram {
+            bn_multiplier,
+            out_cvt,
+            le_entries,
+            lo_entries,
+        })
+    }
 }
 
 impl Activation {
@@ -1631,6 +1827,22 @@ impl Shape {
             PlanErrorCode::UnsupportedSemantics,
             "int32 accumulator output must not fuse an activation"
         );
+        if let Activation::Lut(epilogue) = activation {
+            // Only the requantized int8 path is measured with a LUT in the
+            // convolution's DPU pass; its BS stage is what hands BN `z`.
+            let Some(quantization) = self.precision.quantization() else {
+                return Err(PlanError::new(
+                    PlanErrorCode::UnsupportedSemantics,
+                    "a LUT epilogue needs the requantized int8 path",
+                ));
+            };
+            refuse_unless!(
+                matches!(self.precision, Precision::Int8(_)) && !self.depthwise,
+                PlanErrorCode::UnsupportedSemantics,
+                "a LUT epilogue is only validated on a dense requantized int8 convolution"
+            );
+            epilogue.try_program(quantization.output_zero_point)?;
+        }
         self.activation = activation;
         Ok(self)
     }
@@ -1676,6 +1888,11 @@ impl Shape {
 
     /// [`Shape::with_depthwise`], returning the refusal instead of panicking.
     pub fn try_with_depthwise(mut self) -> Result<Shape, PlanError> {
+        refuse_unless!(
+            !matches!(self.activation, Activation::Lut(_)),
+            PlanErrorCode::UnsupportedSemantics,
+            "a LUT epilogue is only validated on a dense requantized int8 convolution"
+        );
         refuse_unless!(
             self.in_channels == self.out_channels,
             PlanErrorCode::UnsupportedSemantics,
@@ -4798,6 +5015,83 @@ pub fn feature_grains(kernels: Kernels, tile: &Tile) -> u32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn erf_matches_reference_values() {
+        // Abramowitz & Stegun table 7.1, and the symmetric half.
+        for (x, want) in [
+            (0.0, 0.0),
+            (0.1, 0.112_462_916_018_284_9),
+            (0.5, 0.520_499_877_813_046_5),
+            (1.0, 0.842_700_792_949_714_9),
+            (2.0, 0.995_322_265_018_952_7),
+            (3.0, 0.999_977_909_503_001_4),
+            (5.0, 0.999_999_999_998_462_5),
+        ] {
+            assert!((erf(x) - want).abs() < 1e-14, "erf({x}) = {}", erf(x));
+            assert!((erf(-x) + want).abs() < 1e-14);
+        }
+        assert_eq!(erf(7.0), 1.0);
+    }
+
+    #[test]
+    fn lut_epilogue_tables_are_gelu_in_q15() {
+        let epilogue = LutEpilogue::try_new(LutFunction::Gelu, 1e-4, 0.0333).unwrap();
+        let program = epilogue.try_program(-123).unwrap();
+        let edge = epilogue.domain_edge(-123);
+        // y_max = 250 * 0.0333 = 8.325, past the negative reach.
+        assert!((edge - 8.325 * 1.02).abs() < 1e-4, "{edge}");
+        let ceiling = edge * 1.001;
+        // LO's last node is GELU(edge), LE's first GELU(-edge) ~ 0, the shared
+        // node at zero is 0 in both banks.
+        let q15 = |v: u16| f64::from(v as i16) / 32768.0 * ceiling;
+        let gelu = |x: f64| LutFunction::Gelu.eval(x);
+        assert!((q15(program.lo_entries[512]) - gelu(edge)).abs() < ceiling / 32768.0);
+        assert_eq!(program.lo_entries[0], 0);
+        assert_eq!(program.le_entries[512], 0);
+        assert!(q15(program.le_entries[0]).abs() < 1e-3);
+        // GELU's minimum, -0.17 at x = -0.75, is in the LE bank.
+        let minimum = program.le_entries.iter().map(|&v| v as i16).min().unwrap();
+        assert!((f64::from(minimum) / 32768.0 * ceiling + 0.17).abs() < 0.01);
+        // BN maps x onto the fixed domain; OUT_CVT takes Q15 back to codes.
+        let k = 16384.0 / edge;
+        assert!((program.bn_multiplier.ratio() / (1e-4 * k) - 1.0).abs() < 1e-4);
+        assert!((program.out_cvt.ratio() / (ceiling / (32768.0 * 0.0333)) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn lut_epilogue_needs_the_dense_requantized_path() {
+        let epilogue =
+            Activation::Lut(LutEpilogue::try_new(LutFunction::Gelu, 1e-4, 0.02).unwrap());
+        let int8 = Precision::Int8(Quantization {
+            input_zero_point: 0,
+            output_zero_point: 0,
+            weight_zero_point: 0,
+            input_scale: 1.0,
+            weights_scale: 1.0,
+            multiplier: Multiplier::from_ratio(0.01),
+            per_channel_shift: false,
+        });
+        assert!(
+            Shape::with_precision(16, 1, 1, 64, 64, int8)
+                .try_with_activation(epilogue)
+                .is_ok()
+        );
+        assert!(
+            Shape::with_precision(16, 1, 1, 64, 64, Precision::Fp16)
+                .try_with_activation(epilogue)
+                .is_err()
+        );
+        assert!(
+            Shape::with_precision(16, 16, 1, 64, 64, int8)
+                .try_with_activation(epilogue)
+                .unwrap()
+                .try_with_depthwise()
+                .is_err()
+        );
+        assert!(LutEpilogue::try_new(LutFunction::Gelu, 0.0, 0.02).is_err());
+        assert!(LutEpilogue::try_new(LutFunction::Gelu, 1e-4, f32::NAN).is_err());
+    }
     use super::*;
 
     fn int8_accumulator(zero_point: i32) -> Precision {
