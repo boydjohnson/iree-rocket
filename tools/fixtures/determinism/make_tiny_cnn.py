@@ -9,14 +9,24 @@ index, so regenerating gives the same bytes.
 
     python tools/fixtures/determinism/make_tiny_cnn.py
         # -> tools/fixtures/determinism/tiny_cnn.mlir (node names kept)
+    python tools/fixtures/determinism/make_tiny_cnn.py --int8
+        # -> tools/fixtures/determinism/int8/tiny_cnn.mlir and
+        #    tiny_cnn.pinned.onnx: the same model imported with
+        #    `tools/import_onnx.py --for-int8`, for the one-command int8 gate
+        #    (tools/check_int8_one_command.sh). The module's
+        #    `rocket.source_onnx` names the pinned file by a relative path and
+        #    its sha256, so the two are committed together.
 
-Needs `onnx` and `numpy`, plus what `tools/import_onnx_named.py` needs.
+Needs `onnx` and `numpy`, plus what `tools/import_onnx_named.py` needs;
+`--int8` also needs onnxruntime (for `quant_pre_process`).
 """
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -66,6 +76,8 @@ def main() -> int:
                               producer_name="make_tiny_cnn")
     model.ir_version = 8
     onnx.checker.check_model(model)
+    if "--int8" in sys.argv[1:]:
+        return write_int8(model)
     onnx_path = HERE / "tiny_cnn.onnx"
     onnx.save(model, str(onnx_path))
     mlir_path = HERE / "tiny_cnn.mlir"
@@ -75,6 +87,27 @@ def main() -> int:
     )
     onnx_path.unlink()
     print(f"wrote {mlir_path} ({mlir_path.stat().st_size} bytes)")
+    return 0
+
+
+def write_int8(model: onnx.ModelProto) -> int:
+    out = HERE / "int8"
+    with tempfile.TemporaryDirectory() as tmp:
+        onnx_path = Path(tmp) / "tiny_cnn.onnx"
+        onnx.save(model, str(onnx_path))
+        work = Path(tmp) / "import"
+        subprocess.run(
+            [sys.executable, str(TOOLS / "import_onnx.py"), str(onnx_path), "--out-dir", str(work),
+             "--for-int8", "--skip-oracle"],
+            check=True,
+        )
+        # Only the import and the file its `rocket.source_onnx` names.
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir()
+        for name in ("tiny_cnn.mlir", "tiny_cnn.pinned.onnx"):
+            shutil.copy(work / name, out / name)
+    for name in ("tiny_cnn.mlir", "tiny_cnn.pinned.onnx"):
+        print(f"wrote {out / name} ({(out / name).stat().st_size} bytes)")
     return 0
 
 

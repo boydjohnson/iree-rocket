@@ -11,10 +11,11 @@ imports its siblings by bare name and re-runs itself and
 `import_onnx_named.py` by path, which only works with the script's own
 directory first on `sys.path`.
 
-`rocket-compiler calibrate` loads onnxruntime's C library. Unless
-`$ORT_DYLIB_PATH` already names one, the launcher points it at the copy in
-this environment's `onnxruntime` wheel, so the int8 recipe needs no
-`--onnxruntime-lib`. Compiling never loads it. They run under this interpreter, the one this
+`rocket-compiler calibrate` and `compile --calibration-file` load
+onnxruntime's C library. Unless `$ORT_DYLIB_PATH` already names one, the
+launcher points it at the copy in this environment's `onnxruntime` wheel, so
+the int8 recipe needs no `--onnxruntime-lib`. A compile without
+`--calibration-file` never loads it. They run under this interpreter, the one this
 package's `iree-base-compiler` is installed in, unless `$IREE_IMPORT_PYTHON`
 says otherwise (`iree_import_python` in import_onnx.py).
 """
