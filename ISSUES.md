@@ -49,7 +49,7 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
 | 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs; at more than one context every matmul of 1 MiB+ is also split one slice run per core, and the slices fan out with per-core resident weights (2026-11-30), exact; at `ROCKET_NPU_CORES=3 ROCKET_PLACEMENT=home` Qwen3 decode 147 -> 88 ms, prefill 703 -> 604, BLIP 739 -> 681. Next: decide the N>1 placement default (re-measure ViT, MobileNetV2, QDQ BERT) |
-| 2 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-534) | S3 | QDQ BERT levers 2b, 4, 5, 7 | Lever 6 done 2026-11-30 (55.5 -> 53.4 ms, bit-exact on 7 models). Next: lever 4 or 5 (3-4 ms each); 2b is the large, uncertain one |
+| 2 | [P14](#p14-s3--qdq-bert-levers-still-open-lever-5-about-3-ms-of-509) | S3 | QDQ BERT levers 2b, 5, 7 | Levers 6 and 4 done 2026-11-30 (55.5 -> 53.4 -> 50.9 ms, bit-exact; lever 4 is -30 ms at 384). Next: lever 5 (about 3 ms); 2b is the large, uncertain one |
 | 3 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
 | 4 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
 | 5 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
@@ -820,18 +820,18 @@ compute-heavy matmuls past 4096 rows is surveyed.
 
 ---
 
-## P14 (S3) — QDQ BERT levers still open, about 3-4 ms each of 53.4
+## P14 (S3) — QDQ BERT levers still open, lever 5 about 3 ms of 50.9
 
 QDQ BERT-base at 128 went 89.8 -> 55.4 ms through levers 3a, 2, 3 and 1,
-and -> 53.4 ms through lever 6
+-> 53.4 ms through lever 6 and -> 50.9 ms through lever 4
 ([qdq-bert-profile.md](agent-docs/qdq-bert-profile.md), final state at the
-top); its fair CPU baseline is 70.1 ms, a 1.31x lead. The levers, with the
-table's own estimates:
+top). Its fair CPU baseline, which lever 4 speeds as well, is 67.9 ms, a
+1.33x lead. The levers, with the table's own estimates:
 
 | lever | est. | basis | note |
 |---|---|---|---|
 | 6. Cache the constant bias pack and the per-site record | -3 to -4 ms | `pack.bias` 2.0 + `record` 2.8 ms [measured] | **Done 2026-11-30: -2.2 ms, bit-exact** (below) |
-| 4. Softmax with an int8 exp table | -3 to -4 ms | 20 cycles per element today -> ~8 [projection] | A spec or pass rewrite; the numerics are table-exact |
+| 4. Softmax with an int8 exp table | -3 to -4 ms | 20 cycles per element today -> ~8 [projection] | **Done 2026-11-30: -2.7 ms (-30 ms at 384), bit-exact** (below) |
 | 5. Fold the Q/K/V bias into the NPU requant | -3 to -3.5 ms | 36 dispatches, 3.5 ms [measured] | One rounding fewer, so the cosine gate applies. Related: P15's head-split gather |
 | 2b. GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18 ms | [projection] | The int8 requant-path LUT is uncharacterized [hypothesis]; needs bias fold and int8 NPU->NPU chaining |
 | 7. One dispatch per LayerNorm instead of two | about -1 ms | | IREE dispatch formation |
@@ -859,6 +859,30 @@ table's own estimates:
   is written by an op recorded earlier on the same command buffer (likely a
   per-inference zero fill), so the cache refuses those sites and they still
   pack every dispatch.
+
+**Lever 4, done (2026-11-30).** Measured in
+[qdq-bert-profile.md](agent-docs/qdq-bert-profile.md), "Lever 4, measured".
+- **Premise held.** The softmax input is `DQ(s) + select(mask, 0, -inf)`,
+  with `s` the int8 `Q·Kᵀ` requantization. IREE re-raised it into one
+  `linalg.softmax` dispatch per layer: 5.95 ms of wall, 19.7 cycles per
+  element.
+- **The pass.** `rocket-tabulate-int8-softmax` takes the row max on the
+  int8 codes (`maxsi`, masked codes out). It replaces the `exp` with a gather
+  from a `[256 x 256]` f32 table indexed by (row max, code); a masked position
+  reads 0. The sum, division, NaN guard and quantize are unchanged.
+- **Why `[256 x 256]`.** The table has to be 2-D: `fl(g(a) - g(b))` is not a
+  function of `a - b`, so a 256-entry table is not bit-exact. Its `exp` is a
+  replica of MLIR's Cephes approximation, the one IREE's CPU backend uses, so
+  every entry is the old value.
+- **Results.** QDQ BERT 128: 53.6 -> 50.9 ms. Symbolic 1:512: 69.1 -> 65.9 ms
+  at 128 and 276 -> 247 ms at 384. The fair CPU arm goes 71.6 -> 67.9 ms. All
+  byte-identical, with both a full and a partial attention mask.
+- **Other models.** ResNet50/MobileNetV2 int8, BERT f32, ViT, BLIP and Qwen3
+  decode compile to the same bytes apart from the build record's hashes.
+- **What is left.** The softmax is now 3.2 ms, 10.4 cycles per element. That
+  is two `fdiv`s and two scalar gathers per element, plus a separate
+  code-max dispatch (0.21 ms) that IREE will not fuse into the
+  sum's dispatch.
 
 Lever 2b is the large remaining one and the least certain.
 
