@@ -10,7 +10,7 @@ Contents, in file order:
 
 - **P8**, the per-dispatch cost law. Closed as a verdict, 2026-11-25; the
   mechanism stands.
-- **Closed, narratives kept**: P2, P7, C15, P10, P12, P15, whose full text
+- **Closed, narratives kept**: P2, P7, C15, P10, P12, P15, P13, whose full text
   other files cite.
 - **Resolved**: everything else, newest first.
 - **Suggested order, as of 2026-11-27**: the old priority list, kept for its
@@ -652,7 +652,9 @@ their measurements and method notes, so their full text is kept here rather
 than cut to a Resolved entry. P2, P7 and C15 moved out of the open section
 2026-11-27, verbatim apart from P2's header; P10, P12 and P15 moved
 2026-11-29, verbatim apart from their headers, P12's and P15's "Fixed"
-subheadings and relative links. Read each one's header for its outcome.
+subheadings and relative links; P13 moved 2026-11-30, verbatim apart from
+its header, its closing paragraph and relative links. Read each one's header
+for its outcome.
 
 ---
 
@@ -2193,6 +2195,50 @@ passes. Old and new are the same compiler on main's import and this one:
   ViT-L 0.0033, all argmax-equal.
 
 The rest of the symbolic gap was not profiled.
+
+---
+
+## P13 (S3) — CLOSED 2026-11-30 (answered: the CPU `lm_head` was 1.39 s of the 1.77 s; with P11 offloading it, SmolLM2 prefill-128 is 376 ms at N = 1 and 348 on three cores): SmolLM2-360M prefill is slower on the NPU (1.93 s) than Qwen3-0.6B (1.32 s) despite 40% fewer parameters
+
+Found 2026-11-29 ([survey-multimodal.md](survey-multimodal.md),
+finding 3). The NPU arm is 2.4x the CPU arm, and SmolLM2's CPU arm is itself
+4.6 s against Qwen3's 10.3 s, so the two are not on the same export path and
+the comparison is **suggestive only**. Three differences could matter, and none
+was isolated:
+
+- this export uses eager attention, which leaves 64 `batch_matmul` and 32
+  softmax as separate CPU dispatches, where Qwen3's ran through the decomposed
+  `iree_linalg_ext.attention` path;
+- 128 `slow_memcpy` sites (4 per layer, probably the grouped-query head
+  expansion);
+- the 49152-wide `lm_head` (about 6 GMAC at M = 128) on the CPU, past the N
+  ceiling (P11). P11 now offloads it as 12 channel-slice jobs; this model
+  has not been re-measured with it on the NPU.
+
+**Answered 2026-11-29: it was the `lm_head`.** SmolLM2 was re-exported,
+re-imported and compiled at main with the P11 split
+(`survey/p11-fanout-2026-11-29/smollm2_360m`). The same mlir was also
+compiled with the pre-split compiler relinked at 41eb13c (`base/`), and
+both ran on one runtime. orangepi, 600 MHz, cpus 4-7, median of five:
+
+| build | NPU sites | prefill-128 | correctness vs f32 oracle |
+|---|---:|---:|---|
+| head on CPU (pre-split) | 224 | 1765 ms | max\|err\| 0.157 (sd 2.51), argmax and top5 == |
+| head on NPU, N = 1 | 225 | **376 ms** | identical |
+| head on NPU, slices on 3 cores (P11) | 225 | **348 ms** | byte-identical to N = 1 |
+
+The head on the CPU was **1.39 s of the 1.77 s**. With it offloaded,
+SmolLM2's prefill is about half of Qwen3-0.6B's (697 ms at N = 1, the same
+day), in line with its 40% fewer parameters. The pilot's 1.93 s was a
+single run on an older main. The other two suspects, eager attention (64
+`batch_matmul` and 32 softmax on the CPU) and 128 `slow_memcpy` sites, are
+still there (770 CPU dispatch sites), and they are no longer the question
+this entry asked.
+
+**Closed 2026-11-30** without re-scoping: the question was answered. The
+eager attention and `slow_memcpy` CPU time is a property of this export, not
+an unexplained result; re-open it under a new ID if SmolLM2's remaining CPU
+time matters. A decode step for SmolLM2 has not been measured.
 
 ---
 

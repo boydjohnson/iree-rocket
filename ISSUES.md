@@ -29,7 +29,8 @@ yet.
 Reordered and re-ranked 2026-11-29 at main `7f8fbc6`; C11 (it did not
 reproduce), C14 (root-caused, fixed at import), C18 (not a defect: fp16
 noise at one element), P10 (superseded by the softmax deferral), P12
-(Conv1d on the NPU) and P15 (Gather as Slice at import) closed the same day and the ranks below were
+(Conv1d on the NPU) and P15 (Gather as Slice at import) closed the same day,
+and P13 (SmolLM2's CPU `lm_head`) on 2026-11-30; the ranks below were
 renumbered. The old "Suggested order" (last revised 2026-11-25) is kept in the
 archive, because its history of overturned verdicts is the context for several
 entries below.
@@ -48,13 +49,12 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
 | 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs; at more than one context every matmul of 1 MiB+ is also split one slice run per core, and the slices fan out with per-core resident weights (2026-11-30), exact; at `ROCKET_NPU_CORES=3 ROCKET_PLACEMENT=home` Qwen3 decode 147 -> 88 ms, prefill 703 -> 604, BLIP 739 -> 681. Next: decide the N>1 placement default (re-measure ViT, MobileNetV2, QDQ BERT) |
-| 2 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Answered 2026-11-29: the `lm_head` on the CPU was 1.39 s of it; offloaded (P11) SmolLM2 is 376 ms at N = 1, half of Qwen3's 697. Close, or keep for eager attention / `slow_memcpy` |
-| 3 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-534) | S3 | QDQ BERT levers 2b, 4, 5, 7 | Lever 6 done 2026-11-30 (55.5 -> 53.4 ms, bit-exact on 7 models). Next: lever 4 or 5 (3-4 ms each); 2b is the large, uncertain one |
-| 4 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
-| 5 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
-| 6 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
-| 7 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
-| 8 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
+| 2 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-534) | S3 | QDQ BERT levers 2b, 4, 5, 7 | Lever 6 done 2026-11-30 (55.5 -> 53.4 ms, bit-exact on 7 models). Next: lever 4 or 5 (3-4 ms each); 2b is the large, uncertain one |
+| 3 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
+| 4 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
+| 5 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
+| 6 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
+| 7 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
 
 **What the ranking assumes.** The offload now beats a fair `--no-offload` arm
 on every surveyed model, so a new offload's bar is "does this op do more work
@@ -99,6 +99,7 @@ means the same-named section of that file.
 | P9 | S2 | Every IREE transient was a fresh GEM object; reuse made R50 int8 1.46x faster | 2026-11-23 |
 | P10 | S3 | The CPU softmax tile lever was superseded by the softmax deferral (#130/#134): no `linalg.softmax` is left in any surveyed attention but BLIP's 16-token text one, and the best bit-identical tile on the new dispatches is ~3 ms per BLIP. `def2` (blip-attention-cpu-ops.md D1) is the remaining lever | 2026-11-29 |
 | P12 | S3 | `Conv1d` lowers through the H = 1 2-D path: Whisper-tiny's stem convs on the NPU, bit-exact, 625 -> 592 ms; the placement report names every contraction that was never a candidate. Kernels above 3 at stride > 1 (wav2vec2) still need admission work | 2026-11-29 |
+| P13 | S3 | SmolLM2 prefill was slower than Qwen3's because its 49152-wide `lm_head` ran on the CPU (1.39 s of 1.77 s); offloaded by P11 it is 376 ms at N = 1 and 348 ms on three cores, about half of Qwen3's. Its eager attention and `slow_memcpy` sites stay on the CPU, a property of the export | 2026-11-30 |
 | P15 | S3 | A constant-index `Gather` compiled to a per-element gather dividing by a runtime N; written as `Slice` + `Squeeze` at import (#199). Symbolic BLIP 384 791-799 -> 737-748 ms against static's 723, bit-exact; static models flat, ViT-L ~1% slower | 2026-11-29 |
 | M1, M3 | S2, S3 | Applied, measured not to bind | 2026-09-03 |
 | M2 | S3 | The NPU ran at 200 MHz; it runs at 600 (a driver patch that was already built) | 2026-09-09 |
@@ -816,49 +817,6 @@ re-measure now also covers the split policy, which changes every N = 3
 matmul of 1 MiB or more, int8 included. Only Qwen3 and BLIP were timed with
 it, and QDQ BERT, the int8 case, was not. For M: nothing, until a model with
 compute-heavy matmuls past 4096 rows is surveyed.
-
----
-
-## P13 (S3) — SmolLM2-360M prefill is slower on the NPU (1.93 s) than Qwen3-0.6B (1.32 s) despite 40% fewer parameters
-
-Found 2026-11-29 ([survey-multimodal.md](agent-docs/survey-multimodal.md),
-finding 3). The NPU arm is 2.4x the CPU arm, and SmolLM2's CPU arm is itself
-4.6 s against Qwen3's 10.3 s, so the two are not on the same export path and
-the comparison is **suggestive only**. Three differences could matter, and none
-was isolated:
-
-- this export uses eager attention, which leaves 64 `batch_matmul` and 32
-  softmax as separate CPU dispatches, where Qwen3's ran through the decomposed
-  `iree_linalg_ext.attention` path;
-- 128 `slow_memcpy` sites (4 per layer, probably the grouped-query head
-  expansion);
-- the 49152-wide `lm_head` (about 6 GMAC at M = 128) on the CPU, past the N
-  ceiling (P11). P11 now offloads it as 12 channel-slice jobs; this model
-  has not been re-measured with it on the NPU.
-
-**Answered 2026-11-29: it was the `lm_head`.** SmolLM2 was re-exported,
-re-imported and compiled at main with the P11 split
-(`survey/p11-fanout-2026-11-29/smollm2_360m`). The same mlir was also
-compiled with the pre-split compiler relinked at 41eb13c (`base/`), and
-both ran on one runtime. orangepi, 600 MHz, cpus 4-7, median of five:
-
-| build | NPU sites | prefill-128 | correctness vs f32 oracle |
-|---|---:|---:|---|
-| head on CPU (pre-split) | 224 | 1765 ms | max\|err\| 0.157 (sd 2.51), argmax and top5 == |
-| head on NPU, N = 1 | 225 | **376 ms** | identical |
-| head on NPU, slices on 3 cores (P11) | 225 | **348 ms** | byte-identical to N = 1 |
-
-The head on the CPU was **1.39 s of the 1.77 s**. With it offloaded,
-SmolLM2's prefill is about half of Qwen3-0.6B's (697 ms at N = 1, the same
-day), in line with its 40% fewer parameters. The pilot's 1.93 s was a
-single run on an older main. The other two suspects, eager attention (64
-`batch_matmul` and 32 softmax on the CPU) and 128 `slow_memcpy` sites, are
-still there (770 CPU dispatch sites), and they are no longer the question
-this entry asked.
-
-**Next step.** Close this entry, or re-scope it to the eager-attention export
-if SmolLM2's remaining CPU time matters. A decode step for SmolLM2 has not
-been measured.
 
 ---
 
