@@ -37,7 +37,7 @@ version.
 | [`rocket-compiler`](../rocket-compiler) | Rust driver over `libIREECompiler.so`. Applies the Rocket transform spec and the device flags it expects, and can audit why each convolution and matmul is where it is. |
 | [`rocket-runtime`](../rocket-runtime) | The runtime as one library, `libiree_rocket_runtime.so`/`.a`, with `rocket_runtime_session_create()` setting up the NPU + CPU device group every rocket-compiler module needs; built in `iree-build/host-aarch64`. [`rocket-runtime/rust`](../rocket-runtime/rust) holds the Rust bindings (`rocket-runtime-sys`, `rocket-runtime`) as a separate Cargo workspace. |
 | [`debian`](../debian) | Packaging for one source, four binaries: `rocket-compiler`, `libiree-rocket-runtime314`, `libiree-rocket-runtime-dev`, `iree-rocket-tools`. |
-| [`kernel-patches`](../kernel-patches) | The three out-of-tree `accel/rocket` changes every measurement assumes (PPU IRQ status checks, NPU clock, reset before IOMMU detach) and how to rebuild the module. |
+| [`kernel-patches`](../kernel-patches) | The three out-of-tree `accel/rocket` changes every measurement assumes (PPU IRQ status checks, NPU clock, reset before IOMMU detach) and how to rebuild the module, one directory per kernel series; [`7.3/`](../kernel-patches/7.3) is the tracked one. |
 | [`tools`](../tools) | Python harnesses: ONNX import/export, the board regression gates, the whole-model survey, the precision-transition probe. |
 | `iree-build/iree-src` | `iree-org/iree` as a pinned git submodule. |
 | `iree-build` | CMake configuration used to build IREE with the Rocket driver/plugin. |

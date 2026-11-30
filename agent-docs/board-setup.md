@@ -16,7 +16,7 @@ and all of it looks like a bug in this stack.
 | | What was measured |
 |---|---|
 | SoC | RK3588. One board under two names: `planck` (its name in older measurements, when it ran 7.1.0-edge) is the host now reached as `ssh orangepi`. Only the `orangepi` alias exists, so every command below uses it. |
-| OS | Armbian `7.3.5-edge-rockchip64` for every measurement; the board has run `7.3.6-edge-rockchip64` with the same three patches since 2026-11-27 ([`kernel-patches/`](../kernel-patches) covers both). Debian 13 userland, glibc 2.41, which is above the nightly artifacts' 2.39 floor. |
+| OS | Armbian `7.3.5-edge-rockchip64` for every measurement; the board has run `7.3.6-edge-rockchip64` with the same three patches since 2026-11-27 ([`kernel-patches/7.3/`](../kernel-patches/7.3) covers both). Debian 13 userland, glibc 2.41, which is above the nightly artifacts' 2.39 floor. |
 | Kernel driver | Mainline `rocket` (`drivers/accel/rocket`), as Armbian ships it -- upstream plus Armbian's RK3576 series -- **plus the three patches below**. |
 | Device node | `/dev/accel/accel0`. The driver opens it once per worker context. |
 | NPU clock | 600 MHz, set through the patched module's `rocket_npu_clk_hz` parameter. Mainline boots it pinned at 200 MHz. The module sets no voltage (see `081` below); the "600 MHz at 0.80 V" in ISSUES.md M2 was the earlier `planck` build, whose patch also carried `rocket_npu_uv`. |
@@ -28,7 +28,7 @@ repository has been measured on it.
 
 ## The three kernel patches
 
-All three are in [`kernel-patches/`](../kernel-patches) with instructions for
+All three are in [`kernel-patches/7.3/`](../kernel-patches/7.3) with instructions for
 applying them, and that directory's README is the detailed account --
 including that `081` and `088` are Greg Tomko's, from the external
 [`gregordinary/patches`](https://github.com/gregordinary/patches) series, and
@@ -48,7 +48,7 @@ Three traps when installing a module by hand: `updates/` only wins over
 inert; an Armbian kernel bump installs a fresh `/lib/modules/<version>/` with
 **no `updates/`**, so the board silently boots the stock module again -- how
 7.3.6 was found on 2026-11-27 (rebuild it for the new kernel:
-[`kernel-patches/README.md`](../kernel-patches/README.md#when-armbian-bumps-the-kernel));
+[`kernel-patches/7.3/README.md`](../kernel-patches/7.3/README.md#when-armbian-bumps-the-kernel));
 and the suspend-time park is itself gated on `rocket_npu_clk_hz != 0`,
 so writing `0` while the clock is raised **strands it at 600 MHz** and a
 "stock" comparison silently runs fast. To really restore stock: write
