@@ -1,13 +1,16 @@
 # QDQ BERT-base at 128: where the 90 ms went, and the levers measured since
 
-> **Final state (2026-11-30): 50.9 ms, and a fair CPU baseline of 1.33x.**
+> **Final state (2026-11-30): 48.9 ms, and a fair CPU baseline of 1.39x.**
 > Levers 3a, 2, 3 and 1 are done (89.8 -> ~55.5 ms; each lever's section
 > says what it was gated against), and "Projection placement, measured"
 > keeps all 72 projections on the NPU. Lever 6 (the cached bias block and
 > plan, "Lever 6, measured") took 55.5 to 53.4 ms, bit-identical. Lever 4
 > (the softmax as a code max and an exp table, "Lever 4, measured" at the
 > end) took 53.6 to 50.9 ms, bit-identical. It speeds the fair CPU arm too,
-> from 71.6 to 67.9 ms. Open: levers 2b, 5, 7. Everything above "Lever 3a, measured"
+> from 71.6 to 67.9 ms. Lever 5 (the Q/K/V bias and head-split scale folded
+> into the NPU requantization, "Lever 5, measured") took 50.9 to 48.9 ms. It
+> is not bit-identical: it drops one rounding, so the output moves closer to
+> f32 and slightly away from ORT's QDQ. Open: levers 2b, 7. Everything above "Lever 3a, measured"
 > is the 2026-11-28 profile at 89.8 ms and is **historical**: its 89.8 ms and
 > **7.5x** figures are against a CPU arm without IREE's int8 ukernel. The fair
 > NPU-against-CPU figure is 55.4 ms against 70.1 ms (`--no-offload
@@ -277,7 +280,7 @@ cosine of the CPU arm (0.9878).
 | 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | **Done: -9.0 ms measured, bit-identical** (see "Lever 3, measured" below) |
 | 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | **Done: -3.3 to -4.2 ms measured, bit-identical** (see "Lever 3a, measured" below) |
 | 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | **Done: -2.7 ms measured (-30 ms at 384), bit-identical** (see "Lever 4, measured" below). The table is `[row max x code]`, 256 KiB: a 256-entry one is not bit-exact. 10.4 cycles per element remain |
-| 5 | Fold the Q/K/V bias into the NPU requant; the head split becomes layout only | -3 to -3.5 | 36 dispatches, 3.5 ms [measured] | One rounding fewer, so the cosine gate applies |
+| 5 | Fold the Q/K/V bias into the NPU requant; the head split becomes layout only | -3 to -3.5 | 36 dispatches, 3.5 ms [measured] | **Done: -2.0 to -2.5 ms measured (-4 ms at 384)** (see "Lever 5, measured" below). One rounding fewer: cos vs f32 up on every row, vs ORT-QDQ within 0.003. The i8 transposes left cost 1.5 ms |
 | 6 | Cache the constant bias pack and the per-site record | -3 to -4 | `pack.bias` 2.0 + `record` 2.8 [measured] | **Done: -2.2 ms measured, bit-identical** (see "Lever 6, measured" below). `record` was 1.7 ms by then, and only its planning is constant |
 | 7 | One dispatch per LayerNorm instead of two | ~-1 | | IREE dispatch formation |
 
@@ -1344,3 +1347,136 @@ The modules were built with `rocket-compiler compile` against a relink of
 the runtime-symbolic-shapes scratch build (`relink5.py`, the
 `separate-compiler-build` recipe). There are two libraries: one from main's
 tree at `5837013`, one from this branch.
+
+## Lever 5, measured (2026-11-30)
+
+**What the head split was.** ORT's `quantize_static` adds each Q/K/V
+projection's bias after the projection's own output Q/DQ. The head split then
+reshapes, transposes, scales (Q and K only, by `1/sqrt(sqrt(64))` = 0.3536)
+and quantizes again for the attention matmuls:
+
+    Q2(c * T(DQ1(Q1(x @ W)) + b))
+
+The NPU produced `Q1(x @ W)`. The CPU did the rest per element: dequantize,
+add the bias, transpose, scale and quantize. That was 36 dispatches and 3.6 ms
+of wall per inference at lever 4 (24 `elementwise_transpose_12x128x64` and 12
+`elementwise_transpose_768x128`).
+
+**The change.** A new pattern, `FoldProjectionBias`, runs in
+`rocket-fuse-qdq-conv` as its own first greedy run, before `FuseQdqMatmul`
+claims `Q1`. It rewrites the chain as
+
+    T(Q_{s2/c}(x @ W + DQ(round(b / (sx * sw[n])))))
+
+so the head split becomes an int8 layout change:
+- the round trip `Q1`/`DQ1` is dropped;
+- the f32 bias goes onto the accumulator's grid `sx * sw[n]`, as
+  `quantize_static` rounds a convolution's bias;
+- the scale `c` folds into the output scale, `s2 / c`;
+- the reshape and transpose move after the quantization, onto the codes.
+
+`FuseQdqMatmul` then takes `Q(matmul + DQ(i32 bias))` as it already did for a
+`Gemm`. The bias rides the BS plane, and the NPU writes the final codes. What
+is left on the CPU is an i8 `transpose_128x12x64` (Q and V) and
+`transpose_128x768` (K).
+
+The head split may be an `expand_shape`, or a `tensor.reshape` to run-time
+extents, which is what the symbolic-length import has.
+
+**Offload-only.** On the CPU, IREE fuses the int8 transpose into the
+projection's own dispatch. That produces `matmul_like_12x128x64x768` and
+`matmul_like_768x128x768`, which miss the data-tiled int8 ukernel. With the
+fold, `--no-offload --int8-data-tiling all` went from 67.9 to 144 ms.
+
+So the fold stands down where the projection cannot go to the NPU: under
+`rocket.no_npu` (`--cpu`, `--no-offload`), or when a `--place` rule keeps the
+node off it. The other offload-only rewrites already do the same. Both
+`--no-offload` arms are byte-identical to lever 4's apart from the
+library hash.
+
+**Numerics.** The output is no longer bit-identical. It is rounded once, to
+`s2 / c`, instead of first to `s1` and then to `s2`. That moves it toward
+the float model and away from ORT's emulation of the QDQ graph. The table
+gives the cosine and max |error| against ORT on the same tokens; the 128
+reference is ORT 1.29, and its QDQ model is at cos 0.9799 against f32. Two
+masks were used: all ones, and the last 28 positions off.
+
+| arm | mask | vs ORT-QDQ, lever 4 -> 5 | vs f32, lever 4 -> 5 |
+|---|---|---|---|
+| NPU static 128 | all ones | 0.99057 -> 0.98949 (max 0.37 -> 0.47) | 0.97997 -> **0.98051** (max 0.65 -> 0.57) |
+| NPU static 128 | partial | 0.98922 -> 0.98939 (0.42 -> 0.44) | 0.98233 -> **0.98596** (0.54 -> 0.47) |
+| NPU symbolic at 128 | all ones | 0.99034 -> 0.98969 (0.40 -> 0.41) | 0.97893 -> **0.98013** (0.65 -> 0.66) |
+| NPU symbolic at 128 | partial | 0.98906 -> 0.98942 (0.44 -> 0.48) | 0.98301 -> **0.98597** (0.53 -> 0.48) |
+| NPU symbolic at 384 | all ones | 0.96680 -> 0.96418 (0.86 -> 1.02) | (no f32 export at 384) |
+
+Against the float model it is better on all four rows that have an f32
+reference. Against ORT's QDQ emulation it is about 0.001 lower on the all-ones
+mask, the same on the partial one, and 0.003 lower at 384. Every 128 arm
+stays at cos 0.98 or above against both. The CPU arms are lever 4's bytes, so
+their numbers are unchanged.
+
+Lit:
+- `rocket_fuse_qdq_conv.mlir` gains the Q form: `expand_shape`, the scale,
+  bias codes rounded half to even;
+- the V form through `tensor.reshape`, unscaled;
+- the same Q chain under `rocket.no_npu`, left alone.
+
+The plugin suite is 87/87.
+
+**Other models.** Each was compiled with the lever 4 library and with this
+one; the modules differ only in the library hash:
+- QDQ ResNet50 and MobileNetV2 per-channel (`accuracy-gate` `ort_qdq_pc`);
+- ResNet50 and MobileNetV2 int8 (`survey/boardset`);
+- BERT-base f32, ViT-B/16 and BLIP.
+
+None of them has the chain: the CNNs' biases are already DQ'd i32, and the
+float models have no Q/DQ.
+
+**Timings** (orangepi, 600 MHz, `performance`, cpus 4-7, N = 1, `rt/final`).
+Interleaved `iree-benchmark-module` medians, every run waiting for an idle
+`/dev/accel`:
+
+| module | lever 4 (ms) | lever 5 (ms) | |
+|---|---|---|---|
+| QDQ BERT static 128, NPU, 4-arm run (10 reps) | 51.0, 50.8, 50.8, 51.1 | **48.9, 48.8, 48.7, 49.0** | -2.0 ms |
+| ...earlier 2-arm run (10 reps) | 50.9, 50.7, 51.1, 50.8 | 48.2, 48.4, 48.2, 48.4 | -2.5 ms |
+| symbolic 1:512 at 128 (10 reps) | 66.0, 65.8, 65.6 | **63.1, 63.1, 63.3** | -2.6 ms |
+| ...at 384 (5 reps) | 248, 248, 248 | **243, 245, 243** | -4 ms |
+| `--no-offload --int8-data-tiling all` | 67.9 (unchanged bytes) | 67.9 | 0 |
+
+The fair NPU-against-CPU lead is now 48.9 against 67.9 ms, 1.39x.
+
+The 4-arm run also re-timed lever 4 cleanly. Its "lever 4" module had been
+built with `--iree-hal-dump-executable-sources-to`, which changes the linked
+CPU ELF: 285 KB, against 216 KB without the flag. Rebuilt without it, lever
+4 is 50.9 ms (51.0, 50.8, 50.8, 51.1), the same as the published figure.
+Base main was 53.2-53.8 ms in the same run.
+
+From `perf`, per inference:
+
+| family | lever 4 wall ms (CPU-ms) | lever 5 wall ms (CPU-ms) |
+|---|---|---|
+| `elementwise_transpose_768x128_f32xi8xi8` (K split) | 2.16 (7.07) | -- |
+| `elementwise_transpose_12x128x64_f32xi8xi8` (Q, V split) | 1.46 (3.77) | 0.07 (0.19), the attention-output path only |
+| `transpose_128x12x64_i8` (Q, V) | -- | 1.25 (3.05) |
+| `transpose_128x768_i8` (K) | -- | 0.26 (1.02) |
+| **head split total** | **3.62** | **1.51** |
+
+The estimate was -3 to -3.5 ms; -2 to -2.5 was measured. The rest is the
+int8 transposes themselves:
+- the Q/V one is about 50 us a dispatch for 96 KiB, which is slow for a byte
+  move;
+- IREE does not fuse it into the `encode_*` pack of the attention matmul that
+  reads it.
+
+Two ways past it remain open: have the NPU write the head-split layout, or
+fold the transpose into the pack.
+
+**Reproducing.** Board directory `orangepi:~/p14-lever4/`:
+- `bert.npu.{new.clean,l5b}.vmfb` and `bqsym.{new,l5}.vmfb`;
+- `ab.4arm.txt` and `ab.l5.txt`;
+- `ps.l5.txt.gz`.
+
+The ORT references are `ref/{qdq,f32}.{mask,mask100,384}.npy` in this
+session's scratchpad. They come from `bert_qdq_128.onnx` /
+`bert_qdq_dyn.onnx` and the survey's `bert_base.f32.onnx`.
