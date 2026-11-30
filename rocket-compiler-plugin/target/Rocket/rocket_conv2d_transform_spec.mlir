@@ -13670,8 +13670,19 @@ module attributes {transform.with_named_sequence} {
     // (agent-docs/qdq-bert-profile.md lever 2). Last, after every match:
     // an NPU dispatch's i8 result is just the chain's input, and no matcher
     // ever sees the table. A CPU rewrite, so `--no-offload` gets it too.
+    // The same idea for a softmax over a dequantized int8 score -- a QDQ
+    // transformer's attention probabilities, softmax(DQ(s) + mask): its
+    // `exp` argument is g(code) - g(row's top code), so the row max is taken
+    // on the codes and the `exp` becomes a gather from a [256 x 256] table of
+    // the `exp` IREE's CPU backend computes for each pair. The sum, division
+    // and quantization stay. QDQ BERT-base's softmax dispatch was 5.9 ms of
+    // its CPU wall (agent-docs/qdq-bert-profile.md lever 4). A CPU rewrite,
+    // so `--no-offload` gets it too.
+    %softmax_module = transform.apply_registered_pass
+        "rocket-tabulate-int8-softmax" to %unit_scale_module
+      : (!transform.any_op) -> !transform.any_op
     %tabulated_module = transform.apply_registered_pass
-        "rocket-tabulate-int8-elementwise" to %unit_scale_module
+        "rocket-tabulate-int8-elementwise" to %softmax_module
       : (!transform.any_op) -> !transform.any_op
 
     transform.apply_dce to %tabulated_module : !transform.any_op
