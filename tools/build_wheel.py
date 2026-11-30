@@ -61,11 +61,13 @@ SPEC_SRC = REPO / "rocket-compiler-plugin" / "target" / "Rocket" / SPEC_NAME
 # rocket-import-onnx and what it loads by name or path: import_onnx.py imports
 # qoperator_expand and runs import_onnx_named.py beside itself.
 # rocket-quantize-prepare is quantize_prepare.py, which imports
-# imagenet_preprocess for --torchvision-weights.
+# imagenet_preprocess for --torchvision-weights. Both import onnx_prepare
+# (import_onnx.py only with --for-int8).
 TOOLS = (
     "import_onnx.py",
     "import_onnx_named.py",
     "qoperator_expand.py",
+    "onnx_prepare.py",
     "quantize_prepare.py",
     "imagenet_preprocess.py",
 )

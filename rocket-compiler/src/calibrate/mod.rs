@@ -622,23 +622,18 @@ pub fn taps_pipeline(options: &TapOptions, output: &Path) -> Result<String, Stri
 /// `--place`: resolves the rules on the import, as `compile` does, and puts
 /// the int8 sections they make on the module before the taps are listed, so
 /// the tap list and its fingerprint are the ones the compile will check.
-fn place_sections(args: &CalibrateArgs, invocation: &Invocation) -> Result<(), Box<dyn Error>> {
-    if args.place.is_empty() {
+fn place_sections(request: &Request, invocation: &Invocation) -> Result<(), Box<dyn Error>> {
+    if request.place.is_empty() {
         return Ok(());
     }
-    let set = DeviceSet {
-        npu: args.npu,
-        cpu: args.cpu,
-        gpu: args.gpu,
-    };
-    let set = if set == DeviceSet::default() {
+    let set = if request.devices == DeviceSet::default() {
         DeviceSet::DEFAULT
     } else {
-        set
+        request.devices
     };
     let graphs =
         invocation.edit_module(|api, module| placement::read_graphs(api, module, &[]))??;
-    let rules = placement::load_rules(&args.place)?;
+    let rules = placement::load_rules(&request.place)?;
     let resolution = placement::resolve(&graphs.graph, rules, set)?;
     numerics::validate(&graphs.graph, &resolution, true)?;
     match numerics::QuantizeScope::of(&graphs.graph, &resolution) {
@@ -655,31 +650,31 @@ fn place_sections(args: &CalibrateArgs, invocation: &Invocation) -> Result<(), B
     Ok(())
 }
 
-fn tap_lists(args: &CalibrateArgs, variants: &[Variant]) -> Result<Vec<TapList>, Box<dyn Error>> {
-    let lib_path = crate::resolve_lib_path(args.iree_compiler_lib.as_deref())?;
+fn tap_lists(request: &Request) -> Result<Vec<TapList>, Box<dyn Error>> {
+    let lib_path = crate::resolve_lib_path(request.iree_compiler_lib.as_deref())?;
     let library = unsafe { Library::load(&lib_path) }?;
     library.setup_global_cl(&[]);
     let session = Session::create(&library);
-    let source = Source::open_file(&session, &args.input)?;
+    let source = Source::open_file(&session, &request.import)?;
     let invocation = Invocation::create(&session);
     invocation.enable_console_diagnostics();
     invocation.parse_source(&source)?;
-    place_sections(args, &invocation)?;
+    place_sections(request, &invocation)?;
     let dir = std::env::temp_dir().join(format!("rocket-calibrate-{}", std::process::id()));
     fs::create_dir_all(&dir)?;
     let mut lists = Vec::new();
-    for (i, variant) in variants.iter().enumerate() {
+    for (i, options) in request.variants.iter().enumerate() {
         let path = dir.join(format!("taps{i}.json"));
-        let pipeline = taps_pipeline(&variant.options, &path)?;
+        let pipeline = taps_pipeline(options, &path)?;
         let ran = invocation.run_pass_pipeline(&pipeline);
         let text = fs::read_to_string(&path);
         let _ = fs::remove_file(&path);
         ran?;
         let list = parse_taps(&text?)?;
-        if list.options != variant.options {
+        if &list.options != options {
             return Err(format!(
                 "rocket-quantize-taps reports options {:?} for a run asked for {:?}",
-                list.options, variant.options
+                list.options, options
             )
             .into());
         }
@@ -689,26 +684,82 @@ fn tap_lists(args: &CalibrateArgs, variants: &[Variant]) -> Result<Vec<TapList>,
     Ok(lists)
 }
 
-pub fn run(args: &CalibrateArgs) -> Result<(), Box<dyn Error>> {
-    let mut variants = vec![Variant {
-        options: TapOptions {
-            classifier: args.quantize_classifier,
-            residual_skip: args.quantize_residual_skip,
-            exclude: args.quantize_exclude.clone(),
-        },
-        output: args.output.clone(),
-    }];
-    for spec in &args.also_output {
-        variants.push(parse_also_output(spec)?);
+/// One calibration, independent of how it was asked for: `rocket-compiler
+/// calibrate` builds one from its flags, and `compile` will build one from
+/// its own (agent-docs/compile-issues.md, issue 3).
+#[derive(Clone, Debug)]
+pub struct Request {
+    /// The float model's import, whose tap lists the ranges are for.
+    pub import: PathBuf,
+    /// The ONNX model the import was made from. onnxruntime runs it.
+    pub onnx: PathBuf,
+    /// The `.npy` inputs, read in this order.
+    pub inputs: Vec<PathBuf>,
+    /// One tap option set per ranges file; the model runs once over the
+    /// union of their tensors. Never empty.
+    pub variants: Vec<TapOptions>,
+    /// `--place` rules, resolved against `devices` (none means `--npu
+    /// --cpu`), that put int8 sections on the import before the taps are
+    /// listed.
+    pub place: Vec<String>,
+    pub devices: DeviceSet,
+    pub iree_compiler_lib: Option<PathBuf>,
+    pub onnxruntime_lib: Option<PathBuf>,
+    pub intra_op_threads: usize,
+    /// Also write the augmented ONNX model here.
+    pub save_augmented: Option<PathBuf>,
+}
+
+/// One option set's ranges: everything a ranges file holds that is not
+/// shared by every option set of the run.
+pub struct Ranges {
+    pub fingerprint: String,
+    pub options: TapOptions,
+    pub taps: Vec<TapRange>,
+}
+
+/// The result of one calibration run: one `Ranges` per requested option
+/// set, in the request's order.
+pub struct Calibration {
+    /// The number of samples the model ran on.
+    pub inputs: usize,
+    pub provenance: Provenance,
+    pub ranges: Vec<Ranges>,
+}
+
+impl Calibration {
+    /// The ranges file for option set `i`, as `compile --quantize-ranges`
+    /// reads it.
+    pub fn to_json(&self, i: usize) -> String {
+        let r = &self.ranges[i];
+        RangesFile {
+            fingerprint: &r.fingerprint,
+            options: &r.options,
+            inputs: self.inputs,
+            provenance: &self.provenance,
+            taps: &r.taps,
+        }
+        .to_json()
+    }
+}
+
+/// Lists the taps, maps them to the ONNX model, and runs onnxruntime over
+/// the inputs. Writes nothing but `save_augmented`.
+pub fn calibrate(request: &Request) -> Result<Calibration, Box<dyn Error>> {
+    if request.variants.is_empty() {
+        return Err("calibrate: no tap option set to calibrate for".into());
+    }
+    if request.inputs.is_empty() {
+        return Err("calibrate: no calibration inputs".into());
     }
 
     // Everything that can fail cheaply first: the tap lists and their
     // mapping, before onnxruntime is loaded or any input read.
-    let lists = tap_lists(args, &variants)?;
+    let lists = tap_lists(request)?;
     let onnx_bytes =
-        fs::read(&args.onnx).map_err(|e| format!("--onnx {}: {e}", args.onnx.display()))?;
+        fs::read(&request.onnx).map_err(|e| format!("--onnx {}: {e}", request.onnx.display()))?;
     let model = Model::parse(&onnx_bytes).map_err(|e| format!("--onnx: {e}"))?;
-    let model_dir = args
+    let model_dir = request
         .onnx
         .parent()
         .map(Path::to_path_buf)
@@ -726,14 +777,13 @@ pub fn run(args: &CalibrateArgs) -> Result<(), Box<dyn Error>> {
     }
     let (additions, outputs) = augment(&model, &sources, &model_dir)?;
     let augmented = model.with_graph_additions(&additions);
-    if let Some(path) = &args.save_augmented {
+    if let Some(path) = &request.save_augmented {
         fs::write(path, &augmented)?;
         eprintln!("calibrate: wrote the augmented model to {}", path.display());
     }
     let input = model_input(&model.graph)?;
-    let files = npy_files(&args.calibration_inputs)?;
 
-    let ort = ort::Ort::load(ort::resolve(args.onnxruntime_lib.as_deref()).as_deref())?;
+    let ort = ort::Ort::load(ort::resolve(request.onnxruntime_lib.as_deref()).as_deref())?;
     let external = model
         .graph
         .initializers
@@ -741,16 +791,15 @@ pub fn run(args: &CalibrateArgs) -> Result<(), Box<dyn Error>> {
         .any(|t| !t.external_data.is_empty());
     let session = ort.session(
         &augmented,
-        args.intra_op_threads,
+        request.intra_op_threads,
         external.then_some(model_dir.as_path()),
     )?;
     eprintln!(
-        "calibrate: onnxruntime {}, {} tensor(s) for {} tap list(s), {} file(s) from {}",
+        "calibrate: onnxruntime {}, {} tensor(s) for {} tap list(s), {} file(s)",
         ort.version(),
         sources.len(),
         lists.len(),
-        files.len(),
-        args.calibration_inputs.display()
+        request.inputs.len(),
     );
 
     let order: Vec<&TapSource> = outputs.keys().collect();
@@ -771,7 +820,7 @@ pub fn run(args: &CalibrateArgs) -> Result<(), Box<dyn Error>> {
         .collect();
     let mut merged: BTreeMap<&TapSource, MinMax> = BTreeMap::new();
     let mut count = 0usize;
-    for path in &files {
+    for path in &request.inputs {
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let array = npy::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         let dtype = array.dtype;
@@ -806,7 +855,8 @@ pub fn run(args: &CalibrateArgs) -> Result<(), Box<dyn Error>> {
         machine: machine(),
         intra_op_threads: session.threads,
     };
-    for ((list, taps), variant) in lists.iter().zip(&mapped).zip(&variants) {
+    let mut ranges = Vec::new();
+    for (list, taps) in lists.into_iter().zip(&mapped) {
         let mut entries = Vec::new();
         for (tap, m) in list.taps.iter().zip(taps) {
             let range = merged.get(&m.source).copied().unwrap_or_default();
@@ -827,19 +877,56 @@ pub fn run(args: &CalibrateArgs) -> Result<(), Box<dyn Error>> {
                 max,
             });
         }
-        let text = RangesFile {
-            fingerprint: &list.fingerprint,
-            options: &list.options,
-            inputs: count,
-            provenance: &provenance,
-            taps: &entries,
-        }
-        .to_json();
-        fs::write(&variant.output, text)
+        ranges.push(Ranges {
+            fingerprint: list.fingerprint,
+            options: list.options,
+            taps: entries,
+        });
+    }
+    Ok(Calibration {
+        inputs: count,
+        provenance,
+        ranges,
+    })
+}
+
+/// `rocket-compiler calibrate`: one ranges file per option set.
+pub fn run(args: &CalibrateArgs) -> Result<(), Box<dyn Error>> {
+    let mut variants = vec![Variant {
+        options: TapOptions {
+            classifier: args.quantize_classifier,
+            residual_skip: args.quantize_residual_skip,
+            exclude: args.quantize_exclude.clone(),
+        },
+        output: args.output.clone(),
+    }];
+    for spec in &args.also_output {
+        variants.push(parse_also_output(spec)?);
+    }
+    let request = Request {
+        import: args.input.clone(),
+        onnx: args.onnx.clone(),
+        inputs: npy_files(&args.calibration_inputs)?,
+        variants: variants.iter().map(|v| v.options.clone()).collect(),
+        place: args.place.clone(),
+        devices: DeviceSet {
+            npu: args.npu,
+            cpu: args.cpu,
+            gpu: args.gpu,
+        },
+        iree_compiler_lib: args.iree_compiler_lib.clone(),
+        onnxruntime_lib: args.onnxruntime_lib.clone(),
+        intra_op_threads: args.intra_op_threads,
+        save_augmented: args.save_augmented.clone(),
+    };
+    let calibration = calibrate(&request)?;
+    for (i, variant) in variants.iter().enumerate() {
+        fs::write(&variant.output, calibration.to_json(i))
             .map_err(|e| format!("{}: {e}", variant.output.display()))?;
         println!(
-            "wrote {} tap range(s) from {count} input(s) to {}",
-            entries.len(),
+            "wrote {} tap range(s) from {} input(s) to {}",
+            calibration.ranges[i].taps.len(),
+            calibration.inputs,
             variant.output.display()
         );
     }
