@@ -48,7 +48,7 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
 | 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs 2026-11-29, exact; Qwen3 prefill 1314 -> 721 ms, BLIP flat, decode +3 ms. Next: fan a split's slices across the 3 cores (decode head 28 ms on one core) |
-| 2 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | Rewrite constant-index `Gather` to `Slice` at import |
+| 2 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | **Fixed on `claude/p15-gather-to-slice-31b319`, not merged**: constant-index `Gather` -> `Slice` + `Squeeze` at import; symbolic BLIP 384 791-799 -> 737-748 ms (static 723), bit-exact; ViT-L ~1% slower. Move to Closed on merge |
 | 3 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
 | 4 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
 | 5 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
@@ -657,11 +657,58 @@ split:
   Symbolic's N is a runtime divide per element.
 - That is `elementwise_broadcast_D_f16`: **46.8 ms against static's 12.5**.
 
-**Next step.** Rewrite a constant-index `Gather` into a `Slice` at import.
-The note records that this removes the divides and would help static models
-too. It changes every model with such
-a gather, so it needs the full byte gate (twelve builds identical apart from
-the library hash) before it lands.
+**Fixed on `claude/p15-gather-to-slice-31b319`, not merged (2026-11-29).**
+`slice_constant_gathers` in `tools/import_onnx.py` writes a `Gather` with a
+scalar constant index as `Slice` + `Squeeze` before import. IREE folds that
+into the consumer as an offset, so the 36 `elementwise_broadcast_D_f16`
+gathers become 36 `transpose_Dx12x64_f16` dispatches with no index
+arithmetic. Left alone: shape arithmetic (`Gather(Shape(x), k)`, int32/int64
+data), 1-element index tensors, run-time indices, and gathers over
+initializers. `tools/fixtures/p15_constant_gather.py` is the host gate. On
+the QKV split at N = 577 and 197, the gather form has 12 divides/remainders
+in 3 dispatches and the slice form has none. Both are bit-identical to ORT.
+
+[measured] orangepi, 600 MHz, `performance`, `--task_topology_cpu_ids=4,5,6,7`,
+the #196 runtime and a main-exact compiler. Median of 5, three interleaved
+passes. Old and new are the same compiler on main's import and this one:
+
+| ms | old import | new import |
+|---|---|---|
+| symbolic BLIP 384 | 791-799 | **737-748** |
+| symbolic BLIP 256x384 | 505-511 | **460-462** |
+| static BLIP 384 | 727-739 (846 on the cold first run) | 723-724 |
+| ViT-B/16 (torchvision) | 182-184 | 182-185 |
+| ViT-L/16 (torchvision) | 624-625 | 627-633 |
+
+- **Symbolic BLIP at 384 is now 14-25 ms (2-3%) behind static**, down from
+  about 65. 256x384 gains the same 45 ms.
+- **Static models gain little.** Their divides were already multiplies.
+  Static BLIP gains 4-16 ms. ViT-B is flat. ViT-L is 3-8 ms (about 1%)
+  slower in every pass. Its gathers become a fused bias-add + transpose plus a
+  transpose, 489 -> 441 dispatch sites, and the new form is not cheaper there
+  [measured, not profiled].
+- **Byte gate.** 17 imports, main's `tools/` against this branch's, with
+  `.mlir` compared byte for byte. 13 are identical, so their builds are
+  identical too: same compiler, same `.mlir`. They are the five survey CNNs,
+  BERT and BERT-384, the board-set int8 MobileNetV2 and ResNet50, symbolic
+  ResNet50, symbolic BERT, and the ResNet50 and ConvNeXt shape sets. A scan
+  of every other pinned ONNX finds no site in any of them: the int8/QDQ
+  variants, VGG19, Whisper, Qwen3, and C14's float16-converter ViT. Four
+  change, and only at the gather sites:
+  - **BLIP static and symbolic:** 36 gather dispatches become 36
+    transposes, one for one. Every other dispatch, all 171 NPU sites, the
+    candidates, layout and reconciliation are identical.
+  - **ViT-B:** 249 -> 225 sites, ViT-L 489 -> 441, NPU unchanged (50, 98).
+    The 36/72 QKV gathers, the cls-token gather and the QKV bias add before
+    them become 12/24 bias-add + transposes, 12/24 transposes, and one fused
+    cls-token LayerNorm.
+- **Accuracy.** On the board, every changed build's output is **bit-identical**
+  to its old-import build: ViT-B, ViT-L, static BLIP 384, and symbolic BLIP at
+  384 and 256x384. Against the f32 ORT oracle the error is unchanged: BLIP
+  static 0.0296, symbolic 0.0291 at 384 and 0.0332 at 256x384, ViT-B 0.0038,
+  ViT-L 0.0033, all argmax-equal.
+
+Move to Closed on merge. The rest of the symbolic gap was not profiled.
 
 ---
 

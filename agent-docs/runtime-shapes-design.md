@@ -2149,6 +2149,9 @@ head split.
 - Rewriting a constant-index `Gather` into a `Slice` at import would remove
   the divides, from static models too, but it changes every model with such
   a gather. Not done here.
+- Done in ISSUES.md P15 (2026-11-29). `slice_constant_gathers` in
+  `tools/import_onnx.py` makes the 36 gathers transposes, bit-identically.
+  Symbolic 384 goes from 791-799 to 737-748 ms, against static's 723-724.
 
 ## Phases and gates
 
