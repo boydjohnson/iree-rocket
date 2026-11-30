@@ -65,7 +65,7 @@
 //! ```
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Deref,
     sync::{
         Arc, Mutex,
@@ -154,9 +154,153 @@ struct Entry {
     bytes: usize,
 }
 
+/// One IREE binding a packed bias block reads: the buffer's address, the
+/// byte offset and the length. See [`Key::buffer`] for why an address is a
+/// safe key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Source {
+    pub buffer: usize,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// Everything besides the source bytes that a packed bias block depends on:
+/// the arguments of `pack_fp16_bias_to_rocket` and
+/// `pack_int8_bias_to_bs_per_channel`. The scales are compared by bit
+/// pattern, so two dispatches whose quantization differs in any bit are
+/// different entries.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BiasGeometry {
+    pub output_channels: usize,
+    pub padded_output_channels: usize,
+    pub int8: bool,
+    pub input_scale_bits: u32,
+    pub weights_scale_bits: u32,
+    pub weight_zero_point: i8,
+    pub scratch_length: usize,
+}
+
+/// Identifies the packed bias block of one dispatch site: the fp16 bias
+/// widened to BRDMA's 32-bit operands, or the int8 BS plane with its
+/// per-channel multiplier and shift lanes (P14 lever 6).
+///
+/// The block is a pure function of the bias binding, the per-channel scale
+/// binding (int8 with `Conv2DDef.per_channel_scale` only) and
+/// [`BiasGeometry`], so those, the context it was allocated on and the byte
+/// window a sibling context holds are the whole key. Both bindings'
+/// generations must match for a hit, and [`forget`] drops the entry when
+/// either buffer is destroyed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BiasKey {
+    pub bias: Source,
+    pub scales: Option<Source>,
+    pub geometry: BiasGeometry,
+    /// As [`Key::context`]: a job may only name BOs from its own file.
+    pub context: usize,
+    /// As [`Key::window`]: `Some((start, bytes))` for a sibling context of a
+    /// channel-split matmul (P11) that holds only its slices' BS entries.
+    pub window: Option<(u64, u64)>,
+}
+
+/// The write counters of a bias entry's two source bindings: the bias, and
+/// the per-channel scales (0 when there are none).
+pub type BiasGenerations = (u64, u64);
+
+struct BiasEntry<V> {
+    generations: BiasGenerations,
+    value: V,
+    bytes: usize,
+}
+
+/// What a [`BiasMap`] lookup found.
+#[derive(Debug, PartialEq, Eq)]
+enum BiasFound<V> {
+    Hit(V),
+    /// An entry packed from older bytes: dropped, and its bytes returned.
+    Stale(usize),
+    Absent,
+}
+
+/// The bias entries and their three invalidation rules, apart from the GEM
+/// buffers they hold so the rules can be tested on the host: a hit needs
+/// the same key and both source generations, and destroying either source
+/// buffer drops the entry.
+struct BiasMap<V> {
+    entries: HashMap<BiasKey, BiasEntry<V>>,
+}
+
+impl<V> Default for BiasMap<V> {
+    fn default() -> Self {
+        BiasMap {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<V: Clone> BiasMap<V> {
+    fn lookup(&mut self, key: &BiasKey, generations: BiasGenerations) -> BiasFound<V> {
+        match self.entries.get(key) {
+            Some(entry) if entry.generations == generations => BiasFound::Hit(entry.value.clone()),
+            // A source was rewritten since: drop the entry rather than leave
+            // a permanently-missing one holding its bytes.
+            Some(_) => BiasFound::Stale(self.entries.remove(key).map_or(0, |entry| entry.bytes)),
+            None => BiasFound::Absent,
+        }
+    }
+
+    fn insert(&mut self, key: BiasKey, generations: BiasGenerations, value: V, bytes: usize) {
+        self.entries.insert(
+            key,
+            BiasEntry {
+                generations,
+                value,
+                bytes,
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &BiasKey) -> usize {
+        self.entries.remove(key).map_or(0, |entry| entry.bytes)
+    }
+
+    /// Drops every entry packed from the buffer at `address`, returning the
+    /// bytes freed.
+    fn forget(&mut self, address: usize) -> usize {
+        let mut freed = 0;
+        self.entries.retain(|key, entry| {
+            if key.bias.buffer == address || key.scales.is_some_and(|s| s.buffer == address) {
+                freed += entry.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        freed
+    }
+}
+
+#[derive(Default)]
+struct BiasStats {
+    hits: u64,
+    misses_absent: u64,
+    misses_stale: u64,
+    recorded_writers: u64,
+}
+
 #[derive(Default)]
 struct Cache {
     entries: HashMap<Key, Entry>,
+    /// Packed bias blocks, under the same lock, budget and `forget` as the
+    /// coefficients: both are constants packed once and read by the NPU
+    /// from then on.
+    bias_entries: BiasMap<Arc<SharedBuffer>>,
+    /// Every buffer address an entry of either map was packed from (a
+    /// superset: an entry dropped as stale leaves its address behind until
+    /// `forget`). `forget` runs on every IREE buffer destroy, and nearly
+    /// all of those are transients no entry reads; this lets them return
+    /// without scanning both maps.
+    sources: HashSet<usize>,
+    bias: BiasStats,
     bytes: usize,
     /// High-water mark. `bytes` is near zero by the time the report runs --
     /// every entry is keyed on an IREE buffer, and those are destroyed (and
@@ -341,6 +485,7 @@ pub fn publish(key: Key, generation: u64, buffer: Arc<SharedBuffer>, bytes: usiz
     }
     cache.bytes += bytes;
     cache.peak_bytes = cache.peak_bytes.max(cache.bytes);
+    cache.sources.insert(key.buffer);
     cache.entries.insert(
         key,
         Entry {
@@ -351,17 +496,98 @@ pub fn publish(key: Key, generation: u64, buffer: Arc<SharedBuffer>, bytes: usiz
     );
 }
 
+fn bias_setting() -> &'static str {
+    static SETTING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SETTING.get_or_init(|| std::env::var("ROCKET_BIAS_CACHE").unwrap_or_default())
+}
+
+/// Whether packed bias blocks are reused (`ROCKET_BIAS_CACHE=0` packs one
+/// per dispatch into pooled scratch, as before P14 lever 6).
+pub fn bias_enabled() -> bool {
+    bias_setting() != "0"
+}
+
+/// Whether a bias hit still packs, into a private buffer, and compares
+/// (`ROCKET_BIAS_CACHE=verify`), as [`verifying`] does for coefficients.
+pub fn bias_verifying() -> bool {
+    bias_setting() == "verify"
+}
+
+/// The packed bias block for `key`, if one was packed from bindings at
+/// `generations`.
+pub fn lookup_bias(key: &BiasKey, generations: BiasGenerations) -> Option<Arc<SharedBuffer>> {
+    if !bias_enabled() {
+        return None;
+    }
+    let mut cache = lock();
+    match cache.bias_entries.lookup(key, generations) {
+        BiasFound::Hit(buffer) => {
+            cache.bias.hits += 1;
+            Some(buffer)
+        }
+        BiasFound::Stale(freed) => {
+            cache.bytes = cache.bytes.saturating_sub(freed);
+            cache.bias.misses_stale += 1;
+            None
+        }
+        BiasFound::Absent => {
+            cache.bias.misses_absent += 1;
+            None
+        }
+    }
+}
+
+/// Records a dispatch whose command buffer already writes its bias or scale
+/// binding, so it packs into scratch and caches nothing.
+pub fn note_bias_recorded_writer() {
+    if !bias_enabled() {
+        return;
+    }
+    lock().bias.recorded_writers += 1;
+}
+
+/// Makes a freshly packed bias block reusable. As [`publish`]: called only
+/// once the packing has completed and been flushed for the device.
+pub fn publish_bias(
+    key: BiasKey,
+    generations: BiasGenerations,
+    buffer: Arc<SharedBuffer>,
+    bytes: usize,
+) {
+    if !bias_enabled() {
+        return;
+    }
+    let mut cache = lock();
+    let replaced = cache.bias_entries.remove(&key);
+    cache.bytes = cache.bytes.saturating_sub(replaced);
+    if cache.bytes.saturating_add(bytes) > budget_bytes() {
+        cache.refused_budget += 1;
+        return;
+    }
+    cache.bytes += bytes;
+    cache.peak_bytes = cache.peak_bytes.max(cache.bytes);
+    cache.sources.insert(key.bias.buffer);
+    if let Some(scales) = key.scales {
+        cache.sources.insert(scales.buffer);
+    }
+    cache.bias_entries.insert(key, generations, buffer, bytes);
+}
+
 /// Drops every entry keyed on `buffer`, from `buffer::destroy`.
 ///
 /// Without this a later allocation landing on the same address would inherit
 /// the dead buffer's entries -- the classic ABA, and the reason the key can
-/// be a bare address at all.
+/// be a bare address at all. A bias entry goes when either of its two
+/// source bindings does.
 pub fn forget(buffer: *mut iree_hal_buffer_t) {
-    if !enabled() {
+    if !enabled() && !bias_enabled() {
         return;
     }
     let address = buffer as usize;
     let mut cache = lock();
+    if !cache.sources.remove(&address) {
+        return;
+    }
     let mut freed = 0;
     cache.entries.retain(|key, entry| {
         if key.buffer == address {
@@ -371,6 +597,7 @@ pub fn forget(buffer: *mut iree_hal_buffer_t) {
             true
         }
     });
+    freed += cache.bias_entries.forget(address);
     cache.bytes = cache.bytes.saturating_sub(freed);
 }
 
@@ -384,6 +611,8 @@ pub fn forget(buffer: *mut iree_hal_buffer_t) {
 pub fn clear() {
     let mut cache = lock();
     cache.entries.clear();
+    cache.bias_entries = BiasMap::default();
+    cache.sources.clear();
     cache.bytes = 0;
 }
 
@@ -399,6 +628,10 @@ pub fn stats() -> Stats {
         over_budget: cache.refused_budget,
         peak_bytes: cache.peak_bytes,
         copied: cache.copied,
+        bias_hits: cache.bias.hits,
+        bias_misses_absent: cache.bias.misses_absent,
+        bias_misses_stale: cache.bias.misses_stale,
+        bias_recorded_writers: cache.bias.recorded_writers,
     }
 }
 
@@ -411,6 +644,10 @@ pub struct Stats {
     pub over_budget: u64,
     pub peak_bytes: usize,
     pub copied: u64,
+    pub bias_hits: u64,
+    pub bias_misses_absent: u64,
+    pub bias_misses_stale: u64,
+    pub bias_recorded_writers: u64,
 }
 
 /// Monotonic write counter for one IREE buffer.
@@ -476,6 +713,109 @@ mod tests {
         let mut window = base;
         window.window = Some((0, 2048));
         assert_ne!(base, window);
+    }
+
+    fn bias_key(bias: usize, scales: Option<usize>) -> BiasKey {
+        let source = |buffer| Source {
+            buffer,
+            offset: 64,
+            length: 3072,
+        };
+        BiasKey {
+            bias: source(bias),
+            scales: scales.map(source),
+            geometry: BiasGeometry {
+                output_channels: 768,
+                padded_output_channels: 768,
+                int8: true,
+                input_scale_bits: 0.02f32.to_bits(),
+                weights_scale_bits: 0.01f32.to_bits(),
+                weight_zero_point: 0,
+                scratch_length: 12288,
+            },
+            context: 0,
+            window: None,
+        }
+    }
+
+    // P14 lever 6: a packed bias block is reused only while neither of the
+    // bindings it was packed from has been written, and only by a dispatch
+    // whose every packing argument matches.
+    #[test]
+    fn a_bias_block_is_invalidated_by_a_write_to_either_source() {
+        let mut map = BiasMap::<u32>::default();
+        let key = bias_key(0x1000, Some(0x2000));
+        assert_eq!(map.lookup(&key, (0, 0)), BiasFound::Absent);
+        map.insert(key, (0, 0), 7, 100);
+        assert_eq!(map.lookup(&key, (0, 0)), BiasFound::Hit(7));
+        // The per-channel scales were rewritten: stale, dropped, bytes back.
+        assert_eq!(map.lookup(&key, (0, 1)), BiasFound::Stale(100));
+        assert_eq!(map.lookup(&key, (0, 0)), BiasFound::Absent);
+        // Likewise the bias itself.
+        map.insert(key, (0, 0), 7, 100);
+        assert_eq!(map.lookup(&key, (1, 0)), BiasFound::Stale(100));
+    }
+
+    #[test]
+    fn a_different_constant_or_shape_is_a_different_bias_block() {
+        let mut map = BiasMap::<u32>::default();
+        let key = bias_key(0x1000, Some(0x2000));
+        map.insert(key, (0, 0), 1, 100);
+        let mut variants = Vec::new();
+        // Another constant: a different bias or scale binding, or offset.
+        variants.push(bias_key(0x3000, Some(0x2000)));
+        variants.push(bias_key(0x1000, Some(0x4000)));
+        variants.push(bias_key(0x1000, None));
+        let mut moved = key;
+        moved.bias.offset += 4;
+        variants.push(moved);
+        // Another shape or quantization: channels, padding, scales.
+        for change in 0..5 {
+            let mut changed = key;
+            match change {
+                0 => changed.geometry.output_channels = 3072,
+                1 => changed.geometry.padded_output_channels = 784,
+                2 => changed.geometry.input_scale_bits = 0.03f32.to_bits(),
+                3 => changed.geometry.weights_scale_bits = 0.03f32.to_bits(),
+                _ => changed.geometry.weight_zero_point = 1,
+            }
+            variants.push(changed);
+        }
+        // Another context's file, or a sibling's window of the block.
+        variants.push(BiasKey { context: 1, ..key });
+        variants.push(BiasKey {
+            window: Some((0, 4096)),
+            ..key
+        });
+        for variant in variants {
+            assert_ne!(variant, key);
+            assert_eq!(
+                map.lookup(&variant, (0, 0)),
+                BiasFound::Absent,
+                "{variant:?}"
+            );
+        }
+        assert_eq!(map.lookup(&key, (0, 0)), BiasFound::Hit(1));
+    }
+
+    #[test]
+    fn destroying_either_source_forgets_the_bias_block() {
+        let mut map = BiasMap::<u32>::default();
+        let (bias, scales, other) = (0x1000, 0x2000, 0x5000);
+        map.insert(bias_key(bias, Some(scales)), (0, 0), 1, 100);
+        map.insert(bias_key(other, None), (0, 0), 2, 10);
+        assert_eq!(map.forget(scales), 100);
+        assert_eq!(
+            map.lookup(&bias_key(bias, Some(scales)), (0, 0)),
+            BiasFound::Absent
+        );
+        assert_eq!(
+            map.lookup(&bias_key(other, None), (0, 0)),
+            BiasFound::Hit(2)
+        );
+        map.insert(bias_key(bias, Some(scales)), (0, 0), 1, 100);
+        assert_eq!(map.forget(bias), 100);
+        assert_eq!(map.forget(bias), 0);
     }
 
     #[test]

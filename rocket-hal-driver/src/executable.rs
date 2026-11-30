@@ -1392,6 +1392,9 @@ pub struct RocketExecutable {
     /// executable format would carry N functions/entry points; this
     /// placeholder only ever has one.
     pub shape: UkernelShape,
+    /// The planning `command_buffer::dispatch` repeats for every recording
+    /// of this executable, keyed by push constants (`plan_memo`).
+    pub plans: crate::plan_memo::PlanMemo,
 }
 
 unsafe fn cast(executable: *mut iree_hal_executable_t) -> *mut RocketExecutable {
@@ -1405,6 +1408,7 @@ pub fn create(shape: UkernelShape) -> *mut iree_hal_executable_t {
             vtable: &VTABLE as *const _ as *const std::ffi::c_void,
         },
         shape,
+        plans: crate::plan_memo::PlanMemo::default(),
     });
     Box::into_raw(executable) as *mut iree_hal_executable_t
 }
@@ -1419,6 +1423,15 @@ pub fn create(shape: UkernelShape) -> *mut iree_hal_executable_t {
 /// created by this module's `create` and still live.
 pub unsafe fn shape(executable: *mut iree_hal_executable_t) -> *const UkernelShape {
     unsafe { &(*cast(executable)).shape }
+}
+
+/// The executable's plan memo (`plan_memo`).
+///
+/// # Safety
+///
+/// As [`shape`].
+pub unsafe fn plans(executable: *mut iree_hal_executable_t) -> *const crate::plan_memo::PlanMemo {
+    unsafe { &(*cast(executable)).plans }
 }
 
 unsafe extern "C" fn destroy(executable: *mut iree_hal_executable_t) {

@@ -1,9 +1,11 @@
 # QDQ BERT-base at 128: where the 90 ms went, and the levers measured since
 
-> **Final state (2026-11-29, main `3ecf7b4`): 55.4 ms, and a fair CPU
-> baseline of 1.27x.** Levers 3a, 2, 3 and 1 are done (89.8 -> ~55.5 ms;
-> each lever's section says what it was gated against), and "Projection placement, measured" at the end keeps all 72 projections on
-> the NPU. Open: levers 2b, 4, 5, 6, 7. Everything above "Lever 3a, measured"
+> **Final state (2026-11-30): 53.4 ms, and a fair CPU baseline of 1.31x.**
+> Levers 3a, 2, 3 and 1 are done (89.8 -> ~55.5 ms; each lever's section
+> says what it was gated against), and "Projection placement, measured"
+> keeps all 72 projections on the NPU. Lever 6 (the cached bias block and
+> plan, "Lever 6, measured" at the end) took 55.5 to 53.4 ms, bit-identical.
+> Open: levers 2b, 4, 5, 7. Everything above "Lever 3a, measured"
 > is the 2026-11-28 profile at 89.8 ms and is **historical**: its 89.8 ms and
 > **7.5x** figures are against a CPU arm without IREE's int8 ukernel. The fair
 > NPU-against-CPU figure is 55.4 ms against 70.1 ms (`--no-offload
@@ -274,7 +276,7 @@ cosine of the CPU arm (0.9878).
 | 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | **Done: -3.3 to -4.2 ms measured, bit-identical** (see "Lever 3a, measured" below) |
 | 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | A spec or pass rewrite; the numerics are table-exact |
 | 5 | Fold the Q/K/V bias into the NPU requant; the head split becomes layout only | -3 to -3.5 | 36 dispatches, 3.5 ms [measured] | One rounding fewer, so the cosine gate applies |
-| 6 | Cache the constant bias pack and the per-site record | -3 to -4 | `pack.bias` 2.0 + `record` 2.8 [measured] | Driver; COMPILER_ROADMAP §4 |
+| 6 | Cache the constant bias pack and the per-site record | -3 to -4 | `pack.bias` 2.0 + `record` 2.8 [measured] | **Done: -2.2 ms measured, bit-identical** (see "Lever 6, measured" below). `record` was 1.7 ms by then, and only its planning is constant |
 | 7 | One dispatch per LayerNorm instead of two | ~-1 | | IREE dispatch formation |
 
 **Measured non-levers:**
@@ -1001,7 +1003,9 @@ devices.
   The 7.5x figure was against the CPU without the ukernel.
 - **What would change the answer:** the NPU's own host cost. Of its 0.079 ms
   of host time per 768-wide call, `pack.bias` is 0.019 ms. That is 2.0 ms per
-  inference, rebuilding a constant (lever 6).
+  inference, rebuilding a constant (lever 6). *Done 2026-11-30: lever 6*
+  *removed it and the planning in `record`; the lead is 53.4 against*
+  *70.1 ms, 1.31x.*
 
 Lever 6 widens the NPU's lead. Nothing measured here narrows it except a
 faster CPU kernel, and the A76 has no i8mm.
@@ -1018,3 +1022,136 @@ faster CPU kernel, and the A76 has no i8mm.
 Arms were compiled with `rocket-compiler compile ... --int8-data-tiling all
 --place 'cpu int8 nodes: <globs>'`. The profiling builds add the three
 `--iree-flag`s of "How it was measured".
+
+## Lever 6, measured (2026-11-30)
+
+**What was rebuilt every dispatch.** Sized on the board first, at `main`
+`528d36e` (55.8 ms), `ROCKET_PROFILE` over 91 inferences:
+- `pack.bias` was 2.0 ms per inference, 0.028 ms a call (0.067 ms on FFN
+  up's 3072 lanes). A throwaway A76 micro-benchmark put the BS packer itself
+  at 0.3-1.0 us a call. Nearly all of the phase was the `FINI_BO` that
+  flushed a freshly written block for the device, every dispatch.
+- `record` was 1.83 ms per inference, 0.025 ms a call. The part of it that
+  depends only on the shape -- `resolve_shape`'s trial plan, the row-major
+  plan and `programs()` -- measured 3.5 us a call on the 768-wide
+  projections and 5.7 us on FFN down. The rest of `record` depends on this
+  dispatch's buffers (below), so the lever's estimate of 3-4 ms was high: its
+  `record` half was mostly not constant.
+
+**The change** (`rocket-hal-driver`):
+- **The bias block is cached per site and context** (`command_buffer::
+  stage_bias`, `weight_cache::BiasKey`), in the same cache, budget and
+  `forget` path as the coefficients. That block is the fp16 bias widened to
+  BRDMA's 32-bit operands, or the int8 BS plane with its per-channel
+  multiplier and shift lanes. The key holds the bias binding, the
+  per-channel scale binding and every argument the packer reads: channels,
+  padded channels, precision, both scales' bit patterns, the weight zero
+  point and the byte length. A hit needs both bindings' write generations
+  unchanged. Destroying either binding drops the entry. Nothing is cached
+  when an op already recorded on the command buffer writes either binding.
+  A miss packs, flushes and publishes. A hit binds the block, runs no
+  packer, and the pre-submit sync skips its handle: it was flushed once, and
+  nothing writes it after publication.
+- **Fan-out siblings hold their own window** (`ReplicaBias`). A tile
+  fan-out's sibling holds the whole block, and a channel-split one (P11)
+  holds its slices' BS entries. Each is keyed by context and window, and
+  copied and synced once per generation, as the coefficient windows are.
+  Before this the window was copied every dispatch.
+- **Each executable memoizes its sites' plans** (`plan_memo.rs`), keyed by
+  the push-constant bytes: the resolved shape, the row-major plan, the
+  `ConvPlan` or `fc::Plan`, and the unrelocated register programs (the
+  staged accumulator layout too). P11's fan-out splits are memoized per job
+  count with the site. One executable serves many sites with different runtime
+  quantization: BERT's `768 -> 768` executable serves 48. So the memo keeps
+  every word, up to 1024, and starts over past that. A runtime shape change
+  is a new word, so it is planned afresh.
+- `weight_cache::forget` runs on every IREE buffer destroy. It now returns
+  at once for a buffer no entry was packed from, instead of scanning both
+  maps.
+
+**What still runs per dispatch, and why:**
+- Copying the cached programs and binding their four addresses
+  (`relocate`, row-major placement). The scratch buffers come from a pool
+  and differ per command buffer, and IREE re-records every inference.
+- Allocating the input-packing, output and regcmd scratch (pool hits).
+  These are per dispatch because command buffers can be in flight at once.
+- Chaining (`chainable_cube`) and dense-read bookkeeping, which depend on
+  what else this command buffer recorded.
+- Fan-out context choice and replicas, which depend on the pool's state.
+- Retaining bindings, which the HAL contract requires.
+- The cache lookups themselves: a hash under a mutex, plus the generation
+  reads.
+
+`ROCKET_BIAS_CACHE=0` and `ROCKET_PLAN_MEMO=0` restore the old behaviour.
+`ROCKET_BIAS_CACHE=verify` packs anyway on a hit and fails with DATA_LOSS on
+any byte difference from the cached block.
+
+**Correctness.** Each model ran three calls in one process through a wrapper
+module, so call 1 misses every cache and calls 2-3 hit. Three arms: the
+pre-change runtime, the new one, and the new one with
+`ROCKET_BIAS_CACHE=verify`. Every output of every call was byte-identical
+across arms (atol = rtol = 0), both before and after rebasing onto #202:
+- QDQ BERT 128;
+- ResNet50 QDQ, per-tensor and per-channel;
+- MobileNetV2 QDQ per-channel;
+- ResNet50 fp16 and BLIP fp16;
+- Qwen3-0.6B decode at `ROCKET_NPU_CORES=3 ROCKET_PLACEMENT=home`, also with
+  `ROCKET_PLAN_MEMO=0`, and at one core.
+
+Host tests cover the invalidation rules:
+- a write to either source binding;
+- a different constant, scale, channel count, padding, context or window;
+- destroying either source;
+- a runtime-shape change re-planning a site;
+- every packer argument reaching the key.
+
+**Timing.** Interleaved `iree-benchmark-module` medians of 10, alternating
+which arm runs first. Governor `performance`, NPU 600 MHz, cpus 4-7, NPU
+IRQs on cpu6. A run that overlapped any other process holding
+`/dev/accel` was discarded and repeated. Base is `main` `19832be` (#202)
+for the first three rows and `528d36e` for the rest.
+
+| model | before (ms) | after (ms) | |
+|---|---|---|---|
+| QDQ BERT 128 | 55.6, 55.4, 55.6, 55.4 | **53.4, 53.2, 53.5, 53.4** | -2.2 ms |
+| MobileNetV2 QDQ per-channel | 8.62, 9.26, 8.62, 9.92 | 9.02, 8.45, 7.79, 8.18 | about -0.5, noisy |
+| Qwen3 decode, N=3 home | 84.5, 84.3, 85.9, 89.3 | 81.8, 82.3, 89.1, 81.6 | about -3, inside the spread |
+| ResNet50 fp16 | 43.0, 43.1, 43.3 | 43.5, 43.2, 42.5 | flat |
+| ResNet50 QDQ per-tensor / per-channel | 16.8-17.6 | 16.2-18.5 | bimodal on both, as before |
+| BLIP fp16 | 748, 731, 739 | 735, 736, 742 | flat |
+
+`ROCKET_PROFILE`, before -> after, per call. Qwen3 is against `19832be`,
+the rest against `528d36e`; "refused" counts the recorded-writer refusals:
+
+| model | `record` | `pack.bias` calls | bias cache |
+|---|---|---|---|
+| QDQ BERT | 0.023 -> 0.017 ms | all -> 72 (one per site) | 10008 hit, 0 refused |
+| ResNet50 fp16 | 0.026 -> 0.012 ms | all -> 214 | 8480 hit, 161 refused |
+| ResNet50 QDQ per-channel | 0.032 -> 0.026 ms | all -> 54 | 22140 hit |
+| MobileNetV2 QDQ per-channel | 0.023 -> 0.011 ms | all -> 53 | 42400 hit |
+| BLIP fp16 | 0.147 -> 0.120 ms | 1710 -> 492 | 1218 hit, 270 refused |
+| Qwen3 decode N=3 | 0.242 -> 0.229 ms | 1970 -> 772 | 3596 hit, 600 refused |
+
+On BERT, per inference: `pack.bias` 2.0 -> ~0 ms and `record` 1.65 ->
+1.19 ms, about 2.5 ms of host time for the 2.2 ms of wall.
+
+**Why ResNet50 fp16 and BLIP do not move.** Their host phases fell by about
+0.8 ms and 0.5 ms per inference. On ResNet50 fp16 that is under 2% of
+43 ms, and it overlaps the NPU. On BLIP it is under 0.1% of 735 ms.
+
+**The refusals are a finding.** On Qwen3, BLIP and part of ResNet50 fp16 the
+bias binding is written by an op recorded earlier on the same command buffer
+[hypothesis: the zero bias of a bias-less matmul, filled per inference]. The
+generation check cannot see a write that has not run yet, so those sites
+pack every dispatch, as before. That is the remaining `pack.bias` on those
+models. Recognising a recorded constant fill as a constant would let them
+hit too.
+
+**Reproducing.** Board directory `orangepi:~/p14-lever6/`:
+- `rt/{base,base2,new,final}` are the runtimes;
+- `gate.sh MODEL ARM...` runs the 3-call bit-exact gate (`loop_*.vmfb`, made
+  with `iree-compile` from the `module.main_graph` signatures);
+- `ab.sh ROUNDS REPS args.MODEL ARM...` runs the interleaved timing;
+- `prof.sh` runs the profiles;
+- `gate/` and `prof.*` hold the outputs.
+

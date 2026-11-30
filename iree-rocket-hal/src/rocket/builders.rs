@@ -115,6 +115,10 @@ impl<R: RegisterMeta> Register<R> {
     }
 }
 
+/// One register write: `[Domain:8][Value:32][Offset:16]`. Plain data, so
+/// a planned program can be kept and copied (the driver memoizes them per
+/// executable, P14 lever 6).
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RegCmd(pub u64);
 
 impl RegCmd {

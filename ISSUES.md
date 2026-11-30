@@ -49,7 +49,7 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 |---|---|---|---|---|
 | 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs; at more than one context every matmul of 1 MiB+ is also split one slice run per core, and the slices fan out with per-core resident weights (2026-11-30), exact; at `ROCKET_NPU_CORES=3 ROCKET_PLACEMENT=home` Qwen3 decode 147 -> 88 ms, prefill 703 -> 604, BLIP 739 -> 681. Next: decide the N>1 placement default (re-measure ViT, MobileNetV2, QDQ BERT) |
 | 2 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Answered 2026-11-29: the `lm_head` on the CPU was 1.39 s of it; offloaded (P11) SmolLM2 is 376 ms at N = 1, half of Qwen3's 697. Close, or keep for eager attention / `slow_memcpy` |
-| 3 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
+| 3 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-534) | S3 | QDQ BERT levers 2b, 4, 5, 7 | Lever 6 done 2026-11-30 (55.5 -> 53.4 ms, bit-exact on 7 models). Next: lever 4 or 5 (3-4 ms each); 2b is the large, uncertain one |
 | 4 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
 | 5 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
 | 6 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
@@ -651,8 +651,10 @@ and `conv::relocate_windowed` binds a job's addresses relative to them.
   cache's 195 MiB peak). The source is the home packing, or the compiled
   binding when `weights_packed`. A split stays home when a recorded op
   writes that binding first, or when the cache is off.
-- **Bias and input** are copied per dispatch: the BS window, and the whole
-  (small) input.
+- **Bias and input.** The whole (small) input is copied per dispatch. The BS
+  window was too until P14 lever 6 (2026-11-30): it is now resident like
+  the coefficients, in `weight_cache` under the sibling's context and
+  window, copied and synced once per generation of the bias binding.
 - **Output.** On the cube writer a sibling writes its window of whole
   surfaces. On the row-major writer it writes into a whole-size buffer at
   the rows' own offsets. Before compaction its runs are copied into the home
@@ -860,24 +862,47 @@ been measured.
 
 ---
 
-## P14 (S3) — QDQ BERT levers still open, about 3-4 ms each of 55.4
+## P14 (S3) — QDQ BERT levers still open, about 3-4 ms each of 53.4
 
-QDQ BERT-base at 128 went 89.8 -> 55.4 ms through levers 3a, 2, 3 and 1
+QDQ BERT-base at 128 went 89.8 -> 55.4 ms through levers 3a, 2, 3 and 1,
+and -> 53.4 ms through lever 6
 ([qdq-bert-profile.md](agent-docs/qdq-bert-profile.md), final state at the
-top); its fair CPU baseline is 70.1 ms, a 1.27x lead. The levers that remain,
-with the table's own estimates:
+top); its fair CPU baseline is 70.1 ms, a 1.31x lead. The levers, with the
+table's own estimates:
 
 | lever | est. | basis | note |
 |---|---|---|---|
-| 6. Cache the constant bias pack and the per-site record | -3 to -4 ms | `pack.bias` 2.0 + `record` 2.8 ms [measured] | Driver work; **helps every model**; COMPILER_ROADMAP section 4 |
+| 6. Cache the constant bias pack and the per-site record | -3 to -4 ms | `pack.bias` 2.0 + `record` 2.8 ms [measured] | **Done 2026-11-30: -2.2 ms, bit-exact** (below) |
 | 4. Softmax with an int8 exp table | -3 to -4 ms | 20 cycles per element today -> ~8 [projection] | A spec or pass rewrite; the numerics are table-exact |
 | 5. Fold the Q/K/V bias into the NPU requant | -3 to -3.5 ms | 36 dispatches, 3.5 ms [measured] | One rounding fewer, so the cosine gate applies. Related: P15's head-split gather |
 | 2b. GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18 ms | [projection] | The int8 requant-path LUT is uncharacterized [hypothesis]; needs bias fold and int8 NPU->NPU chaining |
 | 7. One dispatch per LayerNorm instead of two | about -1 ms | | IREE dispatch formation |
 
-Lever 6 is first because it does not depend on the model: the same constant is
-rebuilt every inference everywhere. Lever 2b is the large one and the least
-certain.
+**Lever 6, done (2026-11-30).** Measured in
+[qdq-bert-profile.md](agent-docs/qdq-bert-profile.md), "Lever 6, measured".
+- **Bias block.** Each site's packed bias block (fp16 widened, or the int8 BS
+  plane with its per-channel lanes) is cached per context in `weight_cache`.
+  The key is every packer argument plus both source bindings; a hit needs
+  both bindings' generations unchanged, and destroying either binding drops
+  it. A hit is flushed once, not every dispatch.
+- **Fan-out windows.** Each fan-out sibling holds its own window of the block.
+- **Plan memo.** Each executable memoizes its sites' plans and unrelocated
+  programs by push-constant word (`plan_memo.rs`).
+- **Results.** QDQ BERT goes 55.5 -> 53.4 ms: `pack.bias` 2.0 ms -> ~0, and
+  `record` 0.023 -> 0.017 ms a call. Outputs are byte-identical over three
+  in-process calls on BERT, ResNet50 QDQ (per-tensor and per-channel),
+  MobileNetV2 QDQ, ResNet50 fp16, BLIP and Qwen3 decode at N=3. MobileNetV2
+  int8 and Qwen3 decode read about 0.5 and 3 ms faster, inside their spread;
+  ResNet50 fp16 and BLIP are flat. Their host phases fell by under 1 ms.
+- **Why the estimate was high.** By `528d36e` `record` was 1.8 ms, not 2.8,
+  and only about a fifth of it (the planning) is constant. The rest depends
+  on this dispatch's buffers.
+- **Open finding.** On Qwen3, BLIP and part of ResNet50 fp16 the bias binding
+  is written by an op recorded earlier on the same command buffer (likely a
+  per-inference zero fill), so the cache refuses those sites and they still
+  pack every dispatch.
+
+Lever 2b is the large remaining one and the least certain.
 
 **Measured non-levers** (do not retry): `ROCKET_NPU_CORES=3` is +9 ms
 (every dispatch is serial); `cortex-a76` alone is in the noise once lever 1

@@ -47,6 +47,7 @@ pub mod event;
 pub mod executable;
 pub mod executable_cache;
 pub mod file;
+pub mod plan_memo;
 pub mod pool;
 pub mod pool_backend;
 pub mod profile;

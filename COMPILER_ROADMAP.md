@@ -428,6 +428,19 @@ reject. What remains unique to section 4 is register-program equality as a
 identity in the executable. Those are the honest reasons to build it. Its
 performance case is not one, and it should not be sold on `record` again.
 
+**2026-11-30: the runtime half is done at runtime.** P14 lever 6
+(`rocket-hal-driver/src/plan_memo.rs`) memoizes each site's resolved shape,
+plan and unrelocated register programs per executable, keyed by its
+push-constant word. A static site is therefore planned once per process, and
+each dispatch only copies and relocates. Measured `record` per call:
+- QDQ BERT, 0.023 -> 0.017 ms;
+- ResNet50 fp16, 0.026 -> 0.012 ms;
+- MobileNetV2 QDQ, 0.023 -> 0.011 ms.
+
+All bit-identical. Serializing the plan would now remove nothing at runtime
+beyond the first recording of each site. This section's remaining value is
+the non-performance one named above.
+
 First preserve the current execution model: one logical Rocket dispatch owns
 multiple standalone hardware jobs. Serialize the selected static plan with the
 executable rather than immediately introducing an MLIR dispatch per tile.

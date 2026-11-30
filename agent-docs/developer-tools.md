@@ -618,6 +618,23 @@ safe. Three knobs:
 | `ROCKET_WEIGHT_CACHE=verify` | Pack anyway on a hit and compare against the cached bytes the regcmd reads, failing loudly on any difference. |
 | `ROCKET_WEIGHT_CACHE_MB=N` | Byte budget, default 256 MiB plus 512 MiB per sibling NPU context. |
 
+Two more record-time constants are kept across inferences (ISSUES.md P14
+lever 6). Each site's packed bias block -- fp16 bias widened to BRDMA's
+32-bit operands, or the int8 BS plane with its per-channel multiplier and
+shift lanes -- lives in the same cache, under the same budget, and is
+flushed once rather than packed and flushed every dispatch; on a fan-out
+each sibling context holds its own window of it. The report's `bias cache`
+line counts hits. Each executable also memoizes its sites' plans and
+unrelocated register programs by push-constant word, so a dispatch only
+copies and relocates them (`plan memo` line;
+`rocket-hal-driver/src/plan_memo.rs`).
+
+| Variable | Effect |
+|---|---|
+| `ROCKET_BIAS_CACHE=0` | Pack each dispatch's bias block into scratch, as before. |
+| `ROCKET_BIAS_CACHE=verify` | Pack anyway on a hit and compare against the cached block, failing loudly on any difference. |
+| `ROCKET_PLAN_MEMO=0` | Re-resolve and re-plan every dispatch. |
+
 The driver's host-side work is memory-bound, so on a big.LITTLE part it runs
 several times slower on the little cluster -- 52.4 ms against 13.8 ms for
 MobileNetV2 fp16's layout transforms on RK3588. The NPU worker thread that
