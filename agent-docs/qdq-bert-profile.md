@@ -10,7 +10,9 @@
 > from 71.6 to 67.9 ms. Lever 5 (the Q/K/V bias and head-split scale folded
 > into the NPU requantization, "Lever 5, measured") took 50.9 to 48.9 ms. It
 > is not bit-identical: it drops one rounding, so the output moves closer to
-> f32 and slightly away from ORT's QDQ. Open: levers 2b, 7. Everything above "Lever 3a, measured"
+> f32 and slightly away from ORT's QDQ. Lever 2b's hardware question is
+> answered ("Lever 2b, step one, measured"): the DPU LUT runs bit-exact inside
+> the requantized convolution; the rest of 2b is planned there. Open: levers 2b, 7. Everything above "Lever 3a, measured"
 > is the 2026-11-28 profile at 89.8 ms and is **historical**: its 89.8 ms and
 > **7.5x** figures are against a CPU arm without IREE's int8 ukernel. The fair
 > NPU-against-CPU figure is 55.4 ms against 70.1 ms (`--no-offload
@@ -276,7 +278,7 @@ cosine of the CPU arm (0.9878).
 |---|---|---|---|---|
 | 1 | Attention matmuls on IREE's data-tiled int8 ukernel (`+dotprod`) | **-11 to -13** | 3.9x standalone [measured] on 18.4 ms | **Done: -14.4 ms measured, bit-identical** (see "Lever 1, measured" below). Data tiling was off, and `generic` has no int8 tile |
 | 2 | GELU as an int8 lookup table (CPU) | -9 to -10 | LUT dispatch 0.195 vs 1.04 ms per call [measured] | **Done, per-channel table: -8.9 ms measured** (see "Lever 2, measured" below) |
-| 2b | ...or GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18 | 12.5 + FFN-up `compact` 3.2 + FFN-down `pack.input` 3.0 + 12 crossings [projection] | The int8 requant-path LUT is uncharacterized [hypothesis]. Needs the bias fold and int8 NPU->NPU chaining. |
+| 2b | ...or GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18; **-5 to -6 at 48.9 ms** | 12.5 + FFN-up `compact` 3.2 + FFN-down `pack.input` 3.0 + 12 crossings [projection]; levers 2 and 3 have since taken most of it | **Step one done: the LUT runs inside the requantized convolution's DPU pass, bit-exact against the CPU table with node-aligned tables, < 0.01 of a step off between nodes** (see "Lever 2b, step one, measured" below). The rest (ABI, compiler fold, driver) is multi-day and is planned there |
 | 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | **Done: -9.0 ms measured, bit-identical** (see "Lever 3, measured" below) |
 | 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | **Done: -3.3 to -4.2 ms measured, bit-identical** (see "Lever 3a, measured" below) |
 | 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | **Done: -2.7 ms measured (-30 ms at 384), bit-identical** (see "Lever 4, measured" below). The table is `[row max x code]`, 256 KiB: a 256-entry one is not bit-exact. 10.4 cycles per element remain |
@@ -1480,3 +1482,116 @@ fold the transpose into the pack.
 The ORT references are `ref/{qdq,f32}.{mask,mask100,384}.npy` in this
 session's scratchpad. They come from `bert_qdq_128.onnx` /
 `bert_qdq_dyn.onnx` and the survey's `bert_base.f32.onnx`.
+
+## Lever 2b, step one, measured (2026-11-30)
+
+**The question.** Lever 2b puts GELU into FFN up's own DPU pass, so the NPU
+writes GELU's int8 codes and FFN down reads them with no CPU dispatch and no
+submission in between. Everything rests on one untested hardware behaviour
+[hypothesis until now]: the DPU LUT running inside a requantized int8
+convolution. Every LUT this project runs is a standalone flying-mode DPU
+task, and the vendor runtime never fuses one into a convolution
+(`activation.rs`).
+
+**The probe.** `iree-rocket-hal/tests/conv_requant_lut_gelu_hw.rs`, behind
+`--features hardware-characterization`. A 1x1 convolution at `Cin` 1 with
+coefficient 1 makes the accumulator at each of 256 pixels that pixel's input
+byte, so one 16x16 job sweeps every int8 code. The BS plane is the production
+one (`pack_int8_bias_to_bs`, bias `-zp_in`). The shipped `conv_2d_tile`
+program is then patched, register by register, into the standalone LUT
+task's recipe:
+- BN multiplies by `s_in * K`, which lands `x = (code - zp_in) * s_in` at
+  `x * K` in the LUT's fixed domain `[-16384, 16384]`;
+- EW runs with only the LUT engaged, its LE/LO tables
+  `round(GELU(x_fixed / K) / R * 32768)`;
+- OUT_CVT multiplies the Q15 result by `R / (32768 * s_out)` and adds
+  `zp_out`.
+
+The quantization parameters are the 12 FFN-up-output and GELU-output pairs of
+the ORT-optimized `bert_qdq_128.onnx`. The oracle is lever 2's CPU table:
+dequantize, GELU one f32 op at a time with `erff`, quantize half to even.
+
+**Results** [measured], orangepi, one job per layer:
+
+| test | what it checks | result |
+|---|---|---|
+| `unpatched_requant_applies_the_bias` | the harness: the shipped program with `s_in / s_out` | 0 and 1 of 256 differ, the 1 an exact tie (half away from zero vs even) |
+| `identity_table_validates_the_gain_bookkeeping` | `f(x) = x` through the patched program | the same codes as unpatched, ties only |
+| `continuous_gelu_misses_only_near_ties` | GELU table, `K = 16384 / edge`, inputs between nodes | **8 of 3072** codes differ, each by 1, each within **0.0086** codes of a rounding boundary |
+| `node_aligned_gelu_is_bit_exact` | `K = 32 / s_in`: every code on a table node | **0 of 3072**, atol = rtol = 0 |
+
+- **The LUT works inside the convolution's DPU pass.** With nodes on the
+  input codes it reproduces the CPU table code for code on all 12 layers.
+  Between nodes the table's own error is under 0.01 of an output step, so
+  the only codes it moves sit on a rounding boundary of the exact GELU.
+- **The domain edges behave.** Layer 9 reaches `x = -27.6`, past the LE
+  table's edge. The flat underflow clamp returns `GELU(edge) = 0` there, as
+  `QuantizeLinear` would.
+- **Harness trap.** `BsEntry::default()`'s `constant` of 128 is added to
+  every coefficient. With coefficient 1 that is a gain of 129, not the 128
+  that `Multiplier::for_unit_bs` divides by: the slope came out 129/128 high,
+  and a bias landed at 1/129 of its value. With the production plane
+  (`constant = -weight_zero_point = 0`) the BS gain is exactly 1.
+
+**Where 2b stands at 48.9 ms** [projection]. The -16 to -18 ms estimate was
+made at 89.8 ms. Levers 2 and 3 have since taken most of it: the GELU table
+dispatch is 0.39 ms a call (about 4.7 ms per inference), and with row-major
+int8 in and out (lever 3) FFN up's `compact` and FFN down's `pack.input` are
+small. What 2b can still remove:
+- the GELU dispatch, about 4.7 ms;
+- one submission per layer, since FFN up and FFN down become consecutive NPU
+  dispatches: 12 x about 0.09 ms, about 1.1 ms;
+- against that, about 1030 extra register writes (the LUT tables) per FFN-up
+  task.
+
+So about -5 to -6 ms, 48.9 -> about 43-44 ms.
+
+**Why it stops here.** The rest is multi-day: an ABI change, a compiler
+pattern with a compile-time table, a driver builder change, and a compiler
+library rebuild. The plan, in order:
+
+1. **HAL.** Give `conv::Shape` a LUT epilogue (the table's 1026 entries, `K`,
+   `R`) and have `conv_2d_tile` emit BN-mul + EW-LUT + the table block in
+   place of the twelve zeroed LUT writes. Port this probe to the production
+   builder, and add a case on the row-major `M x 1` path with BERT's
+   per-channel multiplier and shift lanes, in the style of
+   `int8_row_major_matmul_hw.rs`. Check whether the table survives from one
+   task to the next in a job. If it does not, every FFN-up tile reloads it.
+2. **Schema and driver.** `Conv2DDef` carries the table, an ABI bump.
+   Admission accepts a LUT epilogue on the requantized matmul path only. The
+   driver passes it through to the HAL.
+3. **Compiler.** A `FoldGeluEpilogue` in `rocket-fuse-qdq-conv`, ahead of
+   `FuseQdqMatmul`, in the shape of lever 5's `FoldProjectionBias`. The
+   imported chain is `Q2(GELU(DQ1(Q1(x @ W)) + b[c]))` (`bq_static.mlir`:
+   the bias is f32, per channel, after the projection's Q/DQ). It becomes
+   `Q2(GELU-LUT(x @ W + DQ(round(b / (sx * sw[c])))))`. The table is
+   computed at compile time over `[x_min, y_max]`, with `y_max =
+   (127 - zp2) * s2`. Past `y_max` the output saturates anyway. It is
+   offload-only like lever 5: under `rocket.no_npu` the CPU keeps lever 2's
+   table. Lever 2's tabulate pass must not then fire on the folded form.
+4. **Chaining.** FFN up's row-major `[M, N]` output is FFN down's row-major
+   input (lever 3). Check that nothing is left between them, so the two
+   become one submission, and that the driver's producer-cube chaining (P2.2)
+   covers int8.
+5. **Gate and measure.** As for lever 5: cos against f32 and against ORT-QDQ
+   with the full and partial masks, symbolic 1:512 at 128 and 384, and the
+   other surveyed models byte-identical.
+
+**Numerics of the fused form.** It is not bit-exact against today's output,
+for the same reason lever 5 is not: `Q1` is dropped, so the GELU sees `x @ W
++ b` unrounded. The LUT's error on top of that is the < 0.01-step
+interpolation error measured above. Reproducing today's two roundings would
+need BS to requantize to `Q1`'s integer codes and BN to add a per-channel
+`b[c] / s1` plane. The input lattice would then differ per channel, so a
+node-aligned exact table is impossible there too. Accept the one rounding
+fewer, as lever 5 did.
+
+**Reproducing.**
+
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+      cargo test -p iree-rocket-hal --target aarch64-unknown-linux-gnu --release \
+        --features hardware-characterization --test conv_requant_lut_gelu_hw --no-run
+    ./conv_requant_lut_gelu_hw-<hash> --ignored --nocapture --test-threads=1
+
+`ROCKET_LUT_DUMP=1` prints the identity and unpatched transfers code by code.
+Board copy: `orangepi:~/p14-2b/lutgelu`.
