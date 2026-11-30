@@ -362,7 +362,27 @@ fn execute_case_output(
         }
         None => ConvPlan::new(fixture.shape, fixture.case.kernel),
     };
+    let plan = match forced_channel_split() {
+        Some(jobs) => {
+            let split = plan
+                .try_split_output_channels(jobs)
+                .expect("ROCKET_CHANNEL_SPLIT_JOBS: the plan refuses the split");
+            println!("  channel slices: {:?}", split.channel_slices());
+            ConvPlan::from(split)
+        }
+        None => plan,
+    };
     execute_case_output_with_plan(file, fixture, plan)
+}
+
+/// `ROCKET_CHANNEL_SPLIT_JOBS=<n>` re-plans every case as at least `n`
+/// output-channel slices (`ConvPlan::try_split_output_channels`), the split
+/// the driver's fan-out policy makes of a GEMV inside one job's channels
+/// (ISSUES.md P11). Every job still runs on this one file, so it checks the
+/// slice programs' addressing, not the fan-out.
+fn forced_channel_split() -> Option<u32> {
+    let jobs = std::env::var("ROCKET_CHANNEL_SPLIT_JOBS").ok()?;
+    Some(jobs.parse().expect("ROCKET_CHANNEL_SPLIT_JOBS=<jobs>"))
 }
 
 /// `ROCKET_CBUF_SPLIT=<data>/<weight>` forces every case's CBUF partition,
@@ -2094,6 +2114,10 @@ fn dense_coefficient_vgg_blocks_match_oracle() {
 /// at every kernel size -- it is not an int8 pattern. Before reading any
 /// sweep result as a shape result, **run the same pattern at a shape already
 /// known good**; at int8 that is 1x1 or 3x3, which the ladders gate.
+///
+/// `ROCKET_CHANNEL_SPLIT_JOBS=<n>` re-plans each case as at least `n`
+/// output-channel slices, the split the driver's fan-out policy makes of a
+/// GEMV at `n` contexts (ISSUES.md P11); the slices still run on one file.
 ///
 /// `ROCKET_CBUF_SPLIT=<data>/<weight>` forces the CBUF partition, which is
 /// how to tell a shape short of feature banks from one wrong for another

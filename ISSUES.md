@@ -47,7 +47,7 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
-| 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs, and the slices fan out over the 3 cores with per-core resident weights (2026-11-29), exact; at `ROCKET_NPU_CORES=3 ROCKET_PLACEMENT=home` Qwen3 decode 146 -> 128 ms (head on CPU: 143), prefill 697 -> 670, SmolLM2 376 -> 348, BLIP flat. Next: channel-split decode's other GEMVs; decide the N>1 placement default |
+| 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs; at more than one context every matmul of 1 MiB+ is also split one slice run per core, and the slices fan out with per-core resident weights (2026-11-30), exact; at `ROCKET_NPU_CORES=3 ROCKET_PLACEMENT=home` Qwen3 decode 147 -> 88 ms, prefill 703 -> 604, BLIP 739 -> 681. Next: decide the N>1 placement default (re-measure ViT, MobileNetV2, QDQ BERT) |
 | 2 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Answered 2026-11-29: the `lm_head` on the CPU was 1.39 s of it; offloaded (P11) SmolLM2 is 376 ms at N = 1, half of Qwen3's 697. Close, or keep for eager attention / `slow_memcpy` |
 | 3 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
 | 4 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
@@ -726,16 +726,94 @@ rounds of five; the vmfbs are #196's. "N = 3" means
 - Artifacts: `survey/p11-fanout-2026-11-29/` (SmolLM2, new and base), and
   #196's `survey/qwen3-lmhead-split-2026-11-29/`.
 
+**Done 2026-11-30: matmuls inside one job's channels split by policy and fan
+out too.** Decode's other 196 matmuls were single-job N <= 4096 GEMVs: about
+880 MB of weights streamed on one core, 88 ms of the step. At more than one
+context the driver now re-plans such a matmul as one slice run per context
+(`split_for_fanout` in `command_buffer.rs`) and sends it down the fan-out path
+above unchanged. The pieces:
+
+- **Planner.** `Shape::output_channel_slices_at_least(jobs)` gives balanced
+  slices aligned to 32 channels, never narrower than 32 and never fewer than
+  the job limit already needs. Qwen3's widths go 352/352/320, 704/704/640 and
+  3 x 1024. `ConvPlan::try_split_output_channels` and
+  `fc::Plan::try_split_output_channels` re-plan with the same lowering. Every
+  slice is a shape the unsplit planner already makes, and its bytes are a
+  range of the same packed stream, so the compiler and the packing do not
+  change.
+- **Policy** (`fc::output_channel_fanout_jobs`): split into `contexts` jobs
+  when the coefficients are at least `FANOUT_MIN_WEIGHT_BYTES` (1 MiB) and the
+  precision splits output channels (fp16, requantized int8). There is **no
+  row cap**: splitting by output channel divides MACs as well as weight
+  traffic, so prefill and vision matmuls gain too (table below).
+- **Driver gate.** The split happens only when its slices can actually fan
+  out: slice fan-out on, the weight cache on, a cacheable coefficient source,
+  and every sibling's window resident or fitting the cache budget
+  (`weight_cache::resident_or_room`). A window the budget refuses would be
+  copied every dispatch, which costs more than the split saves, so the
+  dispatch keeps its unsplit plan. With one context nothing is split that was
+  not before, so `ROCKET_NPU_CORES=1` programs are unchanged.
+- **Cache budget.** The default is now 256 MiB plus 512 MiB per sibling (was
+  256 MiB per context). Qwen3 decode's sibling windows peak at 750 MiB, head
+  included, against the 768 MiB the old N = 3 default allowed.
+- **Knobs.** `ROCKET_SLICE_SPLIT=0` turns the policy off.
+  `ROCKET_SLICE_SPLIT_MIN_KB` overrides the floor. `ROCKET_SLICE_FANOUT=0`
+  turns both off.
+
+Gates on orangepi, at atol = rtol = 0:
+
+- **Compiled differential** (`tools/e2e_matmul_regression.py`, now 18 outputs
+  with `matmul_gemv_qwen3`, a 1x1024x2048 q_proj): all exact at
+  `ROCKET_NPU_CORES=1` and at 3 with `ROCKET_PLACEMENT=home`. At N = 3 the
+  policy splits the classifier (M 1, N 1001), vecmat, the 8x3584 and 8x4096
+  ceilings, ViT's MLP (M 197) and the new GEMV.
+- **HAL `onehot` read map**, forced through the split with
+  `ROCKET_CHANNEL_SPLIT_JOBS=3` (new in `conv2d_oracle_hw`). Exact at fp16 K
+  1024 and N 1024, 2048, 3072 and 1008 (padded last slice), at M 16 and at M
+  128 (2 tiles x 3 slices), and at int8 N 1024 and 3072. The unsplit N 2048
+  control was exact too.
+- **Models.** Qwen3 decode and prefill-128 logits and BLIP's output are
+  **byte-identical** (sha256) across seven configs: the P11 binary at N = 1
+  and N = 3 home; this one at N = 1, N = 3 home with the split on, off and
+  with all fan-out off; and N = 3 round robin.
+
+**Measured** (same board setup as above, the #196 vmfbs, median of three
+interleaved rounds of five; "N = 3" is `ROCKET_NPU_CORES=3
+ROCKET_PLACEMENT=home`):
+
+| model | N = 1 | N = 3, P11 fan-out | N = 3, split off | **N = 3, split on** |
+|---|---:|---:|---:|---:|
+| Qwen3-0.6B decode, P = 127 | 147 ms | 129 | 130 | **88.4 ms** (84.2 in the tuning run) |
+| Qwen3-0.6B prefill-128 | 703 | 668 | 674 | **604 ms** |
+| BLIP fp16 | 739 | 731 | 730 | **681 ms** |
+
+- **Decode** is 1.66x faster than at N = 1 and 1.46x faster than the head-only
+  fan-out. That is 11 tokens a second, against 2.3 on the CPU (444 ms, measured
+  2026-11-28). Under `ROCKET_PROFILE` the three contexts' NPU waits
+  are balanced (560 / 564 / 557 ms over 11 steps). The first call pays about
+  600 ms (270 before) to allocate and copy the siblings' windows.
+- **Prefill** gains another 64-70 ms and **BLIP** 50 ms. Both are the
+  no-row-cap result. In the tuning run a cap of `M` <= 16 left both flat (670
+  and 730 ms), while no cap gave 605 and 673.
+- **The floor.** A 256 KiB floor and the 1 MiB one split the same matmuls on
+  all three models. A 4 MiB floor, which leaves BLIP's 1.2 MB 768x768
+  projections whole, was 5 ms slower on BLIP. Nothing surveyed sits between
+  256 KiB and 1 MiB, so the floor is set by reasoning, not measured.
+- Some runs on the board took twice as long, with host-side time doubled as
+  well: 171-192 ms decode, at N = 1 too. They did not reproduce on demand.
+  The interleaved round medians absorb them. If a single run looks 2x off,
+  rerun it before believing it.
+- Artifacts: board `~/qwen3-lmhead-split-2026-11-29/{p127,pf,blip}/ibm-ss3`
+  and `irm-ss3`, and `~/p11-split-gemv/` (the probe and its logs).
+
 **Next step.** N = 3 still needs two knobs, `ROCKET_NPU_CORES=3` and
 `ROCKET_PLACEMENT=home`; round robin is a loss on every compiled model
 measured here. Making `home` the default at N > 1 wants a re-measure of the
-models M2 was tuned on (ViT, MobileNetV2), whose numbers predate 6.3. The
-bigger lever is the rest of decode: its other 196 matmuls are N <= 4096 GEMVs.
-They are single-tile, so nothing fans them out, and they stream about 880 MB
-of weights on one core: the 88 ms of NPU time the 2026-11-28 decode profile
-measured, about 60% of the step. Splitting them by output channel would reuse this path unchanged:
-`channel_slices` below the 4096 job limit, at a planner policy threshold. For M:
-nothing, until a model with compute-heavy matmuls past 4096 rows is surveyed.
+models M2 was tuned on (ViT, MobileNetV2), whose numbers predate 6.3. That
+re-measure now also covers the split policy, which changes every N = 3
+matmul of 1 MiB or more, int8 included. Only Qwen3 and BLIP were timed with
+it, and QDQ BERT, the int8 case, was not. For M: nothing, until a model with
+compute-heavy matmuls past 4096 rows is surveyed.
 
 ---
 

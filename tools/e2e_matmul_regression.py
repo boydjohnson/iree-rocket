@@ -239,6 +239,18 @@ func.func @matmul_lm_head_qwen3(%lhs: tensor<1x256xf32>, %rhs: tensor<256x151936
   return %0 : tensor<1x151936xf32>
 }
 
+// A Qwen3-0.6B decode q_proj: M = 1, K 1024, N 2048, 4 MB of coefficients.
+// One job's channels, so it is split only by the driver's fan-out policy
+// (P11, `fc::output_channel_fanout_jobs`): at ROCKET_NPU_CORES=3 three
+// slices of 704, 704 and 640 channels on the row-major writer, one per core.
+// At one context it is the unsplit plan.
+func.func @matmul_gemv_qwen3(%lhs: tensor<1x1024xf32>, %rhs: tensor<1024x2048xf32>, %init: tensor<1x2048xf32>) -> tensor<1x2048xf32> {
+  %0 = linalg.matmul
+      ins(%lhs, %rhs : tensor<1x1024xf32>, tensor<1024x2048xf32>)
+      outs(%init : tensor<1x2048xf32>) -> tensor<1x2048xf32>
+  return %0 : tensor<1x2048xf32>
+}
+
 // linalg.matvec: A[m,k] * y[k] -> z[m]. No matcher of its own --
 // rocket-expand-gemv-to-matmul raises it into a matmul with N = 1 -- so what
 // this gates is the raising, and specifically that the vector operand became
@@ -452,6 +464,9 @@ def write_compiled_fixture(work_dir: Path) -> None:
     np.save(work_dir / "qwen3_head_lhs.npy", ternary(rng, 1, 256))
     np.save(work_dir / "qwen3_head_rhs.npy", ternary(rng, 256, 151936))
     np.save(work_dir / "qwen3_head_init.npy", zeros(1, 151936))
+    np.save(work_dir / "gemv_qwen3_lhs.npy", ternary(rng, 1, 1024))
+    np.save(work_dir / "gemv_qwen3_rhs.npy", ternary(rng, 1024, 2048))
+    np.save(work_dir / "gemv_qwen3_init.npy", zeros(1, 2048))
 
     np.save(work_dir / "matvec_a.npy", ternary(rng, 197, 768))
     np.save(work_dir / "matvec_y.npy", ternary(rng, 768))
@@ -505,6 +520,7 @@ EXPECTED_FUNCTIONS = (
     "matmul_lm_head_blip",
     "matmul_lm_head_smollm2",
     "matmul_lm_head_qwen3",
+    "matmul_gemv_qwen3",
     "matvec",
     "vecmat",
     "mixed_matmul_then_matmul",
@@ -855,6 +871,13 @@ def build_cases(atol: float, rtol: float) -> list[Case]:
             "matmul_lm_head_qwen3",
             ("qwen3_head_lhs.npy", "qwen3_head_rhs.npy", "qwen3_head_init.npy"),
             ("matmul_lm_head_qwen3_out.npy",),
+            0.0,
+            0.0,
+        ),
+        Case(
+            "matmul_gemv_qwen3",
+            ("gemv_qwen3_lhs.npy", "gemv_qwen3_rhs.npy", "gemv_qwen3_init.npy"),
+            ("matmul_gemv_qwen3_out.npy",),
             0.0,
             0.0,
         ),

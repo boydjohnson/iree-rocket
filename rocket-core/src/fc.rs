@@ -194,6 +194,45 @@ pub fn row_major_writer_measured(precision: Precision) -> bool {
     matches!(precision, Precision::Fp16 | Precision::Int8(_))
 }
 
+/// Fewest coefficient bytes a matmul carries before
+/// [`output_channel_fanout_jobs`] splits it across cores.
+///
+/// Measured on orangepi 2026-11-30 at three contexts (ISSUES.md P11): a
+/// 256 KiB floor and this one split the same matmuls on Qwen3 and BLIP, and
+/// a 4 MiB floor, which leaves BLIP's 1.2 MB 768x768 projections whole, was
+/// 5 ms slower on BLIP. Below a megabyte a job is a few tens of
+/// microseconds of NPU time on one core, which the split's extra
+/// submissions and copies would eat.
+pub const FANOUT_MIN_WEIGHT_BYTES: u64 = 1 << 20;
+
+/// How many output-channel jobs to plan `shape` as when `contexts` NPU
+/// cores can run them at once: `contexts` (fewer when `N` has fewer
+/// [`conv::OUTPUT_CHANNEL_SLICE_ALIGN`]-channel slices), or 1 to leave the
+/// plan as it is.
+///
+/// Splitting by output channel divides a job's coefficient traffic and its
+/// MACs alike, so each of three cores streams and computes a third. An LLM
+/// decode step's GEMVs (`M` 1, Qwen3-0.6B's 196 of them 2-6 MB each) spend
+/// their NPU time reading weights one core at a time, and are the case this
+/// was written for. Each sibling holds its slices' coefficients resident
+/// (the driver's weight cache) and copies only the input and its BS window
+/// per dispatch, then its output is copied home. Those copies grow with
+/// `M`, but so does the work they split, and there is no row cap: at
+/// `M` 128 (Qwen3 prefill) and 577 (BLIP's vision tower) a cap of 16 left
+/// both flat while no cap took 10% off each. Only the precisions that split
+/// output channels at all ([`Precision::splits_output_channels`]).
+pub fn output_channel_fanout_jobs(shape: Shape, contexts: u32, min_weight_bytes: u64) -> u32 {
+    let weight_bytes =
+        u64::from(shape.k) * u64::from(shape.n) * u64::from(shape.precision.element_bytes());
+    if contexts < 2 || !shape.precision.splits_output_channels() || weight_bytes < min_weight_bytes
+    {
+        return 1;
+    }
+    contexts
+        .min(shape.n / conv::OUTPUT_CHANNEL_SLICE_ALIGN)
+        .max(1)
+}
+
 /// Standalone-job plan for a fully-connected operation: the FC shape and
 /// the convolution plan its height-one lowering resolves to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +316,17 @@ impl Plan {
             conv,
             row_major_output: true,
             transposed: true,
+        })
+    }
+
+    /// This plan with its output channels split into at least `jobs`
+    /// slices ([`ConvPlan::try_split_output_channels`]), same lowering;
+    /// `self` where the shape cannot split further. For the driver's
+    /// fan-out policy ([`output_channel_fanout_jobs`]).
+    pub fn try_split_output_channels(&self, jobs: u32) -> Result<Plan, PlanError> {
+        Ok(Plan {
+            conv: self.conv.try_split_output_channels(jobs)?,
+            ..self.clone()
         })
     }
 
@@ -614,6 +664,55 @@ mod tests {
             .unwrap()
             .with_depthwise();
         assert!(refuse(depthwise, KERNELS).is_none());
+    }
+
+    #[test]
+    fn fanout_policy_splits_weight_streaming_gemvs() {
+        let jobs = |m, k, n, precision, contexts| {
+            output_channel_fanout_jobs(
+                Shape::try_new(m, k, n, precision).unwrap(),
+                contexts,
+                FANOUT_MIN_WEIGHT_BYTES,
+            )
+        };
+        // Qwen3-0.6B decode: k/v 1024x1024, q 1024x2048, o 2048x1024,
+        // gate/up 1024x3072, down 3072x1024 -- all 2 MB or more.
+        for (k, n) in [
+            (1024, 1024),
+            (1024, 2048),
+            (2048, 1024),
+            (1024, 3072),
+            (3072, 1024),
+        ] {
+            assert_eq!(jobs(1, k, n, Precision::Fp16, 3), 3, "{k}x{n}");
+            // One context: never split, so N = 1 programs are unchanged.
+            assert_eq!(jobs(1, k, n, Precision::Fp16, 1), 1, "{k}x{n}");
+            // Prefill's rows split too: there is no row cap.
+            assert_eq!(jobs(128, k, n, Precision::Fp16, 3), 3);
+        }
+        // Too few coefficient bytes to repay a fan-out.
+        assert_eq!(jobs(1, 256, 256, Precision::Fp16, 3), 1);
+        // Never more jobs than aligned slices.
+        assert_eq!(
+            output_channel_fanout_jobs(
+                Shape::try_new(1, 4096, 64, Precision::Fp16).unwrap(),
+                3,
+                1 << 19,
+            ),
+            2
+        );
+        // An accumulator rung never splits output channels.
+        assert_eq!(jobs(1, 1024, 1024, Precision::Fp16Accumulator, 3), 1);
+    }
+
+    #[test]
+    fn a_fanout_split_keeps_the_row_major_lowering() {
+        let shape = Shape::try_new(1, 1024, 3072, Precision::Fp16).unwrap();
+        let plan = Plan::try_new_row_major_output(shape).unwrap();
+        let split = plan.try_split_output_channels(3).unwrap();
+        assert!(split.row_major_output() && split.transposed());
+        assert_eq!(split.conv_plan().channel_slices().len(), 3);
+        assert_eq!(plan.try_split_output_channels(1).unwrap(), plan);
     }
 
     fn code<T: std::fmt::Debug>(result: Result<T, PlanError>) -> PlanErrorCode {

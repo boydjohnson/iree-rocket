@@ -42,7 +42,7 @@ use crate::rocket::{
 // The shape mapping itself lives in `rocket-core` (COMPILER_ROADMAP.md
 // section 1); this module keeps the register emission and the hardware
 // record above.
-pub use rocket_core::fc::{KERNELS, Shape};
+pub use rocket_core::fc::{FANOUT_MIN_WEIGHT_BYTES, KERNELS, Shape, output_channel_fanout_jobs};
 
 /// Standalone-job plan for a fully-connected operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +102,15 @@ impl Plan {
             conv: ConvPlan::from(core.conv_plan().clone()),
             row_major_output: true,
             transposed: true,
+        })
+    }
+
+    /// This plan with its output channels split into at least `jobs`
+    /// slices, same lowering -- `rocket_core::fc::Plan::try_split_output_channels`.
+    pub fn try_split_output_channels(&self, jobs: u32) -> Result<Plan, PlanError> {
+        Ok(Plan {
+            conv: ConvPlan::from(self.conv.try_split_output_channels(jobs)?),
+            ..self.clone()
         })
     }
 
