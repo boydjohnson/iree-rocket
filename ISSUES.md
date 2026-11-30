@@ -28,8 +28,8 @@ yet.
 
 Reordered and re-ranked 2026-11-29 at main `7f8fbc6`; C11 (it did not
 reproduce), C14 (root-caused, fixed at import), C18 (not a defect: fp16
-noise at one element), P10 (superseded by the softmax deferral) and P12
-(Conv1d on the NPU) closed the same day and the ranks below were
+noise at one element), P10 (superseded by the softmax deferral), P12
+(Conv1d on the NPU) and P15 (Gather as Slice at import) closed the same day and the ranks below were
 renumbered. The old "Suggested order" (last revised 2026-11-25) is kept in the
 archive, because its history of overturned verdicts is the context for several
 entries below.
@@ -48,14 +48,13 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
 | 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs 2026-11-29, exact; Qwen3 prefill 1314 -> 721 ms, BLIP flat, decode +3 ms. Next: fan a split's slices across the 3 cores (decode head 28 ms on one core) |
-| 2 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | **Fixed on `claude/p15-gather-to-slice-31b319`, not merged**: constant-index `Gather` -> `Slice` + `Squeeze` at import; symbolic BLIP 384 791-799 -> 737-748 ms (static 723), bit-exact; ViT-L ~1% slower. Move to Closed on merge |
-| 3 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
-| 4 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
-| 5 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
-| 6 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
-| 7 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
-| 8 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
-| 9 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
+| 2 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
+| 3 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
+| 4 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
+| 5 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
+| 6 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); `ROCKET_NPU_CORES=3` is +9 ms on BERT | None until a model's dispatches are long enough to fan out |
+| 7 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
+| 8 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
 
 **What the ranking assumes.** The offload now beats a fair `--no-offload` arm
 on every surveyed model, so a new offload's bar is "does this op do more work
@@ -100,6 +99,7 @@ means the same-named section of that file.
 | P9 | S2 | Every IREE transient was a fresh GEM object; reuse made R50 int8 1.46x faster | 2026-11-23 |
 | P10 | S3 | The CPU softmax tile lever was superseded by the softmax deferral (#130/#134): no `linalg.softmax` is left in any surveyed attention but BLIP's 16-token text one, and the best bit-identical tile on the new dispatches is ~3 ms per BLIP. `def2` (blip-attention-cpu-ops.md D1) is the remaining lever | 2026-11-29 |
 | P12 | S3 | `Conv1d` lowers through the H = 1 2-D path: Whisper-tiny's stem convs on the NPU, bit-exact, 625 -> 592 ms; the placement report names every contraction that was never a candidate. Kernels above 3 at stride > 1 (wav2vec2) still need admission work | 2026-11-29 |
+| P15 | S3 | A constant-index `Gather` compiled to a per-element gather dividing by a runtime N; written as `Slice` + `Squeeze` at import (#199). Symbolic BLIP 384 791-799 -> 737-748 ms against static's 723, bit-exact; static models flat, ViT-L ~1% slower | 2026-11-29 |
 | M1, M3 | S2, S3 | Applied, measured not to bind | 2026-09-03 |
 | M2 | S3 | The NPU ran at 200 MHz; it runs at 600 (a driver patch that was already built) | 2026-09-09 |
 | M4 | S2 | Every NPU-vs-CPU number before 2026-09-04 used the wrong CPU baseline (NCHW) | 2026-09-05 |
@@ -641,74 +641,6 @@ compile-time-packed operand) and channel-ranged compaction rects. At the
 3.0x three opens measure on three cores ([P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core)),
 the decode head would be about 10 ms and the step about 128 ms [projection]. For M: nothing,
 until a model with compute-heavy matmuls past 4096 rows is surveyed.
-
----
-
-## P15 (S3) — symbolic BLIP at 384 is 65 ms (9%) slower than static: a constant-index `Gather` divides by a runtime N
-
-Found 2026-11-29, left over from #181 ([runtime-shapes-design.md](agent-docs/runtime-shapes-design.md),
-"Both levers, symbolic"). #181 took symbolic BLIP at 384 from 920 to 805 ms
-against a static 739. [measured] `perf` puts the rest mostly on the QKV head
-split:
-
-- IREE emits each `Gather` of a constant index over the `[N, 3, 12, 64]`
-  reshape as a flat gather loop, and its index math divides by N.
-- Static's N is the constant 577, so the divides compile to multiplies.
-  Symbolic's N is a runtime divide per element.
-- That is `elementwise_broadcast_D_f16`: **46.8 ms against static's 12.5**.
-
-**Fixed on `claude/p15-gather-to-slice-31b319`, not merged (2026-11-29).**
-`slice_constant_gathers` in `tools/import_onnx.py` writes a `Gather` with a
-scalar constant index as `Slice` + `Squeeze` before import. IREE folds that
-into the consumer as an offset, so the 36 `elementwise_broadcast_D_f16`
-gathers become 36 `transpose_Dx12x64_f16` dispatches with no index
-arithmetic. Left alone: shape arithmetic (`Gather(Shape(x), k)`, int32/int64
-data), 1-element index tensors, run-time indices, and gathers over
-initializers. `tools/fixtures/p15_constant_gather.py` is the host gate. On
-the QKV split at N = 577 and 197, the gather form has 12 divides/remainders
-in 3 dispatches and the slice form has none. Both are bit-identical to ORT.
-
-[measured] orangepi, 600 MHz, `performance`, `--task_topology_cpu_ids=4,5,6,7`,
-the #196 runtime and a main-exact compiler. Median of 5, three interleaved
-passes. Old and new are the same compiler on main's import and this one:
-
-| ms | old import | new import |
-|---|---|---|
-| symbolic BLIP 384 | 791-799 | **737-748** |
-| symbolic BLIP 256x384 | 505-511 | **460-462** |
-| static BLIP 384 | 727-739 (846 on the cold first run) | 723-724 |
-| ViT-B/16 (torchvision) | 182-184 | 182-185 |
-| ViT-L/16 (torchvision) | 624-625 | 627-633 |
-
-- **Symbolic BLIP at 384 is now 14-25 ms (2-3%) behind static**, down from
-  about 65. 256x384 gains the same 45 ms.
-- **Static models gain little.** Their divides were already multiplies.
-  Static BLIP gains 4-16 ms. ViT-B is flat. ViT-L is 3-8 ms (about 1%)
-  slower in every pass. Its gathers become a fused bias-add + transpose plus a
-  transpose, 489 -> 441 dispatch sites, and the new form is not cheaper there
-  [measured, not profiled].
-- **Byte gate.** 17 imports, main's `tools/` against this branch's, with
-  `.mlir` compared byte for byte. 13 are identical, so their builds are
-  identical too: same compiler, same `.mlir`. They are the five survey CNNs,
-  BERT and BERT-384, the board-set int8 MobileNetV2 and ResNet50, symbolic
-  ResNet50, symbolic BERT, and the ResNet50 and ConvNeXt shape sets. A scan
-  of every other pinned ONNX finds no site in any of them: the int8/QDQ
-  variants, VGG19, Whisper, Qwen3, and C14's float16-converter ViT. Four
-  change, and only at the gather sites:
-  - **BLIP static and symbolic:** 36 gather dispatches become 36
-    transposes, one for one. Every other dispatch, all 171 NPU sites, the
-    candidates, layout and reconciliation are identical.
-  - **ViT-B:** 249 -> 225 sites, ViT-L 489 -> 441, NPU unchanged (50, 98).
-    The 36/72 QKV gathers, the cls-token gather and the QKV bias add before
-    them become 12/24 bias-add + transposes, 12/24 transposes, and one fused
-    cls-token LayerNorm.
-- **Accuracy.** On the board, every changed build's output is **bit-identical**
-  to its old-import build: ViT-B, ViT-L, static BLIP 384, and symbolic BLIP at
-  384 and 256x384. Against the f32 ORT oracle the error is unchanged: BLIP
-  static 0.0296, symbolic 0.0291 at 384 and 0.0332 at 256x384, ViT-B 0.0038,
-  ViT-L 0.0033, all argmax-equal.
-
-Move to Closed on merge. The rest of the symbolic gap was not profiled.
 
 ---
 
