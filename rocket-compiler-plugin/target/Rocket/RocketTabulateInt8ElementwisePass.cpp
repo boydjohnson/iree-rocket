@@ -69,6 +69,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -83,6 +84,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectResourceBlobManager.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -1116,6 +1118,553 @@ static bool tabulate(Chain &chain) {
   root->getResult(0).replaceAllUsesWith(lookup.getResult(0));
   return true;
 }
+
+//===----------------------------------------------------------------------===//
+// The softmax of an int8 score
+//===----------------------------------------------------------------------===//
+//
+// QDQ BERT's attention probabilities are
+//
+//   Q(softmax(DQ(s) + select(mask, 0, -inf)))
+//
+// over the last dimension, where `s` is the requantized int8 `Q·Kᵀ` score.
+// IREE raises that back into a `linalg.softmax` whose decomposition runs
+// the polynomial `exp` once for the row sum and once more for the
+// normalization: about 20 A76 cycles per element, 5.9 ms of BERT's CPU wall
+// (agent-docs/qdq-bert-profile.md lever 4).
+//
+// The `exp` argument is `x_j - max_k x_k` with `x = g(s)`, where `g` is the
+// dequantization (plus the mask's finite term) and so a function of the code
+// alone. When `g` is non-decreasing, the row max is `g` of the row's largest
+// unmasked code, and every `exp` argument is `g(s_j) - g(s_max)`: a function
+// of two codes. So:
+//
+//   - the row max is taken on the int8 codes (`maxsi`, masked codes out);
+//   - the `exp` becomes a gather from a [256 x 256] f32 table indexed by
+//     (row max, code), holding the `exp` IREE would have computed for that
+//     pair, and a masked position reads 0, as `exp(-inf)` is;
+//   - the row sum, the division, any NaN guard and the quantization that
+//     follow are left as they are.
+//
+// The table is two-dimensional on purpose: `fl(g(a) - g(b))` is not a
+// function of `a - b` alone (at BERT's layer-0 scale 212 of the 256
+// differences have more than one value), so a 256-entry table indexed by
+// `s_j - s_max` would differ from today's `exp` in the last bits. A row
+// reads one 1 KiB slice of it.
+//
+// # Exactness
+//
+// Each entry is the chain's own f32 arithmetic for the two codes, followed
+// by `expLikeIreeCpu`: MLIR's Cephes `exp` approximation, which IREE's CPU
+// backend applies to every `math.exp`, evaluated one IEEE op or fused
+// multiply-add at a time. The sum, division and quantization are unchanged
+// ops, so the result matches the unrewritten module as long as IREE sums the
+// row in the same order (checked end to end in the profile note). A row
+// whose every position is masked sums to 0 here and to NaN before; either
+// way its quotients are NaN.
+//
+// # Where it runs
+//
+// Last in the transform spec, before `rocket-tabulate-int8-elementwise`. A
+// CPU rewrite, so `--no-offload` gets it too.
+
+/// `math.exp` on f32 as IREE's CPU codegen computes it: MLIR's
+/// `ExpApproximation` (Cephes), which IREE's math transform applies on every
+/// non-ROCm target.
+static float expLikeIreeCpu(float x) {
+  // clampWithNormals: select(v UGE lo, v, lo), then select(v ULE hi, v, hi).
+  auto clampWithNormals = [](float v, float lo, float hi) {
+    v = (std::isnan(v) || v >= lo) ? v : lo;
+    v = (std::isnan(v) || v <= hi) ? v : hi;
+    return v;
+  };
+  x = clampWithNormals(x, -87.8f, 88.8f);
+  float n = std::floor(std::fma(x, 1.44269504088896341f, 0.5f));
+  n = clampWithNormals(n, -127.0f, 127.0f);
+  x = std::fma(-0.693359375f, n, x);
+  x = std::fma(2.12194440e-4f, n, x);
+  float z = std::fma(x, 1.9875691500E-4f, 1.3981999507E-3f);
+  z = std::fma(z, x, 8.3334519073E-3f);
+  z = std::fma(z, x, 4.1665795894E-2f);
+  z = std::fma(z, x, 1.6666665459E-1f);
+  z = std::fma(z, x, 5.0000001201E-1f);
+  float xx = x * x;
+  z = std::fma(z, xx, x);
+  z = 1.0f + z;
+  // 2^n built in the exponent field; n = -127 gives 0. A NaN n (from a NaN
+  // input) is poison to `fptosi`, so any value will do.
+  int32_t ni = std::isnan(n) ? 0 : static_cast<int32_t>(n);
+  uint32_t bits = static_cast<uint32_t>(ni + 127) << 23;
+  float pow2;
+  std::memcpy(&pow2, &bits, sizeof(float));
+  return z * pow2;
+}
+
+/// The body op of an elementwise op over `rank` loops whose body is exactly
+/// `yield(OpTy(arg0, arg1, ...))`, or null.
+template <typename OpTy>
+static OpTy soleBodyOp(Operation *op, int64_t rank) {
+  auto linalgOp = dyn_cast_or_null<linalg::LinalgOp>(op);
+  if (!linalgOp || !isOwnElementwise(linalgOp, rank)) {
+    return nullptr;
+  }
+  Block *body = linalgOp.getBlock();
+  if (body->getOperations().size() != 2) {
+    return nullptr;
+  }
+  auto inner = dyn_cast<OpTy>(body->front());
+  Operation *yield = body->getTerminator();
+  if (!inner || inner->getNumResults() != 1 || yield->getNumOperands() != 1 ||
+      yield->getOperand(0) != inner->getResult(0)) {
+    return nullptr;
+  }
+  for (auto [index, operand] : llvm::enumerate(inner->getOperands())) {
+    if (operand != body->getArgument(index)) {
+      return nullptr;
+    }
+  }
+  return inner;
+}
+
+/// A splat or scalar f32 constant.
+static std::optional<float> uniformF32(Value value) {
+  Attribute attr;
+  if (!matchPattern(value, m_Constant(&attr))) {
+    return std::nullopt;
+  }
+  if (auto f = dyn_cast<FloatAttr>(attr)) {
+    if (!f.getType().isF32()) {
+      return std::nullopt;
+    }
+    return static_cast<float>(f.getValueAsDouble());
+  }
+  auto dense = dyn_cast<DenseFPElementsAttr>(attr);
+  if (!dense || !dense.getElementType().isF32() || !dense.isSplat()) {
+    return std::nullopt;
+  }
+  return dense.getSplatValue<float>();
+}
+
+/// `(d0, ..., d{loops-1}) -> (d0, ..., d{loops-2}[, 0])`: a row's value read
+/// from every position of the row.
+static AffineMap rowMap(MLIRContext *context, int64_t loops, bool unitTail) {
+  SmallVector<AffineExpr> exprs;
+  for (int64_t d = 0; d + 1 < loops; ++d) {
+    exprs.push_back(getAffineDimExpr(d, context));
+  }
+  if (unitTail) {
+    exprs.push_back(getAffineConstantExpr(0, context));
+  }
+  return AffineMap::get(loops, 0, exprs, context);
+}
+
+/// The max over the last loop of a reduction's single input, read through an
+/// identity map: result `result` of a `linalg.reduce` or `linalg.generic`
+/// whose other results (an argmax, say) are unused. Returns the input and the
+/// init's value.
+static std::optional<std::pair<Value, float>> matchRowMax(OpResult result) {
+  auto linalgOp = dyn_cast<linalg::LinalgOp>(result.getOwner());
+  if (!linalgOp || linalgOp.getNumDpsInputs() != 1 ||
+      !getElementTypeOrSelf(result.getType()).isF32()) {
+    return std::nullopt;
+  }
+  for (OpResult other : linalgOp->getResults()) {
+    if (other != result && !other.use_empty()) {
+      return std::nullopt;
+    }
+  }
+  int64_t loops = linalgOp.getNumLoops();
+  SmallVector<utils::IteratorType> iterators =
+      linalgOp.getIteratorTypesArray();
+  for (int64_t d = 0; d < loops; ++d) {
+    bool reduction = iterators[d] == utils::IteratorType::reduction;
+    if (reduction != (d == loops - 1)) {
+      return std::nullopt;
+    }
+  }
+  OpOperand *input = linalgOp.getDpsInputOperand(0);
+  OpOperand *init = linalgOp.getDpsInitOperand(result.getResultNumber());
+  if (!linalgOp.getMatchingIndexingMap(input).isIdentity() ||
+      linalgOp.getMatchingIndexingMap(init) !=
+          rowMap(linalgOp->getContext(), loops, /*unitTail=*/false)) {
+    return std::nullopt;
+  }
+  Block *body = linalgOp.getBlock();
+  Value yielded =
+      body->getTerminator()->getOperand(result.getResultNumber());
+  Operation *max = yielded.getDefiningOp();
+  if (!max || max->getBlock() != body ||
+      !isa<arith::MaximumFOp, arith::MaxNumFOp>(max)) {
+    return std::nullopt;
+  }
+  Value in = linalgOp.getMatchingBlockArgument(input);
+  Value acc = linalgOp.getMatchingBlockArgument(init);
+  if (!((max->getOperand(0) == in && max->getOperand(1) == acc) ||
+        (max->getOperand(0) == acc && max->getOperand(1) == in))) {
+    return std::nullopt;
+  }
+  Value initValue = init->get();
+  if (auto fill = initValue.getDefiningOp<linalg::FillOp>()) {
+    initValue = fill.getInputs()[0];
+  }
+  std::optional<float> initScalar = uniformF32(initValue);
+  if (!initScalar) {
+    return std::nullopt;
+  }
+  return std::make_pair(input->get(), *initScalar);
+}
+
+/// Rewrites the softmax around `expOp` if it is one of an int8 score.
+/// Appends the ops it orphaned to `dead`.
+static bool tabulateSoftmax(Operation *expOp,
+                            llvm::SetVector<Operation *> &dead) {
+  auto expType = dyn_cast<RankedTensorType>(expOp->getResult(0).getType());
+  if (!expType || !expType.getElementType().isF32() || expType.getRank() < 2) {
+    return false;
+  }
+  int64_t rank = expType.getRank();
+  if (!soleBodyOp<math::ExpOp>(expOp, rank)) {
+    return false;
+  }
+  MLIRContext *context = expOp->getContext();
+
+  // exp(sub(X, rowmax(X)))
+  Operation *subOp = expOp->getOperand(0).getDefiningOp();
+  if (!soleBodyOp<arith::SubFOp>(subOp, rank)) {
+    return false;
+  }
+  auto sub = cast<linalg::LinalgOp>(subOp);
+  OpOperand *xOperand = sub.getDpsInputOperand(0);
+  OpOperand *maxOperand = sub.getDpsInputOperand(1);
+  Value x = xOperand->get();
+  if (!sub.getMatchingIndexingMap(xOperand).isIdentity() ||
+      x.getType() != expType) {
+    return false;
+  }
+  // The row max comes in either as the reduction's result, or reshaped from
+  // it with a unit dimension for the reduced one.
+  Value maxValue = maxOperand->get();
+  AffineMap maxMap = sub.getMatchingIndexingMap(maxOperand);
+  SmallVector<ReassociationIndices> expandGroups;
+  Operation *expandOp = nullptr;
+  if (auto expand = maxValue.getDefiningOp<tensor::ExpandShapeOp>()) {
+    if (maxMap != rowMap(context, rank, /*unitTail=*/true) ||
+        expand.getResultType().getRank() != rank ||
+        expand.getResultType().getDimSize(rank - 1) != 1) {
+      return false;
+    }
+    expandGroups = expand.getReassociationIndices();
+    expandOp = expand;
+    maxValue = expand.getSrc();
+  } else if (maxMap != rowMap(context, rank, /*unitTail=*/false)) {
+    return false;
+  }
+  auto maxResult = dyn_cast<OpResult>(maxValue);
+  if (!maxResult) {
+    return false;
+  }
+  std::optional<std::pair<Value, float>> rowMax = matchRowMax(maxResult);
+  if (!rowMax) {
+    return false;
+  }
+  auto [reduced, maxInit] = *rowMax;
+  SmallVector<ReassociationIndices> groups;
+  Operation *collapseOp = nullptr;
+  if (reduced == x) {
+    for (int64_t d = 0; d < rank; ++d) {
+      groups.push_back({d});
+    }
+  } else if (auto collapse = reduced.getDefiningOp<tensor::CollapseShapeOp>();
+             collapse && collapse.getSrc() == x) {
+    groups = collapse.getReassociationIndices();
+    collapseOp = collapse;
+  } else {
+    return false;
+  }
+  // The reduced loop is X's last dimension alone, and the max is read back
+  // at the row it was taken over.
+  size_t reducedRank = groups.size();
+  if (reducedRank < 2 || groups.back() != ReassociationIndices{rank - 1}) {
+    return false;
+  }
+  if (expandOp) {
+    if (expandGroups.size() != reducedRank - 1) {
+      return false;
+    }
+    for (size_t i = 0; i + 1 < expandGroups.size(); ++i) {
+      if (expandGroups[i] != groups[i]) {
+        return false;
+      }
+    }
+    ReassociationIndices last = groups[reducedRank - 2];
+    last.push_back(rank - 1);
+    if (expandGroups.back() != last) {
+      return false;
+    }
+  } else if (reducedRank != static_cast<size_t>(rank)) {
+    return false;
+  }
+
+  // X = Y [+ select(mask, finite, -inf)]
+  Value y = x;
+  Value mask;
+  AffineMap maskMap;
+  float maskAdd = 0.0f;
+  Operation *addOp = x.getDefiningOp();
+  Operation *selectOp = nullptr;
+  if (soleBodyOp<arith::AddFOp>(addOp, rank)) {
+    auto add = cast<linalg::LinalgOp>(addOp);
+    for (unsigned k = 0; k < 2 && !mask; ++k) {
+      OpOperand *maskTerm = add.getDpsInputOperand(k);
+      OpOperand *other = add.getDpsInputOperand(1 - k);
+      if (!add.getMatchingIndexingMap(other).isIdentity()) {
+        continue;
+      }
+      auto termType = dyn_cast<RankedTensorType>(maskTerm->get().getType());
+      Operation *select = maskTerm->get().getDefiningOp();
+      if (!termType || !soleBodyOp<arith::SelectOp>(select, termType.getRank())) {
+        continue;
+      }
+      auto selectLinalg = cast<linalg::LinalgOp>(select);
+      OpOperand *cond = selectLinalg.getDpsInputOperand(0);
+      std::optional<float> onTrue =
+          uniformF32(selectLinalg.getDpsInputOperand(1)->get());
+      std::optional<float> onFalse =
+          uniformF32(selectLinalg.getDpsInputOperand(2)->get());
+      if (!selectLinalg.getMatchingIndexingMap(cond).isIdentity() || !onTrue ||
+          !onFalse || !std::isfinite(*onTrue) ||
+          !(std::isinf(*onFalse) && *onFalse < 0)) {
+        continue;
+      }
+      // The f32 term itself, not the i1 behind it: IREE materializes it once
+      // for every layer, where the i1 mask's producers (a gather) would be
+      // cloned into each dispatch and its loops collapsed behind a `remsi`.
+      mask = maskTerm->get();
+      maskMap = add.getMatchingIndexingMap(maskTerm);
+      maskAdd = *onTrue;
+      y = other->get();
+      selectOp = select;
+    }
+  }
+
+  // Y is a chain from one int8 tensor through per-tensor constants.
+  std::vector<float> g(256);
+  Value q;
+  SmallVector<Operation *> chainOps;
+  {
+    Operation *yRoot = y.getDefiningOp();
+    if (!yRoot || !isChainCandidate(yRoot, rank)) {
+      return false;
+    }
+    Chain chain;
+    if (!collect(yRoot, chain) || !compile(chain) || !chain.keyLoops.empty()) {
+      return false;
+    }
+    std::vector<Slot> slots(chain.slotCount);
+    for (auto [slot, value] : chain.literals) {
+      slots[slot] = value;
+    }
+    SmallVector<int64_t> origin(rank, 0);
+    for (const ConstantLeaf &leaf : chain.leaves) {
+      slots[leaf.slot] = leaf.load(origin);
+    }
+    for (int code = -128; code < 128; ++code) {
+      slots[chain.xSlot].i = code;
+      run(chain.program, slots);
+      float value = slots[chain.resultSlot].f;
+      if (mask) {
+        value = value + maskAdd;
+      }
+      g[code + 128] = value;
+    }
+    q = chain.x;
+    for (ChainOp &op : chain.ops) {
+      chainOps.push_back(op.op);
+    }
+  } // erases the temporary decompositions
+  // Monotone and finite, and the max's init below every value, so the row
+  // max is g of the row's largest unmasked code.
+  for (int k = 0; k < 256; ++k) {
+    if (!std::isfinite(g[k]) || (k > 0 && g[k] < g[k - 1])) {
+      return false;
+    }
+  }
+  if (!(maxInit <= g[0])) {
+    return false;
+  }
+
+  // table[(m + 128) * 256 + (c + 128)] = exp(g(c) - g(m)), for c <= m.
+  constexpr int64_t kEntries = 256 * 256;
+  std::vector<float> table(kEntries, 0.0f);
+  for (int m = 0; m < 256; ++m) {
+    for (int c = 0; c <= m; ++c) {
+      float diff = g[c] - g[m];
+      table[m * 256 + c] = expLikeIreeCpu(diff);
+    }
+  }
+
+  OpBuilder b(expOp);
+  Location loc = expOp->getLoc();
+  Type i8 = b.getI8Type();
+  Type i32 = b.getI32Type();
+  SmallVector<OpFoldResult> sizes = tensor::getMixedSizes(b, loc, q);
+  sizes.pop_back();
+  Value rowInit = tensor::EmptyOp::create(b, loc, sizes, i8);
+  Value lowest =
+      arith::ConstantOp::create(b, loc, i8, b.getIntegerAttr(i8, -128));
+  rowInit = linalg::FillOp::create(b, loc, ValueRange{lowest},
+                                   ValueRange{rowInit})
+                .getResult(0);
+  AffineMap identity = b.getMultiDimIdentityMap(rank);
+  AffineMap row = rowMap(context, rank, /*unitTail=*/false);
+  SmallVector<Value> inputs{q};
+  SmallVector<AffineMap> inputMaps{identity};
+  if (mask) {
+    inputs.push_back(mask);
+    inputMaps.push_back(maskMap);
+  }
+
+  // The row's largest unmasked code.
+  SmallVector<AffineMap> maxMaps(inputMaps);
+  maxMaps.push_back(row);
+  SmallVector<utils::IteratorType> maxIterators(rank,
+                                                utils::IteratorType::parallel);
+  maxIterators.back() = utils::IteratorType::reduction;
+  bool masked = static_cast<bool>(mask);
+  // The mask term is `finite` or `-inf`.
+  auto isMasked = [](OpBuilder &nb, Location nl, Value term) -> Value {
+    Value minusInf = arith::ConstantOp::create(
+        nb, nl, nb.getF32Type(),
+        nb.getF32FloatAttr(-std::numeric_limits<float>::infinity()));
+    return arith::CmpFOp::create(nb, nl, arith::CmpFPredicate::OEQ, term,
+                                 minusInf);
+  };
+  auto codeMax = linalg::GenericOp::create(
+      b, loc, TypeRange{rowInit.getType()}, inputs, ValueRange{rowInit},
+      maxMaps, maxIterators,
+      [&](OpBuilder &nb, Location nl, ValueRange args) {
+        Value code = args[0];
+        if (masked) {
+          Value floor =
+              arith::ConstantOp::create(nb, nl, i8, nb.getIntegerAttr(i8, -128));
+          code = arith::SelectOp::create(nb, nl, isMasked(nb, nl, args[1]),
+                                         floor, code);
+        }
+        Value next = arith::MaxSIOp::create(nb, nl, code, args.back());
+        linalg::YieldOp::create(nb, nl, next);
+      });
+
+  // exp(g(c) - g(m)) from the table; 0 where masked.
+  auto tableType = RankedTensorType::get({kEntries}, b.getF32Type());
+  Value tableValue = arith::ConstantOp::create(
+      b, loc, tableType,
+      DenseElementsAttr::get(tableType, ArrayRef<float>(table)));
+  SmallVector<Value> lookupInputs(inputs);
+  lookupInputs.push_back(codeMax.getResult(0));
+  SmallVector<AffineMap> lookupMaps(inputMaps);
+  lookupMaps.push_back(row);
+  lookupMaps.push_back(identity);
+  Value init = cast<DestinationStyleOpInterface>(expOp).getDpsInits()[0];
+  auto lookup = linalg::GenericOp::create(
+      b, loc, TypeRange{expType}, lookupInputs, ValueRange{init}, lookupMaps,
+      SmallVector<utils::IteratorType>(rank, utils::IteratorType::parallel),
+      [&](OpBuilder &nb, Location nl, ValueRange args) {
+        Value code = arith::ExtSIOp::create(nb, nl, i32, args[0]);
+        Value top = arith::ExtSIOp::create(nb, nl, i32, args[masked ? 2 : 1]);
+        Value rowStride =
+            arith::ConstantOp::create(nb, nl, i32, nb.getI32IntegerAttr(256));
+        Value bias = arith::ConstantOp::create(
+            nb, nl, i32, nb.getI32IntegerAttr(128 * 256 + 128));
+        Value rowBase = arith::MulIOp::create(nb, nl, top, rowStride);
+        Value offset = arith::AddIOp::create(nb, nl, code, bias);
+        Value flat = arith::AddIOp::create(nb, nl, rowBase, offset);
+        Value index =
+            arith::IndexCastOp::create(nb, nl, nb.getIndexType(), flat);
+        Value entry =
+            tensor::ExtractOp::create(nb, nl, tableValue, ValueRange{index});
+        if (masked) {
+          Value zero = arith::ConstantOp::create(nb, nl, nb.getF32Type(),
+                                                 nb.getF32FloatAttr(0.0f));
+          entry = arith::SelectOp::create(nb, nl, isMasked(nb, nl, args[1]),
+                                          zero, entry);
+        }
+        linalg::YieldOp::create(nb, nl, entry);
+      });
+  expOp->getResult(0).replaceAllUsesWith(lookup.getResult(0));
+
+  for (Operation *op : {expOp, subOp, expandOp, maxResult.getOwner(),
+                        collapseOp, addOp, selectOp}) {
+    if (op) {
+      dead.insert(op);
+    }
+  }
+  for (Operation *op : llvm::reverse(chainOps)) {
+    dead.insert(op);
+  }
+  return true;
+}
+
+/// Erases every op in `ops` whose results are all unused, until none is.
+static void eraseUnused(SmallVector<Operation *> &ops) {
+  bool erased = true;
+  while (erased) {
+    erased = false;
+    for (Operation *&op : ops) {
+      if (op && op->use_empty()) {
+        op->erase();
+        op = nullptr;
+        erased = true;
+      }
+    }
+  }
+}
+
+struct RocketTabulateInt8SoftmaxPass
+    : public PassWrapper<RocketTabulateInt8SoftmaxPass, OperationPass<>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RocketTabulateInt8SoftmaxPass)
+
+  StringRef getArgument() const final { return "rocket-tabulate-int8-softmax"; }
+  StringRef getDescription() const final {
+    return "Replaces the exp of a softmax over a dequantized int8 tensor "
+           "(plus a -inf mask) with a row max on the codes and a lookup in a "
+           "[256 x 256] table of the exp IREE's CPU backend computes "
+           "(agent-docs/qdq-bert-profile.md lever 4).";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const final {
+    registry.insert<arith::ArithDialect, linalg::LinalgDialect,
+                    tensor::TensorDialect>();
+  }
+
+  void runOnOperation() final {
+    SmallVector<Operation *> exps;
+    getOperation()->walk([&](Operation *op) {
+      auto type = op->getNumResults() == 1
+                      ? dyn_cast<RankedTensorType>(op->getResult(0).getType())
+                      : nullptr;
+      if (type && soleBodyOp<math::ExpOp>(op, type.getRank())) {
+        exps.push_back(op);
+      }
+    });
+    int64_t tabulated = 0;
+    llvm::SetVector<Operation *> dead;
+    for (Operation *expOp : exps) {
+      if (tabulateSoftmax(expOp, dead)) {
+        ++tabulated;
+      }
+    }
+    // Only after every match: the layers' softmaxes can share a mask's ops.
+    SmallVector<Operation *> pending(dead.begin(), dead.end());
+    eraseUnused(pending);
+    if (tabulated > 0) {
+      mlir::emitRemark(getOperation()->getLoc())
+          << "rocket-tabulate-int8-softmax: " << tabulated
+          << " softmax exp(s) replaced by a lookup table";
+    }
+  }
+};
+
+static PassRegistration<RocketTabulateInt8SoftmaxPass> softmaxReg;
 
 struct RocketTabulateInt8ElementwisePass
     : public PassWrapper<RocketTabulateInt8ElementwisePass, OperationPass<>> {

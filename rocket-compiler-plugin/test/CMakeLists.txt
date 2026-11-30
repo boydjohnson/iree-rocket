@@ -62,6 +62,7 @@ iree_lit_test_suite(
     "rocket_unbatch_matmul.mlir"
     "rocket_defer_softmax_normalization.mlir"
     "rocket_tabulate_int8_elementwise.mlir"
+    "rocket_tabulate_int8_softmax.mlir"
     "rocket_verify_conv_shapes.mlir"
     "rocket_verify_conv_shapes_invalid.mlir"
     "rocket_verify_conv_shapes_upstream_demote.mlir"

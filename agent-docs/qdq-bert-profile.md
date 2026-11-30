@@ -1,11 +1,13 @@
 # QDQ BERT-base at 128: where the 90 ms went, and the levers measured since
 
-> **Final state (2026-11-30): 53.4 ms, and a fair CPU baseline of 1.31x.**
+> **Final state (2026-11-30): 50.9 ms, and a fair CPU baseline of 1.33x.**
 > Levers 3a, 2, 3 and 1 are done (89.8 -> ~55.5 ms; each lever's section
 > says what it was gated against), and "Projection placement, measured"
 > keeps all 72 projections on the NPU. Lever 6 (the cached bias block and
-> plan, "Lever 6, measured" at the end) took 55.5 to 53.4 ms, bit-identical.
-> Open: levers 2b, 4, 5, 7. Everything above "Lever 3a, measured"
+> plan, "Lever 6, measured") took 55.5 to 53.4 ms, bit-identical. Lever 4
+> (the softmax as a code max and an exp table, "Lever 4, measured" at the
+> end) took 53.6 to 50.9 ms, bit-identical. It speeds the fair CPU arm too,
+> from 71.6 to 67.9 ms. Open: levers 2b, 5, 7. Everything above "Lever 3a, measured"
 > is the 2026-11-28 profile at 89.8 ms and is **historical**: its 89.8 ms and
 > **7.5x** figures are against a CPU arm without IREE's int8 ukernel. The fair
 > NPU-against-CPU figure is 55.4 ms against 70.1 ms (`--no-offload
@@ -274,7 +276,7 @@ cosine of the CPU arm (0.9878).
 | 2b | ...or GELU in the FFN-up epilogue on the NPU (DPU LUT) | -16 to -18 | 12.5 + FFN-up `compact` 3.2 + FFN-down `pack.input` 3.0 + 12 crossings [projection] | The int8 requant-path LUT is uncharacterized [hypothesis]. Needs the bias fold and int8 NPU->NPU chaining. |
 | 3 | Row-major int8 output and input on the requant `M x 1` path, as the fp16 matmul already has | **-8 to -10** | `compact` 7.6 -> ~0, `pack.input` 6.8 -> ~3 (BLIP's in-situ result) [projection] | **Done: -9.0 ms measured, bit-identical** (see "Lever 3, measured" below) |
 | 3a | ...or, first and cheaper, fixed-size 16-byte atom copies in pack/compact | -3 to -5 | 7.9 of the 11.4 CPU-ms in pack/compact is the out-of-line `memcpy` [measured]; halved per the loop-benchmark rule | **Done: -3.3 to -4.2 ms measured, bit-identical** (see "Lever 3a, measured" below) |
-| 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | A spec or pass rewrite; the numerics are table-exact |
+| 4 | Softmax with an int8 exp table: `exp(s·(q - rowmax))` from 256 entries, mask as a select | -3 to -4 | 20 cycles per element today [measured] -> ~8 [projection] | **Done: -2.7 ms measured (-30 ms at 384), bit-identical** (see "Lever 4, measured" below). The table is `[row max x code]`, 256 KiB: a 256-entry one is not bit-exact. 10.4 cycles per element remain |
 | 5 | Fold the Q/K/V bias into the NPU requant; the head split becomes layout only | -3 to -3.5 | 36 dispatches, 3.5 ms [measured] | One rounding fewer, so the cosine gate applies |
 | 6 | Cache the constant bias pack and the per-site record | -3 to -4 | `pack.bias` 2.0 + `record` 2.8 [measured] | **Done: -2.2 ms measured, bit-identical** (see "Lever 6, measured" below). `record` was 1.7 ms by then, and only its planning is constant |
 | 7 | One dispatch per LayerNorm instead of two | ~-1 | | IREE dispatch formation |
@@ -1155,3 +1157,188 @@ hit too.
 - `prof.sh` runs the profiles;
 - `gate/` and `prof.*` hold the outputs.
 
+
+## Lever 4, measured (2026-11-30)
+
+**Where the softmax ran, and what it read.** In the ONNX graph each layer's
+attention probabilities are
+`Q(Where(IsNaN(p), 0, p))` with `p = Softmax(DQ(s) + Where(mask, 0, -inf))`.
+Here `s` is the int8 output of the `Q·Kᵀ` requantization (layer 0: scale
+0.0831, zero point -9), and the output scale is 0.00378 with zero point -128.
+So the softmax input is a dequantized int8 code plus a mask term that is
+either 0 or `-inf`. That is the premise the lever needs.
+
+By the end of the transform spec the chain is plain linalg:
+- `dequantize_affine`, then an add of `select(mask_i1, 0, -inf)` broadcast
+  over the heads;
+- the importer's max-with-argmax `linalg.generic`, whose argmax is unused;
+- `sub`, `exp`, a `linalg.reduce` sum, `div`, the `cmpf une` / `select`
+  NaN guard, and `quantize_affine`.
+
+IREE then raises the middle back into a `linalg.softmax`. Each layer is one
+CPU dispatch, `softmax_12x128x128xf32_generic`, made of three parts:
+- the dequantize plus the mask add, reading the mask term as a `[128, 128]`
+  f32 tensor computed once for all layers;
+- the softmax, whose decomposition evaluates the polynomial `exp` once for
+  the sum and again for the normalization;
+- the NaN guard and the quantization.
+
+That dispatch was 5.95 ms of wall per inference (19.4 CPU-ms), from the
+profile below.
+
+**The change.** A new pass, `rocket-tabulate-int8-softmax`. It sits in
+`RocketTabulateInt8ElementwisePass.cpp` beside lever 2's pass, so it reuses
+that pass's chain interpreter. It runs in the spec just before
+`rocket-tabulate-int8-elementwise`, in both arms.
+
+What it matches: an `exp` of `sub(X, rowmax(X))` where all of these hold:
+- the row max is a `maximumf`/`maxnumf` reduction over X's last dimension.
+  It may be read through a collapse and expand of the leading dimensions, and
+  the reduction's other results must be unused. Its init must be at most
+  every value of X: `-inf` here.
+- X is `g(q)`, or `g(q) + select(m, c, -inf)` with `c` finite. `g` is a
+  chain from one int8 tensor `q` through per-tensor constants: the
+  dequantization. The `-inf` must be a literal `-inf`; a finite mask value
+  such as -10000 is left alone.
+- `g + c` is finite and non-decreasing over the 256 codes. That is what makes
+  the row max equal `g` of the row's largest unmasked code.
+
+What it emits:
+- **A row max on the codes.** One `linalg.generic` reduction, `maxsi` over
+  `q`, with masked positions as -128.
+- **A gather in place of the `exp`.** The table is `[256 x 256]` f32,
+  indexed by (row max, code). Entry `(m, c)` is `exp(g(c) - g(m))`, and a
+  masked position reads 0, which is what `exp(-inf)` gives.
+
+The sum, division, NaN guard and quantization are left as they were.
+
+The mask is read as the f32 `select` term, compared with `-inf`, and not as
+the `i1` behind it. A first version read the `i1`. Its producer is a gather
+of `attention_mask`, which IREE cloned into both new dispatches. IREE then
+collapsed the `12 x 128` loops into 1536 and recovered the row with a `remsi`
+per element: the lever 2 trap from the other side. The f32 term stays one
+tensor, materialized once, as it was for the old dispatch.
+
+**Why the table is 2-D, and why it is bit-identical.**
+- `fl(g(a) - g(b))` is not a function of `a - b` alone. At layer 0's scale,
+  212 of the 256 code differences give more than one f32 difference. So a
+  256-entry table indexed by `q - rowmax` would move today's `exp` in the
+  last bits. The `(row max, code)` table holds the exact difference for every
+  pair.
+- A row reads one 1 KiB slice of the table. The module grows 3.2 MB
+  (12 x 256 KiB).
+- The `exp` in the table is not `std::exp`. It is `expLikeIreeCpu`, a
+  replica of MLIR's `ExpApproximation` (Cephes), evaluated with the same
+  fused multiply-adds, clamps and exponent-field `2^n`. IREE's math transform
+  applies that approximation to every `math.exp` on a non-ROCm target. So
+  each entry is the value the old dispatch computed for that pair.
+- Everything after the `exp` is the same ops. Whether the result is
+  bit-identical then depends only on IREE summing each row in the same order.
+  It does (gate below).
+- A row with every position masked sums to 0 here and to NaN before, and
+  `0/0` is NaN either way. The NaN guard maps both to zero, so the output is
+  the same.
+
+**What IREE forms from it.** Two dispatches per layer:
+- `reduction_12x128x128_i8xf32xi8`, the code max. All 12 layers share one
+  executable.
+- `reduction_12x128x128_f32`: the gather, sum, division and quantization,
+  with the gather recomputed for the sum and for the quotient.
+
+IREE does not fuse a reduction into a consumer that feeds another reduction,
+so the max cannot join the second dispatch. That is the one thing
+`linalg.softmax` had over the rewrite. It costs 12 dispatches and 0.21 ms.
+
+**Correctness.** All outputs were compared byte for byte against a module
+built from the same scratch library and spec without the pass:
+- QDQ BERT static 128, NPU arm: all-ones mask, and a mask with the last 28
+  positions off (which exercises the masked path), three calls in one process
+  each;
+- QDQ BERT symbolic 1:512, NPU arm, at 128 (both masks) and at 384 (all ones,
+  and 84 positions off);
+- QDQ BERT static 128, `--no-offload` and `--no-offload --int8-data-tiling
+  all`, both masks.
+
+All 16 pairs are **byte-identical**. Accuracy against ORT is therefore what
+"Lever 1, measured" reports.
+
+Lit: `rocket_tabulate_int8_softmax.mlir` has four cases:
+- BERT's own form, with the mask, collapse and argmax;
+- an unmasked rank-3 form;
+- a float score, left alone;
+- a finite mask, left alone.
+
+The whole plugin suite is 87/87 against the relinked library.
+
+**Other models.** Each was compiled twice, with the same lib-and-spec pairs.
+The modules differ only in the build record's two hashes (library and spec)
+and the zip CRC over them:
+- ResNet50 int8 and MobileNetV2 int8 (`survey/boardset`);
+- BERT-base f32, ViT-B/16 fp16 and BLIP fp16 (the 2026-11-29 survey inputs);
+- Qwen3-0.6B decode at 127 cached tokens.
+
+The pass does not fire on any of them. Their attention scores are float, and
+Qwen3's attention goes through IREE's online decomposition.
+
+**Timings** (orangepi, NPU 600 MHz, governor `performance`, cpus 4-7, N = 1,
+NPU IRQs on cpu6). One runtime for every arm: lever 6's `rt/final`, main
+`5837013`. This change is compiler-only. Both arms' modules come from one
+relink of the scratch compiler build (main's plugin + patches 0003 and
+0005); the base arm uses main's spec and the new arm this branch's.
+`iree-benchmark-module` medians, interleaved and alternating which arm runs
+first. A run that overlapped any other process holding `/dev/accel` was
+discarded and repeated (the P11 session shared the board).
+
+| module | base (ms) | lever 4 (ms) | |
+|---|---|---|---|
+| QDQ BERT static 128, NPU (10 reps) | 53.5, 53.9, 53.6, 53.5 | **51.1, 50.8, 50.8, 50.9** | **-2.7 ms (-5%)** |
+| QDQ BERT symbolic 1:512 at 128, NPU (10 reps) | 69.3, 68.8, 69.1 | **65.9, 65.8, 66.0** | -3.2 ms |
+| ...at 384 (5 reps) | 277, 276, 276 | **247, 247, 246** | **-30 ms (-11%)** |
+| QDQ BERT static 128, `--no-offload --int8-data-tiling all` (10 reps) | 72.0, 72.2, 70.6 | 69.1, 67.9, 67.9 | -3.3 ms |
+
+The gain grows with the sequence: the softmax is `heads x N^2` elements, the
+rest of the model mostly `N`.
+
+The fair CPU arm gets the rewrite too, so the NPU lead barely moves: 53.6
+against 71.6 ms (1.34x) before, 50.9 against 67.9 ms (1.33x) after.
+
+In-model wall time per inference, from `perf` and the wall-time tool, with
+the profiling builds of both arms (non-embedded ELF + debug symbols; 28
+inferences each):
+
+| family | wall ms | CPU-ms | cycles / element |
+|---|---|---|---|
+| `softmax_12x128x128xf32_generic`, before | 5.95 | 19.35 | 19.7 |
+| `reduction_12x128x128_f32` (gather, sum, divide, quantize), after | **3.01** | 9.56 | 9.7 |
+| `reduction_12x128x128_i8xf32xi8` (code max), after | **0.21** | 0.71 | 0.7 |
+| whole inference (profiling build) | 57.93 -> 55.68 | 77.8 -> 68.8 | |
+
+So the softmax costs 10.4 cycles per element where the projection was about
+8. What is left is two `fdiv`s per element (the normalization, and the
+quantization's division by the output scale) and two scalar gathers (the
+gather is recomputed in the quotient). Each of those stays as it is for
+exactness. Replacing either division by a multiplication with a reciprocal
+would change the rounding.
+
+**Not done, and why.**
+- **One dispatch instead of two.** That needs either a reduction fused into
+  another reduction's dispatch (IREE's aggressive fusion, which is
+  module-wide), or an online max-and-sum. An online max-and-sum rescales
+  the partial sum, so it is not bit-identical. The second dispatch costs
+  0.21 ms.
+- **A 1-D table**, 1 KiB instead of 256 KiB per layer. It is not
+  bit-identical, for the reason above. On this model the 2-D table's row
+  slice is just as cache-resident.
+
+**Reproducing.** Board directory `orangepi:~/p14-lever4/`:
+- `ab4.sh` runs the interleaved timing, one module per arm, with
+  `rt/final`;
+- `g.sh` runs the 3-call in-process gate, and `g1.sh` the single-call gate
+  used for the symbolic and CPU arms;
+- `gate/` and `ab.bert.txt` hold the outputs;
+- `ps.{base,new}.txt.gz` are the `perf` scripts.
+
+The modules were built with `rocket-compiler compile` against a relink of
+the runtime-symbolic-shapes scratch build (`relink5.py`, the
+`separate-compiler-build` recipe). There are two libraries: one from main's
+tree at `5837013`, one from this branch.
