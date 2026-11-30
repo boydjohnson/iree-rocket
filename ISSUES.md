@@ -47,9 +47,9 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 
 | # | ID | Sev | What | Next step |
 |---|---|---|---|---|
-| 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs 2026-11-29, exact; Qwen3 prefill 1314 -> 721 ms, BLIP flat, decode +3 ms. Next: fan a split's slices across the 3 cores (decode head 28 ms on one core) |
+| 1 | [P11](#p11-s3--matmuls-past-the-4096-m-and-n-ceilings-stay-on-the-cpu-segformer-and-every-llm-head) | S3 | Matmul M or N past 4096 stays on the CPU: SegFormer, and the LM head of every LLM | M answered (policy; plans and gates exact to 16384, but SegFormer is slower offloaded, so admission stays 4096). N split into 4096-channel jobs, and the slices fan out over the 3 cores with per-core resident weights (2026-11-29), exact; at `ROCKET_NPU_CORES=3 ROCKET_PLACEMENT=home` Qwen3 decode 146 -> 128 ms (head on CPU: 143), prefill 697 -> 670, SmolLM2 376 -> 348, BLIP flat. Next: channel-split decode's other GEMVs; decide the N>1 placement default |
 | 2 | [P15](#p15-s3--symbolic-blip-at-384-is-65-ms-9-slower-than-static-a-constant-index-gather-divides-by-a-runtime-n) | S3 | Symbolic BLIP 65 ms (9%) behind static: the QKV head-split gather divides by a runtime N | **Fixed on `claude/p15-gather-to-slice-31b319`, not merged**: constant-index `Gather` -> `Slice` + `Squeeze` at import; symbolic BLIP 384 791-799 -> 737-748 ms (static 723), bit-exact; ViT-L ~1% slower. Move to Closed on merge |
-| 3 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Isolate the three suspects (eager attention, `slow_memcpy`, `lm_head`) |
+| 3 | [P13](#p13-s3--smollm2-360m-prefill-is-slower-on-the-npu-193-s-than-qwen3-06b-132-s-despite-40-fewer-parameters) | S3 | SmolLM2 prefill 1.93 s vs Qwen3 1.32 s, unexplained | Answered 2026-11-29: the `lm_head` on the CPU was 1.39 s of it; offloaded (P11) SmolLM2 is 376 ms at N = 1, half of Qwen3's 697. Close, or keep for eager attention / `slow_memcpy` |
 | 4 | [P14](#p14-s3--qdq-bert-levers-still-open-about-3-4-ms-each-of-554) | S3 | QDQ BERT levers 2b, 4, 5, 6, 7 | Lever 6 first: it is driver work and helps every model |
 | 5 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
 | 6 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
@@ -633,14 +633,109 @@ is the opposite case: the CPU's 0.6 s 20 GMAC head becomes NPU compute.
 Admission stays raised for all three models: prefill gains 1.8x, BLIP is
 flat, and decode loses 3 ms.
 
-**Next step.** Fan a split matmul's slices out across the three NPU cores.
-The slices are independent and need no reduction, so each replica needs
-only its own slices' coefficients. That needs per-context resident weights
-(the replica path today copies the whole stream, every dispatch for a
-compile-time-packed operand) and channel-ranged compaction rects. At the
-3.0x three opens measure on three cores ([P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core)),
-the decode head would be about 10 ms and the step about 128 ms [projection]. For M: nothing,
-until a model with compute-heavy matmuls past 4096 rows is surveyed.
+**Done 2026-11-29: a split's slices fan out over the three cores.** A
+channel-split plan now fans out by slice rather than by tile
+(`command_buffer.rs`, `build_slice_replicas`). Each context runs a
+contiguous run of whole slices (`slice_contexts`: Qwen3's 38 go 13/13/12)
+and holds only those slices' coefficients. Each slice's bytes are already
+one contiguous range of the packed stream, and so are its BS entries and
+output surfaces. So a sibling's operands are three windows of the whole
+tensors (`ChannelSliceOffsets` from its first slice to the next context's),
+and `conv::relocate_windowed` binds a job's addresses relative to them.
+
+- **Weights.** A sibling's coefficient window lives in `weight_cache` under a
+  key that carries the window (`Key.window`). It is copied and synced once
+  per generation, so steady state names a resident buffer and syncs nothing,
+  the same rule as the home context's compiled constant (P3). Nothing
+  replicates the whole head: Qwen3 holds 2 x 98 MiB on the siblings (the
+  cache's 195 MiB peak). The source is the home packing, or the compiled
+  binding when `weights_packed`. A split stays home when a recorded op
+  writes that binding first, or when the cache is off.
+- **Bias and input** are copied per dispatch: the BS window, and the whole
+  (small) input.
+- **Output.** On the cube writer a sibling writes its window of whole
+  surfaces. On the row-major writer it writes into a whole-size buffer at
+  the rows' own offsets. Before compaction its runs are copied into the home
+  scratch (`OutputCompaction.slice_gather`), so compaction is unchanged. No
+  cube is offered to a chained reader from a fanned-out dispatch.
+- **Knobs.** `ROCKET_SLICE_FANOUT=0` keeps the slices home.
+
+Two findings came out of measuring it, and both had to change for N = 3 to
+win anywhere:
+
+- **Round-robin placement copies every compiled weight binding, every
+  dispatch.** M1 places each command buffer on a context in turn. On a
+  sibling, `stage_direct` copies the dispatch's whole compiled coefficient
+  binding into scratch, every time (6.3 made that binding the packed
+  weights). Decode at `ROCKET_NPU_CORES=3` is **362 ms** for that reason.
+  Placement buys no overlap anyway, because IREE puts a device's command
+  buffers on one timeline (MULTICORE.md §11). `ROCKET_PLACEMENT=home`
+  (`pool::Home`) keeps every command buffer on context 0, so the siblings
+  only run fanned-out work. The default is still round robin.
+- **Tile fan-out did the same.** A multi-tile dispatch's replicas copied the
+  whole compiled binding per dispatch (`ReplicaWeights::Direct`). On
+  Qwen3 prefill at three contexts that was about 300 ms of `stage` and
+  300 ms of replica allocation an inference: 953 ms against 700. Tile
+  fan-out now requires coefficients the weight cache can reach
+  (`tile_fanout_weights_ok`). A dispatch whose weights are a compiled binding
+  keeps its tiles home. `ROCKET_FANOUT_DIRECT_WEIGHTS=1` restores the old
+  copy for an A/B. Runtime-packed weights (the e2e cases) still tile-fan
+  out as before.
+
+Gates on orangepi, at atol = rtol = 0:
+
+- **Compiled differential** (`tools/e2e_matmul_regression.py`): all 17
+  outputs bit-exact at `ROCKET_NPU_CORES=3` with home placement and with round
+  robin. The four N-split cases (`matmul_n_4097` and the BLIP, SmolLM2 and
+  Qwen3 heads) were also bit-exact at N = 1, and at N = 3 with
+  `ROCKET_SLICE_FANOUT=0` and with `ROCKET_FANOUT=0`. Under
+  `ROCKET_PROFILE` the heads' waits split evenly over ctx0/1/2.
+- **Models.** Qwen3 decode and prefill-128, BLIP and SmolLM2 prefill-128
+  produce **byte-identical outputs** (sha256) under the #196 binary, N = 1,
+  N = 3 round robin, and N = 3 home with slice fan-out on, off and with all
+  fan-out off.
+- **HAL `onehot` read map.** Exact at fp16 N 4096 (control), 151936 (K 1024),
+  49152 (M 128), 30524 (M 16) and int8 30524. It drives plans on one file
+  without the driver, so it checks that the job programs are unchanged, not
+  the fan-out.
+
+**Measured** (orangepi, 600 MHz, governor `performance`, NPU IRQs on cpu6,
+`--task_topology_cpu_ids=4,5,6,7`). Each is the median of three interleaved
+rounds of five; the vmfbs are #196's. "N = 3" means
+`ROCKET_NPU_CORES=3 ROCKET_PLACEMENT=home`:
+
+| model | head on CPU | #196 (N = 1) | this, N = 1 | N = 3, slices home | **N = 3, slices fanned out** |
+|---|---:|---:|---:|---:|---:|
+| Qwen3-0.6B decode, P = 127 | 143 ms | 147 | 146 | 146 | **128 ms** |
+| Qwen3-0.6B prefill-128 | 1314 (earlier run) | 700 | 697 | 711 | **670 ms** |
+| BLIP fp16 | 743 (earlier run) | 741 | 737 | 741 | **734 ms** |
+| SmolLM2-360M prefill-128 | 1765 | -- | 376 | 374 | **348 ms** |
+
+- **Decode** is 18 ms faster than with the slices at home, and 15 ms faster
+  than with the head on the CPU. The head's NPU time per step went from
+  28.3 ms on one core to 9.9 ms over three, which is 311 MB at about
+  31 GB/s aggregate (`ROCKET_PROFILE`). That is the 3.0x of
+  [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core), so three cores
+  did not saturate DRAM. The first call pays the windows once: about 55 ms
+  to copy them and 98 ms to allocate them.
+- **Prefill** gains 27-41 ms, and SmolLM2 26 ms. BLIP's 16 x 30524 head is
+  too small to matter.
+- The head-on-CPU decode and SmolLM2 columns use the same runtime, with the
+  pre-split compiler relinked at 41eb13c. For prefill and BLIP that column is
+  #196's earlier run.
+- Artifacts: `survey/p11-fanout-2026-11-29/` (SmolLM2, new and base), and
+  #196's `survey/qwen3-lmhead-split-2026-11-29/`.
+
+**Next step.** N = 3 still needs two knobs, `ROCKET_NPU_CORES=3` and
+`ROCKET_PLACEMENT=home`; round robin is a loss on every compiled model
+measured here. Making `home` the default at N > 1 wants a re-measure of the
+models M2 was tuned on (ViT, MobileNetV2), whose numbers predate 6.3. The
+bigger lever is the rest of decode: its other 196 matmuls are N <= 4096 GEMVs.
+They are single-tile, so nothing fans them out, and they stream about 880 MB
+of weights on one core: the 88 ms of NPU time the 2026-11-28 decode profile
+measured, about 60% of the step. Splitting them by output channel would reuse this path unchanged:
+`channel_slices` below the 4096 job limit, at a planner policy threshold. For M:
+nothing, until a model with compute-heavy matmuls past 4096 rows is surveyed.
 
 ---
 
@@ -729,9 +824,29 @@ was isolated:
   ceiling (P11). P11 now offloads it as 12 channel-slice jobs; this model
   has not been re-measured with it on the NPU.
 
-**Next step.** Export SmolLM2 with the same attention path as Qwen3 and
-re-measure; the `lm_head` now offloads (P11), so a re-run measures both. Single runs; the numbers want
-a paired repeat before being quoted as a ratio.
+**Answered 2026-11-29: it was the `lm_head`.** SmolLM2 was re-exported,
+re-imported and compiled at main with the P11 split
+(`survey/p11-fanout-2026-11-29/smollm2_360m`). The same mlir was also
+compiled with the pre-split compiler relinked at 41eb13c (`base/`), and
+both ran on one runtime. orangepi, 600 MHz, cpus 4-7, median of five:
+
+| build | NPU sites | prefill-128 | correctness vs f32 oracle |
+|---|---:|---:|---|
+| head on CPU (pre-split) | 224 | 1765 ms | max\|err\| 0.157 (sd 2.51), argmax and top5 == |
+| head on NPU, N = 1 | 225 | **376 ms** | identical |
+| head on NPU, slices on 3 cores (P11) | 225 | **348 ms** | byte-identical to N = 1 |
+
+The head on the CPU was **1.39 s of the 1.77 s**. With it offloaded,
+SmolLM2's prefill is about half of Qwen3-0.6B's (697 ms at N = 1, the same
+day), in line with its 40% fewer parameters. The pilot's 1.93 s was a
+single run on an older main. The other two suspects, eager attention (64
+`batch_matmul` and 32 softmax on the CPU) and 128 `slow_memcpy` sites, are
+still there (770 CPU dispatch sites), and they are no longer the question
+this entry asked.
+
+**Next step.** Close this entry, or re-scope it to the eager-attention export
+if SmolLM2's remaining CPU time matters. A decode step for SmolLM2 has not
+been measured.
 
 ---
 
