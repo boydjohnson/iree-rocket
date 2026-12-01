@@ -432,10 +432,44 @@ now means int8 + matmul for both) is 2.3x fp16 on ViT and 1.5x on ConvNeXt.
   ORT's own preprocessed source; whether our plain export reaches the same
   consumer forms (bias after the output Q/DQ, the head split) is checked in
   Phase 2, not assumed.
-- **Activation matmuls on other models.** ViT and CLIP put the attention
-  matmuls on the NPU at fp16 today; at int8 they go to the CPU dot-product
-  path, which lost to the NPU for BERT's projections but won for
-  attention. Measure before turning it on for them.
+- **Activation matmuls on other models.** Settled for ViT (2026-12-01,
+  below): `--data-type int8`'s default, int8 attention on the CPU, is the
+  fastest placement at no accuracy cost. The premise here was wrong: ViT's
+  attention is a 12-head `linalg.batch_matmul` that no matcher claims, so
+  it runs on the CPU at fp16 too; only `--batch-matmul` (C15) moves it to
+  the NPU.
+
+### ViT int8 attention placement (2026-12-01)
+
+ViT-B/16's 24 attention matmuls (QK^T and P.V, `self_attention/MatMul_1`
+and `MatMul_2`) are activation x activation `batch_matmul`s. Every build
+leaves them on the CPU (`uncovered: 24`, "no matcher reads
+linalg.batch_matmul"), fp16 included. Three placements, same calibration,
+main at be68129:
+
+- **A**, `--data-type int8` (the default): attention int8, on IREE's sdot
+  ukernel (`--int8-data-tiling attention`).
+- **B**, plus `--quantize-exclude` on the 24: attention float on the CPU.
+  Fewer CPU dispatches (175 against 259: no Q/DQ glue around them).
+- **C**, B plus `--batch-matmul`: attention split per head onto the NPU at
+  fp16. 338 NPU sites, 1015 CPU dispatch sites (the slicing glue).
+
+orangepi, NPU 1 GHz, rounds 2 and 3 of three interleaved (round 1 is
+warm-up), 2000 ImageNet images:
+
+| arm | time | top-1 / top-5 | agree f32 |
+|---|---|---|---|
+| A: int8 attention, CPU | **71.0-71.2 ms** | 81.00 / 95.05 | 95.00% |
+| B: float attention, CPU | 85.1-87.8 ms | 80.55 / 95.25 | 94.55% |
+| C: float attention, NPU | 147-150 ms | -- | -- |
+| fp16 build (reference) | 161-162 ms | 80.70 / 95.45 | -- |
+
+The default stays. int8 attention is 14-17 ms faster than float on the
+same cores, and no less accurate (A's logits are byte-identical to the
+pre-#233 int8 build). Putting attention on the NPU still loses, as C15
+found at fp16: `[197, 64] x [64, 197]` per head is a poor shape for the
+array, and the activation right-hand operand can never hit the weight
+cache. CLIP's attention has the same form and is unmeasured.
 
 ## Size
 
