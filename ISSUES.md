@@ -32,7 +32,7 @@ noise at one element), P10 (superseded by the softmax deferral), P12
 (Conv1d on the NPU) and P15 (Gather as Slice at import) closed the same day,
 and P13 (SmolLM2's CPU `lm_head`) and P11 (matmuls past 4096, and the N > 1
 placement default) on 2026-11-30; P16 (scratch taken at execute time)
-closed and P17 (the transient-buffer cache's growth it uncovered) opened on
+and P17 (the transient-buffer cache's growth it uncovered) both closed on
 2026-12-01; the ranks below were renumbered. The old "Suggested order" (last revised 2026-11-25) is kept in the
 archive, because its history of overturned verdicts is the context for several
 entries below.
@@ -54,8 +54,7 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 | 2 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
 | 3 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
 | 4 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
-| 5 | [P17](#p17-s3--irees-transient-buffer-cache-keeps-growing-after-a-functions-first-call-on-qdq-bert-and-qwen3-prefill) | S3 | After one `warm_up` call, QDQ BERT's and Qwen3 prefill's first call is still 2 ms / 3-5% slow: IREE's transient-buffer cache keeps allocating | Trace `queue_alloca`/`queue_dealloca` across calls 1-3 on BERT |
-| 6 | [C19](#c19-s4--qwen3-prefill-segfaults-on-an-all-zero-attention_mask) | S4 | Qwen3 prefill segfaults on an all-zero `attention_mask`, CPU-only build too | Find the out-of-bounds read; decide whether the import should clamp or reject |
+| 5 | [C19](#c19-s4--qwen3-prefill-segfaults-on-an-all-zero-attention_mask) | S4 | Qwen3 prefill segfaults on an all-zero `attention_mask`, CPU-only build too | Find the out-of-bounds read; decide whether the import should clamp or reject |
 
 **What the ranking assumes.** The offload now beats a fair `--no-offload` arm
 on every surveyed model, so a new offload's bar is "does this op do more work
@@ -105,6 +104,7 @@ means the same-named section of that file.
 | P13 | S3 | SmolLM2 prefill was slower than Qwen3's because its 49152-wide `lm_head` ran on the CPU (1.39 s of 1.77 s); offloaded by P11 it is 376 ms at N = 1 and 348 ms on three cores, about half of Qwen3's. Its eager attention and `slow_memcpy` sites stay on the CPU, a property of the export | 2026-11-30 |
 | P14 | S3 | QDQ BERT-base 128 went 55.5 -> 40.0 ms through levers 6, 4, 5, the i64 head-split transposes and 2b (GELU in FFN up's DPU pass through the LUT; FFN up and FFN down chain on the NPU); 1.70x the fair CPU arm. Levers 5 and 2b drop one rounding each (cos vs f32 up); lever 7 is a measured non-lever | 2026-11-30 |
 | P16 | S3 | Dispatch scratch is taken when the command buffer executes, not when it is recorded, and given back when the last dispatch naming it completes: allocations stop after call 1 on four models at 1 and 3 cores, `warm_up` makes one call, steady-state scratch fell from a whole inference's worth to about one dispatch's (ResNet50 43.7 -> 4.7 MiB, Qwen3 prefill at 3 cores 496.5 -> 68.5). CTS and the conv, pooling and matmul gates pass, byte-identical to main at 1 and 3; model outputs byte-identical; steady state level | 2026-12-01 |
+| P17 | S3 | IREE's transient buffers are given back to the driver's cache when their `queue_dealloca` is issued, behind its wait list as a frontier, and only `queue_alloca` may take one whose frontier is pending. Allocations are flat from call 1 on four models at 1 and 3 cores, and lower (QDQ BERT 49 -> 9, Qwen3 prefill 226 -> 68). One `warm_up` call now reaches steady state: Qwen3 prefill at 3 cores was +17-27 ms over, now within ±10; BERT was up to +4.3, now ±0.7. Steady state level; CTS passes and outputs are byte-identical at 1 and 3 | 2026-12-01 |
 | P15 | S3 | A constant-index `Gather` compiled to a per-element gather dividing by a runtime N; written as `Slice` + `Squeeze` at import (#199). Symbolic BLIP 384 791-799 -> 737-748 ms against static's 723, bit-exact; static models flat, ViT-L ~1% slower | 2026-11-29 |
 | M1, M3 | S2, S3 | Applied, measured not to bind | 2026-09-03 |
 | M2 | S3 | The NPU ran at 200 MHz; it runs at 600 (a driver patch that was already built) | 2026-09-09 |
@@ -410,36 +410,6 @@ one of them — this repo's rule is width-dependent while the notes' is a flat +
 so they must disagree somewhere.
 
 ---
-
----
-
-## P17 (S3) — IREE's transient-buffer cache keeps growing after a function's first call on QDQ BERT and Qwen3 prefill
-
-Found 2026-12-01 while closing P16 [measured]. With scratch taken at execute
-time, `warm_up`'s single call sizes the scratch pool for every later call on
-all four measured models. It does not quite reach steady state on two of
-them: after one call, QDQ BERT-base 128's first real call is up to 2 ms above
-steady, and Qwen3-0.6B prefill's at `ROCKET_NPU_CORES=3` 19-29 ms (3-5%).
-MobileNetV2 and ResNet50 fp16 are at steady state after one call.
-
-`ROCKET_PROFILE` after 1, 2 and 6 calls shows what still grows: the
-`buffer cache`, the driver's free list of GEM objects behind IREE's own
-`queue_alloca` transients (`rocket-hal-driver/src/buffer_cache.rs`, P9). Its
-fresh allocations go 37 -> 47 -> 49 on BERT at 1 and 3 cores, 216 -> 225 ->
-227 on prefill at 1 core and 165 -> 213 -> 224 at 3, and stay at 11
-(MobileNetV2) and 32 (ResNet50). Every other cache stops missing after call 1
-(weights, bias, plan memo, scratch).
-
-The cache keys on exact page-rounded size, so a call needs a second object of
-a size whenever two of its transients of that size are live at once. How many
-are depends on when IREE issues each `queue_dealloca` relative to the next
-`queue_alloca`, which, like P16's record-ahead, can differ between call 1 and
-later calls [hypothesis]. Board logs: `orangepi:~/p16-2026-12-01/log/*.prof.*`.
-
-**Next step.** Trace `queue_alloca`/`queue_dealloca` sizes and live counts
-across calls 1-3 on BERT (the smaller of the two), as P16's trace did for
-scratch, and see whether the extra objects are a peak-live difference or a
-size that only appears after call 1.
 
 ## C19 (S4) — Qwen3 prefill segfaults on an all-zero `attention_mask`
 

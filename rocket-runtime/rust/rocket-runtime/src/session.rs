@@ -358,16 +358,15 @@ impl Function<'_> {
     /// caches are keyed on the bindings, not on the data, so zero-filled
     /// inputs warm the same caches a real call does.
     ///
-    /// One call is enough. It used not to be: the driver took its scratch
-    /// buffers while IREE recorded a command buffer, and from the second
-    /// call on IREE records a whole inference ahead of the NPU, so the
-    /// scratch pool grew again on call 2 (ResNet50 fp16: 81 buffers, then 11
-    /// more, about 4 ms). Scratch is now taken when each dispatch executes
-    /// and given back when it completes, so call 1 allocates everything any
-    /// later call needs (ISSUES.md P16). After it, MobileNetV2 and ResNet50
-    /// run at steady state; QDQ BERT is up to 2 ms over and Qwen3 prefill at
-    /// three cores 3-5%, because IREE's transient-buffer cache still grows
-    /// after call 1 on those models (ISSUES.md P17).
+    /// One call is enough: after it, MobileNetV2, ResNet50, QDQ BERT and
+    /// Qwen3 prefill all run at steady state. It used not to be. From the
+    /// second call on, IREE records a whole inference ahead of the NPU, so
+    /// anything taken at record or issue time and given back only when the
+    /// device finished was live all at once, and the pools grew again on
+    /// call 2. Scratch is now taken when each dispatch executes (ISSUES.md
+    /// P16). IREE's transient buffers are given back to the driver's cache
+    /// in program order, behind their dealloca's wait list (ISSUES.md P17).
+    /// So call 1 allocates everything any later call needs.
     ///
     /// It is opt-in. [`Session::function`] never warms on its own, because a
     /// caller that runs a function once would pay for it twice.

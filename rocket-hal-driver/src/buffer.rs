@@ -72,6 +72,9 @@ pub struct RocketBuffer {
     pub cache: std::sync::Arc<crate::buffer_cache::BufferCache>,
     /// Who owns the GEM object behind `handle` -- see [`Backing`].
     pub backing: Backing,
+    /// Set when `queue_dealloca` gave an owned GEM object back to `cache`
+    /// ([`give_back_ordered`]); `destroy` then has nothing to return.
+    pub given_back: std::sync::atomic::AtomicBool,
 }
 
 /// Who owns the GEM object a `RocketBuffer` names, which decides what
@@ -365,7 +368,60 @@ unsafe extern "C" fn recycle(buffer: *mut iree_hal_buffer_t) {
     unsafe { crate::bindings::iree_hal_buffer_recycle(buffer) }
 }
 
+/// From `queue_dealloca`, as it is issued: gives an owned GEM object back
+/// to the allocator's cache, free once `wait_list` is reached
+/// (`buffer_cache.rs`). The buffer keeps naming it, for the work the waits
+/// are on; nothing after the dealloca may use it. Pooled and slab-view
+/// buffers, a cache that is closed or full, and `ROCKET_BUFFER_ORDERED=0`
+/// leave the allocation to `destroy`, as before.
+///
+/// # Safety
+///
+/// As [`mark_deallocated`]; `wait_list` must be the dealloca's wait list.
+pub unsafe fn give_back_ordered(
+    buffer: *mut iree_hal_buffer_t,
+    wait_list: crate::bindings::iree_hal_semaphore_list_t,
+) {
+    let rb = unsafe { &*cast(buffer) };
+    if !matches!(rb.backing, Backing::Owned) || !rb.cache.ordered() {
+        return;
+    }
+    if rb
+        .given_back
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let frontier = if unsafe { crate::bindings::iree_hal_semaphore_list_poll(wait_list) } {
+        None
+    } else {
+        Some(unsafe { crate::device::OwnedSemaphoreList::new(wait_list) })
+    };
+    let gem = device::Buffer {
+        handle: rb.handle,
+        dma_address: rb.dma_address,
+        size: rb.mapped_bytes,
+        host_ptr: rb.host_ptr,
+    };
+    if unsafe { rb.cache.give_ordered(gem, frontier) }.is_err() {
+        rb.given_back
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The GEM handle of a driver buffer, for `ROCKET_BUFFER_TRACE`.
+///
+/// # Safety
+///
+/// As [`mark_deallocated`].
+pub unsafe fn trace_handle(buffer: *mut iree_hal_buffer_t) -> u32 {
+    unsafe { (*cast(buffer)).handle }
+}
+
 unsafe extern "C" fn destroy(buffer: *mut iree_hal_buffer_t) {
+    if crate::buffer_cache::trace_on() {
+        crate::buffer_cache::trace(format_args!("destroy ptr={buffer:p}"));
+    }
     // Before the allocation goes away, so no later buffer landing on this
     // address can inherit its packed coefficients -- see `weight_cache`.
     crate::weight_cache::forget(buffer);
@@ -377,6 +433,7 @@ unsafe extern "C" fn destroy(buffer: *mut iree_hal_buffer_t) {
         mapped_bytes,
         cache,
         backing,
+        given_back,
         ..
     } = *rb;
     match backing {
@@ -386,6 +443,7 @@ unsafe extern "C" fn destroy(buffer: *mut iree_hal_buffer_t) {
         // length, which `allocation_size` is not: munmapping that leaves the
         // tail page mapped, and the VMA alone keeps the GEM object and its
         // IOVA alive.
+        Backing::Owned if given_back.into_inner() => {}
         Backing::Owned => unsafe {
             cache.give(device::Buffer {
                 handle,

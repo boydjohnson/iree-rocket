@@ -88,58 +88,57 @@ that runs a function once would pay for two inferences. Four rules:
 
 Measured 2026-12-01 on orangepi: NPU devfreq 1 GHz (`performance`), CPU
 governor `performance`, CPU workers on cpus 4-7, NPU IRQs on cpu6. The runs
-use `examples/run.rs`, one process per arm, 3 rounds per arm, main and this
-change alternating, with the board otherwise idle. Each run makes 20 calls (16
-for Qwen3); "steady" is the range of the runs' medians over calls 2-20 (2-16),
-with and without a warm-up. MobileNetV2 and ResNet50 warm with zeros shaped
-like the input, QDQ BERT with zero `input_ids` and `attention_mask`, and
-Qwen3 prefill with `WarmUp::Inputs`, holding copies of the real inputs,
-because zeros crash prefill (see the rules above). Times are in ms, ranges are
-min-max over the 3 rounds. The last column is main (`9770bff`), where scratch
-was still taken at record time, warmed with the same single call:
+use `examples/run.rs`, one process per arm, 3 rounds per arm, this build and
+the one before ISSUES.md P17's fix alternating, with the board otherwise idle.
+Each run makes 20 calls (16 for Qwen3); "steady" is the range of the runs'
+medians over calls 2-20 (2-16), with and without a warm-up. MobileNetV2 and
+ResNet50 warm with zeros shaped like the input, QDQ BERT with zero `input_ids`
+and `attention_mask`, and Qwen3 prefill with `WarmUp::Inputs`, holding copies
+of the real inputs, because zeros crash prefill (see the rules above). Times
+are in ms, ranges are min-max over the 3 rounds. The last column is the build
+before P17 (#244), where IREE's transient buffers still came back to the
+driver's cache only when the device finished with them, warmed with the same
+single call:
 
-| Model, NPU cores | First call, no warm-up | `warm_up` (1 call) | First call after `warm_up` | Steady | Main: first call after one call |
+| Model, NPU cores | First call, no warm-up | `warm_up` (1 call) | First call after `warm_up` | Steady | Before P17: first call after one call |
 |---|---|---|---|---|---|
-| MobileNetV2 fp16, 1 | 16.4-17.1 | 17.2-21.3 | 8.1-8.6 | 8.0-8.6 | 8.6-9.5 |
-| MobileNetV2 fp16, 3 | 17.8-19.4 | 17.8-19.1 | 8.0-9.1 | 7.9-8.4 | 9.9-10.1 |
-| ResNet50 fp16, 1 | 53.6-55.6 | 55.1-56.9 | 40.7-43.6 | 39.2-40.2 | 43.6-48.8 |
-| ResNet50 fp16, 3 | 56.4-59.0 | 56.8-59.3 | 40.6-43.5 | 39.7-41.4 | 43.1-45.4 |
-| QDQ BERT-base 128, 1 | 46.5-50.2 | 49.1-49.9 | 37.7-39.6 | 37.1-37.6 | 39.8-40.2 |
-| QDQ BERT-base 128, 3 | 49.1-49.9 | 46.8-47.9 | 37.9-38.0 | 37.3-37.8 | 39.8-42.9 |
-| Qwen3-0.6B prefill 128, 1 | 801-1092 | 804-821 | 672-687 | 679-694 | 708-719 |
-| Qwen3-0.6B prefill 128, 3 | 1182-1192 | 1189-1212 | 586-604 | 567-575 | 650-664 |
+| MobileNetV2 fp16, 1 | 16.5-17.4 | 20.2-20.7 | 8.0-9.1 | 8.0-8.6 | 8.9-9.1 |
+| MobileNetV2 fp16, 3 | 18.0-21.7 | 18.1-18.5 | 8.1-9.0 | 8.0-8.5 | 8.2-9.0 |
+| ResNet50 fp16, 1 | 54.9-57.6 | 54.7-56.4 | 39.0-42.2 | 39.5-40.3 | 40.6-43.5 |
+| ResNet50 fp16, 3 | 58.2-58.9 | 56.3-57.2 | 40.1-40.1 | 40.0-41.9 | 40.1-43.0 |
+| QDQ BERT-base 128, 1 | 44.1-54.6 | 45.6-49.0 | 36.9-37.4 | 36.9-37.2 | 37.5-37.7 |
+| QDQ BERT-base 128, 3 | 44.8-46.6 | 46.1-47.4 | 36.5-37.9 | 36.8-37.5 | 37.9-41.8 |
+| Qwen3-0.6B prefill 128, 1 | 742-769 | 770-775 | 672-684 | 679-685 | 680-698 |
+| Qwen3-0.6B prefill 128, 3 | 1149-1158 | 1167-1175 | 562-581 | 566-576 | 587-595 |
 
-Against main, the cold first call is 2.5-10 ms faster on the three smaller
-models (ResNet50 at 1 core: 63.5-64.5 on main) and steady state is level: the
-medians are within 0.6 ms, and 2.3 ms on Qwen3 at 1 core, inside the rounds'
-own spread.
-Qwen3's 1092 ms first call is one run, the first after the e2e gates; its
-other two rounds were 801 and 810.
+After one call, every model's first call is within its run's own spread of
+the median: about ±1 ms on the three smaller models and ±10 ms on Qwen3
+prefill. Before P17 it was up to 4.3 ms over on QDQ BERT at 3 cores and 17-27
+ms over on Qwen3 prefill at 3 cores. Steady state is level with the build
+before (the medians of the runs' medians are within 0.5 ms). The 41.9 ms
+ResNet50 steady ceiling is one cold run whose first half ran 2.5 ms slow.
 
-Outputs are byte-identical to main's at both core counts, with and without a
-warm-up: 72 `ROCKET_PROFILE` runs of the four models (1, 2 and 6 calls; main,
-this change, and this change with `ROCKET_DEFERRED_SCRATCH=0`), 1 output
-digest per model.
+Outputs are byte-identical across builds and core counts, with and without a
+warm-up: 96 `ROCKET_PROFILE` runs of the four models (1, 2 and 6 calls) give
+one output digest per model.
 
-Why it used to take two calls: scratch was allocated when IREE recorded a
-command buffer and freed when the command buffer was destroyed. On call 1
-recording is slow (each dispatch is planned for the first time), so the NPU
-worker kept up and buffers came back as fast as they were taken. From call 2
-on, recording is nearly free and IREE records the whole inference while the
-NPU runs its first dispatch, so every scratch buffer of the inference was live
-at once: ResNet50 allocated 83 scratch buffers on call 1 and 8 more on call 2,
-and Qwen3 prefill at 3 cores had allocated 667 after call 1, 922 after call 2
-and 1178 after call 6. Now the counts after 1, 2 and 6 calls are equal on every
-model at both core counts (ResNet50: 25 at 1 core, 31 at 3), and the scratch
-the pool holds fell from a whole inference's worth to about one dispatch's
-(ResNet50 43.7 -> 4.7 MiB, Qwen3 prefill at 3 cores 496.5 -> 68.5 MiB).
+Why one call is enough: two caches used to keep growing after call 1, both
+for the same reason. On call 1, recording is slow because each dispatch is
+planned for the first time, so the NPU keeps up and buffers come back about
+as fast as they are taken. From call 2 on, IREE records a whole inference
+while the NPU runs its first dispatch. Anything taken at record or issue
+time and given back only when the device finishes is then live all at once.
 
-One call is not quite enough for QDQ BERT and Qwen3 prefill: after it, the
-first call is still up to 2 ms (BERT) and 19-29 ms (prefill at 3 cores, 3-5%)
-above that run's steady state. That is not scratch. The driver's cache of IREE's transient
-buffers (`buffer_cache.rs`) keeps allocating after call 1 on those two models
-(BERT 37 -> 47 -> 49 after 1, 2 and 6 calls; prefill at 3 cores 165 -> 213 ->
-224), and is flat on MobileNetV2 and ResNet50. ISSUES.md P17.
+- **Scratch** (ISSUES.md P16) is now taken when each dispatch executes. It
+  used to be taken when the command buffer was recorded: ResNet50 allocated
+  83 scratch buffers on call 1 and 8 more on call 2.
+- **IREE's transient buffers** (ISSUES.md P17) are now given back to the
+  driver's cache when their `queue_dealloca` is issued. They go back behind
+  that dealloca's wait list, and only a later `queue_alloca` may take one
+  before it is reached, by waiting on it too. They used to go back when the
+  dealloca ran on the device: QDQ BERT allocated 37, 47 and 49 after 1, 2
+  and 6 calls, and now 9 every time; Qwen3 prefill at 3 cores went from 165,
+  213 and 226 to 68.
 
 ## Building
 

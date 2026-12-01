@@ -209,6 +209,7 @@ unsafe extern "C" fn wrap_buffer(
         synced_generation: AtomicU64::new(u64::MAX),
         mapped_bytes: slab_buffer.mapped_bytes.saturating_sub(slab_offset),
         cache: std::sync::Arc::clone(&slab_buffer.cache),
+        given_back: std::sync::atomic::AtomicBool::new(false),
         backing: Backing::SlabView {
             parent,
             release: release_callback,
@@ -508,6 +509,7 @@ pub unsafe fn alloca(
         synced_generation: AtomicU64::new(u64::MAX),
         mapped_bytes: 0,
         cache: std::sync::Arc::clone(&alloc.cache),
+        given_back: std::sync::atomic::AtomicBool::new(false),
         backing: Backing::Pooled(Box::new(Pooled {
             pool,
             reservation: Mutex::new(None),

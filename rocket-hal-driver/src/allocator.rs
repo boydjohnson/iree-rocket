@@ -209,6 +209,40 @@ fn log_allocations() -> bool {
     *ON.get_or_init(|| std::env::var("ROCKET_ALLOC_LOG").is_ok_and(|value| value == "1"))
 }
 
+thread_local! {
+    /// Armed by [`allocate_behind_frontier`] around one allocation; holds
+    /// the frontier of the allocation `allocate_buffer` took, if it took one
+    /// still waiting on its dealloca.
+    static BEHIND_FRONTIER: std::cell::RefCell<Option<Option<crate::device::Frontier>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `allocate` (an `iree_hal_allocator_allocate_buffer` call) letting
+/// this allocator hand back an allocation a `queue_dealloca` has given back
+/// but whose waits are not yet reached, and returns that dealloca's
+/// frontier with the status. Only `queue_alloca` may: its caller waits on
+/// its signal before using the buffer, and the signal can wait for the
+/// frontier. Every other allocation gets memory that is free now.
+///
+/// IREE's `iree_hal_allocator_allocate_buffer` is the way in (it validates
+/// and canonicalizes the parameters before this allocator sees them), so
+/// the frontier comes back through a thread-local rather than its result.
+/// On a device whose allocator is not this one, nothing arms or fills it.
+///
+/// # Safety
+///
+/// As the `iree_hal_allocator_allocate_buffer` call `allocate` makes.
+pub(crate) unsafe fn allocate_behind_frontier(
+    allocate: impl FnOnce() -> iree_status_t,
+) -> (iree_status_t, Option<crate::device::Frontier>) {
+    BEHIND_FRONTIER.with(|slot| *slot.borrow_mut() = Some(None));
+    let st = allocate();
+    let frontier = BEHIND_FRONTIER
+        .with(|slot| slot.borrow_mut().take())
+        .flatten();
+    (st, frontier)
+}
+
 unsafe extern "C" fn allocate_buffer(
     allocator: *mut iree_hal_allocator_t,
     params: *const iree_hal_buffer_params_t,
@@ -265,8 +299,14 @@ unsafe extern "C" fn allocate_buffer(
     // which panics on exactly this input. (`BufferCache::take` rounds up to
     // whole pages besides, and may hand back a freed buffer of that size.)
     let real_size = allocation_size.max(4);
-    let raw = match unsafe { alloc.cache.take(real_size, &alloc.file) } {
-        Ok(raw) => raw,
+    let behind_frontier = BEHIND_FRONTIER.with(|slot| slot.borrow().is_some());
+    let raw = match unsafe { alloc.cache.take(real_size, &alloc.file, behind_frontier) } {
+        Ok((raw, frontier)) => {
+            if frontier.is_some() {
+                BEHIND_FRONTIER.with(|slot| *slot.borrow_mut() = Some(frontier));
+            }
+            raw
+        }
         Err(error) => {
             // Never a panic: this is an `extern "C"` entry point, so one
             // would abort the process. The usual cause is the file's 4 GB
@@ -307,6 +347,7 @@ unsafe extern "C" fn allocate_buffer(
         // `BufferCache::take` allocates and maps whole pages.
         mapped_bytes: raw.size,
         cache: std::sync::Arc::clone(&alloc.cache),
+        given_back: std::sync::atomic::AtomicBool::new(false),
         backing: crate::buffer::Backing::Owned,
     });
     let buffer_ptr = Box::into_raw(buffer);
