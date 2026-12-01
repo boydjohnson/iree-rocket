@@ -5,6 +5,7 @@
 
 use rocket_runtime::{
     BufferView, CpuPlacement, Devices, ElementType, Instance, Session, SessionOptions, StatusCode,
+    TensorSpec, WarmUp,
 };
 
 const MODULE_BYTES: &[u8] = include_bytes!("data/cpu_ops.vmvx.vmfb");
@@ -246,4 +247,142 @@ fn half_tensors_round_trip() {
     assert_eq!(view.to_vec::<f16>().unwrap(), values);
     // The raw bytes are IEEE half: 0.1 is 0x2E66.
     assert_eq!(&view.to_bytes().unwrap()[..2], &[0x66, 0x2E]);
+}
+
+#[test]
+fn input_specs_come_from_the_signature() {
+    let session = cpu_session(CpuPlacement::default());
+    let function = session.function("module.mul_add").unwrap();
+    assert_eq!(function.name(), "module.mul_add");
+    assert_eq!(
+        function.input_specs().unwrap(),
+        vec![TensorSpec::new(&[4], ElementType::Float32); 2]
+    );
+    assert_eq!(
+        session
+            .function("module.twice")
+            .unwrap()
+            .input_specs()
+            .unwrap(),
+        vec![TensorSpec::new(&[2, 3], ElementType::Int32)]
+    );
+    assert!(
+        function
+            .reflection_attr("iree.abi.declaration")
+            .unwrap()
+            .starts_with("sync func @mul_add(")
+    );
+    assert_eq!(function.reflection_attr("no.such.attr"), None);
+}
+
+#[test]
+fn a_signature_warm_up_leaves_the_function_working() {
+    let session = cpu_session(CpuPlacement::default());
+    let mut function = session.function("module.twice").unwrap();
+    function.warm_up(WarmUp::Signature).unwrap();
+    let a = BufferView::from_slice(&session, &[2, 3], &[1i32, 2, 3, 4, 5, 6]).unwrap();
+    let outputs = function.invoke(&[&a]).unwrap();
+    assert_eq!(
+        outputs[0].to_vec::<i32>().unwrap(),
+        vec![2, 4, 6, 8, 10, 12]
+    );
+    assert_eq!(
+        outputs[1].to_vec::<i32>().unwrap(),
+        vec![1, 4, 9, 16, 25, 36]
+    );
+}
+
+#[test]
+fn a_dynamic_signature_warm_up_names_the_dimension() {
+    let session = cpu_session(CpuPlacement::default());
+    let mut function = session.function("module.double_rows").unwrap();
+    for error in [
+        function.input_specs().unwrap_err(),
+        function.warm_up(WarmUp::Signature).unwrap_err(),
+    ] {
+        assert_eq!(error.code(), StatusCode::InvalidArgument);
+        assert!(
+            error
+                .message()
+                .contains("module.double_rows input 0 (tensor<?x4xf32>): dimension 0 is dynamic"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_dynamic_function_warms_with_explicit_shapes() {
+    let session = cpu_session(CpuPlacement::default());
+    let mut function = session.function("module.double_rows").unwrap();
+    function
+        .warm_up(WarmUp::Shapes(&[TensorSpec::new(
+            &[3, 4],
+            ElementType::Float32,
+        )]))
+        .unwrap();
+    let a = BufferView::from_slice(&session, &[3, 4], &[1.5f32; 12]).unwrap();
+    let out = function.invoke(&[&a]).unwrap();
+    assert_eq!(out[0].shape(), vec![3, 4]);
+    assert_eq!(out[0].to_vec::<f32>().unwrap(), vec![3.0; 12]);
+}
+
+#[test]
+fn a_warm_up_with_example_inputs() {
+    let session = cpu_session(CpuPlacement::default());
+    let mut function = session.function("module.mul_add").unwrap();
+    let a = BufferView::from_slice(&session, &[4], &[1.0f32; 4]).unwrap();
+    function.warm_up(WarmUp::Inputs(&[&a, &a])).unwrap();
+    assert_eq!(
+        function.invoke(&[&a, &a]).unwrap()[0]
+            .to_vec::<f32>()
+            .unwrap(),
+        vec![2.0; 4]
+    );
+}
+
+#[test]
+fn a_warm_up_with_the_wrong_shapes_fails_like_a_call() {
+    let session = cpu_session(CpuPlacement::default());
+    let mut function = session.function("module.mul_add").unwrap();
+    let error = function
+        .warm_up(WarmUp::Shapes(&vec![
+            TensorSpec::new(
+                &[5],
+                ElementType::Float32
+            );
+            2
+        ]))
+        .unwrap_err();
+    assert_eq!(error.code(), StatusCode::InvalidArgument, "{error}");
+    // The function is still usable afterwards.
+    assert_eq!(mul_add(&session, &[1.0; 4], &[2.0; 4]), vec![3.0; 4]);
+}
+
+#[test]
+fn warm_up_again_after_a_trim() {
+    let mut session = cpu_session(CpuPlacement::default());
+    session
+        .function("module.mul_add")
+        .unwrap()
+        .warm_up(WarmUp::Signature)
+        .unwrap();
+    session.trim().unwrap();
+    let mut function = session.function("module.mul_add").unwrap();
+    function.warm_up(WarmUp::Signature).unwrap();
+    let a = BufferView::from_slice(&session, &[4], &[2.0f32; 4]).unwrap();
+    assert_eq!(
+        function.invoke(&[&a, &a]).unwrap()[0]
+            .to_vec::<f32>()
+            .unwrap(),
+        vec![6.0; 4]
+    );
+}
+
+#[test]
+fn zeros_are_zero() {
+    let session = cpu_session(CpuPlacement::default());
+    let view = BufferView::zeros(&session, &[2, 3], ElementType::Float16).unwrap();
+    assert_eq!(view.shape(), vec![2, 3]);
+    assert_eq!(view.element_type(), ElementType::Float16);
+    assert_eq!(view.to_bytes().unwrap(), vec![0u8; 12]);
 }

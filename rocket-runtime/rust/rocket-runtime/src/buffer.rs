@@ -210,6 +210,13 @@ impl BufferView {
         Ok(unsafe { Self::from_raw(raw) })
     }
 
+    /// A zero-filled tensor of `shape` on the session's lead device, the
+    /// input [`Function::warm_up`](crate::Function::warm_up) builds.
+    pub fn zeros(session: &Session, shape: &[usize], element_type: ElementType) -> Result<Self> {
+        let bytes = vec![0u8; element_type.dense_byte_count(shape.iter().product())];
+        Self::from_bytes(session, shape, element_type, &bytes)
+    }
+
     /// The dimensions, outermost first.
     pub fn shape(&self) -> Vec<usize> {
         // SAFETY: the view is live, and IREE's dims array has `rank` entries.

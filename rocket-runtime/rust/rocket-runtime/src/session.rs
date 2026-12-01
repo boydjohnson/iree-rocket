@@ -1,7 +1,6 @@
 use std::{
     alloc::Layout,
     ffi::{CString, c_void},
-    marker::PhantomData,
     path::Path,
     ptr::NonNull,
 };
@@ -9,8 +8,9 @@ use std::{
 use rocket_runtime_sys as sys;
 
 use crate::{
-    BufferView,
+    BufferView, TensorSpec,
     error::{Error, Result, StatusCode, check},
+    signature,
 };
 
 /// The IREE runtime instance: the VM and the driver registry, with every
@@ -246,7 +246,7 @@ impl Session {
         })?;
         Ok(Function {
             call,
-            _session: PhantomData,
+            session: self,
         })
     }
 
@@ -289,7 +289,28 @@ impl Drop for Session {
 /// change modules while it exists.
 pub struct Function<'s> {
     call: sys::rocket_runtime_call_t,
-    _session: PhantomData<&'s Session>,
+    session: &'s Session,
+}
+
+/// How many times [`Function::warm_up`] calls the function: as many as the
+/// runtime takes to reach steady state. Two today, because the driver's
+/// scratch pool reaches its working size only during the second call.
+pub const WARM_UP_CALLS: usize = 2;
+
+/// What [`Function::warm_up`] runs the function on.
+#[derive(Debug, Clone, Copy)]
+pub enum WarmUp<'a> {
+    /// Zero-filled inputs shaped by the function's own signature (its
+    /// `iree.abi.declaration`; see [`Function::input_specs`]). Fails, naming
+    /// the input and dimension, if any dimension is dynamic, and with
+    /// `NotFound` on a module imported from ONNX, which has no declaration.
+    Signature,
+    /// Zero-filled inputs of these shapes and element types, in order: for a
+    /// function with dynamic dimensions, one spec list per shape to warm.
+    Shapes(&'a [TensorSpec]),
+    /// These inputs as they are: example data, or real inputs whose results
+    /// are not wanted.
+    Inputs(&'a [&'a BufferView]),
 }
 
 impl Function<'_> {
@@ -320,6 +341,132 @@ impl Function<'_> {
             Ok(outputs)
         }
     }
+
+    /// Runs the function until the runtime has reached steady state, and
+    /// throws the results away. The one-time setup a first call pays then
+    /// lands here, not on the first call whose result is wanted. Today that
+    /// is [`WARM_UP_CALLS`] (two) calls.
+    ///
+    /// A first call is much slower than the calls after it: MobileNetV2 fp16
+    /// takes about 21 ms against 9. It packs and syncs the constant weights
+    /// into the driver's weight cache. It fills the bias cache and the
+    /// per-site register-program memo, and allocates IREE's buffer pools. It
+    /// also faults in the module's constant pages and, at
+    /// `ROCKET_NPU_CORES>1`, copies each sibling core's weight window. Those
+    /// caches are keyed on the bindings, not on the data, so zero-filled
+    /// inputs warm the same caches a real call does.
+    ///
+    /// One call is not enough. It fills every cache, but the driver's
+    /// scratch pool reaches its working size only during a function's second
+    /// call: ResNet50 fp16 allocates 81 scratch buffers on call 1 and 11
+    /// more on call 2. After one call, the first real call is still about
+    /// 4 ms slow on ResNet50 (44-46 ms against 40). After two, it runs at
+    /// steady state (40-41 ms). The second call costs about one steady call.
+    ///
+    /// It is opt-in. [`Session::function`] never warms on its own, because a
+    /// caller that runs a function once would pay for it three times.
+    ///
+    /// - **It warms only the shapes it is given.** Plans are memoized per
+    ///   shape, so a function with dynamic dimensions needs one
+    ///   [`WarmUp::Shapes`] warm-up per shape it will be called with.
+    ///   [`WarmUp::Signature`] refuses dynamic dimensions rather than guess.
+    /// - **Do not use it on a function that mutates module state** (writes
+    ///   globals, such as a KV cache kept inside the module). The warm-up
+    ///   calls are real calls, and their writes stay.
+    /// - **[`Session::trim`] drops what it warmed.** Call it again after a
+    ///   trim.
+    /// - **Zeros must be a valid input.** A model that derives indices from
+    ///   an input can index out of range on zeros. Qwen3 prefill segfaults on
+    ///   an all-zero `attention_mask` (it sums the mask into a sequence
+    ///   length), under `iree-run-module` too. Warm such a model with
+    ///   [`WarmUp::Inputs`] and representative data.
+    pub fn warm_up(&mut self, inputs: WarmUp<'_>) -> Result<()> {
+        let specs;
+        let shapes = match inputs {
+            WarmUp::Inputs(inputs) => return self.invoke_repeatedly(inputs),
+            WarmUp::Shapes(shapes) => shapes,
+            WarmUp::Signature => {
+                specs = self.input_specs()?;
+                &specs
+            }
+        };
+        let zeros = shapes
+            .iter()
+            .map(|spec| BufferView::zeros(self.session, &spec.shape, spec.element_type))
+            .collect::<Result<Vec<_>>>()?;
+        let refs: Vec<&BufferView> = zeros.iter().collect();
+        self.invoke_repeatedly(&refs)
+    }
+
+    fn invoke_repeatedly(&mut self, inputs: &[&BufferView]) -> Result<()> {
+        for _ in 0..WARM_UP_CALLS {
+            self.invoke(inputs)?;
+        }
+        Ok(())
+    }
+
+    /// The function's inputs as its `iree.abi.declaration` reflection
+    /// attribute declares them, which every function IREE's ABI wraps
+    /// carries.
+    ///
+    /// Fails, naming the input and the dimension, if any dimension is
+    /// dynamic or any input is not a tensor; and with `NotFound` if the
+    /// function has no declaration. **Modules imported from ONNX (or torch)
+    /// have none:** IREE's torch input conversion writes its own ABI wrappers
+    /// and marks them `iree.abi.stub`, so the pass that records the
+    /// declaration skips them. Warm those with [`WarmUp::Shapes`].
+    pub fn input_specs(&self) -> Result<Vec<TensorSpec>> {
+        let name = self.name();
+        let declaration = self
+            .reflection_attr("iree.abi.declaration")
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::NotFound,
+                    format!(
+                        "{name} has no iree.abi.declaration reflection attribute (a \
+                         module imported from ONNX or torch has none); pass its input \
+                         shapes to warm_up with WarmUp::Shapes"
+                    ),
+                )
+            })?;
+        signature::input_specs(&name, &declaration)
+    }
+
+    /// The function's module-qualified name, such as `module.main_graph`.
+    pub fn name(&self) -> String {
+        // SAFETY: the function and its module belong to the session, which
+        // keeps them alive.
+        let (module, function) = unsafe {
+            (
+                string_view(sys::iree_vm_module_name(self.call.function.module)),
+                string_view(sys::iree_vm_function_name(&self.call.function)),
+            )
+        };
+        format!("{module}.{function}")
+    }
+
+    /// A reflection attribute of the function, such as
+    /// `iree.abi.declaration`, or `None` if it has none by that name.
+    pub fn reflection_attr(&self, key: &str) -> Option<String> {
+        // SAFETY: as in name(); the key is only read during the call.
+        let value = string_view(unsafe {
+            sys::iree_vm_function_lookup_attr_by_name(
+                &self.call.function,
+                sys::iree_make_string_view(key),
+            )
+        });
+        (!value.is_empty()).then_some(value)
+    }
+}
+
+/// Copies an IREE string view out.
+fn string_view(view: sys::iree_string_view_t) -> String {
+    if view.data.is_null() || view.size == 0 {
+        return String::new();
+    }
+    // SAFETY: IREE string views name `size` valid bytes at `data`.
+    let bytes = unsafe { std::slice::from_raw_parts(view.data.cast::<u8>(), view.size) };
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 impl Drop for Function<'_> {

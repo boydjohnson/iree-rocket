@@ -18,3 +18,9 @@ func.func @twice(%a: tensor<2x3xi32>) -> (tensor<2x3xi32>, tensor<2x3xi32>) {
   %1 = arith.muli %a, %a : tensor<2x3xi32>
   return %0, %1 : tensor<2x3xi32>, tensor<2x3xi32>
 }
+
+// A dynamic batch: a + a. Its signature cannot shape a warm-up by itself.
+func.func @double_rows(%a: tensor<?x4xf32>) -> tensor<?x4xf32> {
+  %0 = arith.addf %a, %a : tensor<?x4xf32>
+  return %0 : tensor<?x4xf32>
+}
