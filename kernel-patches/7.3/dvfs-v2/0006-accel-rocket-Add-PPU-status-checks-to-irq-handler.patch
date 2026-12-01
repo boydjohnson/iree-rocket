@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boyd Johnson <boyd@boundarybit.io>
+Date: Wed, 29 Jul 2026 11:57:11 -0500
+Subject: [PATCH 6/7] accel/rocket: Add PPU status checks to irq handler
+
+[Boyd Johnson: rebased for iree-rocket onto Armbian 7.3.6-edge-rockchip64
+ and the RK3576 series, 2026-11-27. Unchanged in substance: the submit
+ hunk's trailing context is the task_con_16bit TASK_CON branch on this
+ base. Original: patch 1 of a local series on drm-misc-next.]
+---
+ drivers/accel/rocket/rocket_job.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_job.c b/drivers/accel/rocket/rocket_job.c
+index ecae280..510341e 100644
+--- a/drivers/accel/rocket/rocket_job.c
++++ b/drivers/accel/rocket/rocket_job.c
+@@ -164,8 +164,10 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
+ 	rocket_pc_writel(core, REGISTER_AMOUNTS,
+ 			 PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT((task->regcmd_count + 1) / 2 - 1));
+ 
+-	rocket_pc_writel(core, INTERRUPT_MASK, PC_INTERRUPT_MASK_DPU_0 | PC_INTERRUPT_MASK_DPU_1);
+-	rocket_pc_writel(core, INTERRUPT_CLEAR, PC_INTERRUPT_CLEAR_DPU_0 | PC_INTERRUPT_CLEAR_DPU_1);
++	rocket_pc_writel(core, INTERRUPT_MASK, PC_INTERRUPT_MASK_DPU_0 | PC_INTERRUPT_MASK_DPU_1 |
++					       PC_INTERRUPT_MASK_PPU_0 | PC_INTERRUPT_MASK_PPU_1);
++	rocket_pc_writel(core, INTERRUPT_CLEAR, PC_INTERRUPT_CLEAR_DPU_0 | PC_INTERRUPT_CLEAR_DPU_1 |
++						PC_INTERRUPT_CLEAR_PPU_0 | PC_INTERRUPT_CLEAR_PPU_1);
+ 
+ 	if (core->soc->task_con_16bit)
+ 		rocket_pc_writel(core, TASK_CON,
+@@ -558,7 +560,7 @@ static irqreturn_t rocket_job_irq_handler(int irq, void *data)
+ 	WARN_ON(raw_status & PC_INTERRUPT_RAW_STATUS_DMA_WRITE_ERROR);
+ 
+ 	if (!(raw_status & PC_INTERRUPT_RAW_STATUS_DPU_0 ||
+-	      raw_status & PC_INTERRUPT_RAW_STATUS_DPU_1))
++	      raw_status & PC_INTERRUPT_RAW_STATUS_DPU_1 || raw_status & PC_INTERRUPT_RAW_STATUS_PPU_0 || raw_status & PC_INTERRUPT_RAW_STATUS_PPU_1))
+ 		return IRQ_NONE;
+ 
+ 	rocket_pc_writel(core, INTERRUPT_MASK, 0x0);

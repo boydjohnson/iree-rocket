@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * RK3588 NPU DVFS: patches 07/11 and 11/11 of Igor Paunovic's
+ * "[PATCH v2 00/11] accel/rocket: DVFS for the RK3588 NPU"
+ * (<20260922080114.44662-1-royalnet026@gmail.com>) as an Armbian user
+ * overlay, so the board dtb need not be rebuilt. Only does anything with
+ * a rocket.ko that carries patches 08-10 of that series.
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			npu_opp_table: opp-table-npu {
+				compatible = "operating-points-v2";
+				opp-shared;
+
+				opp-200000000 {
+					opp-hz = /bits/ 64 <200000000>;
+					opp-microvolt = <700000 700000 850000>;
+				};
+				opp-300000000 {
+					opp-hz = /bits/ 64 <300000000>;
+					opp-microvolt = <700000 700000 850000>;
+				};
+				opp-400000000 {
+					opp-hz = /bits/ 64 <400000000>;
+					opp-microvolt = <700000 700000 850000>;
+				};
+				opp-500000000 {
+					opp-hz = /bits/ 64 <500000000>;
+					opp-microvolt = <700000 700000 850000>;
+				};
+				opp-600000000 {
+					opp-hz = /bits/ 64 <600000000>;
+					opp-microvolt = <700000 700000 850000>;
+				};
+				opp-700000000 {
+					opp-hz = /bits/ 64 <700000000>;
+					opp-microvolt = <700000 700000 850000>;
+				};
+				opp-800000000 {
+					opp-hz = /bits/ 64 <800000000>;
+					opp-microvolt = <750000 750000 850000>;
+				};
+				opp-900000000 {
+					opp-hz = /bits/ 64 <900000000>;
+					opp-microvolt = <800000 800000 850000>;
+				};
+				opp-1000000000 {
+					opp-hz = /bits/ 64 <1000000000>;
+					opp-microvolt = <850000 850000 850000>;
+				};
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&rknn_core_0>;
+		__overlay__ {
+			operating-points-v2 = <&npu_opp_table>;
+			#cooling-cells = <2>;
+		};
+	};
+
+	fragment@2 {
+		target = <&rknn_core_1>;
+		__overlay__ {
+			operating-points-v2 = <&npu_opp_table>;
+		};
+	};
+
+	fragment@3 {
+		target = <&rknn_core_2>;
+		__overlay__ {
+			operating-points-v2 = <&npu_opp_table>;
+		};
+	};
+
+	fragment@4 {
+		target = <&npu_thermal>;
+		__overlay__ {
+			polling-delay-passive = <100>;
+
+			trips {
+				npu_alert: npu-alert {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&npu_alert>;
+					/* THERMAL_NO_LIMIT = 0xffffffff */
+					cooling-device = <&rknn_core_0 0xffffffff 0xffffffff>;
+				};
+			};
+		};
+	};
+};
