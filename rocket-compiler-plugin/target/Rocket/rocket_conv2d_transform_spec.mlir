@@ -1233,6 +1233,35 @@
   per_channel_scale = true
 }>
 
+// ConvNeXt's 7x7 stride-1 depthwise with its pad 3 done by the CNA. Unlike
+// the pad1 targets the fill is not baked: every ConvNeXt depthwise input
+// carries its own zero point (the block's residual stream, not a ReLU
+// output), so `input_zero_point` is a runtime push constant, between the
+// output scale and output zero point in the order listed, and reaches the
+// hardware only as `CNA_PAD_CON1.pad_value` (the zero-point correction is
+// already in the bias). `depthwise_7x7_int8_probe_hw` with `ROCKET_DW_PAD=3`
+// measures the CNA pad exact at fills -2, 37, -128 and 0.
+#rocket_dynamic_depthwise_int8_requant_pad3_target = #hal.executable.target<"rocket", "rocket-flatbuffer-v1", {
+  kernel = "conv2d",
+  input_width = 0 : i32, input_height = 0 : i32, input_channels = 0 : i32,
+  output_width = 0 : i32, output_height = 0 : i32, output_channels = 0 : i32,
+  weights_width = 0 : i32, weights_height = 0 : i32, stride = 1 : i32,
+  depthwise = true,
+  runtime_layout = true,
+  input_zero_point = 0 : i32, output_zero_point = 0 : i32, weights_zero_point = 0 : i32,
+  input_scale = 1.0 : f32, weights_scale = 1.0 : f32, output_scale = 0.0 : f32,
+  truncate_bits = 0 : i32,
+  activation = "none", activation_cmp = 0 : i32,
+  precision = "int8",
+  pad_top = 3 : i32, pad_left = 3 : i32,
+  runtime_dimensions = [
+    "input_width", "input_height", "input_channels",
+    "output_channels", "weights_width", "weights_height"
+  ],
+  runtime_quantization = ["output_scale", "input_zero_point", "output_zero_point"],
+  per_channel_scale = true
+}>
+
 #rocket_dynamic_depthwise_int8_requant_pad1_s2_target = #hal.executable.target<"rocket", "rocket-flatbuffer-v1", {
   kernel = "conv2d",
   input_width = 0 : i32, input_height = 0 : i32, input_channels = 0 : i32,
@@ -1300,6 +1329,15 @@
 
 // The GELU target's: one more push constant, `lut_input_scale`.
 #dynamic_requant_gelu_pipeline_layout = #hal.pipeline.layout<constants = 10, bindings = [
+  #hal.pipeline.binding<storage_buffer, ReadOnly>,
+  #hal.pipeline.binding<storage_buffer, ReadOnly>,
+  #hal.pipeline.binding<storage_buffer, ReadOnly>,
+  #hal.pipeline.binding<storage_buffer, ReadOnly>,
+  #hal.pipeline.binding<storage_buffer>
+]>
+
+// The pad-3 depthwise target's: one more push constant, `input_zero_point`.
+#dynamic_requant_zero_point_pipeline_layout = #hal.pipeline.layout<constants = 10, bindings = [
   #hal.pipeline.binding<storage_buffer, ReadOnly>,
   #hal.pipeline.binding<storage_buffer, ReadOnly>,
   #hal.pipeline.binding<storage_buffer, ReadOnly>,
@@ -1929,6 +1967,20 @@ module attributes {transform.with_named_sequence} {
   hal.executable private @rocket_dynamic_depthwise_int8_requant_pad1_executable {
     hal.executable.variant public @rocket_dynamic_depthwise_conv2d_v1 target(#rocket_dynamic_depthwise_int8_requant_pad1_target) {
       hal.executable.export public @rocket_dynamic_depthwise_conv2d ordinal(0) layout(#dynamic_requant_pipeline_layout) count(%device: !hal.device, %workload: index) -> (index, index, index) {
+        %c1 = arith.constant 1 : index
+        hal.return %c1, %c1, %c1 : index, index, index
+      }
+      builtin.module {
+        func.func @rocket_dynamic_depthwise_conv2d() {
+          return
+        }
+      }
+    }
+  }
+
+  hal.executable private @rocket_dynamic_depthwise_int8_requant_pad3_executable {
+    hal.executable.variant public @rocket_dynamic_depthwise_conv2d_v1 target(#rocket_dynamic_depthwise_int8_requant_pad3_target) {
+      hal.executable.export public @rocket_dynamic_depthwise_conv2d ordinal(0) layout(#dynamic_requant_zero_point_pipeline_layout) count(%device: !hal.device, %workload: index) -> (index, index, index) {
         %c1 = arith.constant 1 : index
         hal.return %c1, %c1, %c1 : index, index, index
       }
@@ -6750,6 +6802,76 @@ module attributes {transform.with_named_sequence} {
     util.return %quantized : tensor<1x?x?x?xi8>
   }
 
+  // @call_rocket_dynamic_depthwise_conv2d_int8_requant_pad1 against the pad-3
+  // executable, with one more operand: `%pad_fill`, the constant the matched
+  // `tensor.pad` yields, which the target takes as its runtime
+  // `input_zero_point`. `%input` is again the unpadded tensor.
+  util.func private @call_rocket_dynamic_depthwise_conv2d_int8_requant_pad3(
+      %input: tensor<1x?x?x?xi8>,
+      %filter: tensor<?x?x?xi8>,
+      %acc_init: tensor<1x?x?x?xi32>,
+      %bias: tensor<?xi32>,
+      %channel_scale: tensor<?xf32>,
+      %output_scale: f32,
+      %output_zero_point: i32,
+      %int8_min: f32,
+      %int8_max: f32,
+      %init: tensor<1x?x?x?xi8>,
+      %pad_fill: i8) -> tensor<1x?x?x?xi8> {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c3 = arith.constant 3 : index
+
+    %input_height = tensor.dim %input, %c1 : tensor<1x?x?x?xi8>
+    %input_width = tensor.dim %input, %c2 : tensor<1x?x?x?xi8>
+    %input_channels = tensor.dim %input, %c3 : tensor<1x?x?x?xi8>
+    %weights_height = tensor.dim %filter, %c0 : tensor<?x?x?xi8>
+    %weights_width = tensor.dim %filter, %c1 : tensor<?x?x?xi8>
+    %output_height = tensor.dim %init, %c1 : tensor<1x?x?x?xi8>
+    %output_width = tensor.dim %init, %c2 : tensor<1x?x?x?xi8>
+    %output_channels = tensor.dim %init, %c3 : tensor<1x?x?x?xi8>
+
+    %input_width_i32 = arith.index_cast %input_width : index to i32
+    %input_height_i32 = arith.index_cast %input_height : index to i32
+    %input_channels_i32 = arith.index_cast %input_channels : index to i32
+    %output_channels_i32 = arith.index_cast %output_channels : index to i32
+    %weights_width_i32 = arith.index_cast %weights_width : index to i32
+    %weights_height_i32 = arith.index_cast %weights_height : index to i32
+
+    // Same reciprocal convention as the dense requantized shim: the IR keeps
+    // the multiplier a reader of the convolution would write, and the schema
+    // field is the output scale the driver divides into `input_scale *
+    // weights_scale`, both held at 1.0 by the target.
+    %one = arith.constant 1.000000e+00 : f32
+    %schema_output_scale = arith.divf %one, %output_scale : f32
+    %output_scale_i32 = arith.bitcast %schema_output_scale : f32 to i32
+
+    %filter_chw_empty = tensor.empty(%input_channels, %weights_height, %weights_width) : tensor<?x?x?xi8>
+    %filter_chw = linalg.transpose
+        ins(%filter : tensor<?x?x?xi8>)
+        outs(%filter_chw_empty : tensor<?x?x?xi8>)
+        permutation = [2, 0, 1]
+
+    // The pad's fill, the input zero point, as the runtime push constant.
+    %input_zero_point = arith.extsi %pad_fill : i8 to i32
+    %layout_i32 = arith.constant 0 : i32
+    %quantized = flow.dispatch
+        @rocket_dynamic_depthwise_int8_requant_pad3_executable::@rocket_dynamic_depthwise_conv2d_v1::@rocket_dynamic_depthwise_conv2d(
+          %input_width_i32, %input_height_i32, %input_channels_i32,
+          %output_channels_i32, %weights_width_i32, %weights_height_i32,
+          %output_scale_i32, %input_zero_point, %output_zero_point, %layout_i32,
+          %input, %filter_chw, %bias, %channel_scale)
+        {stream.affinity = #hal.device.affinity<@rocket_device>}
+        : (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
+           tensor<1x?x?x?xi8>{%input_height, %input_width, %input_channels},
+           tensor<?x?x?xi8>{%input_channels, %weights_height, %weights_width},
+           tensor<?xi32>{%output_channels},
+           tensor<?xf32>{%output_channels})
+        -> tensor<1x?x?x?xi8>{%output_height, %output_width, %output_channels}
+
+    util.return %quantized : tensor<1x?x?x?xi8>
+  }
   // The stride-2 twin.
   util.func private @call_rocket_dynamic_depthwise_conv2d_int8_requant_pad1_s2(
       %input: tensor<1x?x?x?xi8>,
@@ -12607,6 +12729,83 @@ module attributes {transform.with_named_sequence} {
     transform.yield %ins, %outs : !transform.any_value, !transform.any_value
   }
 
+  // The 7x7 matcher with the pad claimed too, once `rocket-fold-conv-pad`
+  // has marked the convolution `rocket.pad_* = 3`. The pad is not in the DAG
+  // template: its fill is a different zero point at every ConvNeXt layer,
+  // and a template can only pin a region's constant, not bind it. So the
+  // template claims the convolution and epilogue exactly as the unpadded
+  // matcher does (the marks are compared as attributes), this checks the
+  // input is the pad, and the action swaps the pad's source in for it and
+  // appends its fill.
+  transform.named_sequence @match_dynamic_depthwise_conv2d_7x7_pad3_int8_requant(
+      %root: !transform.any_op {transform.readonly})
+      -> (!transform.any_value, !transform.any_value) {
+    transform.match.operation_name %root ["linalg.generic"] : !transform.any_op
+    %conv = transform.get_producer_of_operand %root[0]
+        : (!transform.any_op) -> !transform.any_op
+    transform.match.operation_name %conv ["linalg.depthwise_conv_2d_nhwc_hwc"] : !transform.any_op
+    transform.rocket.match.admitted %conv <{precision = "int8_requant"}> : !transform.any_op
+    %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
+        transform.iree.match.convolution %conv,
+          lhs_type = i8, rhs_type = i8, output_type = i32
+          : !transform.any_op -> !transform.param<i64>
+    transform.iree.match.dims_equal %batch, [1] : !transform.param<i64>
+    transform.iree.match.dims_equal %out_img, [-1, -1] : !transform.param<i64>
+    transform.iree.match.dims_equal %out_ch, [] : !transform.param<i64>
+    transform.iree.match.dims_equal %filter, [7, 7] : !transform.param<i64>
+    transform.iree.match.dims_equal %in_ch, [] : !transform.param<i64>
+    transform.iree.match.dims_equal %depth, [-1] : !transform.param<i64>
+    transform.iree.match.dims_equal %strides, [1, 1] : !transform.param<i64>
+    transform.iree.match.dims_equal %dilations, [1, 1] : !transform.param<i64>
+    // The input is the marked `tensor.pad` itself; the action reads its
+    // source and fill.
+    %pad = transform.get_producer_of_operand %conv[0]
+        : (!transform.any_op) -> !transform.any_op
+    transform.match.operation_name %pad ["tensor.pad"] : !transform.any_op
+
+
+    %ins, %outs = transform.iree.match.cast_compatible_dag_from_root %root {
+      ^bb0(%input: tensor<1x?x?x?xi8>, %weights: tensor<?x?x?xi8>,
+           %acc_init: tensor<1x?x?x?xi32>, %bias: tensor<?xi32>,
+           %channel_scale: tensor<?xf32>,
+           %output_scale: f32, %output_zero_point: i32,
+           %int8_min: f32, %int8_max: f32,
+           %out_init: tensor<1x?x?x?xi8>):
+        %accumulator = linalg.depthwise_conv_2d_nhwc_hwc
+            {dilations = dense<1> : tensor<2xi64>, rocket.pad_left = 3 : i64, rocket.pad_top = 3 : i64, strides = dense<1> : tensor<2xi64>}
+            ins(%input, %weights : tensor<1x?x?x?xi8>, tensor<?x?x?xi8>)
+            outs(%acc_init : tensor<1x?x?x?xi32>) -> tensor<1x?x?x?xi32>
+        %quantized = linalg.generic {
+            indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+                             affine_map<(d0, d1, d2, d3) -> (d3)>,
+                             affine_map<(d0, d1, d2, d3) -> (d3)>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+            iterator_types = ["parallel", "parallel", "parallel", "parallel"]}
+            ins(%accumulator, %bias, %channel_scale, %output_scale, %output_zero_point,
+                %int8_min, %int8_max
+                : tensor<1x?x?x?xi32>, tensor<?xi32>, tensor<?xf32>, f32, i32, f32, f32)
+            outs(%out_init : tensor<1x?x?x?xi8>) {
+          ^bb1(%raw: i32, %channel_bias: i32, %channel_mul: f32, %scale: f32, %zero_point: i32,
+               %low: f32, %high: f32, %unused: i8):
+            %biased = arith.addi %raw, %channel_bias : i32
+            %real = arith.sitofp %biased : i32 to f32
+            %channel_scaled = arith.mulf %real, %channel_mul : f32
+            %scaled = arith.mulf %channel_scaled, %scale : f32
+            %rounded = math.roundeven %scaled : f32
+            %zero_point_f32 = arith.sitofp %zero_point : i32 to f32
+            %offset = arith.addf %rounded, %zero_point_f32 : f32
+            %low_clamped = arith.maximumf %offset, %low : f32
+            %clamped = arith.minimumf %low_clamped, %high : f32
+            %narrowed = arith.fptosi %clamped : f32 to i8
+            linalg.yield %narrowed : i8
+        } -> tensor<1x?x?x?xi8>
+    } : (!transform.any_op) -> (!transform.any_value, !transform.any_value)
+    transform.yield %ins, %outs : !transform.any_value, !transform.any_value
+  }
   // The 3x3 requantized depthwise matcher with the `tensor.pad` in front of
   // the convolution claimed too, once `rocket-fold-conv-pad` has marked the
   // pair: the depthwise twin of @match_dynamic_conv2d_3x3_pad1_int8_requant.
@@ -12791,6 +12990,37 @@ module attributes {transform.with_named_sequence} {
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
     transform.yield
   }
+  // The pad-3 action: `%ins` from the matcher reads the padded tensor first;
+  // the call wants the pad's source there and its fill last.
+  transform.named_sequence @cast_and_call_dynamic_depthwise_conv2d_int8_requant_pad3(
+      %ins: !transform.any_value {transform.readonly},
+      %out: !transform.any_value {transform.readonly}) {
+    %root = transform.get_defining_op %out : (!transform.any_value) -> !transform.any_op
+    %module = transform.util.get_nearest_symbol_table %root : (!transform.any_op) -> !transform.any_op
+    %topology_attr = transform.param.constant #hal.device.topology<links = [
+        (@rocket_device -> @cpu_device = {transparent_access = true, unified_memory = true}),
+        (@cpu_device -> @rocket_device = {transparent_access = true, unified_memory = true})
+      ]> -> !transform.any_param
+    transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
+    %padded, %weights, %acc_init, %bias, %channel_scale, %output_scale, %output_zero_point,
+        %int8_min, %int8_max, %init = transform.split_handle %ins
+        : (!transform.any_value) -> (!transform.any_value, !transform.any_value, !transform.any_value,
+            !transform.any_value, !transform.any_value, !transform.any_value, !transform.any_value,
+            !transform.any_value, !transform.any_value, !transform.any_value)
+    %pad = transform.get_defining_op %padded : (!transform.any_value) -> !transform.any_op
+    %source = transform.get_operand %pad[0] : (!transform.any_op) -> !transform.any_value
+    %yield = transform.structured.match ops{["tensor.yield"]} in %pad : (!transform.any_op) -> !transform.any_op
+    %fill = transform.get_operand %yield[0] : (!transform.any_op) -> !transform.any_value
+    %call_ins = transform.merge_handles %source, %weights, %acc_init, %bias, %channel_scale,
+        %output_scale, %output_zero_point, %int8_min, %int8_max, %init, %fill : !transform.any_value
+    %executable = transform.util.import_symbol @rocket_dynamic_depthwise_int8_requant_pad3_executable into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %func = transform.util.import_symbol @call_rocket_dynamic_depthwise_conv2d_int8_requant_pad3 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    transform.util.cast_and_call %func(%call_ins) -> %out after %root {
+          transform.type_conversion.tensor.cast_shape_dynamic_dims
+      } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+
 
   transform.named_sequence @cast_and_call_dynamic_depthwise_conv2d_int8_requant_pad1_s2(
       %ins: !transform.any_value {transform.readonly},
@@ -13772,6 +14002,7 @@ module attributes {transform.with_named_sequence} {
             @match_dynamic_depthwise_conv2d_3x3_pad1_int8_requant_s2 -> @cast_and_call_dynamic_depthwise_conv2d_int8_requant_pad1_s2,
             @match_dynamic_depthwise_conv2d_int8_requant -> @cast_and_call_dynamic_depthwise_conv2d_int8_requant,
             @match_dynamic_depthwise_conv2d_3x3_int8_requant -> @cast_and_call_dynamic_depthwise_conv2d_int8_requant,
+            @match_dynamic_depthwise_conv2d_7x7_pad3_int8_requant -> @cast_and_call_dynamic_depthwise_conv2d_int8_requant_pad3,
             @match_dynamic_depthwise_conv2d_7x7_int8_requant -> @cast_and_call_dynamic_depthwise_conv2d_int8_requant
           : (!transform.any_op) -> (!transform.any_op)
         // `cast_and_call` rewires uses; it does not erase what it replaced.

@@ -48,6 +48,16 @@
 // dictionary, which would make the unpadded requantized matchers decline it
 // too.
 //
+// **One target takes any zero point: ConvNeXt's 7x7 stride-1 depthwise at
+// pad 3** (#rocket_dynamic_depthwise_int8_requant_pad3_target). Its inputs
+// are the residual stream, so every layer has its own zero point, and the
+// target lists `input_zero_point` as a runtime push constant instead of
+// baking one. Those pads are marked at any int8 constant fill, and their
+// fill is kept as (or hoisted to) a constant *outside* the region rather
+// than sunk: a template can pin a region's constant but not bind it, so
+// that matcher leaves the pad out of its DAG and its action reads the fill
+// off the `tensor.yield` and passes it to the dispatch.
+//
 // # The region is rewritten too, and that is what pins the fill
 //
 // `transform.iree.match.cast_compatible_dag_from_root` compares regions
@@ -123,7 +133,7 @@ constexpr int64_t kInt8PadFill = -128;
 static bool matchSymmetricSpatialPad(tensor::PadOp pad,
                                      ArrayRef<int64_t> spatial,
                                      int64_t &padHeight, int64_t &padWidth,
-                                     bool &int8Fill) {
+                                     bool &int8Fill, int64_t &int8FillValue) {
   ArrayRef<int64_t> low = pad.getStaticLow();
   ArrayRef<int64_t> high = pad.getStaticHigh();
   if (low.size() != high.size()) {
@@ -170,15 +180,17 @@ static bool matchSymmetricSpatialPad(tensor::PadOp pad,
     int8Fill = false;
     return fill.isZero();
   }
-  // The int8 requantized pad1 targets' one baked zero point; see the file
+  // An int8 constant fill: the pad1 targets' one baked zero point
+  // (`kInt8PadFill`), or any zero point for the pad-3 7x7 depthwise target,
+  // which takes it at run time. The caller decides which; see the file
   // comment.
   APInt integerFill;
   auto elementType = cast<RankedTensorType>(pad.getResult().getType())
                          .getElementType();
   if (elementType.isInteger(8) &&
-      matchPattern(yield.getValue(), m_ConstantInt(&integerFill)) &&
-      integerFill.getSExtValue() == kInt8PadFill) {
+      matchPattern(yield.getValue(), m_ConstantInt(&integerFill))) {
     int8Fill = true;
+    int8FillValue = integerFill.getSExtValue();
     return true;
   }
   return false;
@@ -216,6 +228,46 @@ static bool feedsRequantEpilogue(Value accumulator) {
   return accumulatorType && resultType &&
          accumulatorType.getElementType().isInteger(32) &&
          resultType.getElementType().isInteger(8);
+}
+
+/// The NHWC int8 depthwise convolution the pad-3 requantized target claims
+/// (`@match_dynamic_depthwise_conv2d_7x7_pad3_int8_requant`): ConvNeXt's 7x7
+/// stride-1 depthwise, its pad 3 read straight from the `tensor.pad`, its
+/// result feeding the requantization epilogue. That target takes the fill
+/// as a runtime `input_zero_point`, so any zero point folds
+/// (`depthwise_7x7_int8_probe_hw` with `ROCKET_DW_PAD=3`: exact at fills -2,
+/// 37, -128 and 0).
+static bool isZeroPointPad3Depthwise(linalg::DepthwiseConv2DNhwcHwcOp conv,
+                                     tensor::PadOp pad, int64_t padHeight,
+                                     int64_t padWidth) {
+  if (padHeight != 3 || padWidth != 3 ||
+      conv.getDpsInputs()[0].getDefiningOp<tensor::PadOp>() != pad) {
+    return false;
+  }
+  auto filterType = cast<RankedTensorType>(conv.getDpsInputs()[1].getType());
+  SmallVector<int64_t> strides(conv.getStrides().getValues<int64_t>());
+  SmallVector<int64_t> dilations(conv.getDilations().getValues<int64_t>());
+  return filterType.getRank() == 3 && filterType.getDimSize(0) == 7 &&
+         filterType.getDimSize(1) == 7 &&
+         strides == SmallVector<int64_t>{1, 1} &&
+         dilations == SmallVector<int64_t>{1, 1} &&
+         feedsRequantEpilogue(conv->getResult(0));
+}
+
+/// Whether a claimed pad's fill stays an outer value: the pad-3 depthwise
+/// target's action hands the fill to the dispatch as an operand, so it is
+/// never sunk into the region (which would leave the call reading a value
+/// defined in a region it replaces).
+static bool keepsOuterFill(tensor::PadOp pad) {
+  for (Operation *user : pad->getUsers()) {
+    auto conv = dyn_cast<linalg::DepthwiseConv2DNhwcHwcOp>(user);
+    auto padTop = conv ? conv->getAttrOfType<IntegerAttr>(kPadTopAttrName)
+                       : IntegerAttr();
+    if (padTop && padTop.getInt() == 3) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /// Whether `conv`'s sole user is the bias + clamp epilogue
@@ -318,7 +370,10 @@ struct SinkDepthwisePadBelowTranspose
     int64_t padHeight = 0;
     int64_t padWidth = 0;
     bool int8Fill = false;
-    if (!matchSymmetricSpatialPad(pad, spatial, padHeight, padWidth, int8Fill) || int8Fill ||
+    int64_t int8FillValue = 0;
+    if (!matchSymmetricSpatialPad(pad, spatial, padHeight, padWidth, int8Fill,
+                                  int8FillValue) ||
+        int8Fill ||
         !isClaimablePaddedDepthwise(conv, padHeight, padWidth)) {
       return failure();
     }
@@ -447,8 +502,9 @@ struct MarkPaddedConv : public OpRewritePattern<ConvOp> {
     int64_t padHeight = 0;
     int64_t padWidth = 0;
     bool int8Fill = false;
+    int64_t int8FillValue = 0;
     if (!matchSymmetricSpatialPad(pad, spatial, padHeight, padWidth,
-                                  int8Fill)) {
+                                  int8Fill, int8FillValue)) {
       return failure();
     }
     // An int8 fill is marked only where a target claims it: a dense 3x3 at
@@ -467,9 +523,20 @@ struct MarkPaddedConv : public OpRewritePattern<ConvOp> {
     // `rocket-transpose-quantized-conv-to-nhwc` has moved its pad to the NHWC
     // side. Those matchers exist at stride 1 and 2 only, so nothing else is
     // marked.
-    if (int8Fill) {
+    //
+    // The 7x7 pad-3 NHWC depthwise (ConvNeXt's) is marked at any fill: its
+    // target takes the zero point at run time.
+    bool zeroPointPad3 = false;
+    if constexpr (std::is_same_v<ConvOp, linalg::DepthwiseConv2DNhwcHwcOp>) {
+      zeroPointPad3 = int8Fill && shift == 0 &&
+                      isZeroPointPad3Depthwise(conv, pad, padHeight, padWidth);
+    }
+    if (int8Fill && !zeroPointPad3) {
       constexpr bool kNhwcDepthwise =
           std::is_same_v<ConvOp, linalg::DepthwiseConv2DNhwcHwcOp>;
+      if (int8FillValue != kInt8PadFill) {
+        return failure();
+      }
       if ((!kNhwcDense && !kNhwcDepthwise) || padHeight != 1 ||
           padWidth != 1 || shift != 0) {
         return failure();
@@ -564,10 +631,12 @@ struct MarkPaddedInt8MaxPool
     int64_t padHeight = 0;
     int64_t padWidth = 0;
     bool int8Fill = false;
+    int64_t int8FillValue = 0;
     const int64_t spatial[2] = {1, 2};
+    // -128, the int8 max's identity, and nothing else (see above).
     if (!matchSymmetricSpatialPad(pad, spatial, padHeight, padWidth,
-                                  int8Fill) ||
-        !int8Fill) {
+                                  int8Fill, int8FillValue) ||
+        !int8Fill || int8FillValue != kInt8PadFill) {
       return failure();
     }
     if (padHeight > kMaxPoolPad || padWidth > kMaxPoolPad ||
@@ -765,7 +834,8 @@ struct RocketFoldConvPadPass
   StringRef getArgument() const final { return "rocket-fold-conv-pad"; }
   StringRef getDescription() const final {
     return "Marks a convolution whose input is a symmetric, zero-filled "
-           "(or, for an int8 dense or depthwise 3x3, -128-filled), "
+           "(or, for an int8 dense or depthwise 3x3, -128-filled; for an "
+           "int8 7x7 depthwise at pad 3, zero-point-filled), "
            "spatial-only tensor.pad "
            "with rocket.pad_top/rocket.pad_left, so the matcher can hand the "
            "padding to the CNA instead of leaving it as a materialized copy. "
@@ -804,6 +874,13 @@ struct RocketFoldConvPadPass
       auto yield =
           cast<tensor::YieldOp>(pad.getRegion().front().getTerminator());
       Operation *fill = yield.getValue().getDefiningOp();
+      if (keepsOuterFill(pad)) {
+        // The opposite direction: hoist a fill defined in the region.
+        if (fill && fill->getBlock() == &pad.getRegion().front()) {
+          fill->moveBefore(pad);
+        }
+        continue;
+      }
       if (fill && fill->getBlock() == &pad.getRegion().front()) {
         continue;
       }
