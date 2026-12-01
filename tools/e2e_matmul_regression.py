@@ -288,6 +288,35 @@ func.func @mixed_matmul_then_matmul(%a: tensor<197x768xf32>, %b: tensor<768x768x
       outs(%ci : tensor<8x512xf32>) -> tensor<8x512xf32>
   return %0, %1 : tensor<197x768xf32>, tensor<8x512xf32>
 }
+// ISSUES.md C20. A matmul whose coefficients pass 1 MiB is split one
+// channel-slice run per core at N > 1 (P11), and its siblings' slices are
+// copied home -- a CPU write into the home output scratch -- before
+// compaction. The next dispatch to take that scratch from the pool as its own
+// output was silently wrong whenever those dirty cache lines were written
+// back while the NPU wrote it: here the unsplit `b` matmuls, which differed
+// from the CPU on every run before the fix. A pair alone carries the hazard;
+// two pairs give it two chances. At ROCKET_NPU_CORES=1 nothing splits and
+// this is four plain matmuls.
+func.func @slice_fanout_then_matmul(
+    %a0: tensor<196x384xf32>, %w0: tensor<384x1536xf32>, %i0: tensor<196x1536xf32>,
+    %b0: tensor<196x256xf32>, %v0: tensor<256x1536xf32>, %j0: tensor<196x1536xf32>,
+    %a1: tensor<196x384xf32>, %w1: tensor<384x1536xf32>, %i1: tensor<196x1536xf32>,
+    %b1: tensor<196x256xf32>, %v1: tensor<256x1536xf32>, %j1: tensor<196x1536xf32>)
+    -> (tensor<196x1536xf32>, tensor<196x1536xf32>, tensor<196x1536xf32>, tensor<196x1536xf32>) {
+  %0 = linalg.matmul
+      ins(%a0, %w0 : tensor<196x384xf32>, tensor<384x1536xf32>)
+      outs(%i0 : tensor<196x1536xf32>) -> tensor<196x1536xf32>
+  %1 = linalg.matmul
+      ins(%b0, %v0 : tensor<196x256xf32>, tensor<256x1536xf32>)
+      outs(%j0 : tensor<196x1536xf32>) -> tensor<196x1536xf32>
+  %2 = linalg.matmul
+      ins(%a1, %w1 : tensor<196x384xf32>, tensor<384x1536xf32>)
+      outs(%i1 : tensor<196x1536xf32>) -> tensor<196x1536xf32>
+  %3 = linalg.matmul
+      ins(%b1, %v1 : tensor<196x256xf32>, tensor<256x1536xf32>)
+      outs(%j1 : tensor<196x1536xf32>) -> tensor<196x1536xf32>
+  return %0, %1, %2, %3 : tensor<196x1536xf32>, tensor<196x1536xf32>, tensor<196x1536xf32>, tensor<196x1536xf32>
+}
 """
 
 
@@ -482,6 +511,14 @@ def write_compiled_fixture(work_dir: Path) -> None:
     np.save(work_dir / "mixed_d.npy", ternary(rng, 1792, 512))
     np.save(work_dir / "mixed_ci.npy", zeros(8, 512))
 
+    # C20: a slice-fanned matmul (1.18 MiB of f16 coefficients) and an
+    # unsplit one (768 KiB) whose output scratch is the same pool class.
+    np.save(work_dir / "c20_a.npy", ternary(rng, 196, 384))
+    np.save(work_dir / "c20_w.npy", ternary(rng, 384, 1536))
+    np.save(work_dir / "c20_b.npy", ternary(rng, 196, 256))
+    np.save(work_dir / "c20_v.npy", ternary(rng, 256, 1536))
+    np.save(work_dir / "c20_init.npy", zeros(196, 1536))
+
 
 # The device flags the transform spec hardcodes, shared by every Rocket
 # compile below. Kept in one place so the three-stage build and the
@@ -507,6 +544,7 @@ EXPECTED_EXECUTABLE = "rocket_matmul_executable"
 EXPECTED_DISPATCHES = {
     "chained_m_4096_k32": 2,
     "mixed_matmul_then_matmul": 2,
+    "slice_fanout_then_matmul": 4,
 }
 EXPECTED_FUNCTIONS = (
     "matmul_vit",
@@ -526,6 +564,7 @@ EXPECTED_FUNCTIONS = (
     "matvec",
     "vecmat",
     "mixed_matmul_then_matmul",
+    "slice_fanout_then_matmul",
 )
 
 
@@ -888,6 +927,16 @@ def build_cases(atol: float, rtol: float) -> list[Case]:
                 "mixed_ci.npy",
             ),
             ("mixed_matmul_then_matmul_0.npy", "mixed_matmul_then_matmul_1.npy"),
+            0.0,
+            0.0,
+        ),
+        # A slice-fanned matmul's gather, then a dispatch reusing its scratch
+        # (ISSUES.md C20). Run it at ROCKET_NPU_CORES > 1: that is where the
+        # first matmul of each pair splits.
+        Case(
+            "slice_fanout_then_matmul",
+            ("c20_a.npy", "c20_w.npy", "c20_init.npy", "c20_b.npy", "c20_v.npy", "c20_init.npy") * 2,
+            tuple(f"slice_fanout_then_matmul_{index}.npy" for index in range(4)),
             0.0,
             0.0,
         ),

@@ -2299,6 +2299,23 @@ unsafe extern "C" fn queue_execute(
                                     run.bytes,
                                 );
                             }
+                            // The gather is a CPU write into a buffer the
+                            // NPU writes: clean it now, or its dirty lines
+                            // stay in the cache after the scratch goes back
+                            // to the pool. The next dispatch that takes it
+                            // as an output is not synced before submit (an
+                            // output never is), so a line evicted while the
+                            // NPU writes lands on top of the NPU's bytes --
+                            // silently, and only when the eviction happens
+                            // to fall in that window (ISSUES.md C20).
+                            if !oc.slice_gather.is_empty()
+                                && rocket_device::fini_bo(ctx.file.as_raw_fd(), oc.scratch_handle)
+                                    .is_err()
+                            {
+                                break 'result status::from_code(
+                                    iree_status_code_e_IREE_STATUS_INTERNAL,
+                                );
+                            }
                             let scratch =
                                 std::slice::from_raw_parts(oc.scratch_ptr, oc.scratch_length);
                             let out_rb = &*(oc.output_buffer as *const RocketBuffer);
