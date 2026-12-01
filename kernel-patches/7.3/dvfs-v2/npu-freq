@@ -5,6 +5,9 @@
   npu-freq <hz>            pin: min_freq = max_freq = <hz> (must be an OPP)
   npu-freq auto            release: min = lowest OPP, max = highest OPP
   npu-freq cru             CRU only
+  npu-freq governor <name> set the devfreq governor (performance, simple_ondemand);
+                           waits up to 5 s for the device's own governor to start,
+                           so 70-rocket-npu-devfreq.rules can call it on `add`
   npu-freq bench-setup     CPU governors -> performance, NPU IRQs -> cpu6
                            (what a reboot undoes; see agent-docs/board-setup.md)
 
@@ -68,7 +71,29 @@ def bench_setup():
                 print(f"irq {irq} ({line.split()[-1]}) -> cpu6")
 
 
+def set_governor(name):
+    # The `add` uevent goes out from device_register(), before
+    # devfreq_add_device() has started the driver's default governor, and
+    # governor_show() fails (-EINVAL) until then. Writing over a half-built
+    # device is a race, so wait until it reads back first.
+    import time
+    for _ in range(50):
+        try:
+            current = rd("governor")
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        sys.exit(f"{DEV}: governor never became readable")
+    if current != name:
+        # The kernel loads governor_<name> itself (try_then_request_governor).
+        wr("governor", name)
+    print(f"governor: {current} -> {rd('governor')}")
+
+
 def main(argv):
+    if len(argv) == 3 and argv[1] == "governor":
+        return set_governor(argv[2])
     opps = sorted(int(x) for x in rd("available_frequencies").split())
     if len(argv) == 1:
         return show()

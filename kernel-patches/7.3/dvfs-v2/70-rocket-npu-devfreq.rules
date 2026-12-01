@@ -1,0 +1,9 @@
+# Put the RK3588 NPU's devfreq device on the `performance` governor whenever it
+# appears: at boot, and again after every rmmod/insmod of rocket.ko. The
+# driver registers it with `simple_ondemand`, which samples every 50 ms, too
+# slowly for 10-50 ms inferences. `performance` holds max_freq (1 GHz) and keeps all
+# three cores runtime-active while it is set.
+#
+# Install: /etc/udev/rules.d/70-rocket-npu-devfreq.rules, with npu-freq at
+# /usr/local/sbin/npu-freq (see README.md).
+ACTION=="add", SUBSYSTEM=="devfreq", KERNEL=="fdab0000.npu", RUN+="/usr/local/sbin/npu-freq governor performance"
