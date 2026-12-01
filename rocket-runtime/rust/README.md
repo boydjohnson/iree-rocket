@@ -25,11 +25,100 @@ let logits = session.call("module.main_graph", &[&input])?[0].to_vec::<half::f16
 |---|---|
 | `Instance` | the IREE runtime instance, every driver registered; one per process, `Send + Sync` |
 | `Session`, `SessionOptions` | the device group and loaded modules. `Devices::CpuOnly` runs `--no-offload` modules without an NPU. `CpuPlacement` picks the CPU workers' cores (default: the fastest cluster). `Send`, not `Sync`: one thread at a time, like IREE's contexts |
-| `Function` | a resolved function with reusable argument lists, for calling it repeatedly |
+| `Function` | a resolved function with reusable argument lists, for calling it repeatedly. `warm_up` pays the first call's one-time setup up front (see below) |
+| `TensorSpec` | a shape and element type without data: what `warm_up` builds zero-filled inputs from, and what `input_specs` reads from a function's signature |
 | `BufferView` | a tensor: `from_slice` / `from_bytes` in, `to_vec` / `to_bytes` out, `shape`, `element_type` |
 | `Element` | `f32 f64 i8..i64 u8..u64`, and `half::f16` / `half::bf16` with the `half` feature. MLIR integers are signless, so `i8` and `u8` slices are created as `Int8` |
 | `Error` | IREE's code plus its fully formatted status: message, source location and annotations |
 | `sys` | the raw bindings, for anything not wrapped |
+
+## Warming up a function
+
+The first call of a function pays one-time setup that later calls do not:
+
+- the driver packs and syncs the constant weights into its weight cache;
+- it fills the bias cache and the per-site register-program memo;
+- IREE allocates its buffer pools, and the module's constant pages fault in;
+- at `ROCKET_NPU_CORES>1`, each sibling core's weight window is copied.
+
+The second call pays a little more: the driver's scratch pool reaches its
+working size only then (ResNet50 fp16 allocates 81 scratch buffers on the
+first call and 11 more on the second).
+
+`Function::warm_up` runs the function until it reaches steady state and
+discards the results: `WARM_UP_CALLS` calls, two today. The caches are keyed
+on bindings, not data, so zero-filled inputs warm the same caches a real call
+does:
+
+```rust
+use rocket_runtime::{ElementType, TensorSpec, WarmUp};
+
+let mut main = session.function("module.main_graph")?;
+main.warm_up(WarmUp::Shapes(&[TensorSpec::new(&[1, 3, 224, 224], ElementType::Float16)]))?;
+// ... later, the first real call runs at steady-state speed:
+let logits = main.invoke(&[&input])?;
+```
+
+`WarmUp::Inputs(&[&view])` warms with example inputs instead.
+`WarmUp::Signature` reads the shapes from the function's
+`iree.abi.declaration` reflection attribute. Modules imported from ONNX have
+no such attribute: IREE's torch input conversion marks its wrappers
+`iree.abi.stub`, so the pass that writes the declaration skips them. On those
+modules `Signature` fails with `NotFound`, so pass the shapes.
+
+It is opt-in. `Session::function` never warms on its own, because a caller
+that runs a function once would pay for three inferences. Four rules:
+
+- **It warms only the shapes it is given.** Plans are memoized per shape, so
+  a function with dynamic dimensions needs one warm-up per shape it will run.
+  `Signature` refuses a dynamic dimension and names it, rather than guess.
+- **Don't warm a function that mutates module state** (globals, such as a KV
+  cache held inside the module). Warm-up calls are real calls, so their writes
+  stay.
+- **`Session::trim()` drops what it warmed.** Warm up again after a trim.
+- **Zeros must be a valid input.** A model that computes indices from an input
+  can index out of range on zeros. Qwen3 prefill segfaults on an all-zero
+  `attention_mask`, because it sums the mask into a sequence length. It does
+  the same under `iree-run-module`. Warm such a model with
+  `WarmUp::Inputs` and representative data.
+
+Measured 2026-11-30 on orangepi: NPU devfreq 1 GHz (`performance`), CPU
+governor `performance`, CPU workers on cpus 4-7, NPU IRQs on cpu6. The runs
+use `examples/run.rs`, one process per arm, 3 rounds per arm in alternating
+order, with the board otherwise idle. "Steady" is the median of calls 6-20.
+MobileNetV2 and ResNet50 warm with zeros shaped like the input; QDQ BERT
+with zero `input_ids` and `attention_mask`. Times are in ms, ranges are min-max
+over the 3 rounds:
+
+| Model, NPU cores | First call, no warm-up | `warm_up` (call 1 + call 2) | First call after one call | First call after `warm_up` | Steady |
+|---|---|---|---|---|---|
+| MobileNetV2 fp16, 1 | 19.8-20.8 | 20.1-20.7 + 8.8-10.2 | 9.9-10.2 | 8.2-9.8 | 8.4 |
+| MobileNetV2 fp16, 3 | 21.2-26.6 | 21.3-23.9 + 9.2-10.2 | 9.0-9.8 | 8.3-9.3 | 8.0-8.6 |
+| ResNet50 fp16, 1 | 63.8-69.6 | 66.1-67.8 + 44.9-45.5 | 45.0-46.1 | 40.1-41.5 | 40.6-40.7 |
+| ResNet50 fp16, 3 | 65.2-76.1 | 65.7-70.2 + 44.2-45.2 | 43.8-44.4 | 40.0-40.4 | 40.1-40.3 |
+| QDQ BERT-base 128, 1 | 54.3-57.0 | 53.5-55.5 + 39.6-45.0 | 39.3-42.9 | 38.2-38.9 | 37.5-37.6 |
+| QDQ BERT-base 128, 3 | 52.1-53.3 | 51.9-53.3 + 39.7-45.8 | 39.2-39.7 | 38.1-38.9 | 37.5-37.7 |
+| Qwen3-0.6B prefill 128 | pending | | | | |
+
+Outputs are byte-identical with and without a warm-up, at both core counts:
+54 runs, 0 differences.
+
+Why two calls: a function's first call fills every cache, but the driver's
+scratch pool reaches its working size only on the second call. Scratch is
+allocated when IREE records a command buffer and freed after the NPU worker
+executes it. On call 1 recording is slow (each dispatch is planned for the
+first time), so the worker keeps up and buffers come back as fast as they are
+taken. From call 2 on, recording is nearly free and IREE records the whole
+inference while the NPU runs its first dispatch, so every scratch buffer of
+the inference is live at once. On ResNet50 that is 81 buffers on call 1 and
+11 more on call 2, requested at the same sites in the same sizes on every
+call. ISSUES.md P16 has the details and the fix (allocate scratch when the
+command buffer executes), which would make one call enough.
+
+Qwen3 prefill shows the same effect, over too few runs for a table row so
+far: one warm-up (with input copies, since zeros crash it) leaves
+the first call 25-35 ms above its ~690 ms steady state at 1 core, and 50-70 ms
+above ~600 at 3 cores.
 
 ## Building
 
@@ -73,10 +162,14 @@ package automatically.
 - **`examples/run.rs`:** the counterpart of `iree-run-module`. It takes
   `SHAPExTYPE=@input.bin` inputs, and `--output-dir` writes each result's raw
   bytes, which you can `cmp` against `iree-run-module --output=@ref.bin`.
+  `--warm-up[=shapes|signature|inputs]` warms the function before the timed
+  calls and reports how long that took; `--print-times` lists every call.
 
 Verified 2026-11-27 on the board (7.3.6, patched `rocket.ko`, 600 MHz):
 
-- All 15 tests pass there and on x86.
+- All 15 tests pass there and on x86. On 2026-11-30, with `warm_up`, all 33
+  (9 unit, 23 integration, 1 doctest) pass on x86. The board ran the 32 unit
+  and integration tests when `warm_up` still made one call.
 - With a random f16 input, `run` writes byte-identical results to
   `iree-run-module`:
   - MobileNetV2 fp16: 9.4 ms per call over 19 calls;
