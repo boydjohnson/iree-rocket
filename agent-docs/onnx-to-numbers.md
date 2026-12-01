@@ -428,8 +428,9 @@ logits' spread: int8 moves logits by tenths, not thousandths.
 
   Given the samples onnxruntime calibrated on, this builds exactly the model
   `quantize_static` writes ([int8-matmul-plan.md](int8-matmul-plan.md)).
-  Accuracy has not been gated yet: there is no fine-tuned BERT in the
-  accuracy gate.
+  On SST-2 (`tools/accuracy_gate/sst2_gate.py`, a fine-tuned BERT-base) it
+  scores 91.86% against f32's 92.43%; onnxruntime's own int8 of the same
+  model scores 91.63%.
 - **Limits.** Every tapped tensor must be f32. Without `--quantize-matmul`
   it quantizes Conv (with its Relu or Clip(0, 6) folded), max pooling,
   residual adds and a classifier Gemm, and no MatMul. No model over 2 GB
