@@ -75,6 +75,7 @@ struct RocketOptions {
   bool quantizeResidualSkip = false;
   bool quantizeClassifier = false;
   bool quantizePerTensor = false;
+  bool quantizeMatmul = false;
   std::vector<std::string> quantizeExclude;
 
   void bindOptions(OptionsBinder &binder) {
@@ -99,6 +100,11 @@ struct RocketOptions {
         llvm::cl::desc("With --iree-rocket-quantize-ranges: one int8 weight "
                        "scale per convolution (onnx.QLinearConv) instead of "
                        "one per output channel."),
+        llvm::cl::cat(category));
+    binder.opt<bool>(
+        "iree-rocket-quantize-matmul", quantizeMatmul,
+        llvm::cl::desc("With --iree-rocket-quantize-ranges: also quantize "
+                       "MatMul and Gemm in ORT's QDQ S8S8 transformer form."),
         llvm::cl::cat(category));
     binder.list<std::string>(
         "iree-rocket-quantize-exclude", quantizeExclude,
@@ -2292,6 +2298,7 @@ struct RocketSession final
       quantize.residualSkip = options.quantizeResidualSkip;
       quantize.classifier = options.quantizeClassifier;
       quantize.perTensor = options.quantizePerTensor;
+      quantize.matmul = options.quantizeMatmul;
       quantize.exclude.assign(options.quantizeExclude.begin(),
                               options.quantizeExclude.end());
       passManager.addPass(

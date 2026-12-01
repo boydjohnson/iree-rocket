@@ -50,7 +50,7 @@ pub struct Variant {
 }
 
 /// `--also-output OPTIONS=PATH`: OPTIONS is `none`, or a comma list of
-/// `residual-skip`, `classifier` and `exclude:NODE`.
+/// `residual-skip`, `classifier`, `matmul` and `exclude:NODE`.
 pub fn parse_also_output(spec: &str) -> Result<Variant, String> {
     let (options, path) = spec
         .split_once('=')
@@ -61,6 +61,7 @@ pub fn parse_also_output(spec: &str) -> Result<Variant, String> {
             "none" | "" => {}
             "residual-skip" => set.residual_skip = true,
             "classifier" => set.classifier = true,
+            "matmul" => set.matmul = true,
             t => match t.strip_prefix("exclude:") {
                 Some(node) if !node.is_empty() => set.exclude.push(node.to_string()),
                 _ => {
@@ -117,6 +118,7 @@ pub fn parse_taps(text: &str) -> Result<TapList, String> {
     let options = TapOptions {
         classifier: options["classifier"].as_bool().unwrap_or(false),
         residual_skip: options["residual_skip"].as_bool().unwrap_or(false),
+        matmul: options["matmul"].as_bool().unwrap_or(false),
         exclude: options["exclude"]
             .as_array()
             .map(|a| {
@@ -639,6 +641,9 @@ pub fn taps_pipeline(options: &TapOptions, output: &Path) -> Result<String, Stri
         "rocket-quantize-taps{{output={path} residual-skip={} classifier={}",
         options.residual_skip, options.classifier
     );
+    if options.matmul {
+        text.push_str(" matmul=true");
+    }
     if !options.exclude.is_empty() {
         if let Some(bad) = options.exclude.iter().find(|n| unsafe_chars(n)) {
             return Err(format!(
@@ -1067,6 +1072,7 @@ pub fn run(args: &CalibrateArgs) -> Result<(), Box<dyn Error>> {
         options: TapOptions {
             classifier: args.quantize_classifier,
             residual_skip: args.quantize_residual_skip,
+            matmul: args.quantize_matmul,
             exclude: args.quantize_exclude.clone(),
         },
         output: args.output.clone(),
@@ -1230,7 +1236,8 @@ mod tests {
             TapOptions {
                 classifier: true,
                 exclude: vec!["Conv:3".to_string()],
-                residual_skip: false
+                residual_skip: false,
+                matmul: false
             }
         );
         assert_eq!(list.taps[0].shape, [1, 3, 224, 224]);

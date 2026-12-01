@@ -153,6 +153,9 @@ pub struct TapOptions {
     pub classifier: bool,
     pub exclude: Vec<String>,
     pub residual_skip: bool,
+    /// `--quantize-matmul`. Written to a file and the tap list only when
+    /// set, so files without it keep their bytes.
+    pub matmul: bool,
 }
 
 pub struct TapRange {
@@ -222,6 +225,9 @@ impl RangesFile<'_> {
                 .collect();
             out.push_str(&names.join(",\n"));
             out.push_str("\n  ],\n");
+        }
+        if self.options.matmul {
+            out.push_str("  \"matmul\": true,\n");
         }
         out.push_str(&format!(
             "  \"residual_skip\": {}\n }},\n",
@@ -319,6 +325,7 @@ pub fn reuse_mismatch(
         .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect());
     if flag("classifier") != Some(options.classifier)
         || flag("residual_skip") != Some(options.residual_skip)
+        || flag("matmul").unwrap_or(false) != options.matmul
         || exclude != Some(options.exclude.iter().map(String::as_str).collect())
     {
         return Some("its options differ".to_string());
@@ -438,6 +445,7 @@ mod tests {
             classifier: true,
             exclude: vec!["Conv:0".to_string()],
             residual_skip: false,
+            matmul: false,
         };
         let provenance = Provenance {
             onnxruntime: "1.28.0".to_string(),

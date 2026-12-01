@@ -1,0 +1,210 @@
+# int8 MatMul in our quantizer: the plan (2026-11-30)
+
+Status: **Phase 0 done (2026-11-30, [results](#phase-0-results-2026-11-30));
+Phases 1-3 planned.** Follow-up 3 of
+[onnx-quantization-dx.md](onnx-quantization-dx.md): bring transformers onto
+tier 1, so `compile --data-type int8 --calibration-file` quantizes a BERT the
+way it already quantizes a ResNet. Today it refuses one ("calibration found
+nothing to quantize"), and the only int8 route for a transformer is a model
+quantized elsewhere.
+
+## What exists
+
+**The consumer side is done, for one specific form.** Everything the
+transformer levers built (agent-docs/qdq-bert-profile.md) was tuned on one
+model: BERT-base through ORT `quantize_static` with QDQ, **S8S8**,
+per-channel weights, `op_types_to_quantize = [MatMul, Gemm]`. Measured on
+that model (`bert_qdq_128.onnx`):
+
+| | count |
+|---|---|
+| projections (constant weight): MatMul `[K, N]` / Gemm | 48 / 24 |
+| attention MatMuls (both operands activations) | 24 |
+| QuantizeLinear / DequantizeLinear | 192 / 288 |
+| activation zero points | all INT8 |
+| graph inputs | `input_ids`, `attention_mask` (int64) |
+
+What reads that form today:
+
+- `FuseQdqMatmul` (RocketFuseQdqConvPass.cpp) turns each projection into an
+  int8 requantized 1x1 the NPU runs: all 72 at int8.
+- The int8 attention dot-product path (lever 1), the `[256 x 256]` softmax
+  table (lever 4), the GELU LUT pass, and the Q/K/V bias and head-split folds
+  (lever 5) all key off ORT's Q/DQ placement and signed codes.
+
+**The producer side has none of it.** `RocketQuantizePass.cpp` ports what
+ORT's *QOperator* quantizer does to a CNN: **uint8** asymmetric
+activations, per-channel Conv weights, the classifier Gemm as a per-tensor
+`QLinearMatMul`. It never plans a MatMul. And `calibrate` feeds one float32
+`.npy` per sample, so it refuses any model with two inputs or integer inputs
+(`model_input`, issue 8's message).
+
+## The approach
+
+**Produce exactly ORT's transformer form,** the way Phase 0 of
+[quantize-in-compiler-design.md](quantize-in-compiler-design.md) produced
+exactly the script's CNN form: same Q/DQ placement, same scales, same
+rounding, so every consumer above applies unchanged and the gate is
+byte-for-byte against a model ORT quantized.
+
+Activation types follow the op, not the model: the CNN path keeps uint8
+(its ImageNet numbers were gated on it), MatMul and Gemm projections get
+int8 as ORT's S8S8 transformer config writes them. A model with both (ViT:
+a Conv patch embedding, then matmuls) gets both, with a boundary Q/DQ where
+they meet.
+
+## Phases
+
+### Phase 0: plan and rewrite MatMul/Gemm in the plugin
+
+A new option, `--quantize-matmul`, on `rocket-quantize-taps` and
+`rocket-quantize` (and so on `calibrate`, `compile`, and the fingerprint).
+With it, the planner also takes, in program order:
+
+- every MatMul and Gemm with a constant 2-D weight: int8 per-channel weight
+  (axis 1 of a `[K, N]` MatMul weight; ORT's Gemm convention for `transB`),
+  int8 asymmetric activation in, a QuantizeLinear on the product;
+- every MatMul whose two operands are activations: both quantized
+  per-tensor int8;
+- the bias of a Gemm, at `x_scale * w_scale[n]`, int32, with ORT's
+  `_adjust_weight_scale_for_int32_bias` as the Conv path already ports it.
+
+It writes ORT's QDQ ops, not QLinear ones. Taps: each quantized activation
+input, and each product.
+
+**Gate.** Run ORT `quantize_static` (the config above) on the same f32
+model, export its calibrated ranges as a ranges file, and rewrite the f32
+import with them: the result must equal ORT's QDQ import op by op
+(`qdq_diff.py` from Phase 0), and the two compiled modules byte for byte.
+The f32 source must be the one ORT quantized (the ORT-optimized export,
+where Q/K/V are Gemms), so step one is regenerating `bert_qdq_128.onnx` from
+a recorded recipe.
+
+### Phase 0 results (2026-11-30)
+
+**Gate passed.** Given ORT's own calibrated ranges, `rocket-quantize
+matmul=true` rewrites the f32 BERT import into exactly the model ORT's
+`quantize_static` writes, and the two compile to NPU modules whose outputs
+are bit-identical on the board.
+
+- **The source.** `quant_bert.py` (QDQ, per-channel, QInt8/QInt8, op types
+  MatMul and Gemm, 8 seeded random token sequences at length 128), run on
+  `survey/bert_base/bert_base.f32.onnx` with onnxruntime 1.29.0, writes
+  `bert_qdq_128.onnx` byte for byte, so that file *is* ORT's output for our
+  export, Gemms included. Rerun with
+  `calibration_cache_path=` it saves the exact ranges ORT used and still
+  writes the same bytes.
+- **Taps.** `rocket-quantize-taps{matmul=true}` on the f32 import lists 192
+  taps, as many as ORT's model has QuantizeLinear nodes: 72 MatMul outputs,
+  48 + 24 MatMul activation inputs (the attention matmuls quantize both),
+  24 Gemm inputs and 24 Gemm outputs.
+- **Ranges.** `tools/ort_ranges.py` maps each tap to its ONNX tensor (op,
+  ordinal, slot, checked against the node name) and writes ORT's cached
+  min/max as a ranges file.
+- **Op by op.** The rewrite with those ranges against the import of
+  `bert_qdq_128.onnx`, through Phase 0's `qdq_diff.py` (hash-consed, modulo
+  CSE): **identical**, 1533 distinct ops. Every Q/DQ placement, scale, zero
+  point, int8 weight code (axis 1 for the MatMuls, axis 0 for the `transB`
+  Gemms) and int32 bias code matches. 96 matmuls quantized, no weight scale
+  raised for a bias.
+- **Modules.** Both NPU builds have the same 7 members and 224 int8
+  requantized dispatches. `module.fb` (build record), `_const_0.bin` (same
+  size; the weights are named differently, ORT's initializer names against
+  `rocket_quantize_matmulN_*`) and the CPU ELF differ in bytes. On the board
+  (orangepi, the P14 runtime), three token sets -- the importer's sample, a
+  seeded draw from the calibration range, and one with the last 40 positions
+  masked -- give **bit-identical outputs** from the two modules.
+- **No CNN change.** Every fingerprint and options key without `matmul` is
+  what it was; the 88 plugin lit tests pass (the new
+  `rocket_quantize_matmul.mlir` among them); the CI int8 gate
+  (`tools/check_int8_one_command.sh`) passes; and an mnv2 int8 module built
+  with main's library and with this one differs only in `module.fb` (the
+  build record's library hash), every executable and the constants
+  byte-identical.
+- **Precision.** `audit --quantize-ranges ... --quantize-matmul
+  --strict-precision` on the BERT import: 72 candidates asked for int8, 72
+  at int8 (the projections; the 24 attention matmuls are not planner
+  candidates).
+
+**What landed.**
+
+- `QuantizeOptions::matmul` / `--iree-rocket-quantize-matmul` /
+  `rocket-quantize{matmul=true}`; `--quantize-matmul` on `compile`, `audit`
+  and `calibrate`. In the options key and the tap list only when on.
+- Activation parameters carry a signedness: int8 (zero point
+  `round(-128 - rmin / scale)`) for anything `--quantize-matmul` creates,
+  uint8 as before for convolutions. A tensor wanted both ways is reported
+  float rather than given two Q/DQ pairs.
+- ORT's QDQ rewiring for int8 tensors: one QuantizeLinear and one
+  DequantizeLinear per tensor, and every reader, float ones included, reads
+  that DequantizeLinear (`_add_qdq_pair_for_activation`).
+- `QdqWeighted` (MatMul `[K, N]` per channel on axis 1; Gemm on axis 0 with
+  `transB`; a Gemm bias int32 at `x_scale * w_scale[n]` with the
+  weight-scale raise) and `QdqActivations` (a MatMul of two activations).
+  Nothing folds into their results.
+- `precision.rs`: with `--quantize-matmul`, our quantizer asks for int8 on
+  MatMul and Gemm nodes too.
+- **A fix the lit test found:** a QuantizeLinear of a *function argument*
+  was inserted at the top of the block, ahead of the scale constants it
+  reads. The CNN path only ever quantized one argument, which happened to
+  land after them; a second one failed verification. Constants are now made
+  first and an argument's QuantizeLinear goes after them (the same order as
+  before for one argument).
+
+**Not yet.** `calibrate` still feeds one float32 `.npy` per sample, so a
+BERT can only be quantized from ranges made elsewhere (Phase 1);
+`--quantize-matmul` with `--place` int8 sections reports the matmuls float.
+
+### Phase 1: calibrate models with several or integer inputs
+
+- A calibration sample becomes an `.npz` holding one array per graph input,
+  by name; `.npy` stays for single-input models. int64 inputs are fed as
+  int64.
+- `quantize_prepare.py` gains a text mode: a file of sentences, a Hugging
+  Face tokenizer name, a sequence length, and it writes the `.npz` files
+  (and `calibration.json`, source `text: <tokenizer>`).
+
+**Gate.** `calibrate`'s ranges equal ORT `MinMaxCalibrater`'s on the same
+samples (as Phase 1 of the CNN work did, at one thread).
+
+### Phase 2: the one-command build on BERT
+
+`compile --data-type int8 --quantize-matmul --calibration-file <npz dir>` on
+the f32 BERT import.
+
+**Gate.**
+- Byte-identical to the ORT-QDQ import's build when given the same ranges.
+- Board, sequence length 128: latency within noise of the ORT-QDQ build's
+  ~48 ms; cosine against ORT's own QDQ model's output at the ~0.99 the ORT
+  builds sit at, and against f32.
+- `audit --strict-precision`: every projection at int8 (the attention
+  matmuls are not planner candidates; they run on the CPU int8 path).
+
+### Phase 3 (later): accuracy, defaults
+
+- An accuracy gate needs a fine-tuned checkpoint (a BERT-base has no task
+  head); SST-2 or MNLI from the Hugging Face hub is the natural one.
+- Whether `--data-type int8` should turn `--quantize-matmul` on whenever the
+  model has a MatMul, once the gate says it is safe.
+
+## Open questions
+
+- **The flag.** Opt-in `--quantize-matmul` first, like
+  `--quantize-classifier`, so no CNN build moves. The alternative is to make
+  it automatic from the start; the accuracy evidence isn't there yet.
+- **The f32 source.** Our `export_onnx.py bert_base` export (MatMul + Add
+  bias, no Gemms) is not what ORT quantized. Phase 0 gates against ORT on
+  ORT's own preprocessed source; whether our plain export reaches the same
+  consumer forms (bias after the output Q/DQ, the head split) is checked in
+  Phase 2, not assumed.
+- **Activation matmuls on other models.** ViT and CLIP put the attention
+  matmuls on the NPU at fp16 today; at int8 they go to the CPU dot-product
+  path, which lost to the NPU for BERT's projections but won for
+  attention. Measure before turning it on for them.
+
+## Size
+
+Phase 0 is the bulk: planner and rewrite for two op shapes in
+RocketQuantizePass.cpp, a ranges exporter for ORT's run, and a scratch
+`libIREECompiler` relink per iteration (~75 s; agent-docs memory). Phases 1
+and 2 are driver and Python work like issues 1-8 of compile-issues.md.

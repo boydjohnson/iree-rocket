@@ -43,6 +43,12 @@ struct QuantizeOptions {
   // becomes the `onnx.QLinearConv` ORT's QOperator quantizer writes. It
   // changes no tap, so it is not part of the ranges file's fingerprint.
   bool perTensor = false;
+  // Also quantize MatMul and Gemm the way ORT's `quantize_static` does for a
+  // transformer (QDQ, S8S8, per-channel, op types MatMul and Gemm): int8
+  // asymmetric activations on every input and output, per-channel int8
+  // weights, an int32 Gemm bias (`--quantize-matmul`;
+  // agent-docs/int8-matmul-plan.md).
+  bool matmul = false;
   // Nodes to leave float, as `Op:ordinal` (`Conv:0` is the first onnx.Conv
   // in program order) or the ONNX node name the import kept as a location.
   llvm::SmallVector<std::string> exclude;

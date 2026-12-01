@@ -406,6 +406,16 @@ pub struct QuantizeArgs {
     #[arg(long)]
     pub quantize_per_tensor: bool,
 
+    /// With `--quantize-ranges` or `--calibration-file`: also quantize MatMul
+    /// and Gemm the way ONNX Runtime's `quantize_static` does for a
+    /// transformer (QDQ, int8 activations and weights, per-channel weights,
+    /// op types MatMul and Gemm): an int8 Q/DQ pair on every activation input
+    /// and output, a constant weight per channel, a Gemm bias int32
+    /// (agent-docs/int8-matmul-plan.md). Convolutions keep uint8. Changes the
+    /// tap list, so `calibrate` takes it too.
+    #[arg(long)]
+    pub quantize_matmul: bool,
+
     /// With `--quantize-ranges`: leave this node float. `Op:ordinal` (`Conv:0`
     /// is the first Conv in the model) or the ONNX node name a
     /// `tools/import_onnx.py` import keeps. Repeatable.
@@ -514,6 +524,10 @@ pub struct CalibrateArgs {
     /// Calibrate for `compile --quantize-classifier`.
     #[arg(long)]
     pub quantize_classifier: bool,
+
+    /// Calibrate for `compile --quantize-matmul`.
+    #[arg(long)]
+    pub quantize_matmul: bool,
 
     /// Calibrate for `compile --quantize-exclude=NODE`. Repeatable.
     #[arg(long, value_name = "NODE")]

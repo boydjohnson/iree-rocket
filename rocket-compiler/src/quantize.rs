@@ -46,12 +46,14 @@ pub fn plugin_flags(args: &QuantizeArgs) -> Result<Vec<String>, String> {
     let Some(ranges) = &args.quantize_ranges else {
         if args.quantize_residual_skip
             || args.quantize_classifier
+            || args.quantize_matmul
             || args.quantize_per_tensor
             || !args.quantize_exclude.is_empty()
         {
             return Err(
-                "--quantize-residual-skip, --quantize-classifier, --quantize-per-tensor \
-                        and --quantize-exclude choose what --quantize-ranges quantizes; they \
+                "--quantize-residual-skip, --quantize-classifier, --quantize-matmul, \
+                        --quantize-per-tensor and --quantize-exclude choose what --quantize-ranges \
+                        quantizes; they \
                         do nothing without it"
                     .to_string(),
             );
@@ -68,6 +70,9 @@ pub fn plugin_flags(args: &QuantizeArgs) -> Result<Vec<String>, String> {
     }
     if args.quantize_per_tensor {
         flags.push("--iree-rocket-quantize-per-tensor".to_string());
+    }
+    if args.quantize_matmul {
+        flags.push("--iree-rocket-quantize-matmul".to_string());
     }
     for node in &args.quantize_exclude {
         flags.push(format!("--iree-rocket-quantize-exclude={node}"));
@@ -142,6 +147,7 @@ pub fn validate(args: &QuantizeArgs) -> Result<(), String> {
         && args.quantize_ranges.is_none()
         && (args.quantize_residual_skip
             || args.quantize_classifier
+            || args.quantize_matmul
             || args.quantize_per_tensor
             || !args.quantize_exclude.is_empty())
     {
@@ -292,6 +298,7 @@ impl PendingCalibration {
             variants: vec![TapOptions {
                 classifier: args.quantize_classifier,
                 residual_skip: args.quantize_residual_skip,
+                matmul: args.quantize_matmul,
                 exclude: args.quantize_exclude.clone(),
             }],
             place: common.place.clone(),

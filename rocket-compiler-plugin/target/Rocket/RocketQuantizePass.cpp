@@ -49,6 +49,17 @@
 //   * --quantize-classifier: the classifier tail (`classifier_pool_adds`,
 //     QLinearGlobalAveragePool, Flatten on codes, and the Gemm as a
 //     per-tensor QLinearMatMul plus a float bias Add).
+//   * --quantize-matmul: MatMul and Gemm as ORT's QDQ quantizer writes them
+//     for a transformer (`quantize_static(QDQ, per_channel=True,
+//     activation_type=weight_type=QInt8, op_types_to_quantize=[MatMul,
+//     Gemm])`, agent-docs/int8-matmul-plan.md). Every activation input and
+//     output gets one QuantizeLinear and one DequantizeLinear, **int8**
+//     asymmetric, and every reader of the tensor, float ones included, reads
+//     that DequantizeLinear (`_add_qdq_pair_for_activation`). A constant
+//     weight is int8 symmetric per channel: axis 1 of a MatMul's `[K, N]`,
+//     axis 0 of a Gemm's with `transB` (else 1). A Gemm's constant bias is
+//     int32 at `x_scale * w_scale[n]`, with the weight-scale raise. Nothing
+//     folds into a MatMul's result. Not with int8 sections.
 //
 // A shape set (one body per specialization) is quantized body by body from
 // the one ranges file, whose fingerprint names the body calibration ran at;
@@ -275,11 +286,15 @@ double floatAttrOr(Operation *op, StringRef name, double fallback) {
 
 struct ActivationParams {
   float scale = 1.0f;
-  uint8_t zeroPoint = 0;
+  // uint8 in [0, 255], or int8 in [-128, 127] when |isSigned|.
+  int32_t zeroPoint = 0;
+  bool isSigned = false;
 };
 
-// compute_scale_zp(rmin, rmax, 0, 255, symmetric=False) on float32 ranges.
-ActivationParams activationParams(float low, float high) {
+// compute_scale_zp(rmin, rmax, qmin, qmin + 255, symmetric=False) on float32
+// ranges: qmin 0 (uint8, the CNN path) or -128 (int8, --quantize-matmul).
+ActivationParams activationParams(float low, float high, bool isSigned) {
+  double qmin = isSigned ? -128.0 : 0.0;
   float rmin = std::min(low, 0.0f);
   float rmax = std::max(high, 0.0f);
   // `rmax - rmin` is a float32 subtraction (both are float32 arrays), and
@@ -287,13 +302,14 @@ ActivationParams activationParams(float low, float high) {
   double range = static_cast<double>(rmax - rmin);
   double scale = range / 255.0;
   if (scale < static_cast<double>(std::numeric_limits<float>::min())) {
-    return {1.0f, 0};
+    return {1.0f, 0, isSigned};
   }
   // numpy.round is round-half-to-even; nearbyint under the default rounding
-  // mode is the same.
-  double zeroPoint = std::nearbyint(0.0 - static_cast<double>(rmin) / scale);
-  zeroPoint = std::min(255.0, std::max(0.0, zeroPoint));
-  return {static_cast<float>(scale), static_cast<uint8_t>(zeroPoint)};
+  // mode is the same. `qmin - rmin / scale` is float64 (an integer array
+  // minus a float64 quotient).
+  double zeroPoint = std::nearbyint(qmin - static_cast<double>(rmin) / scale);
+  zeroPoint = std::min(qmin + 255.0, std::max(qmin, zeroPoint));
+  return {static_cast<float>(scale), static_cast<int32_t>(zeroPoint), isSigned};
 }
 
 // compute_scale_zp(rmin, rmax, -127, 127, symmetric=True) over |data|, the
@@ -478,6 +494,8 @@ struct Param {
   // MaxPool sharing: the Q/DQ pair uses params[sharedFrom]'s values, while
   // a bias reading this tensor is still quantized against |tap|'s own scale.
   int sharedFrom = -1;
+  // int8 codes (--quantize-matmul) rather than uint8.
+  bool isSigned = false;
 };
 
 struct QuantizedInput {
@@ -486,7 +504,17 @@ struct QuantizedInput {
 };
 
 struct Decision {
-  enum class Kind { Conv, Add, GlobalAveragePool, Flatten, Gemm };
+  enum class Kind {
+    Conv,
+    Add,
+    GlobalAveragePool,
+    Flatten,
+    Gemm,
+    // --quantize-matmul: a MatMul or Gemm with a constant weight, and a
+    // MatMul of two activations.
+    QdqWeighted,
+    QdqActivations
+  };
   Decision(Kind kind, Operation *op) : kind(kind), op(op) {}
   Kind kind;
   Operation *op;
@@ -538,6 +566,10 @@ std::string optionsKey(const QuantizeOptions &options) {
   key += ",exclude=";
   for (auto [i, name] : llvm::enumerate(options.exclude)) {
     key += (i ? ";" : "") + name;
+  }
+  // Only when on, so every fingerprint without it stays what it was.
+  if (options.matmul) {
+    key += ",matmul=1";
   }
   return key;
 }
@@ -595,6 +627,8 @@ class Planner {
         }
       } else if (kind == "Gemm") {
         planGemm(&op);
+      } else if (kind == "MatMul" && options.matmul) {
+        planMatMul(&op);
       }
     }
     plan.fingerprint = fingerprint();
@@ -654,8 +688,8 @@ class Planner {
     return plan.taps.size() - 1;
   }
 
-  int newParam(int tap, int sharedFrom = -1) {
-    plan.params.push_back({tap, sharedFrom});
+  int newParam(int tap, int sharedFrom = -1, bool isSigned = false) {
+    plan.params.push_back({tap, sharedFrom, isSigned});
     int param = plan.params.size() - 1;
     const QuantTap &t = plan.taps[tap];
     ReportLine line;
@@ -683,15 +717,113 @@ class Planner {
 
   // Quantizes operand |index| of |op| for a quantized reader: reuses the
   // tensor's codes when it has them, else plans its QuantizeLinear.
-  QuantizedInput quantizeInput(Operation *op, unsigned index) {
+  QuantizedInput quantizeInput(Operation *op, unsigned index,
+                               bool isSigned = false) {
     Value v = op->getOperand(index);
     if (!quantized(v)) {
       int tap = newTap(op, ("input" + Twine(index)).str(), v);
       auto share = poolShare.find(v);
-      plan.quantizers[v] =
-          newParam(tap, share == poolShare.end() ? -1 : share->second);
+      plan.quantizers[v] = newParam(
+          tap, share == poolShare.end() ? -1 : share->second, isSigned);
     }
     return {v, index};
+  }
+
+  // Whether |v| is already quantized with the other signedness: a tensor
+  // gets one Q/DQ pair, so a uint8 (CNN) and an int8 (--quantize-matmul)
+  // reader cannot share it.
+  bool signednessConflict(Value v, bool isSigned) const {
+    return quantized(v) && plan.params[paramOf(v)].isSigned != isSigned;
+  }
+
+  // A float32 activation operand, as --quantize-matmul quantizes one.
+  static bool floatActivation(Value v) {
+    auto type = dyn_cast<Torch::ValueTensorType>(v.getType());
+    return type && type.hasDtype() && type.getDtype().isF32() &&
+           !constantValue(v);
+  }
+
+  // A float32 2-D constant weight.
+  static bool floatWeight2d(Value v) {
+    auto type = dyn_cast<Torch::ValueTensorType>(v.getType());
+    ElementsAttr weight = constantValue(v);
+    return weight && weight.getElementType().isF32() && type &&
+           type.hasSizes() && type.getSizes().size() == 2;
+  }
+
+  // --quantize-matmul's result: its own range, int8, nothing folded (ORT's
+  // QDQ quantizer folds no activation into a MatMul or Gemm).
+  int signedResult(Operation *op) {
+    int param = newParam(newTap(op, "result0", op->getResult(0)), -1, true);
+    plan.produced[op->getResult(0)] = param;
+    return param;
+  }
+
+  // ORT's QDQMatMul: a constant `[K, N]` weight per channel on axis 1, or
+  // two activations; every activation input and the output int8.
+  void planMatMul(Operation *op) {
+    if (std::string reason = skipReason(op); !reason.empty()) {
+      reportFloat(op, reason);
+      return;
+    }
+    if (plan.scope.active()) {
+      reportFloat(op, "--quantize-matmul does not take int8 sections yet");
+      return;
+    }
+    Value a = op->getOperand(0);
+    Value b = op->getOperand(1);
+    auto resultType =
+        dyn_cast<Torch::ValueTensorType>(op->getResult(0).getType());
+    if (!resultType || !resultType.hasDtype() ||
+        !resultType.getDtype().isF32() || !floatActivation(a) ||
+        !(floatActivation(b) || floatWeight2d(b))) {
+      reportFloat(op, "not a float32 activation times a float32 activation "
+                      "or 2-D constant weight");
+      return;
+    }
+    bool weighted = !floatActivation(b);
+    if (signednessConflict(a, true) ||
+        (!weighted && signednessConflict(b, true))) {
+      reportFloat(op, "an input is already quantized as uint8 for a "
+                      "convolution");
+      return;
+    }
+    Decision d{weighted ? Decision::Kind::QdqWeighted
+                        : Decision::Kind::QdqActivations,
+               op};
+    d.inputs.push_back(quantizeInput(op, 0, true));
+    if (!weighted) {
+      d.inputs.push_back(quantizeInput(op, 1, true));
+    }
+    d.outParam = signedResult(op);
+    plan.decisions.push_back(std::move(d));
+  }
+
+  // ORT's QDQGemm: input 0 and the output int8, the weight per channel, a
+  // constant bias int32.
+  void planQdqGemm(Operation *op) {
+    if (std::string reason = skipReason(op); !reason.empty()) {
+      reportFloat(op, reason);
+      return;
+    }
+    if (plan.scope.active()) {
+      reportFloat(op, "--quantize-matmul does not take int8 sections yet");
+      return;
+    }
+    if (!plainGemm(op) || !floatActivation(op->getOperand(0))) {
+      reportFloat(op, "not alpha = beta = 1, no transA, a float32 input, a "
+                      "constant 2-D weight and 1-D bias");
+      return;
+    }
+    if (signednessConflict(op->getOperand(0), true)) {
+      reportFloat(op, "its input is already quantized as uint8 for a "
+                      "convolution");
+      return;
+    }
+    Decision d{Decision::Kind::QdqWeighted, op};
+    d.inputs.push_back(quantizeInput(op, 0, true));
+    d.outParam = signedResult(op);
+    plan.decisions.push_back(std::move(d));
   }
 
   // Why the Relu/Clip reading |v| cannot fold into |v|'s producer, or empty
@@ -844,6 +976,14 @@ class Planner {
   }
 
   void planGemm(Operation *op) {
+    // --quantize-matmul takes every Gemm, unless --quantize-classifier's
+    // tail already holds its input as uint8 codes.
+    if (options.matmul &&
+        !(options.classifier && quantized(op->getOperand(0)) &&
+          !plan.params[paramOf(op->getOperand(0))].isSigned)) {
+      planQdqGemm(op);
+      return;
+    }
     if (!options.classifier) {
       return;
     }
@@ -1017,12 +1157,17 @@ llvm::json::Value tapsJson(const Plan &plan, const QuantizeOptions &options) {
   for (const std::string &name : options.exclude) {
     exclude.push_back(name);
   }
+  llvm::json::Object optionsJson{{"residual_skip", options.residualSkip},
+                                 {"classifier", options.classifier},
+                                 {"exclude", std::move(exclude)}};
+  // Only when on, like the options key.
+  if (options.matmul) {
+    optionsJson["matmul"] = true;
+  }
   return llvm::json::Object{
       {"version", 1},
       {"fingerprint", plan.fingerprint},
-      {"options", llvm::json::Object{{"residual_skip", options.residualSkip},
-                                     {"classifier", options.classifier},
-                                     {"exclude", std::move(exclude)}}},
+      {"options", std::move(optionsJson)},
       {"taps", std::move(taps)},
   };
 }
@@ -1183,7 +1328,8 @@ class Rewriter {
     constantPoint = &body.front();
     for (const Param &param : plan.params) {
       const Range &range = ranges[param.tap];
-      ownParams.push_back(activationParams(range.min, range.max));
+      ownParams.push_back(
+          activationParams(range.min, range.max, param.isSigned));
     }
     for (auto [index, param] : llvm::enumerate(plan.params)) {
       effectiveParams.push_back(param.sharedFrom >= 0
@@ -1194,8 +1340,26 @@ class Rewriter {
 
   LogicalResult run() {
     for (auto [value, param] : plan.quantizers) {
-      builder.setInsertionPointAfterValue(value);
-      qOf[value] = quantize(value, param, quantizerLoc(value, param));
+      Location loc = quantizerLoc(value, param);
+      // The scale and zero point first: they go in front of the function's
+      // first op, so a QuantizeLinear of an argument goes there too, after
+      // them (at the block's start it would precede them).
+      paramConstants(param, loc);
+      if (isa<BlockArgument>(value)) {
+        builder.setInsertionPoint(constantPoint);
+      } else {
+        builder.setInsertionPointAfterValue(value);
+      }
+      qOf[value] = quantize(value, param, loc);
+      // --quantize-matmul: one DequantizeLinear right after, and every reader
+      // of the tensor reads it, as ORT's `_add_qdq_pair_for_activation`
+      // rewires all of a quantized tensor's consumers.
+      if (plan.params[param].isSigned) {
+        Operation *q = qOf[value].getDefiningOp();
+        builder.setInsertionPointAfter(q);
+        Value dq = dequantize(qOf[value], param, value.getLoc());
+        value.replaceAllUsesExcept(dq, q);
+      }
     }
     for (Decision &d : plan.decisions) {
       LogicalResult result = success();
@@ -1212,6 +1376,13 @@ class Rewriter {
           break;
         case Decision::Kind::Gemm:
           result = rewriteGemm(d);
+          break;
+        case Decision::Kind::QdqWeighted:
+          result = rewriteQdqWeighted(d);
+          break;
+        case Decision::Kind::QdqActivations:
+          // The inputs already read their tensors' DequantizeLinear.
+          finishResult(d, d.op->getResult(0));
           break;
       }
       if (failed(result)) {
@@ -1354,16 +1525,23 @@ class Rewriter {
     const ActivationParams &p = effectiveParams[param];
     Value scale = constantData<float>(loc, {}, Float32Type::get(context),
                                       ArrayRef<float>(p.scale), "");
-    Value zero = constantData<uint8_t>(loc, {}, ui(8),
-                                       ArrayRef<uint8_t>(p.zeroPoint), "");
+    Value zero;
+    if (p.isSigned) {
+      int8_t z = static_cast<int8_t>(p.zeroPoint);
+      zero = constantData<int8_t>(loc, {}, si(8), ArrayRef<int8_t>(z), "");
+    } else {
+      uint8_t z = static_cast<uint8_t>(p.zeroPoint);
+      zero = constantData<uint8_t>(loc, {}, ui(8), ArrayRef<uint8_t>(z), "");
+    }
     return paramValuesCache[param] = {scale, zero};
   }
 
   Value quantize(Value value, int param, Location loc) {
     auto type = cast<Torch::ValueTensorType>(value.getType());
     auto [scale, zero] = paramConstants(param, loc);
+    Type codes = effectiveParams[param].isSigned ? si(8) : ui(8);
     return Torch::OperatorOp::create(
-               builder, loc, TypeRange{vtensor(type.getSizes(), ui(8))},
+               builder, loc, TypeRange{vtensor(type.getSizes(), codes)},
                "onnx.QuantizeLinear", ValueRange{value, scale, zero}, 0)
         ->getResult(0);
   }
@@ -1389,9 +1567,14 @@ class Rewriter {
   }
 
   Value dequantizeAxis0(Value codes, Value scale, Value zero, Location loc) {
+    return dequantizeAxis(codes, scale, zero, loc, 0);
+  }
+
+  Value dequantizeAxis(Value codes, Value scale, Value zero, Location loc,
+                       int64_t axis) {
     Value result = dequantizeWith(codes, scale, zero, loc);
     result.getDefiningOp()->setAttr("torch.onnx.axis",
-                                    IntegerAttr::get(si(64), 0));
+                                    IntegerAttr::get(si(64), axis));
     return result;
   }
 
@@ -1635,6 +1818,101 @@ class Rewriter {
     return success();
   }
 
+  // --quantize-matmul's MatMul or Gemm with a constant weight, as ORT's
+  // QDQMatMul / QDQGemm write it: the weight int8 symmetric per output
+  // channel behind a DequantizeLinear on that axis, a Gemm's bias int32 at
+  // x_scale * w_scale[n] behind one on axis 0, the input already reading
+  // its tensor's DequantizeLinear, the result quantized after.
+  LogicalResult rewriteQdqWeighted(Decision &d) {
+    Operation *op = d.op;
+    Location loc = op->getLoc();
+    bool gemm = isOnnx(op, "Gemm");
+    Value input = d.inputs[0].value;
+    int ordinal = matmuls++;
+    auto weightType = cast<Torch::ValueTensorType>(op->getOperand(1).getType());
+    ArrayRef<int64_t> shape = weightType.getSizes();
+    std::optional<SmallVector<float>> weight = readF32(op->getOperand(1));
+    if (!weight) {
+      return op->emitError("rocket-quantize: cannot read the weight data");
+    }
+    int64_t rows = shape[0];
+    int64_t cols = shape[1];
+    // ORT's default per-channel axis: 0 for a Gemm with transB, else 1.
+    int64_t axis =
+        gemm && intAttrOr(op, "torch.onnx.transB", 0) != 0 ? 0 : 1;
+    int64_t channels = axis == 0 ? rows : cols;
+    auto at = [&](int64_t c, int64_t i) {
+      return axis == 0 ? c * cols + i : i * cols + c;
+    };
+    int64_t perChannel = axis == 0 ? cols : rows;
+    SmallVector<float> scales(channels);
+    SmallVector<int8_t> codesW(weight->size());
+    auto quantizeChannel = [&](int64_t c) {
+      for (int64_t i = 0; i < perChannel; ++i) {
+        codesW[at(c, i)] = quantizeWeight((*weight)[at(c, i)], scales[c]);
+      }
+    };
+    for (int64_t c = 0; c < channels; ++c) {
+      SmallVector<float> slice(perChannel);
+      for (int64_t i = 0; i < perChannel; ++i) {
+        slice[i] = (*weight)[at(c, i)];
+      }
+      scales[c] = symmetricWeightScale(slice);
+      quantizeChannel(c);
+    }
+
+    std::optional<SmallVector<float>> bias;
+    if (gemm && op->getNumOperands() > 2 && !isNone(op->getOperand(2))) {
+      bias = readF32(op->getOperand(2));
+      if (!bias || static_cast<int64_t>(bias->size()) != channels) {
+        return op->emitError("rocket-quantize: cannot read the bias data");
+      }
+    }
+
+    builder.setInsertionPoint(op);
+    std::string base = ("rocket_quantize_matmul" + Twine(ordinal)).str();
+    SmallVector<Value> operands(op->getOperands());
+    if (bias) {
+      float inputScale = biasInputScale(input);
+      for (int64_t c = 0; c < channels; ++c) {
+        if (std::optional<float> raised =
+                adjustedWeightScale((*bias)[c], inputScale, scales[c])) {
+          scales[c] = *raised;
+          quantizeChannel(c);
+          ++raisedWeightScales;
+        }
+      }
+      SmallVector<int32_t> codesB(channels);
+      SmallVector<float> biasScales(channels);
+      for (int64_t c = 0; c < channels; ++c) {
+        biasScales[c] = inputScale * scales[c];
+        codesB[c] = quantizeBias((*bias)[c], biasScales[c]);
+      }
+      Value b = constantData<int32_t>(loc, {channels}, si(32),
+                                      ArrayRef<int32_t>(codesB), base + "_bias");
+      Value bs = constantData<float>(loc, {channels}, Float32Type::get(context),
+                                     ArrayRef<float>(biasScales),
+                                     base + "_bias_scale");
+      SmallVector<int32_t> zeros(channels, 0);
+      Value bz = constantData<int32_t>(loc, {channels}, si(32),
+                                       ArrayRef<int32_t>(zeros), "");
+      operands[2] = dequantizeAxis0(b, bs, bz, loc);
+    }
+    Value w = constantData<int8_t>(loc, shape, si(8), ArrayRef<int8_t>(codesW),
+                                   base + "_weight");
+    Value ws = constantData<float>(loc, {channels}, Float32Type::get(context),
+                                   ArrayRef<float>(scales),
+                                   base + "_weight_scale");
+    SmallVector<int8_t> zeros(channels, 0);
+    Value wz = constantData<int8_t>(loc, {channels}, si(8),
+                                    ArrayRef<int8_t>(zeros), "");
+    builder.setInsertionPoint(bias ? operands[2].getDefiningOp() : op);
+    operands[1] = dequantizeAxis(w, ws, wz, loc, axis);
+    op->setOperands(operands);
+    finishResult(d, op->getResult(0));
+    return success();
+  }
+
   // Add (QLinearAdd) and GlobalAveragePool (QLinearGlobalAveragePool), both
   // in the DQ -> float op -> Q form `qoperator_expand.py` expands them to.
   void rewriteFloatBetween(Decision &d) {
@@ -1734,6 +2012,7 @@ class Rewriter {
   llvm::DenseMap<Value, Value> skipDequantized;
   llvm::SetVector<Operation *> dead;
   int conversions = 0;
+  int matmuls = 0;
   unsigned skipRewrites = 0;
 
  public:
@@ -1851,6 +2130,7 @@ struct QuantizeOptionFlags {
     options.classifier = pass.classifier;
     options.exclude.assign(pass.exclude.begin(), pass.exclude.end());
     options.perTensor = pass.perTensor;
+    options.matmul = pass.matmul;
     return options;
   }
 };
@@ -1890,6 +2170,8 @@ struct RocketQuantizeTapsPass
                          llvm::cl::desc("--quantize-per-tensor (changes no "
                                         "tap)"),
                          llvm::cl::init(false)};
+  Option<bool> matmul{*this, "matmul", llvm::cl::desc("--quantize-matmul"),
+                      llvm::cl::init(false)};
 
   void runOnOperation() final {
     ModuleOp module = getOperation();
@@ -1928,6 +2210,7 @@ struct RocketQuantizePass
     classifier = options.classifier;
     exclude = options.exclude;
     perTensor = options.perTensor;
+    matmul = options.matmul;
   }
 
   StringRef getArgument() const final { return "rocket-quantize"; }
@@ -1954,6 +2237,11 @@ struct RocketQuantizePass
       *this, "per-tensor",
       llvm::cl::desc("--quantize-per-tensor: one weight scale per conv, "
                      "written as onnx.QLinearConv"),
+      llvm::cl::init(false)};
+  Option<bool> matmul{
+      *this, "matmul",
+      llvm::cl::desc("--quantize-matmul: MatMul and Gemm in ORT's QDQ S8S8 "
+                     "transformer form"),
       llvm::cl::init(false)};
 
   void runOnOperation() final {
@@ -1982,8 +2270,11 @@ struct RocketQuantizePass
         writeDecisions(module, plan, rewriter);
       }
       unsigned convs = 0;
+      unsigned matmulOps = 0;
       for (const Decision &d : plan.decisions) {
         convs += d.kind == Decision::Kind::Conv;
+        matmulOps += d.kind == Decision::Kind::QdqWeighted ||
+                     d.kind == Decision::Kind::QdqActivations;
       }
       llvm::errs() << "rocket-quantize: ";
       if (plans->size() > 1) {
@@ -2001,6 +2292,9 @@ struct RocketQuantizePass
       if (plan.scope.active()) {
         llvm::errs() << ", " << plan.scope.nodes.size()
                      << " node(s) in int8 sections";
+      }
+      if (options.matmul) {
+        llvm::errs() << ", " << matmulOps << " matmul(s) quantized";
       }
       if (options.perTensor) {
         llvm::errs() << ", " << rewriter.asymmetricQdqConvs
