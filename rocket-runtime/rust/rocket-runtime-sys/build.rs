@@ -145,6 +145,10 @@ fn regenerate(package: &Package) {
         .allowlist_type("(iree|rocket_runtime)_.*")
         .allowlist_var("(IREE|ROCKET_RUNTIME)_.*")
         .derive_default(true)
+        // Formatted by the pinned prettyplease, never by whatever rustfmt is
+        // on PATH: bindgen's default leaves the output unformatted when
+        // there is none, and CI's minimal toolchain has none.
+        .formatter(bindgen::Formatter::Prettyplease)
         .generate_comments(false)
         .layout_tests(false);
     for dir in &package.include_dirs {
