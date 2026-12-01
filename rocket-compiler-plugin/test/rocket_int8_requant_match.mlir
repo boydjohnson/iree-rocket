@@ -372,3 +372,108 @@ func.func @requant_depthwise_3x3_matched(
   return %out : tensor<1x4x4x48xi8>
 }
 
+// ConvNeXt's 7x7 stride-1 depthwise, at its last stage (13x13x768 padded):
+// admitted only requantized (`depthwise_7x7_int8_requant_convnext`), and the
+// 7x7 matcher has to exist for it -- the 3x3 one's kernel check declines it
+// and no accumulator matcher takes it back.
+
+// CHECK-LABEL: util.func public @requant_depthwise_7x7_matched
+// CHECK-NOT: linalg.depthwise_conv_2d_nhwc_hwc
+// CHECK: flow.dispatch @rocket_dynamic_depthwise_int8_requant_executable
+func.func @requant_depthwise_7x7_matched(
+    %input: tensor<1x13x13x768xi8>,
+    %filter: tensor<7x7x768xi8>,
+    %bias: tensor<768xi32>) -> tensor<1x7x7x768xi8> {
+  %zero = arith.constant 0 : i32
+  %scale = arith.constant 1.500000e-03 : f32
+  %cscale = arith.constant dense<1.000000e+00> : tensor<768xf32>
+  %zp = arith.constant -6 : i32
+  %int8_min = arith.constant -1.280000e+02 : f32
+  %int8_max = arith.constant 1.270000e+02 : f32
+  %acc_empty = tensor.empty() : tensor<1x7x7x768xi32>
+  %acc_init = linalg.fill ins(%zero : i32) outs(%acc_empty : tensor<1x7x7x768xi32>) -> tensor<1x7x7x768xi32>
+  %acc = linalg.depthwise_conv_2d_nhwc_hwc
+      {dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>}
+      ins(%input, %filter : tensor<1x13x13x768xi8>, tensor<7x7x768xi8>)
+      outs(%acc_init : tensor<1x7x7x768xi32>) -> tensor<1x7x7x768xi32>
+  %out_empty = tensor.empty() : tensor<1x7x7x768xi8>
+  %out = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+                       affine_map<(d0, d1, d2, d3) -> (d3)>,
+                       affine_map<(d0, d1, d2, d3) -> (d3)>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel"]}
+      ins(%acc, %bias, %cscale, %scale, %zp, %int8_min, %int8_max
+          : tensor<1x7x7x768xi32>, tensor<768xi32>, tensor<768xf32>, f32, i32, f32, f32)
+      outs(%out_empty : tensor<1x7x7x768xi8>) {
+    ^bb0(%raw: i32, %channel_bias: i32, %m: f32, %s: f32, %z: i32, %low: f32, %high: f32, %unused: i8):
+      %biased = arith.addi %raw, %channel_bias : i32
+      %real = arith.sitofp %biased : i32 to f32
+      %channel_scaled = arith.mulf %real, %m : f32
+      %scaled = arith.mulf %channel_scaled, %s : f32
+      %rounded = math.roundeven %scaled : f32
+      %zf = arith.sitofp %z : i32 to f32
+      %offset = arith.addf %rounded, %zf : f32
+      %low_clamped = arith.maximumf %offset, %low : f32
+      %clamped = arith.minimumf %low_clamped, %high : f32
+      %narrowed = arith.fptosi %clamped : f32 to i8
+      linalg.yield %narrowed : i8
+  } -> tensor<1x7x7x768xi8>
+  return %out : tensor<1x7x7x768xi8>
+}
+
+// 5x5 is measured exact requantized at two stages only and is not admitted
+// in either int8 form, so the convolution stays on the CPU.
+
+// CHECK-LABEL: util.func public @requant_depthwise_5x5_declined
+// CHECK-NOT: flow.dispatch @rocket_dynamic_depthwise
+// CHECK: linalg.depthwise_conv_2d_nhwc_hwc
+func.func @requant_depthwise_5x5_declined(
+    %input: tensor<1x13x13x96xi8>,
+    %filter: tensor<5x5x96xi8>,
+    %bias: tensor<96xi32>) -> tensor<1x9x9x96xi8> {
+  %zero = arith.constant 0 : i32
+  %scale = arith.constant 1.500000e-03 : f32
+  %cscale = arith.constant dense<1.000000e+00> : tensor<96xf32>
+  %zp = arith.constant -6 : i32
+  %int8_min = arith.constant -1.280000e+02 : f32
+  %int8_max = arith.constant 1.270000e+02 : f32
+  %acc_empty = tensor.empty() : tensor<1x9x9x96xi32>
+  %acc_init = linalg.fill ins(%zero : i32) outs(%acc_empty : tensor<1x9x9x96xi32>) -> tensor<1x9x9x96xi32>
+  %acc = linalg.depthwise_conv_2d_nhwc_hwc
+      {dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>}
+      ins(%input, %filter : tensor<1x13x13x96xi8>, tensor<5x5x96xi8>)
+      outs(%acc_init : tensor<1x9x9x96xi32>) -> tensor<1x9x9x96xi32>
+  %out_empty = tensor.empty() : tensor<1x9x9x96xi8>
+  %out = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+                       affine_map<(d0, d1, d2, d3) -> (d3)>,
+                       affine_map<(d0, d1, d2, d3) -> (d3)>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> ()>,
+                       affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel"]}
+      ins(%acc, %bias, %cscale, %scale, %zp, %int8_min, %int8_max
+          : tensor<1x9x9x96xi32>, tensor<96xi32>, tensor<96xf32>, f32, i32, f32, f32)
+      outs(%out_empty : tensor<1x9x9x96xi8>) {
+    ^bb0(%raw: i32, %channel_bias: i32, %m: f32, %s: f32, %z: i32, %low: f32, %high: f32, %unused: i8):
+      %biased = arith.addi %raw, %channel_bias : i32
+      %real = arith.sitofp %biased : i32 to f32
+      %channel_scaled = arith.mulf %real, %m : f32
+      %scaled = arith.mulf %channel_scaled, %s : f32
+      %rounded = math.roundeven %scaled : f32
+      %zf = arith.sitofp %z : i32 to f32
+      %offset = arith.addf %rounded, %zf : f32
+      %low_clamped = arith.maximumf %offset, %low : f32
+      %clamped = arith.minimumf %low_clamped, %high : f32
+      %narrowed = arith.fptosi %clamped : f32 to i8
+      linalg.yield %narrowed : i8
+  } -> tensor<1x9x9x96xi8>
+  return %out : tensor<1x9x9x96xi8>
+}
