@@ -81,10 +81,9 @@ use crate::{
         iree_string_view_t,
     },
     buffer::RocketBuffer,
+    deferred_scratch::{self, Scratch as RocketOwnedBuffer},
     executable::UkernelShape,
-    profile,
-    scratch_pool::ScratchBuffer as RocketOwnedBuffer,
-    status, weight_cache,
+    profile, status, weight_cache,
 };
 use iree_rocket_hal::rocket::{
     activation::{LutBuffers, build_lut_regcmd},
@@ -120,8 +119,10 @@ pub enum InputPackingLayout {
 
 /// Defers dense-NHWC to NC1HWC2 packing until command-buffer execution.
 ///
-/// The scratch allocation and its DMA address are fixed while recording so
-/// the regcmd can be built immediately. The copy itself must happen later,
+/// The regcmd is built immediately, against the scratch's placeholder
+/// address; the scratch gets its buffer and the regcmd its real address
+/// when the command buffer executes (`deferred_scratch`, ISSUES.md P16).
+/// The copy itself must happen later,
 /// Where a [`StagedCopy`] reads from.
 pub enum CopySource {
     /// An IREE binding the hardware would have read directly on context 0.
@@ -1456,10 +1457,16 @@ fn tile_contexts(tiles: usize, replicas: usize) -> Vec<usize> {
 
 /// Copies the replica's bytes into place on the worker, after the home
 /// context's own packing has produced them.
-unsafe fn apply_replica_copy(fd: RawFd, copy: &ReplicaCopy) -> Result<(), iree_status_t> {
+unsafe fn apply_replica_copy(
+    fd: RawFd,
+    copy: &ReplicaCopy,
+    slots: &deferred_scratch::SlotTable,
+) -> Result<(), iree_status_t> {
+    let destination = slots.ptr(copy.buffer.host_ptr).map_err(unresolved)?;
+    let handle = slots.handle(copy.buffer.handle).map_err(unresolved)?;
     if let (Some(geometry), false) = (copy.geometry, copy.bands.is_empty()) {
         let source_base = match copy.source {
-            ReplicaSource::Host(ptr) => ptr,
+            ReplicaSource::Host(ptr) => slots.ptr(ptr as *mut u8).map_err(unresolved)? as *const u8,
             ReplicaSource::Binding { buffer, offset } => {
                 let source = unsafe { &*(buffer as *const RocketBuffer) };
                 unsafe { source.host_ptr.add(offset) as *const u8 }
@@ -1485,7 +1492,7 @@ unsafe fn apply_replica_copy(fd: RawFd, copy: &ReplicaCopy) -> Result<(), iree_s
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             source_base.add(offset),
-                            copy.buffer.host_ptr.add(offset),
+                            destination.add(offset),
                             bytes,
                         )
                     };
@@ -1501,7 +1508,7 @@ unsafe fn apply_replica_copy(fd: RawFd, copy: &ReplicaCopy) -> Result<(), iree_s
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 source_base.add(offset),
-                                copy.buffer.host_ptr.add(offset),
+                                destination.add(offset),
                                 bytes,
                             )
                         };
@@ -1509,33 +1516,30 @@ unsafe fn apply_replica_copy(fd: RawFd, copy: &ReplicaCopy) -> Result<(), iree_s
                 }
             }
         }
-        if unsafe { fini_bo(fd, copy.buffer.handle) }.is_err() {
+        if unsafe { fini_bo(fd, handle) }.is_err() {
             return Err(status::from_code(
                 crate::bindings::iree_status_code_e_IREE_STATUS_INTERNAL,
             ));
         }
         return Ok(());
     }
-    unsafe {
-        apply_replica_bytes(
-            fd,
-            copy.source,
-            copy.length,
-            copy.buffer.host_ptr,
-            copy.buffer.handle,
-        )
-    }
+    unsafe { apply_replica_bytes(fd, copy.source, copy.length, destination, handle, slots) }
 }
 
+/// Copies `length` bytes from `source` to `destination` and flushes
+/// `handle`; any of the three may be a deferred slot's placeholder.
 unsafe fn apply_replica_bytes(
     fd: RawFd,
     source: ReplicaSource,
     length: usize,
     destination: *mut u8,
     handle: u32,
+    slots: &deferred_scratch::SlotTable,
 ) -> Result<(), iree_status_t> {
+    let destination = slots.ptr(destination).map_err(unresolved)?;
+    let handle = slots.handle(handle).map_err(unresolved)?;
     let source_ptr = match source {
-        ReplicaSource::Host(ptr) => ptr,
+        ReplicaSource::Host(ptr) => slots.ptr(ptr as *mut u8).map_err(unresolved)? as *const u8,
         ReplicaSource::Binding { buffer, offset } => {
             let source = unsafe { &*(buffer as *const RocketBuffer) };
             unsafe { source.host_ptr.add(offset) as *const u8 }
@@ -2103,11 +2107,12 @@ pub enum RecordedOp {
         /// once at record time as required by the IREE HAL command-buffer
         /// contract. The command buffer releases them from `destroy()`.
         retained_bindings: Vec<*mut iree_hal_buffer_t>,
-        /// Driver-private GEM allocations whose DMA addresses and host
-        /// mappings are referenced by the packing/compaction descriptors and
-        /// baked into `regcmd_tasks`. Owning them here keeps them alive until
-        /// the command buffer has finished executing and closes/unmaps them
-        /// on every destruction path.
+        /// Driver-private scratch whose DMA addresses and host mappings are
+        /// referenced by the packing/compaction descriptors and
+        /// `regcmd_tasks`. Normally `deferred_scratch` placeholders, whose
+        /// buffers the command buffer's slot table holds only while the
+        /// dispatch runs; a pooled buffer taken at record time when deferral
+        /// is off, owned here until the command buffer is destroyed.
         scratch_buffers: Vec<RocketOwnedBuffer>,
         /// Copies into this context's scratch that must land before the job
         /// runs -- see [`StagedCopy`]. On context 0 only a direct read its
@@ -2213,8 +2218,8 @@ pub struct DispatchJob {
     pub regcmd_tasks: &'static [Vec<RegCmd>],
     pub dpu_mode: Option<DpuMode>,
     pub precision_tag: Option<Precision>,
-    pub in_bo_handles: &'static [u32],
-    pub out_bo_handles: &'static [u32],
+    pub in_bo_handles: Vec<u32>,
+    pub out_bo_handles: Vec<u32>,
     pub output_compaction: Option<OutputCompaction>,
     /// See `RecordedOp::Dispatch::profile_label`. Borrowed from the recorded
     /// op, which outlives the job (the command buffer is retained across
@@ -2248,6 +2253,11 @@ pub struct RocketCommandBuffer {
     /// plain field (rather than mimicking the null driver reference's
     /// single-trailing-allocation trick) is fine.
     validation_state: Vec<u8>,
+    /// The scratch every dispatch recorded here is given when it executes
+    /// (ISSUES.md P16): placeholders at record time, buffers from
+    /// `scratch_pool` while a dispatch, or a later one reading its cube,
+    /// runs. See `deferred_scratch`.
+    slots: deferred_scratch::Shared,
     /// The NPU context this command buffer was placed on at creation
     /// (`device::create_command_buffer`): the DRM file every scratch GEM
     /// buffer below is allocated on, and the worker `queue_execute` sends
@@ -2340,9 +2350,30 @@ pub unsafe fn apply_ops_until_dispatch(
     command_buffer: *mut iree_hal_command_buffer_t,
     cursor: &mut usize,
 ) -> Result<Option<DispatchJob>, iree_status_t> {
-    let cb = unsafe { &*cast(command_buffer) };
-    while let Some(op) = cb.ops.get(*cursor) {
+    // Every op before `*cursor` has completed -- the caller runs each
+    // returned job to completion before asking for the next -- so its
+    // deferred scratch goes back to the pool, except a cube a later op still
+    // reads (ISSUES.md P16).
+    unsafe { release_scratch_before(command_buffer, *cursor) };
+    while *cursor < unsafe { &*cast(command_buffer) }.ops.len() {
+        let index = *cursor;
         *cursor += 1;
+        // This dispatch's scratch gets its buffers now, and its register
+        // programs their real addresses.
+        {
+            let cb = unsafe { &mut *cast(command_buffer) };
+            if let RecordedOp::Dispatch { regcmd_tasks, .. } = &mut cb.ops[index] {
+                let materialized = unsafe {
+                    cb.slots
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .materialize(index, regcmd_tasks)
+                };
+                materialized.map_err(unresolved)?;
+            }
+        }
+        let cb = unsafe { &*cast(command_buffer) };
+        let op = &cb.ops[index];
         // Indirect bindings (buffer == NULL, real buffer resolved from
         // binding_table.buffer_slot -- see command_buffer.h's own doc
         // comment on iree_hal_buffer_ref_t) aren't resolved anywhere in
@@ -2457,8 +2488,24 @@ pub unsafe fn apply_ops_until_dispatch(
                 chained_readers,
                 dense_read_seen,
             } => {
+                let slots = cb
+                    .slots
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // Placeholder pointers and handles in the recorded
+                // descriptors, resolved to the buffers just given.
+                let resolve_packing =
+                    |packing: &InputPacking| -> Result<InputPacking, iree_status_t> {
+                        Ok(InputPacking {
+                            scratch_ptr: slots.ptr(packing.scratch_ptr).map_err(unresolved)?,
+                            scratch_handle: slots
+                                .handle(packing.scratch_handle)
+                                .map_err(unresolved)?,
+                            ..*packing
+                        })
+                    };
                 if let Some(packing) = input_packing {
-                    apply_input_packing(cb.fd, packing, profile_label)?;
+                    apply_input_packing(cb.fd, &resolve_packing(packing)?, profile_label)?;
                 }
                 // Bindings the hardware would read directly, and packings
                 // cached on another context: byte copies into this
@@ -2478,10 +2525,10 @@ pub unsafe fn apply_ops_until_dispatch(
                             crate::buffer::generation(*weight_buffer)
                         }),
                     };
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(source_ptr, copy.scratch_ptr, copy.length)
-                    };
-                    if unsafe { fini_bo(cb.fd, copy.scratch_handle) }.is_err() {
+                    let scratch_ptr = slots.ptr(copy.scratch_ptr).map_err(unresolved)?;
+                    let scratch_handle = slots.handle(copy.scratch_handle).map_err(unresolved)?;
+                    unsafe { std::ptr::copy_nonoverlapping(source_ptr, scratch_ptr, copy.length) };
+                    if unsafe { fini_bo(cb.fd, scratch_handle) }.is_err() {
                         return Err(status::from_code(
                             crate::bindings::iree_status_code_e_IREE_STATUS_INTERNAL,
                         ));
@@ -2499,9 +2546,14 @@ pub unsafe fn apply_ops_until_dispatch(
                 // The second tensor of a two-tensor element-wise op. None
                 // for every other dispatch kind.
                 if let Some(packing) = operand_packing {
-                    apply_input_packing(cb.fd, packing, profile_label)?;
+                    apply_input_packing(cb.fd, &resolve_packing(packing)?, profile_label)?;
                 }
                 if let Some(packing) = weight_packing {
+                    let packing = &WeightPacking {
+                        scratch_ptr: slots.ptr(packing.scratch_ptr).map_err(unresolved)?,
+                        scratch_handle: slots.handle(packing.scratch_handle).map_err(unresolved)?,
+                        ..*packing
+                    };
                     let timer = profile::start();
                     // Read before packing, not after: a concurrent write to
                     // the binding then lands on a higher generation than the
@@ -2592,6 +2644,11 @@ pub unsafe fn apply_ops_until_dispatch(
                 // copy of it is published under.
                 let mut bias_generations = None;
                 if let Some(packing) = bias_packing {
+                    let packing = &BiasPacking {
+                        scratch_ptr: slots.ptr(packing.scratch_ptr).map_err(unresolved)?,
+                        scratch_handle: slots.handle(packing.scratch_handle).map_err(unresolved)?,
+                        ..*packing
+                    };
                     let timer = profile::start();
                     // Read before packing, as for the coefficients: a write
                     // racing the pack lands on a later generation than the
@@ -2718,9 +2775,9 @@ pub unsafe fn apply_ops_until_dispatch(
                     let timer = profile::start();
                     let fd = replica.context.file.as_raw_fd();
                     let mut bytes = replica.input.length + replica.bias.copied_bytes();
-                    unsafe { apply_replica_copy(fd, &replica.input)? };
+                    unsafe { apply_replica_copy(fd, &replica.input, &slots)? };
                     match &replica.bias {
-                        ReplicaBias::Copy(copy) => unsafe { apply_replica_copy(fd, copy)? },
+                        ReplicaBias::Copy(copy) => unsafe { apply_replica_copy(fd, copy, &slots)? },
                         ReplicaBias::Cached {
                             buffer,
                             copy: Some(copy),
@@ -2732,6 +2789,7 @@ pub unsafe fn apply_ops_until_dispatch(
                                     copy.length,
                                     buffer.host_ptr,
                                     buffer.handle,
+                                    &slots,
                                 )?
                             };
                             // The home block was packed at `bias_generations`
@@ -2748,7 +2806,7 @@ pub unsafe fn apply_ops_until_dispatch(
                     match &replica.weights {
                         ReplicaWeights::Direct(copy) => {
                             bytes += copy.length;
-                            unsafe { apply_replica_copy(fd, copy)? };
+                            unsafe { apply_replica_copy(fd, copy, &slots)? };
                         }
                         ReplicaWeights::Packed {
                             buffer,
@@ -2762,6 +2820,7 @@ pub unsafe fn apply_ops_until_dispatch(
                                     *length,
                                     buffer.host_ptr,
                                     buffer.handle,
+                                    &slots,
                                 )?
                             };
                             if let (Some(publish), Some(packing)) = (publish, weight_packing) {
@@ -2828,6 +2887,14 @@ pub unsafe fn apply_ops_until_dispatch(
                 // A cached bias block was flushed once, by the dispatch that
                 // packed it (above, on a miss), and nothing writes it since.
                 let presynced_bias = bias_scratch.as_ref().map(|shared| shared.handle);
+                let resolve_handles = |handles: &[u32]| -> Result<Vec<u32>, iree_status_t> {
+                    handles
+                        .iter()
+                        .map(|&handle| slots.handle(handle).map_err(unresolved))
+                        .collect()
+                };
+                let in_bo_handles = resolve_handles(in_bo_handles)?;
+                let out_bo_handles = resolve_handles(out_bo_handles)?;
                 for &input_handle in in_bo_handles.iter() {
                     if presynced_bias == Some(input_handle) {
                         continue;
@@ -2857,27 +2924,27 @@ pub unsafe fn apply_ops_until_dispatch(
                 profile::stop(timer, profile::Phase::SyncInputs, profile_label, 0);
                 let task_targets = (0..regcmd_tasks.len())
                     .map(|task| match tile_context.get(task).copied().unwrap_or(0) {
-                        0 => TaskTarget {
+                        0 => Ok(TaskTarget {
                             fd: cb.fd,
                             context: cb.context.id,
                             in_bo_handles: in_bo_handles.clone(),
                             out_bo_handles: out_bo_handles.clone(),
-                        },
+                        }),
                         index => {
                             let replica = &replicas[index - 1];
-                            TaskTarget {
+                            Ok(TaskTarget {
                                 fd: replica.context.file.as_raw_fd(),
                                 context: replica.context.id,
-                                in_bo_handles: vec![
+                                in_bo_handles: resolve_handles(&[
                                     replica.input.buffer.handle,
                                     replica.weights.handle(),
                                     replica.bias.handle(),
-                                ],
-                                out_bo_handles: vec![replica.output.handle],
-                            }
+                                ])?,
+                                out_bo_handles: resolve_handles(&[replica.output.handle])?,
+                            })
                         }
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, iree_status_t>>()?;
                 // Every consumer of this output has been recorded by now, so
                 // this is where the dense write can be judged unnecessary:
                 // the compiler said how many Rocket readers there are, and
@@ -2901,24 +2968,59 @@ pub unsafe fn apply_ops_until_dispatch(
                 if elide {
                     ELIDED_COMPACTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                let output_compaction = match output_compaction {
+                    Some(compaction) if !elide => {
+                        let mut compaction = compaction.clone();
+                        compaction.scratch_ptr =
+                            slots.ptr(compaction.scratch_ptr).map_err(unresolved)?;
+                        for (ptr, _) in &mut compaction.replica_scratch {
+                            *ptr = slots.addr(*ptr).map_err(unresolved)?;
+                        }
+                        for run in &mut compaction.slice_gather {
+                            run.source = slots.addr(run.source).map_err(unresolved)?;
+                        }
+                        Some(compaction)
+                    }
+                    _ => None,
+                };
                 return Ok(Some(DispatchJob {
                     regcmd_tasks: regcmd_tasks.as_slice(),
                     dpu_mode: *dpu_mode,
                     precision_tag: *precision_tag,
-                    in_bo_handles: in_bo_handles.as_slice(),
-                    out_bo_handles: out_bo_handles.as_slice(),
-                    output_compaction: if elide {
-                        None
-                    } else {
-                        output_compaction.clone()
-                    },
+                    in_bo_handles,
+                    out_bo_handles,
+                    output_compaction,
                     profile_label: profile_label.as_str(),
                     task_targets,
                 }));
             }
         }
     }
+    unsafe { release_scratch(command_buffer) };
     Ok(None)
+}
+
+unsafe fn release_scratch_before(command_buffer: *mut iree_hal_command_buffer_t, next_op: usize) {
+    let cb = unsafe { &*cast(command_buffer) };
+    cb.slots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .release_before(next_op);
+}
+
+/// Gives back every buffer a command buffer's deferred scratch still holds:
+/// `queue_execute` calls this when an execution ends, however it ended.
+///
+/// # Safety
+///
+/// `command_buffer` must be a live `RocketCommandBuffer` no other thread is
+/// executing.
+pub unsafe fn release_scratch(command_buffer: *mut iree_hal_command_buffer_t) {
+    let cb = unsafe { &*cast(command_buffer) };
+    cb.slots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .release_all();
 }
 
 /// # Safety
@@ -2942,6 +3044,7 @@ pub unsafe fn create(
         base: unsafe { std::mem::zeroed() }, // filled by iree_hal_command_buffer_initialize below
         ops: Vec::new(),
         validation_state: vec![0u8; validation_state_size],
+        slots: Default::default(),
         context,
         fd,
         siblings,
@@ -3487,15 +3590,29 @@ unsafe extern "C" fn dispatch(
             count: staged.refs.len(),
             values: staged.refs.as_ptr(),
         };
-        let status = dispatch_impl(
-            command_buffer,
-            executable,
-            function,
-            config,
-            constants,
-            bindings,
-            flags,
-        );
+        let (slots, op, first_slot) = {
+            let cb = &*cast(command_buffer);
+            let first_slot = cb
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .slot_count();
+            (Arc::clone(&cb.slots), cb.ops.len(), first_slot)
+        };
+        let mut status = deferred_scratch::record(&slots, op, || {
+            dispatch_impl(
+                command_buffer,
+                executable,
+                function,
+                config,
+                constants,
+                bindings,
+                flags,
+            )
+        });
+        if status.is_null() {
+            status = scan_deferred_scratch(&*cast(command_buffer), op, first_slot);
+        }
         finish_foreign_bindings(command_buffer, staged, status.is_null());
         status
     });
@@ -3508,6 +3625,56 @@ unsafe extern "C" fn dispatch(
         profile::stop(timer, profile::Phase::Record, label, 0);
     }
     status
+}
+
+/// Once `dispatch_impl` has recorded op `op`: where its register programs
+/// name deferred scratch, and which earlier op's slots it reads
+/// (`deferred_scratch::SlotTable::scan`).
+fn scan_deferred_scratch(cb: &RocketCommandBuffer, op: usize, first_slot: usize) -> iree_status_t {
+    let Some(RecordedOp::Dispatch {
+        regcmd_tasks,
+        in_bo_handles,
+        out_bo_handles,
+        replicas,
+        ..
+    }) = cb.ops.get(op)
+    else {
+        return status::ok();
+    };
+    let handles =
+        in_bo_handles
+            .iter()
+            .chain(out_bo_handles)
+            .copied()
+            .chain(replicas.iter().flat_map(|replica| {
+                [
+                    replica.input.buffer.handle,
+                    replica.weights.handle(),
+                    replica.bias.handle(),
+                    replica.output.handle,
+                ]
+            }));
+    let host_ptrs = replicas
+        .iter()
+        .filter_map(|replica| match replica.input.source {
+            ReplicaSource::Host(ptr) => Some(ptr as usize),
+            ReplicaSource::Binding { .. } => None,
+        });
+    let mut table = cb
+        .slots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match table.scan(op, first_slot, regcmd_tasks, handles, host_ptrs) {
+        Ok(()) => status::ok(),
+        Err(error) => unresolved(error),
+    }
+}
+
+/// A placeholder that execution could not resolve, or that recording could
+/// not tell from a real address: always a driver bug, never the caller's.
+fn unresolved(error: deferred_scratch::Unresolved) -> iree_status_t {
+    eprintln!("rocket: INTERNAL: deferred scratch: {}", error.0);
+    status::from_code(crate::bindings::iree_status_code_e_IREE_STATUS_INTERNAL)
 }
 
 unsafe fn dispatch_impl(

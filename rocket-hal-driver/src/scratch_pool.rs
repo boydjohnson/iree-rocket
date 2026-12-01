@@ -1,9 +1,12 @@
 //! Reuses driver-private scratch GEM buffers across command buffers.
 //!
-//! Every dispatch allocates a handful of scratch BOs at record time -- the
-//! packed input, the bias, the output the hardware writes, one regcmd BO per
-//! tile, and with `ROCKET_NPU_CORES` > 1 a replica of each on every sibling
-//! context -- and frees them when the command buffer is destroyed. Each
+//! Every dispatch takes a handful of scratch BOs -- the packed input, the
+//! bias, the output the hardware writes, one regcmd BO per tile, and with
+//! `ROCKET_NPU_CORES` > 1 a replica of each on every sibling context. Since
+//! ISSUES.md P16 they are taken when the dispatch executes and given back
+//! once it (or the last dispatch reading its output cube) has completed;
+//! see `deferred_scratch`. They used to be taken at record time and freed
+//! when the command buffer was destroyed. Each
 //! allocation is a `CREATE_BO` (page allocation plus an IOMMU map), an
 //! `mmap`, and then a page fault per 4 KiB page the first time the host
 //! touches it. Measured on planck (MULTICORE.md §12) that was ~3 ms of
@@ -65,6 +68,24 @@ struct Pool {
     bytes: usize,
     reused: u64,
     allocated: u64,
+    /// Bytes handed out and not yet dropped, and every GEM buffer this pool
+    /// keeps alive (handed out plus idle on a free list), with their peaks:
+    /// the scratch memory a model actually holds (ISSUES.md P16).
+    in_use: usize,
+    peak_in_use: usize,
+    held: usize,
+    peak_held: usize,
+}
+
+impl Pool {
+    fn hand_out(&mut self, class: usize, fresh: bool) {
+        self.in_use += class;
+        self.peak_in_use = self.peak_in_use.max(self.in_use);
+        if fresh {
+            self.held += class;
+            self.peak_held = self.peak_held.max(self.held);
+        }
+    }
 }
 
 fn pool() -> &'static Mutex<Pool> {
@@ -101,7 +122,7 @@ fn budget_bytes() -> usize {
 /// page or two, and `fini_bo` walks every page a BO has), 64 KiB steps
 /// below 256 KiB, 256 KiB steps below 4 MiB, 1 MiB steps above. Waste is
 /// bounded at a quarter and falls with size; reuse is what matters.
-fn class_of(bytes: usize) -> usize {
+pub(crate) fn class_of(bytes: usize) -> usize {
     const KIB: usize = 1024;
     let step = if bytes < 64 * KIB {
         4 * KIB
@@ -125,20 +146,24 @@ impl ScratchBuffer {
     /// `fd` must be an open Rocket DRM file and `file` the same file.
     pub unsafe fn new(fd: RawFd, bytes: usize, file: impl AsFd) -> ScratchBuffer {
         let class = class_of(bytes);
-        if enabled() {
+        {
             let mut pool = pool()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(Idle(buffer)) = pool.free.get_mut(&(fd, class)).and_then(Vec::pop) {
-                pool.bytes = pool.bytes.saturating_sub(class);
-                pool.reused += 1;
-                return ScratchBuffer {
-                    buffer: ManuallyDrop::new(buffer),
-                    fd,
-                    class,
-                };
+            if enabled() {
+                if let Some(Idle(buffer)) = pool.free.get_mut(&(fd, class)).and_then(Vec::pop) {
+                    pool.bytes = pool.bytes.saturating_sub(class);
+                    pool.reused += 1;
+                    pool.hand_out(class, false);
+                    return ScratchBuffer {
+                        buffer: ManuallyDrop::new(buffer),
+                        fd,
+                        class,
+                    };
+                }
+                pool.allocated += 1;
             }
-            pool.allocated += 1;
+            pool.hand_out(class, true);
         }
         ScratchBuffer {
             buffer: ManuallyDrop::new(unsafe { OwnedBuffer::new(fd, class, file) }),
@@ -152,19 +177,20 @@ impl Drop for ScratchBuffer {
     fn drop(&mut self) {
         // SAFETY: `buffer` is never touched again after this take.
         let buffer = unsafe { ManuallyDrop::take(&mut self.buffer) };
-        if enabled() {
-            let mut pool = pool()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if pool.bytes + self.class <= budget_bytes() {
-                pool.bytes += self.class;
-                pool.free
-                    .entry((self.fd, self.class))
-                    .or_default()
-                    .push(Idle(buffer));
-                return;
-            }
+        let mut pool = pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.in_use = pool.in_use.saturating_sub(self.class);
+        if enabled() && pool.bytes + self.class <= budget_bytes() {
+            pool.bytes += self.class;
+            pool.free
+                .entry((self.fd, self.class))
+                .or_default()
+                .push(Idle(buffer));
+            return;
         }
+        pool.held = pool.held.saturating_sub(self.class);
+        drop(pool);
         drop(buffer);
     }
 }
@@ -176,7 +202,18 @@ pub fn clear() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     pool.free.clear();
+    pool.held = pool.held.saturating_sub(pool.bytes);
     pool.bytes = 0;
+}
+
+/// Scratch memory, for the `ROCKET_PROFILE` report: the peak bytes handed
+/// out at once, and the peak and current bytes of GEM buffers the pool keeps
+/// alive (handed out or idle). Sizes are classes, not requests.
+pub fn memory() -> (usize, usize, usize) {
+    let pool = pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    (pool.peak_in_use, pool.peak_held, pool.held)
 }
 
 /// Reuses and fresh allocations so far, for the `ROCKET_PROFILE` report.
