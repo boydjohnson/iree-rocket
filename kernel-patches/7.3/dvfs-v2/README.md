@@ -161,6 +161,32 @@ Remove `rocket_npu_clk_hz` from `/etc/modprobe.d/rocket-clk.conf`; the new modul
 such parameter. Then follow `../README.md`: `updates/rocket.ko`, `depmod -a`,
 reboot.
 
+### Default governor: `performance`, set at boot
+
+The driver registers the device with `simple_ondemand`, and there is no module
+parameter to change that. [`70-rocket-npu-devfreq.rules`](70-rocket-npu-devfreq.rules)
+switches the device to `performance` on every `add` uevent: at boot, and again
+whenever `rocket.ko` is reloaded. It does this through `npu-freq governor performance`. That
+command waits until the device's governor reads back before writing, because the
+uevent fires before `devfreq_add_device()` has started the default governor.
+The kernel loads `governor_performance` (`=m`) on its own.
+
+```sh
+sudo install -m 0755 npu-freq /usr/local/sbin/npu-freq
+sudo install -m 0644 70-rocket-npu-devfreq.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+```
+
+`performance` holds max_freq, which is 1 GHz requested and about 850 MHz delivered,
+and keeps all three cores runtime-active, so they are never power-gated. To
+switch back for a session, run `sudo npu-freq governor simple_ondemand`. To
+switch back for good, delete the rule.
+
+Verified on the board on 2026-12-01 by a reboot. Without any manual step since
+boot, the governor read `performance` and `governor_performance` was
+auto-loaded. Devfreq logged one transition (200 MHz to 1 GHz), and the CRU
+showed clk_npu on the PVTPLL.
+
 ## Untested here
 
 - **The BL31 differs from the author's.** The author ran upstream TF-A v2.12 with
