@@ -90,6 +90,8 @@ import numpy as np
 
 from typing import NamedTuple, Sequence
 
+import npu_quiet  # tools/, beside this script
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -833,41 +835,16 @@ class Case(NamedTuple):
 
 
 def wait_for_quiet_npu(host: str, budget_seconds: float = 20.0) -> None:
-    """Blocks until every NPU core's runtime-PM state reads `suspended`.
+    """Blocks until the NPU is quiet, or `budget_seconds` pass; see `npu_quiet`.
 
-    A hung job leaves the device sick for seconds, and the state crosses
-    processes -- so a gate started right after one (a deliberate repro, an
-    aborted run, another session) can have its *first* case fail for reasons
-    that have nothing to do with it. Waiting here turns "the first case hangs"
-    into either a clean start or an explicit complaint about the board.
-
-    A board that never settles is reported and not waited on forever: the gate
-    still runs, because a missing sysfs path should not stop a developer's
-    run, but the warning says what to suspect.
+    Quiet means every core reads `suspended` -- or, under the `performance`
+    devfreq governor, which keeps every core runtime-active, no
+    `NPU job timed out` in the kernel log for a few seconds.
     """
-    probe = (
-        "for i in $(seq 1 %d); do "
-        "s=$(cat /sys/devices/platform/*.npu/power/runtime_status 2>/dev/null); "
-        '[ -n "$s" ] || { echo missing; exit 0; }; '
-        'case "$s" in *active*) sleep 1;; *) echo quiet; exit 0;; esac; '
-        "done; echo busy"
-    ) % int(budget_seconds)
-    state = capture(["ssh", host, probe]).splitlines()[-1].strip()
-    if state == "quiet":
-        return
-    if state == "missing":
-        print(
-            "  note: no NPU runtime_status on the board; skipping the quiet-device "
-            "check",
-            flush=True,
-        )
-        return
-    print(
-        f"  WARNING: the NPU was still active after {budget_seconds:.0f}s. A job "
-        "hung recently and the device may still be sick, which shows up as the "
-        "FIRST case failing for no reason of its own. Re-run from a quiet board "
-        "before believing a failure below.",
-        flush=True,
+    npu_quiet.wait_for_quiet_npu(
+        host,
+        budget_seconds,
+        consequence="which shows up as the FIRST case failing for no reason of its own",
     )
 
 

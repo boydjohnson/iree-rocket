@@ -5,7 +5,7 @@
 # thread-per-dispatch driver's numbers before N>1 is built on it).
 #
 # Same protocol as m4sweep.sh: governor and IRQ affinity echoed in the header,
-# every NPU core read `suspended` before each run, arms interleaved so drift
+# the NPU quiet before each run (tools/npu_quiet.py), arms interleaved so drift
 # lands evenly, and the binary order alternates each pass so neither is
 # always second. Quote medians per (arm, cpuset, bin) across passes.
 #
@@ -30,16 +30,57 @@ CPUSETS=${CPUSETS:-"4-7 0-7"}
 ARMS=${ARMS:-"mnv2.fp16 mnv2.int8 mnv2.static-int8 vit.npu.caps3584"}
 INPUT=${INPUT:-mnv2_in.npy}
 
-wait_quiet() {
-  for _ in $(seq 1 60); do
-    busy=0
-    for f in /sys/devices/platform/fda*0000.npu/power/runtime_status; do
-      [ "$(cat "$f" 2>/dev/null)" = suspended ] || busy=1
-    done
-    [ "$busy" = 0 ] && return 0
-    sleep 0.5
+# Quiet-NPU check: a copy of tools/npu_quiet.py's PROBE (keep them in step).
+# Every core `suspended`, or under the `performance` devfreq governor (which
+# keeps every core runtime-active) no "NPU job timed out" in the kernel log
+# for 5 s.
+npu_quiet() {
+  budget=$1; settle=$2
+  [ -n "$(cat /sys/devices/platform/*.npu/power/runtime_status 2>/dev/null)" ] \
+    || { echo missing; return 0; }
+  gov=$(cat /sys/class/devfreq/*.npu/governor 2>/dev/null | head -n 1)
+  src=pm
+  if [ "$gov" = performance ]; then
+    if journalctl -k -q --no-pager -o cat -n 1 2>/dev/null | grep -q .; then
+      src=journal
+    elif dmesg 2>/dev/null | head -n 1 | grep -q .; then
+      src=dmesg
+    else
+      echo nolog; return 0
+    fi
+  fi
+  i=0
+  while :; do
+    case $src in
+      pm)
+        case "$(cat /sys/devices/platform/*.npu/power/runtime_status 2>/dev/null)" in
+          *active*) ;;
+          *) echo quiet; return 0 ;;
+        esac ;;
+      journal)
+        journalctl -k -q --no-pager -o cat --since=-${settle}s 2>/dev/null \
+          | grep -q 'NPU job timed out' || { echo quiet; return 0; } ;;
+      dmesg)
+        last=$(dmesg 2>/dev/null | grep 'NPU job timed out' | tail -n 1 \
+          | sed -n 's/^\[ *\([0-9.]*\)\].*/\1/p')
+        [ -z "$last" ] && { echo quiet; return 0; }
+        awk -v l="$last" -v s="$settle" '{ exit !($1 - l >= s) }' /proc/uptime \
+          && { echo quiet; return 0; } ;;
+    esac
+    i=$((i + 1))
+    [ "$i" -ge "$budget" ] && { echo "busy $src"; return 0; }
+    sleep 1
   done
-  echo "# WARNING: NPU never settled to suspended"
+}
+
+wait_quiet() {
+  state=$(npu_quiet 30 5)
+  case "$state" in
+    quiet) ;;
+    nolog) echo "# NOTE: performance governor and no readable kernel log; quiet-NPU check skipped" ;;
+    missing) echo "# NOTE: no NPU runtime_status; quiet-NPU check skipped" ;;
+    *) echo "# WARNING: NPU not quiet after 30 s ($state)" ;;
+  esac
 }
 
 echo "# A:        $A ($(md5sum "$A" | cut -c1-8)) ${A_ENV}"

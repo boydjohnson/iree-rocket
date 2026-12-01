@@ -82,6 +82,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import npu_quiet  # tools/, beside this script
+
 ROOT = Path(__file__).resolve().parent.parent
 STAGES = ("export", "import", "compile", "run", "bench")
 
@@ -172,6 +174,9 @@ def board_conditions(host: str) -> dict[str, str]:
             'echo "npu_status=$(cat /sys/devices/platform/*.npu/power/runtime_status '
             '2>/dev/null | tr "\\n" " ")"',
             'echo "npu_clock=$(cat /sys/kernel/debug/clk/clk_npu/clk_rate 2>/dev/null)"',
+            # devfreq (kernel-patches/7.3/): governor and the rate it asked for.
+            'echo "npu_devfreq=$(cat /sys/class/devfreq/*.npu/governor 2>/dev/null)'
+            '@$(cat /sys/class/devfreq/*.npu/cur_freq 2>/dev/null)"',
             'echo "uname=$(uname -r)"',
         ]
     )
@@ -183,30 +188,18 @@ def board_conditions(host: str) -> dict[str, str]:
     return conditions
 
 
-def wait_for_quiet_npu(host: str, budget_seconds: int = 30) -> None:
-    """Blocks until every NPU core's runtime-PM state reads suspended.
+def wait_for_quiet_npu(host: str, budget_seconds: float = 30.0) -> None:
+    """Blocks until the NPU is quiet, or `budget_seconds` pass; see `npu_quiet`.
 
-    Lifted from `tools/e2e_conv_regression.py`, and for the same reason: the
-    sick-device state crosses processes, so a benchmark started right after a
-    hung job measures the recovery rather than the model.
+    Quiet means every core reads `suspended` -- or, under the `performance`
+    devfreq governor, which keeps every core runtime-active, no
+    `NPU job timed out` in the kernel log for a few seconds.
     """
-    probe = (
-        "for i in $(seq 1 %d); do "
-        "s=$(cat /sys/devices/platform/*.npu/power/runtime_status 2>/dev/null); "
-        '[ -n "$s" ] || { echo missing; exit 0; }; '
-        'case "$s" in *active*) sleep 1;; *) echo quiet; exit 0;; esac; '
-        "done; echo busy"
-    ) % budget_seconds
-    state = (capture(["ssh", host, probe], check=False).splitlines() or ["missing"])[
-        -1
-    ].strip()
-    if state == "busy":
-        print(
-            f"  WARNING: the NPU was still active after {budget_seconds}s. A job "
-            "hung recently and the device may still be sick; re-run from a quiet "
-            "board before believing what follows.",
-            flush=True,
-        )
+    npu_quiet.wait_for_quiet_npu(
+        host,
+        budget_seconds,
+        consequence="and a timing started now measures the recovery",
+    )
 
 
 def wait_for_idle_board(host: str) -> None:

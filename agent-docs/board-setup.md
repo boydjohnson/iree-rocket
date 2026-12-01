@@ -89,13 +89,19 @@ What each line has to say:
   before, which is why the survey records it next to the numbers.
 - **The NPU IRQs are on a big core.** Three of them on RK3588 (the numbers move with the kernel build; read them from `/proc/interrupts` as above); pinning them to the
   A76 cluster is what the measured runs did.
-- **`runtime_status`.** Under the `performance` devfreq governor all three
-  cores read `active` by design (it holds them runtime-active), so on this
-  configuration the line does not tell an idle device from a sick one. Under
-  `simple_ondemand` (`sudo npu-freq governor simple_ondemand` for a session),
-  `active` on an idle board means a job hung recently and the device is still
-  sick -- the state crosses processes, so a benchmark started then measures the
-  recovery rather than the model.
+- **No recent NPU job timeout.** A hung job leaves the device unsettled for
+  a moment, and that state crosses processes, so a benchmark or gate started
+  right then measures the recovery rather than the model. Under the
+  `performance` devfreq governor all three cores read `runtime_status`
+  `active` by design (it holds them runtime-active), so that line cannot tell
+  idle from sick here. Read the kernel log instead:
+  `journalctl -k --since=-30s | grep "NPU job timed out"` (the
+  `systemd-journal` group is enough; `dmesg` needs root on Armbian). Under
+  `simple_ondemand`, every core reading `suspended` is the same signal. The
+  board tools (`model_survey.py`, the three e2e gates, `mixed_device_gate.py`,
+  `tools/bench/*.sh`) all wait on [`tools/npu_quiet.py`](../tools/npu_quiet.py),
+  which picks the signal from the governor and waits until no timeout has been
+  logged for 5 s, or says why it could not tell.
 
 ## Verify the stack before trusting a model
 
