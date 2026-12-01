@@ -128,6 +128,30 @@ shared the board, and the CPU-heavy f32/ViT models swing with it. These are
 not module regressions; re-time them on an idle board. A first pass that overlapped
 another session's NPU benchmarks ran 10-65% slow everywhere and was discarded.
 
+### Thermal soak 2026-12-01: pass
+
+Setup: the boot default (`performance`, 1 GHz requested), CPUs on
+`performance`, NPU IRQs on cpu6, and an idle board. The load was
+wide_resnet50_2 fp16 on the NPU, `--task_topology_cpu_ids=4,5,6,7`, run as
+`iree-benchmark-module --benchmark_min_time=60s` back to back for 30 minutes:
+20 chunks of about 93 s each, including module load. Every zone and cooling device was sampled every
+5 s. The script is [`thermal-soak.sh`](thermal-soak.sh).
+
+- **NPU temperature** went from 44.4 °C idle to a plateau of **51.8 °C** within about 8 minutes, and
+  stayed there. The warmest zone was 53.6 °C, on the A76 cores. The passive trip is
+  85 °C.
+- **No throttling.** The NPU devfreq cooling device stayed at state 0, the CPU, GPU and
+  fan cooling devices stayed at 0, and devfreq logged no transitions during the soak.
+  The CRU showed the PVTPLL in every chunk.
+- **Latency was flat** at 79.3-80.7 ms per inference, against 80.5 ms in the survey.
+- **No errors.** The output after the soak was byte-identical to the 11-27 reference,
+  with 0 job timeouts and 0 `rk_iommu` stalls.
+
+The board's own cooling holds 1 GHz indefinitely at this ambient
+temperature, so the devfreq cooling map is a safety net and never engages. The
+soak did not cover a hot enclosure or a CPU-heavy load running beside it
+([board-thermal-cpu-arms]: long `--no-offload` runs reach 80-82 °C).
+
 ## Build (on the board)
 
 ```sh
