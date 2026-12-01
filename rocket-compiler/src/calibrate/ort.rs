@@ -237,9 +237,13 @@ impl Drop for Values<'_> {
 }
 
 impl Session<'_> {
-    /// Runs the session and returns each of `outputs` as f32 values. The
-    /// outputs must be float tensors.
-    pub fn run_f32(&self, input: &Input<'_>, outputs: &[CString]) -> Result<Vec<Vec<f32>>, String> {
+    /// Runs the session on `inputs` (every graph input, by name) and returns
+    /// each of `outputs` as f32 values. The outputs must be float tensors.
+    pub fn run_f32(
+        &self,
+        inputs: &[Input<'_>],
+        outputs: &[CString],
+    ) -> Result<Vec<Vec<f32>>, String> {
         let ort = self.ort;
         let mut memory: *mut OrtMemoryInfo = ptr::null_mut();
         ort_call!(
@@ -259,23 +263,27 @@ impl Session<'_> {
             }
         }
         let _memory = MemoryGuard(ort, memory);
-        let mut value: *mut OrtValue = ptr::null_mut();
-        ort_call!(
-            ort,
-            CreateTensorWithDataAsOrtValue(
-                memory,
-                // ORT only reads an input tensor.
-                input.data.as_ptr().cast_mut().cast::<c_void>(),
-                input.data.len(),
-                input.shape.as_ptr(),
-                input.shape.len(),
-                input.elem_type as _,
-                &mut value,
-            )
-        )?;
-        let inputs = Values(ort, vec![value]);
-        let input_name = CString::new(input.name).map_err(|_| "input name contains NUL")?;
-        let input_names = [input_name.as_ptr()];
+        let mut values = Values(ort, Vec::with_capacity(inputs.len()));
+        let mut names = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let mut value: *mut OrtValue = ptr::null_mut();
+            ort_call!(
+                ort,
+                CreateTensorWithDataAsOrtValue(
+                    memory,
+                    // ORT only reads an input tensor.
+                    input.data.as_ptr().cast_mut().cast::<c_void>(),
+                    input.data.len(),
+                    input.shape.as_ptr(),
+                    input.shape.len(),
+                    input.elem_type as _,
+                    &mut value,
+                )
+            )?;
+            values.1.push(value);
+            names.push(CString::new(input.name).map_err(|_| "input name contains NUL")?);
+        }
+        let input_names: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
         let output_names: Vec<*const c_char> = outputs.iter().map(|n| n.as_ptr()).collect();
         let mut results = Values(ort, vec![ptr::null_mut(); outputs.len()]);
         ort_call!(
@@ -284,8 +292,8 @@ impl Session<'_> {
                 self.raw,
                 ptr::null(),
                 input_names.as_ptr(),
-                inputs.1.as_ptr().cast(),
-                1,
+                values.1.as_ptr().cast(),
+                values.1.len(),
                 output_names.as_ptr(),
                 output_names.len(),
                 results.1.as_mut_ptr(),

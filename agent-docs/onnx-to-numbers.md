@@ -412,18 +412,33 @@ logits' spread: int8 moves logits by tenths, not thousandths.
   the board never needs it. Any `libonnxruntime.so` from 1.23 on works;
   `--onnxruntime-lib` or `$ORT_DYLIB_PATH` names it, and the line above finds
   the one in this Python's `onnxruntime` wheel.
-- **Limits.** `calibrate` takes single-input models, and every tapped tensor
-  must be f32. It quantizes Conv (with its Relu or Clip(0, 6) folded), max pooling,
-  residual adds and a classifier Gemm, and no MatMul, so a transformer's
-  matmuls stay float. No model over 2 GB (external data) has been run, and
-  `calibrate` has only run on x86_64.
+- **Transformers.** `--quantize-matmul` (on `calibrate` and `compile`)
+  quantizes MatMul and Gemm the way onnxruntime's `quantize_static` does for
+  a transformer, and a model with several inputs takes one `.npz` per sample
+  (`numpy.savez`, one array per input, by name). For BERT, from sentences:
+
+  ```sh
+  tools/quantize_prepare.py --calibration-text sentences.txt \
+      --tokenizer google-bert/bert-base-uncased --sequence-length 128 --calibration-out bert/calib
+  tools/import_onnx.py models/bert_base.f32.onnx --out-dir bert
+  "$C" compile --input bert/bert_base.f32.mlir --output bert/bert.int8.npu.vmfb \
+      --data-type int8 --quantize-matmul --calibration-file bert/calib \
+      --llvmcpu-target-triple aarch64-linux-gnu
+  ```
+
+  Given the samples onnxruntime calibrated on, this builds exactly the model
+  `quantize_static` writes ([int8-matmul-plan.md](int8-matmul-plan.md)).
+  Accuracy has not been gated yet: there is no fine-tuned BERT in the
+  accuracy gate.
+- **Limits.** Every tapped tensor must be f32. Without `--quantize-matmul`
+  it quantizes Conv (with its Relu or Clip(0, 6) folded), max pooling,
+  residual adds and a classifier Gemm, and no MatMul. No model over 2 GB
+  (external data) has been run, and `calibrate` has only run on x86_64.
 - **Bring your own quantized model.** A model that onnxruntime's own
   `quantize_static` already quantized skips all of this: import and compile
   it like a float model. `import_onnx.py` rewrites the QOperator form to QDQ
   on the way in (`tools/qoperator_expand.py`), and QDQ comes in as it is
-  ([quantization-byo-measured.md](quantization-byo-measured.md)). This is
-  also the int8 route for transformers today (a QDQ BERT runs its matmuls at
-  int8).
+  ([quantization-byo-measured.md](quantization-byo-measured.md)).
 
 `tools/quantize_onnx_int8.py`, the Python quantizer this replaces, is frozen
 as the reference the compiler's quantizer is gated against

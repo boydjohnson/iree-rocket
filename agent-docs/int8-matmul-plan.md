@@ -1,7 +1,8 @@
 # int8 MatMul in our quantizer: the plan (2026-11-30)
 
-Status: **Phase 0 done (2026-11-30, [results](#phase-0-results-2026-11-30));
-Phases 1-3 planned.** Follow-up 3 of
+Status: **Phases 0 and 1 done (2026-11-30,
+[0](#phase-0-results-2026-11-30), [1](#phase-1-results-2026-11-30));
+Phases 2-3 planned.** Follow-up 3 of
 [onnx-quantization-dx.md](onnx-quantization-dx.md): bring transformers onto
 tier 1, so `compile --data-type int8 --calibration-file` quantizes a BERT the
 way it already quantizes a ResNet. Today it refuses one ("calibration found
@@ -166,6 +167,43 @@ BERT can only be quantized from ranges made elsewhere (Phase 1);
 
 **Gate.** `calibrate`'s ranges equal ORT `MinMaxCalibrater`'s on the same
 samples (as Phase 1 of the CNN work did, at one thread).
+
+### Phase 1 results (2026-11-30)
+
+**Gate passed.** `calibrate --quantize-matmul --intra-op-threads 0` on the
+f32 BERT import, fed the same 8 token sequences `quant_bert.py` calibrated
+on (one `.npz` each), writes **all 192 tap ranges equal** to ORT's own
+calibration cache, min and max, same fingerprint, in 2.6 s.
+
+**And the one-command build.** `compile --data-type int8 --quantize-matmul
+--calibration-file <those .npz> --calibration-threads 0` gives an NPU module
+whose members are byte-identical to the Phase 0 module built from ORT's
+ranges, apart from `module.fb` (the build record, which hashes the ranges
+file's provenance too); that module's board outputs were bit-identical to
+ORT's own QDQ BERT. So the one-command int8 BERT *is* ORT's, given the same
+calibration samples. That is most of Phase 2's gate; its latency and
+accuracy rows are still to run.
+
+**What landed.**
+
+- Calibration feeds every runtime input of the model, in graph order
+  (`model_inputs`; `ort::Session::run_f32` takes a list). An fp16 input
+  anywhere is still refused.
+- A sample is an `.npy` (single-input model, as before) or an `.npz` from
+  `numpy.savez` with one array per input, by name; arrays no input names
+  (a tokenizer's `token_type_ids`) are ignored; each array may be a stack,
+  and every input's must hold as many samples. `npy::parse_npz` reads the
+  zip itself, from the central directory (numpy's local headers carry
+  zip64 placeholders), stored entries only: `savez_compressed` is refused
+  with the fix. Directories expand to `.npy` and `.npz`.
+- `quantize_prepare.py --calibration-text FILE --tokenizer NAME
+  --sequence-length N --calibration-out DIR` writes one `.npz` per line
+  (`calibration.json` source `text: <tokenizer>`). It refuses a tokenizer
+  of under 1000 tokens: with only the model in the Hugging Face cache and
+  `HF_HUB_OFFLINE` set, transformers 5 builds a 5-token BertTokenizer that
+  maps every word to [UNK], silently.
+- The "nothing to quantize" error points a transformer at
+  `--quantize-matmul`.
 
 ### Phase 2: the one-command build on BERT
 
