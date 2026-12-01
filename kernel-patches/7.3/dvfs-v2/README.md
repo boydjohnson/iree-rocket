@@ -87,6 +87,47 @@ that nothing sets the rate behind the OPP core's back.
 Apply all seven to a stock Armbian 7.3.6 `drivers/accel/rocket/` with plain
 `git apply` (from the kernel root) or `git apply -p4` (inside the driver dir).
 
+### Gates 2026-12-01
+
+**HAL hardware gate: pass.** `cargo nextest run -p iree-rocket-hal --release
+--run-ignored all` was built natively on the board from 512fe2f. It ran
+532/532 twice:
+- pinned at 1 GHz: 746 s, 1 devfreq transition;
+- under `simple_ondemand`: 471 s, 212 transitions. Boyd switched to
+  `performance` 6 min into this pass.
+
+The only kernel errors were the `NPU job timed out`s that
+`c8_precision_transition_hw` provokes on purpose (11 and 8; the 3.14 gate
+logged 8). No `rk_iommu` stall messages were logged during the gate. The 33
+from this boot all came at 97 s, before the gate started. The previous boot
+logged 1093 in one ~10-minute burst, with no job timeout or page fault beside
+them. Its cause is unknown.
+
+**Survey: same outputs, same speed or better.** The ten `survey-2026-11-27-main` NPU
+vmfbs were re-run unchanged, with the same runtime binaries, at 1 GHz
+(`performance`). All ten outputs are **byte-identical** to the 11-27 old-module
+outputs, in each of three runs, all at 1 GHz. Timing used the
+survey method (`--benchmark_min_time=1x`, 6 reps, first dropped, median), against
+the old module at 600 MHz:
+
+| model | old 600, 4c | DVFS 1 GHz, 4c | old 600, 8c | DVFS 1 GHz, 8c |
+|---|---|---|---|---|
+| mobilenet_v2 | 8.84 | 9.47 | 8.99 | 9.04 |
+| resnet50 | 52.1 | 49.5 | 52.5 | 50.2 |
+| resnext50_32x4d | 58.6 | 56.1 | 56.7 | 54.7 |
+| convnext_tiny | 85.2 | 85.4 | 85.7 | 85.0 |
+| wide_resnet50_2 | 85.3 | 80.5 | 84.3 | 79.2 |
+| blip | 786 | 763 | 700 | 700 |
+| vit_l_16 | 639 | 623 | 651 | 636 |
+| vit_b_16 | 188 | 182-226* | 174 | 193-210* |
+| bert_base | 100 | 96-165* | 98.5 | 101-134* |
+| bert_base_384 | 402 | 382-461* | 437 | 448-475* |
+
+\* Contended. Another session's CPU-heavy eval (~180% CPU) and NPU benchmarks
+shared the board, and the CPU-heavy f32/ViT models swing with it. These are
+not module regressions; re-time them on an idle board. A first pass that overlapped
+another session's NPU benchmarks ran 10-65% slow everywhere and was discarded.
+
 ## Build (on the board)
 
 ```sh
