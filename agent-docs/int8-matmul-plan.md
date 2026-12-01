@@ -361,8 +361,16 @@ Two kinds, from the int8 compile's placement report:
 - **ConvNeXt's 18 depthwise 7x7 stride-1 convolutions**: admission has
   characterized int8 depthwise only at kernels 1 and 3
   (`rocket_core::admission`); fp16 7x7 is admitted on
-  `depthwise_7x7_convnext_probe`. Open: the int8 twin
-  (`depthwise_7x7_int8_probe_hw`) has to pass before an admission entry.
+  `depthwise_7x7_convnext_probe`. The int8 twin
+  (`depthwise_7x7_int8_probe_hw`, 2026-12-01) splits by form: the
+  **requantized** 7x7 (and 5x5) is bit-exact at all four stages, but the
+  **accumulator** form -- the one ConvNeXt's convs take, i8 into i32 with
+  the dequantize and LayerNorm after it on the CPU -- fails at 5x5 and 7x7
+  (most of the output never written) while 3x3 through the same probe is
+  exact. Not admitted. Two ways on: find the accumulator fault (the CNA
+  side is what changes with the kernel; the DPU program is the same), or
+  give the depthwise output a calibrated Q so it takes the requantized
+  form, at some accuracy cost to gate.
 
 Board, NPU 1 GHz, real calibration, 2000 ImageNet images, medians of three
 interleaved rounds:
