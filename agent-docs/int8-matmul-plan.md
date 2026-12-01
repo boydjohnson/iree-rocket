@@ -1,8 +1,8 @@
 # int8 MatMul in our quantizer: the plan (2026-11-30)
 
-Status: **Phases 0 and 1 done (2026-11-30,
-[0](#phase-0-results-2026-11-30), [1](#phase-1-results-2026-11-30));
-Phases 2-3 planned.** Follow-up 3 of
+Status: **Phases 0-2 done (2026-11-30,
+[0](#phase-0-results-2026-11-30), [1](#phase-1-results-2026-11-30),
+[2](#phase-2-results-2026-11-30)); Phase 3 (defaults) open.** Follow-up 3 of
 [onnx-quantization-dx.md](onnx-quantization-dx.md): bring transformers onto
 tier 1, so `compile --data-type int8 --calibration-file` quantizes a BERT the
 way it already quantizes a ResNet. Today it refuses one ("calibration found
@@ -218,10 +218,47 @@ the f32 BERT import.
 - `audit --strict-precision`: every projection at int8 (the attention
   matmuls are not planner candidates; they run on the CPU int8 path).
 
-### Phase 3 (later): accuracy, defaults
+### Phase 2 results (2026-11-30)
 
-- An accuracy gate needs a fine-tuned checkpoint (a BERT-base has no task
-  head); SST-2 or MNLI from the Hugging Face hub is the natural one.
+**Board** (orangepi, NPU at **1 GHz** through the new devfreq driver,
+governor `performance`, CPU governor `performance`, NPU IRQs on cpu6; the P14
+lever-6 runtime). BERT-base at 128, `iree-benchmark-module`, three
+interleaved rounds of 6 repetitions, medians:
+
+| arm | ms |
+|---|---|
+| one command (`--data-type int8 --quantize-matmul --calibration-file`) | 51.2-51.5 |
+| ORT's `bert_qdq_128.onnx`, same compiler | 50.8-51.3 |
+| f32 import (fp16 on the NPU) | 96.2-96.4 |
+
+The one-command module's output is bit-identical to ORT's build's on this
+kernel too. These 51 ms are not comparable with the 48.0 ms of #211: that
+was 600 MHz with a newer runtime (the board's runtime here predates #205 to
+#217), so what 1 GHz buys is not measured here.
+
+**Accuracy: SST-2.** `tools/accuracy_gate/sst2_gate.py` scores
+`textattack/bert-base-uncased-SST-2` (`tools/export_onnx.py
+bert_base_sst2`: the encoder, pooler and classifier, logits out) on SST-2's
+872 validation sentences, calibrated on the first 500 training sentences
+(`quantize_prepare.py --calibration-text`, no validation sentence among
+them):
+
+| arm | top-1 | agrees with f32 |
+|---|---|---|
+| f32, onnxruntime | 92.43% | -- |
+| fp16, NPU | 92.43% | 100% |
+| int8, ORT `quantize_static` (CPU) | 91.63% (-0.80 pp) | 97.82% |
+| **int8, one command, NPU** | **91.86% (-0.57 pp)** | 97.82% |
+
+Our ranges on those 500 sentences equal ORT's calibration cache on all 196
+taps (the pooler and classifier Gemms add four to the encoder's 192), and
+the compile's `--strict-precision` passes with 74/74 candidates at int8. The
+NPU int8 and ORT's CPU int8 agree on 98.2% of predictions: the same
+quantized model, different integer kernels. The int8 cost is in line with
+per-tensor-activation int8 on the CNNs (accuracy-gate-imagenet.md).
+
+### Phase 3 (later): defaults
+
 - Whether `--data-type int8` should turn `--quantize-matmul` on whenever the
   model has a MatMul, once the gate says it is safe.
 
