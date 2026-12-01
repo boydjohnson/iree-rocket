@@ -74,6 +74,30 @@ def torchvision_recipe(attribute: str, weights_name: str, shape: tuple[int, ...]
     return build
 
 
+def timm_recipe(name: str, shape: tuple[int, ...]):
+    """A single-image classifier from timm, for an architecture torchvision lacks.
+
+    Its eval transform is timm's, not torchvision's: prepare its accuracy-gate
+    work dir with `accuracy_gate.py prepare --weights timm:NAME`.
+    """
+
+    def build(dtype):
+        import timm
+        import torch
+
+        model = timm.create_model(name, pretrained=True).eval()
+        if dtype is torch.float16:
+            model = model.half()
+        return (
+            model,
+            (torch.randn(*shape, dtype=dtype),),
+            ["input"],
+            ["output"],
+        )
+
+    return build
+
+
 def blip_captioning_recipe(checkpoint: str, resolution: int, tokens: int):
     """BLIP image captioning, wrapped down to one forward pass.
 
@@ -390,6 +414,9 @@ REGISTRY = {
     "mobilenet_v2": torchvision_recipe(
         "mobilenet_v2", "MobileNet_V2_Weights", (1, 3, 224, 224)
     ),
+    # Mesa's Teflon publishes RK3588 numbers for MobileNetV1 (docs/teflon.rst),
+    # and torchvision has none: timm's, the same 1.0 / 224 architecture.
+    "mobilenet_v1": timm_recipe("mobilenetv1_100.ra4_e3600_r224_in1k", (1, 3, 224, 224)),
     "resnet50": torchvision_recipe("resnet50", "ResNet50_Weights", (1, 3, 224, 224)),
     "vgg19": torchvision_recipe("vgg19", "VGG19_Weights", (1, 3, 224, 224)),
     # The two models that carry the 2026-09-09 ceiling raise on a real graph.

@@ -73,7 +73,7 @@ def main_checkout() -> Path:
 MAIN = main_checkout()
 
 import model_survey as survey  # noqa: E402  (board plumbing, reused as-is)
-from imagenet_preprocess import describe, preprocess, torchvision_transform  # noqa: E402
+from imagenet_preprocess import describe, eval_transform, preprocess  # noqa: E402
 
 DATASET = "ILSVRC/imagenet-1k"
 IMAGE_SHAPE = (3, 224, 224)
@@ -168,7 +168,7 @@ _TRANSFORM = None
 
 def _init_worker(weights: str) -> None:
     global _TRANSFORM
-    _TRANSFORM = torchvision_transform(weights)
+    _TRANSFORM = eval_transform(weights)
 
 
 def _decode(data: bytes) -> np.ndarray:
@@ -194,7 +194,7 @@ def stage_prepare(args: argparse.Namespace) -> None:
     # --weights prepares a work dir for one other model's own transform (the
     # same calibration and evaluation images; int8-matmul-plan.md Phase 3).
     weights_list = {args.weights} if args.weights else {MODELS[m]["weights"] for m in MODELS}
-    transforms = {w: describe(torchvision_transform(w)) for w in weights_list}
+    transforms = {w: describe(eval_transform(w)) for w in weights_list}
     if len(set(transforms.values())) != 1:
         # Every model shares eval.f32; a model with its own transform would
         # need its own copy, which nothing here builds yet.
@@ -681,9 +681,10 @@ def main() -> None:
     # prepare
     parser.add_argument("--eval-count", type=int, default=10000)
     parser.add_argument("--calib-count", type=int, default=500)
-    parser.add_argument("--weights", metavar="ENUM.MEMBER",
+    parser.add_argument("--weights", metavar="ENUM.MEMBER|timm:MODEL",
                         help="prepare: preprocess with these torchvision weights' transform "
                         "instead of the gate's models' (e.g. ViT_B_16_Weights.DEFAULT), "
+                        "or a timm model's own (timm:mobilenetv1_100.ra4_e3600_r224_in1k), "
                         "into a work dir of its own")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     # ort

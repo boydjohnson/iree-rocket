@@ -34,6 +34,26 @@ def torchvision_transform(weights_name: str):
     return weights.transforms()
 
 
+TIMM_PREFIX = "timm:"
+
+
+def eval_transform(name: str):
+    """A torchvision weights name, or `timm:MODEL` -> that model's eval transform.
+
+    timm models carry their own preprocessing in their pretrained config, and
+    it is not torchvision's: `mobilenetv1_100.ra4_e3600_r224_in1k` resizes
+    bicubic to 256 and normalizes with mean = std = 0.5, so ImageNet's mean
+    and std would score it on inputs it never saw.
+    """
+    if not name.startswith(TIMM_PREFIX):
+        return torchvision_transform(name)
+    import timm
+    from timm.data import create_transform, resolve_model_data_config
+
+    model = timm.create_model(name[len(TIMM_PREFIX):], pretrained=False)
+    return create_transform(**resolve_model_data_config(model), is_training=False)
+
+
 def describe(transform) -> str:
     """A one-line identity for a transform, recorded beside preprocessed data."""
     return " ".join(repr(transform).split())

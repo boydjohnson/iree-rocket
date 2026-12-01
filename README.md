@@ -47,14 +47,20 @@ the same model's f32 ONNX Runtime run:
 |---|---|---|---|---|---|
 | resnet50 | ImageNet, 10000 | 81.27% | 80.86% | 15.0 ms | 39.6 ms |
 | mobilenet_v2 | ImageNet, 10000 | 72.03% | 71.79% | 7.6 ms | 8.1 ms |
+| mobilenet_v1 | ImageNet, 10000 | 75.29% | 72.08% | 4.1 ms | 6.5 ms |
 | vgg19 | ImageNet, 2000 | 72.15% | 72.05% | 59.4 ms | |
 | vit_b_16 | ImageNet, 2000 | 80.80% | 80.45% | 72.1 ms | 166 ms |
 | convnext_tiny | ImageNet, 2000 | 82.30% | 81.60% | 54.3 ms | 78.8 ms |
 | bert_base (SST-2), seq 128 | SST-2, 872 | 92.43% | 91.97% | 38.3 ms | 91.9 ms (f32) |
 
-ONNX Runtime's own int8 of the same models scores 80.58% (ResNet50) and
-71.80% (MobileNetV2) on the same images, and 91.63% on SST-2. Sampling
-noise on the 2000-image sets is about ±0.9 points.
+ONNX Runtime's own int8 of the same models scores 80.58% (ResNet50),
+71.80% (MobileNetV2) and 72.04% (MobileNetV1) on the same images, and
+91.63% on SST-2. Sampling noise on the 2000-image sets is about ±0.9
+points. MobileNetV1 is timm's `mobilenetv1_100.ra4_e3600_r224_in1k`
+(torchvision has none), measured with the rc2 packages; its 3.2-point loss
+is what min/max calibration costs these weights in either quantizer, and
+the NPU agrees with ONNX Runtime running the same int8 model on 98.6% of
+images.
 
 **The ratios move when either arm moves.** The CPU baselines drift by up to
 12% between surveys on their own (BLIP and BERT got 10-12% faster since the
