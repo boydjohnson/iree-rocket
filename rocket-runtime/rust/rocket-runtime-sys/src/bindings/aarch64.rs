@@ -41,7 +41,8 @@ where
         debug_assert!(index / 8 < core::mem::size_of::<Storage>());
         let byte_index = index / 8;
         let byte = unsafe {
-            *(core::ptr::addr_of!((*this).storage) as *const u8).offset(byte_index as isize)
+            *(core::ptr::addr_of!((*this).storage) as *const u8)
+                .offset(byte_index as isize)
         };
         Self::extract_bit(byte, index)
     }
@@ -67,7 +68,8 @@ where
         debug_assert!(index / 8 < core::mem::size_of::<Storage>());
         let byte_index = index / 8;
         let byte = unsafe {
-            (core::ptr::addr_of_mut!((*this).storage) as *mut u8).offset(byte_index as isize)
+            (core::ptr::addr_of_mut!((*this).storage) as *mut u8)
+                .offset(byte_index as isize)
         };
         unsafe { *byte = Self::change_bit(*byte, index, val) };
     }
@@ -75,7 +77,9 @@ where
     pub fn get(&self, bit_offset: usize, bit_width: u8) -> u64 {
         debug_assert!(bit_width <= 64);
         debug_assert!(bit_offset / 8 < self.storage.as_ref().len());
-        debug_assert!((bit_offset + (bit_width as usize)) / 8 <= self.storage.as_ref().len());
+        debug_assert!(
+            (bit_offset + (bit_width as usize)) / 8 <= self.storage.as_ref().len(),
+        );
         let mut val = 0;
         for i in 0..(bit_width as usize) {
             if self.get_bit(i + bit_offset) {
@@ -93,7 +97,9 @@ where
     pub unsafe fn raw_get(this: *const Self, bit_offset: usize, bit_width: u8) -> u64 {
         debug_assert!(bit_width <= 64);
         debug_assert!(bit_offset / 8 < core::mem::size_of::<Storage>());
-        debug_assert!((bit_offset + (bit_width as usize)) / 8 <= core::mem::size_of::<Storage>());
+        debug_assert!(
+            (bit_offset + (bit_width as usize)) / 8 <= core::mem::size_of::<Storage>(),
+        );
         let mut val = 0;
         for i in 0..(bit_width as usize) {
             if unsafe { Self::raw_get_bit(this, i + bit_offset) } {
@@ -111,7 +117,9 @@ where
     pub fn set(&mut self, bit_offset: usize, bit_width: u8, val: u64) {
         debug_assert!(bit_width <= 64);
         debug_assert!(bit_offset / 8 < self.storage.as_ref().len());
-        debug_assert!((bit_offset + (bit_width as usize)) / 8 <= self.storage.as_ref().len());
+        debug_assert!(
+            (bit_offset + (bit_width as usize)) / 8 <= self.storage.as_ref().len(),
+        );
         for i in 0..(bit_width as usize) {
             let mask = 1 << i;
             let val_bit_is_set = val & mask == mask;
@@ -127,7 +135,9 @@ where
     pub unsafe fn raw_set(this: *mut Self, bit_offset: usize, bit_width: u8, val: u64) {
         debug_assert!(bit_width <= 64);
         debug_assert!(bit_offset / 8 < core::mem::size_of::<Storage>());
-        debug_assert!((bit_offset + (bit_width as usize)) / 8 <= core::mem::size_of::<Storage>());
+        debug_assert!(
+            (bit_offset + (bit_width as usize)) / 8 <= core::mem::size_of::<Storage>(),
+        );
         for i in 0..(bit_width as usize) {
             let mask = 1 << i;
             let val_bit_is_set = val & mask == mask;
@@ -140,8 +150,8 @@ where
         }
     }
 }
-#[doc = r" If Bindgen could only determine the size and alignment of a"]
-#[doc = r" type, it is represented like this."]
+/// If Bindgen could only determine the size and alignment of a
+/// type, it is represented like this.
 #[derive(PartialEq, Copy, Clone, Debug, Hash)]
 #[repr(C)]
 pub struct __BindgenOpaqueArray<T: Copy, const N: usize>(pub [T; N]);
@@ -555,10 +565,16 @@ impl Default for iree_string_view_list_t {
     }
 }
 unsafe extern "C" {
-    pub fn iree_string_view_equal(lhs: iree_string_view_t, rhs: iree_string_view_t) -> bool;
+    pub fn iree_string_view_equal(
+        lhs: iree_string_view_t,
+        rhs: iree_string_view_t,
+    ) -> bool;
 }
 unsafe extern "C" {
-    pub fn iree_string_view_equal_case(lhs: iree_string_view_t, rhs: iree_string_view_t) -> bool;
+    pub fn iree_string_view_equal_case(
+        lhs: iree_string_view_t,
+        rhs: iree_string_view_t,
+    ) -> bool;
 }
 unsafe extern "C" {
     pub fn iree_string_view_compare(
@@ -688,7 +704,10 @@ unsafe extern "C" {
     ) -> bool;
 }
 unsafe extern "C" {
-    pub fn iree_string_view_atoi_int32(value: iree_string_view_t, out_value: *mut i32) -> bool;
+    pub fn iree_string_view_atoi_int32(
+        value: iree_string_view_t,
+        out_value: *mut i32,
+    ) -> bool;
 }
 unsafe extern "C" {
     pub fn iree_string_view_atoi_uint32_base(
@@ -698,7 +717,10 @@ unsafe extern "C" {
     ) -> bool;
 }
 unsafe extern "C" {
-    pub fn iree_string_view_atoi_uint32(value: iree_string_view_t, out_value: *mut u32) -> bool;
+    pub fn iree_string_view_atoi_uint32(
+        value: iree_string_view_t,
+        out_value: *mut u32,
+    ) -> bool;
 }
 unsafe extern "C" {
     pub fn iree_string_view_atoi_int64_base(
@@ -708,7 +730,10 @@ unsafe extern "C" {
     ) -> bool;
 }
 unsafe extern "C" {
-    pub fn iree_string_view_atoi_int64(value: iree_string_view_t, out_value: *mut i64) -> bool;
+    pub fn iree_string_view_atoi_int64(
+        value: iree_string_view_t,
+        out_value: *mut i64,
+    ) -> bool;
 }
 unsafe extern "C" {
     pub fn iree_string_view_atoi_uint64_base(
@@ -718,7 +743,10 @@ unsafe extern "C" {
     ) -> bool;
 }
 unsafe extern "C" {
-    pub fn iree_string_view_atoi_uint64(value: iree_string_view_t, out_value: *mut u64) -> bool;
+    pub fn iree_string_view_atoi_uint64(
+        value: iree_string_view_t,
+        out_value: *mut u64,
+    ) -> bool;
 }
 unsafe extern "C" {
     pub fn iree_string_view_atof(value: iree_string_view_t, out_value: *mut f32) -> bool;
@@ -767,10 +795,14 @@ pub const iree_status_code_e_IREE_STATUS_CODE_MASK: iree_status_code_e = 31;
 pub type iree_status_code_e = ::std::os::raw::c_uint;
 pub use self::iree_status_code_e as iree_status_code_t;
 unsafe extern "C" {
-    pub fn iree_status_code_from_errno(error_number: ::std::os::raw::c_int) -> iree_status_code_t;
+    pub fn iree_status_code_from_errno(
+        error_number: ::std::os::raw::c_int,
+    ) -> iree_status_code_t;
 }
 unsafe extern "C" {
-    pub fn iree_status_code_string(code: iree_status_code_t) -> *const ::std::os::raw::c_char;
+    pub fn iree_status_code_string(
+        code: iree_status_code_t,
+    ) -> *const ::std::os::raw::c_char;
 }
 unsafe extern "C" {
     pub fn iree_status_allocate(
@@ -819,8 +851,10 @@ unsafe extern "C" {
     pub fn iree_status_ignore(status: iree_status_t) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_status_join(base_status: iree_status_t, new_status: iree_status_t)
-    -> iree_status_t;
+    pub fn iree_status_join(
+        base_status: iree_status_t,
+        new_status: iree_status_t,
+    ) -> iree_status_t;
 }
 unsafe extern "C" {
     pub fn iree_status_abort(status: iree_status_t) -> !;
@@ -873,14 +907,10 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn iree_status_fprint(file: *mut FILE, status: iree_status_t);
 }
-pub const iree_status_payload_type_e_IREE_STATUS_PAYLOAD_TYPE_OPAQUE: iree_status_payload_type_e =
-    0;
-pub const iree_status_payload_type_e_IREE_STATUS_PAYLOAD_TYPE_MESSAGE: iree_status_payload_type_e =
-    1;
-pub const iree_status_payload_type_e_IREE_STATUS_PAYLOAD_TYPE_STACK_TRACE:
-    iree_status_payload_type_e = 2;
-pub const iree_status_payload_type_e_IREE_STATUS_PAYLOAD_TYPE_MIN_USER: iree_status_payload_type_e =
-    1879048192;
+pub const iree_status_payload_type_e_IREE_STATUS_PAYLOAD_TYPE_OPAQUE: iree_status_payload_type_e = 0;
+pub const iree_status_payload_type_e_IREE_STATUS_PAYLOAD_TYPE_MESSAGE: iree_status_payload_type_e = 1;
+pub const iree_status_payload_type_e_IREE_STATUS_PAYLOAD_TYPE_STACK_TRACE: iree_status_payload_type_e = 2;
+pub const iree_status_payload_type_e_IREE_STATUS_PAYLOAD_TYPE_MIN_USER: iree_status_payload_type_e = 1879048192;
 pub type iree_status_payload_type_e = ::std::os::raw::c_uint;
 pub use self::iree_status_payload_type_e as iree_status_payload_type_t;
 #[repr(C)]
@@ -899,7 +929,9 @@ impl Default for iree_status_source_location_t {
     }
 }
 unsafe extern "C" {
-    pub fn iree_status_source_location(status: iree_status_t) -> iree_status_source_location_t;
+    pub fn iree_status_source_location(
+        status: iree_status_t,
+    ) -> iree_status_source_location_t;
 }
 unsafe extern "C" {
     pub fn iree_status_message(status: iree_status_t) -> iree_string_view_t;
@@ -1040,7 +1072,10 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_allocator_free(allocator: iree_allocator_t, ptr: *mut ::std::os::raw::c_void);
+    pub fn iree_allocator_free(
+        allocator: iree_allocator_t,
+        ptr: *mut ::std::os::raw::c_void,
+    );
 }
 unsafe extern "C" {
     pub fn iree_allocator_malloc_array(
@@ -1188,13 +1223,19 @@ unsafe extern "C" {
     ) -> *const ::std::os::raw::c_char;
 }
 unsafe extern "C" {
-    pub fn iree_string_builder_size(builder: *const iree_string_builder_t) -> iree_host_size_t;
+    pub fn iree_string_builder_size(
+        builder: *const iree_string_builder_t,
+    ) -> iree_host_size_t;
 }
 unsafe extern "C" {
-    pub fn iree_string_builder_capacity(builder: *const iree_string_builder_t) -> iree_host_size_t;
+    pub fn iree_string_builder_capacity(
+        builder: *const iree_string_builder_t,
+    ) -> iree_host_size_t;
 }
 unsafe extern "C" {
-    pub fn iree_string_builder_view(builder: *const iree_string_builder_t) -> iree_string_view_t;
+    pub fn iree_string_builder_view(
+        builder: *const iree_string_builder_t,
+    ) -> iree_string_view_t;
 }
 unsafe extern "C" {
     pub fn iree_string_builder_take_storage(
@@ -1283,7 +1324,9 @@ unsafe extern "C" {
     );
 }
 unsafe extern "C" {
-    pub fn iree_string_pair_builder_deinitialize(builder: *mut iree_string_pair_builder_t);
+    pub fn iree_string_pair_builder_deinitialize(
+        builder: *mut iree_string_pair_builder_t,
+    );
 }
 unsafe extern "C" {
     pub fn iree_string_pair_builder_add(
@@ -1430,7 +1473,10 @@ unsafe extern "C" {
     ) -> iree_host_size_t;
 }
 pub type iree_printf_callback_t = ::std::option::Option<
-    unsafe extern "C" fn(character: ::std::os::raw::c_char, user_data: *mut ::std::os::raw::c_void),
+    unsafe extern "C" fn(
+        character: ::std::os::raw::c_char,
+        user_data: *mut ::std::os::raw::c_void,
+    ),
 >;
 unsafe extern "C" {
     pub fn iree_snprintf(
@@ -1470,10 +1516,14 @@ unsafe extern "C" {
     pub fn iree_time_now() -> iree_time_t;
 }
 unsafe extern "C" {
-    pub fn iree_relative_timeout_to_deadline_ns(timeout_ns: iree_duration_t) -> iree_time_t;
+    pub fn iree_relative_timeout_to_deadline_ns(
+        timeout_ns: iree_duration_t,
+    ) -> iree_time_t;
 }
 unsafe extern "C" {
-    pub fn iree_absolute_deadline_to_timeout_ns(deadline_ns: iree_time_t) -> iree_duration_t;
+    pub fn iree_absolute_deadline_to_timeout_ns(
+        deadline_ns: iree_time_t,
+    ) -> iree_duration_t;
 }
 unsafe extern "C" {
     pub fn iree_absolute_deadline_to_timeout_ms(deadline_ns: iree_time_t) -> u32;
@@ -1591,7 +1641,9 @@ impl Default for iree_hal_resource_t {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_hal_resource_vtable_t {
-    pub destroy: ::std::option::Option<unsafe extern "C" fn(resource: *mut iree_hal_resource_t)>,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(resource: *mut iree_hal_resource_t),
+    >,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1605,22 +1657,14 @@ pub struct iree_hal_device_t {
 }
 pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_NONE: iree_hal_memory_type_bits_t = 0;
 pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_OPTIMAL: iree_hal_memory_type_bits_t = 1;
-pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_HOST_VISIBLE:
-    iree_hal_memory_type_bits_t = 2;
-pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_HOST_COHERENT:
-    iree_hal_memory_type_bits_t = 4;
-pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_HOST_CACHED:
-    iree_hal_memory_type_bits_t = 8;
-pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_HOST_LOCAL: iree_hal_memory_type_bits_t =
-    70;
-pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_OPTIMAL_FOR_HOST:
-    iree_hal_memory_type_bits_t = 71;
-pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE:
-    iree_hal_memory_type_bits_t = 16;
-pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL:
-    iree_hal_memory_type_bits_t = 48;
-pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_OPTIMAL_FOR_DEVICE:
-    iree_hal_memory_type_bits_t = 49;
+pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_HOST_VISIBLE: iree_hal_memory_type_bits_t = 2;
+pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_HOST_COHERENT: iree_hal_memory_type_bits_t = 4;
+pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_HOST_CACHED: iree_hal_memory_type_bits_t = 8;
+pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_HOST_LOCAL: iree_hal_memory_type_bits_t = 70;
+pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_OPTIMAL_FOR_HOST: iree_hal_memory_type_bits_t = 71;
+pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE: iree_hal_memory_type_bits_t = 16;
+pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL: iree_hal_memory_type_bits_t = 48;
+pub const iree_hal_memory_type_bits_t_IREE_HAL_MEMORY_TYPE_OPTIMAL_FOR_DEVICE: iree_hal_memory_type_bits_t = 49;
 pub type iree_hal_memory_type_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_memory_type_t = u32;
 unsafe extern "C" {
@@ -1635,24 +1679,15 @@ unsafe extern "C" {
         out_temp: *mut iree_bitfield_string_temp_t,
     ) -> iree_string_view_t;
 }
-pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_NONE: iree_hal_memory_access_bits_t =
-    0;
-pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_READ: iree_hal_memory_access_bits_t =
-    1;
-pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_WRITE:
-    iree_hal_memory_access_bits_t = 2;
-pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_DISCARD:
-    iree_hal_memory_access_bits_t = 4;
-pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_DISCARD_WRITE:
-    iree_hal_memory_access_bits_t = 6;
-pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_MAY_ALIAS:
-    iree_hal_memory_access_bits_t = 8;
-pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_UNALIGNED:
-    iree_hal_memory_access_bits_t = 16;
-pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_ANY: iree_hal_memory_access_bits_t =
-    32;
-pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_ALL: iree_hal_memory_access_bits_t =
-    7;
+pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_NONE: iree_hal_memory_access_bits_t = 0;
+pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_READ: iree_hal_memory_access_bits_t = 1;
+pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_WRITE: iree_hal_memory_access_bits_t = 2;
+pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_DISCARD: iree_hal_memory_access_bits_t = 4;
+pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_DISCARD_WRITE: iree_hal_memory_access_bits_t = 6;
+pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_MAY_ALIAS: iree_hal_memory_access_bits_t = 8;
+pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_UNALIGNED: iree_hal_memory_access_bits_t = 16;
+pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_ANY: iree_hal_memory_access_bits_t = 32;
+pub const iree_hal_memory_access_bits_t_IREE_HAL_MEMORY_ACCESS_ALL: iree_hal_memory_access_bits_t = 7;
 pub type iree_hal_memory_access_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_memory_access_t = u16;
 unsafe extern "C" {
@@ -1668,52 +1703,29 @@ unsafe extern "C" {
     ) -> iree_string_view_t;
 }
 pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_NONE: iree_hal_buffer_usage_bits_t = 0;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_TRANSFER_SOURCE:
-    iree_hal_buffer_usage_bits_t = 1;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_TRANSFER_TARGET:
-    iree_hal_buffer_usage_bits_t = 2;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_TRANSFER:
-    iree_hal_buffer_usage_bits_t = 3;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_INDIRECT_PARAMETERS:
-    iree_hal_buffer_usage_bits_t = 256;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_UNIFORM_READ:
-    iree_hal_buffer_usage_bits_t = 512;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE_READ:
-    iree_hal_buffer_usage_bits_t = 1024;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE_WRITE:
-    iree_hal_buffer_usage_bits_t = 2048;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE:
-    iree_hal_buffer_usage_bits_t = 3072;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_IMAGE_READ:
-    iree_hal_buffer_usage_bits_t = 4096;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_IMAGE_WRITE:
-    iree_hal_buffer_usage_bits_t = 8192;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_IMAGE:
-    iree_hal_buffer_usage_bits_t = 12288;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH:
-    iree_hal_buffer_usage_bits_t = 16128;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_SHARING_EXPORT:
-    iree_hal_buffer_usage_bits_t = 65536;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_SHARING_REPLICATE:
-    iree_hal_buffer_usage_bits_t = 131072;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_SHARING_CONCURRENT:
-    iree_hal_buffer_usage_bits_t = 262144;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_SHARING_IMMUTABLE:
-    iree_hal_buffer_usage_bits_t = 524288;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING_SCOPED:
-    iree_hal_buffer_usage_bits_t = 16777216;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING_PERSISTENT:
-    iree_hal_buffer_usage_bits_t = 33554432;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING_OPTIONAL:
-    iree_hal_buffer_usage_bits_t = 67108864;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING_ACCESS_RANDOM:
-    iree_hal_buffer_usage_bits_t = 134217728;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING_ACCESS_SEQUENTIAL_WRITE:
-    iree_hal_buffer_usage_bits_t = 268435456;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING: iree_hal_buffer_usage_bits_t =
-    150994944;
-pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DEFAULT: iree_hal_buffer_usage_bits_t =
-    3075;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_TRANSFER_SOURCE: iree_hal_buffer_usage_bits_t = 1;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_TRANSFER_TARGET: iree_hal_buffer_usage_bits_t = 2;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_TRANSFER: iree_hal_buffer_usage_bits_t = 3;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_INDIRECT_PARAMETERS: iree_hal_buffer_usage_bits_t = 256;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_UNIFORM_READ: iree_hal_buffer_usage_bits_t = 512;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE_READ: iree_hal_buffer_usage_bits_t = 1024;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE_WRITE: iree_hal_buffer_usage_bits_t = 2048;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE: iree_hal_buffer_usage_bits_t = 3072;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_IMAGE_READ: iree_hal_buffer_usage_bits_t = 4096;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_IMAGE_WRITE: iree_hal_buffer_usage_bits_t = 8192;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH_IMAGE: iree_hal_buffer_usage_bits_t = 12288;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DISPATCH: iree_hal_buffer_usage_bits_t = 16128;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_SHARING_EXPORT: iree_hal_buffer_usage_bits_t = 65536;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_SHARING_REPLICATE: iree_hal_buffer_usage_bits_t = 131072;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_SHARING_CONCURRENT: iree_hal_buffer_usage_bits_t = 262144;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_SHARING_IMMUTABLE: iree_hal_buffer_usage_bits_t = 524288;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING_SCOPED: iree_hal_buffer_usage_bits_t = 16777216;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING_PERSISTENT: iree_hal_buffer_usage_bits_t = 33554432;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING_OPTIONAL: iree_hal_buffer_usage_bits_t = 67108864;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING_ACCESS_RANDOM: iree_hal_buffer_usage_bits_t = 134217728;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING_ACCESS_SEQUENTIAL_WRITE: iree_hal_buffer_usage_bits_t = 268435456;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_MAPPING: iree_hal_buffer_usage_bits_t = 150994944;
+pub const iree_hal_buffer_usage_bits_t_IREE_HAL_BUFFER_USAGE_DEFAULT: iree_hal_buffer_usage_bits_t = 3075;
 pub type iree_hal_buffer_usage_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_buffer_usage_t = u32;
 unsafe extern "C" {
@@ -1734,22 +1746,17 @@ pub const iree_hal_buffer_overlap_e_IREE_HAL_BUFFER_OVERLAP_COMPLETE: iree_hal_b
 pub type iree_hal_buffer_overlap_e = ::std::os::raw::c_uint;
 pub use self::iree_hal_buffer_overlap_e as iree_hal_buffer_overlap_t;
 pub type iree_hal_buffer_compatibility_t = u32;
-pub const iree_hal_transfer_buffer_flag_bits_t_IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT:
-    iree_hal_transfer_buffer_flag_bits_t = 0;
+pub const iree_hal_transfer_buffer_flag_bits_t_IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT: iree_hal_transfer_buffer_flag_bits_t = 0;
 pub type iree_hal_transfer_buffer_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_transfer_buffer_flags_t = u32;
-pub const iree_hal_mapping_mode_bits_t_IREE_HAL_MAPPING_MODE_SCOPED: iree_hal_mapping_mode_bits_t =
-    1;
-pub const iree_hal_mapping_mode_bits_t_IREE_HAL_MAPPING_MODE_PERSISTENT:
-    iree_hal_mapping_mode_bits_t = 2;
+pub const iree_hal_mapping_mode_bits_t_IREE_HAL_MAPPING_MODE_SCOPED: iree_hal_mapping_mode_bits_t = 1;
+pub const iree_hal_mapping_mode_bits_t_IREE_HAL_MAPPING_MODE_PERSISTENT: iree_hal_mapping_mode_bits_t = 2;
 pub type iree_hal_mapping_mode_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_mapping_mode_t = u32;
 pub type iree_hal_buffer_placement_flags_t = u32;
-pub const iree_hal_buffer_placement_flag_bits_t_IREE_HAL_BUFFER_PLACEMENT_FLAG_NONE:
-    iree_hal_buffer_placement_flag_bits_t = 0;
-pub const iree_hal_buffer_placement_flag_bits_t_IREE_HAL_BUFFER_PLACEMENT_FLAG_ASYNCHRONOUS:
-    iree_hal_buffer_placement_flag_bits_t = 1;
-pub const iree_hal_buffer_placement_flag_bits_t_IREE_HAL_BUFFER_PLACEMENT_FLAG_INDETERMINATE_LIFETIME : iree_hal_buffer_placement_flag_bits_t = 2 ;
+pub const iree_hal_buffer_placement_flag_bits_t_IREE_HAL_BUFFER_PLACEMENT_FLAG_NONE: iree_hal_buffer_placement_flag_bits_t = 0;
+pub const iree_hal_buffer_placement_flag_bits_t_IREE_HAL_BUFFER_PLACEMENT_FLAG_ASYNCHRONOUS: iree_hal_buffer_placement_flag_bits_t = 1;
+pub const iree_hal_buffer_placement_flag_bits_t_IREE_HAL_BUFFER_PLACEMENT_FLAG_INDETERMINATE_LIFETIME: iree_hal_buffer_placement_flag_bits_t = 2;
 pub type iree_hal_buffer_placement_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1801,18 +1808,21 @@ impl iree_hal_buffer_mapping_impl_t {
     #[inline]
     pub unsafe fn is_persistent_raw(this: *const Self) -> u32 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
-                ::std::ptr::addr_of!((*this)._bitfield_1),
-                0usize,
-                1u8,
-            ) as u32)
+            ::std::mem::transmute(
+                <__BindgenBitfieldUnit<
+                    [u8; 4usize],
+                >>::raw_get(::std::ptr::addr_of!((*this)._bitfield_1), 0usize, 1u8)
+                    as u32,
+            )
         }
     }
     #[inline]
     pub unsafe fn set_is_persistent_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+            <__BindgenBitfieldUnit<
+                [u8; 4usize],
+            >>::raw_set(
                 ::std::ptr::addr_of_mut!((*this)._bitfield_1),
                 0usize,
                 1u8,
@@ -1834,18 +1844,21 @@ impl iree_hal_buffer_mapping_impl_t {
     #[inline]
     pub unsafe fn reserved_flags_raw(this: *const Self) -> u32 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
-                ::std::ptr::addr_of!((*this)._bitfield_1),
-                1usize,
-                31u8,
-            ) as u32)
+            ::std::mem::transmute(
+                <__BindgenBitfieldUnit<
+                    [u8; 4usize],
+                >>::raw_get(::std::ptr::addr_of!((*this)._bitfield_1), 1usize, 31u8)
+                    as u32,
+            )
         }
     }
     #[inline]
     pub unsafe fn set_reserved_flags_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+            <__BindgenBitfieldUnit<
+                [u8; 4usize],
+            >>::raw_set(
                 ::std::ptr::addr_of_mut!((*this)._bitfield_1),
                 1usize,
                 31u8,
@@ -1859,14 +1872,28 @@ impl iree_hal_buffer_mapping_impl_t {
         reserved_flags: u32,
     ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
-        __bindgen_bitfield_unit.set(0usize, 1u8, {
-            let is_persistent: u32 = unsafe { ::std::mem::transmute(is_persistent) };
-            is_persistent as u64
-        });
-        __bindgen_bitfield_unit.set(1usize, 31u8, {
-            let reserved_flags: u32 = unsafe { ::std::mem::transmute(reserved_flags) };
-            reserved_flags as u64
-        });
+        __bindgen_bitfield_unit
+            .set(
+                0usize,
+                1u8,
+                {
+                    let is_persistent: u32 = unsafe {
+                        ::std::mem::transmute(is_persistent)
+                    };
+                    is_persistent as u64
+                },
+            );
+        __bindgen_bitfield_unit
+            .set(
+                1usize,
+                31u8,
+                {
+                    let reserved_flags: u32 = unsafe {
+                        ::std::mem::transmute(reserved_flags)
+                    };
+                    reserved_flags as u64
+                },
+            );
         __bindgen_bitfield_unit
     }
 }
@@ -1887,7 +1914,10 @@ impl Default for iree_hal_buffer_mapping_t {
     }
 }
 pub type iree_hal_buffer_release_fn_t = ::std::option::Option<
-    unsafe extern "C" fn(user_data: *mut ::std::os::raw::c_void, buffer: *mut iree_hal_buffer_t),
+    unsafe extern "C" fn(
+        user_data: *mut ::std::os::raw::c_void,
+        buffer: *mut iree_hal_buffer_t,
+    ),
 >;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1970,7 +2000,9 @@ unsafe extern "C" {
     ) -> *mut iree_hal_buffer_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_buffer_allocation_size(buffer: *const iree_hal_buffer_t) -> iree_device_size_t;
+    pub fn iree_hal_buffer_allocation_size(
+        buffer: *const iree_hal_buffer_t,
+    ) -> iree_device_size_t;
 }
 unsafe extern "C" {
     pub fn iree_hal_buffer_allocation_placement(
@@ -1984,16 +2016,24 @@ unsafe extern "C" {
     pub fn iree_hal_buffer_allocation_discard(buffer: *mut iree_hal_buffer_t) -> bool;
 }
 unsafe extern "C" {
-    pub fn iree_hal_buffer_allocation_is_terminal(buffer: *const iree_hal_buffer_t) -> bool;
+    pub fn iree_hal_buffer_allocation_is_terminal(
+        buffer: *const iree_hal_buffer_t,
+    ) -> bool;
 }
 unsafe extern "C" {
-    pub fn iree_hal_buffer_byte_offset(buffer: *const iree_hal_buffer_t) -> iree_device_size_t;
+    pub fn iree_hal_buffer_byte_offset(
+        buffer: *const iree_hal_buffer_t,
+    ) -> iree_device_size_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_buffer_byte_length(buffer: *const iree_hal_buffer_t) -> iree_device_size_t;
+    pub fn iree_hal_buffer_byte_length(
+        buffer: *const iree_hal_buffer_t,
+    ) -> iree_device_size_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_buffer_memory_type(buffer: *const iree_hal_buffer_t) -> iree_hal_memory_type_t;
+    pub fn iree_hal_buffer_memory_type(
+        buffer: *const iree_hal_buffer_t,
+    ) -> iree_hal_memory_type_t;
 }
 unsafe extern "C" {
     pub fn iree_hal_buffer_allowed_access(
@@ -2127,8 +2167,12 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_hal_buffer_vtable_t {
-    pub recycle: ::std::option::Option<unsafe extern "C" fn(buffer: *mut iree_hal_buffer_t)>,
-    pub destroy: ::std::option::Option<unsafe extern "C" fn(buffer: *mut iree_hal_buffer_t)>,
+    pub recycle: ::std::option::Option<
+        unsafe extern "C" fn(buffer: *mut iree_hal_buffer_t),
+    >,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(buffer: *mut iree_hal_buffer_t),
+    >,
     pub map_range: ::std::option::Option<
         unsafe extern "C" fn(
             buffer: *mut iree_hal_buffer_t,
@@ -2216,20 +2260,13 @@ pub struct iree_hal_allocator_memory_heap_t {
     pub max_allocation_size: iree_device_size_t,
     pub min_alignment: iree_device_size_t,
 }
-pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_NONE:
-    iree_hal_buffer_compatibility_bits_t = 0;
-pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_ALLOCATABLE:
-    iree_hal_buffer_compatibility_bits_t = 1;
-pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_IMPORTABLE:
-    iree_hal_buffer_compatibility_bits_t = 2;
-pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_EXPORTABLE:
-    iree_hal_buffer_compatibility_bits_t = 4;
-pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_QUEUE_TRANSFER:
-    iree_hal_buffer_compatibility_bits_t = 1024;
-pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_QUEUE_DISPATCH:
-    iree_hal_buffer_compatibility_bits_t = 2048;
-pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_LOW_PERFORMANCE:
-    iree_hal_buffer_compatibility_bits_t = 1048576;
+pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_NONE: iree_hal_buffer_compatibility_bits_t = 0;
+pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_ALLOCATABLE: iree_hal_buffer_compatibility_bits_t = 1;
+pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_IMPORTABLE: iree_hal_buffer_compatibility_bits_t = 2;
+pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_EXPORTABLE: iree_hal_buffer_compatibility_bits_t = 4;
+pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_QUEUE_TRANSFER: iree_hal_buffer_compatibility_bits_t = 1024;
+pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_QUEUE_DISPATCH: iree_hal_buffer_compatibility_bits_t = 2048;
+pub const iree_hal_buffer_compatibility_bits_t_IREE_HAL_BUFFER_COMPATIBILITY_LOW_PERFORMANCE: iree_hal_buffer_compatibility_bits_t = 1048576;
 pub type iree_hal_buffer_compatibility_bits_t = ::std::os::raw::c_uint;
 unsafe extern "C" {
     pub fn iree_hal_buffer_compatibility_parse(
@@ -2243,20 +2280,14 @@ unsafe extern "C" {
         out_temp: *mut iree_bitfield_string_temp_t,
     ) -> iree_string_view_t;
 }
-pub const iree_hal_external_buffer_type_e_IREE_HAL_EXTERNAL_BUFFER_TYPE_NONE:
-    iree_hal_external_buffer_type_e = 0;
-pub const iree_hal_external_buffer_type_e_IREE_HAL_EXTERNAL_BUFFER_TYPE_HOST_ALLOCATION:
-    iree_hal_external_buffer_type_e = 1;
-pub const iree_hal_external_buffer_type_e_IREE_HAL_EXTERNAL_BUFFER_TYPE_DEVICE_ALLOCATION:
-    iree_hal_external_buffer_type_e = 2;
-pub const iree_hal_external_buffer_type_e_IREE_HAL_EXTERNAL_BUFFER_TYPE_OPAQUE_FD:
-    iree_hal_external_buffer_type_e = 3;
-pub const iree_hal_external_buffer_type_e_IREE_HAL_EXTERNAL_BUFFER_TYPE_OPAQUE_WIN32:
-    iree_hal_external_buffer_type_e = 4;
+pub const iree_hal_external_buffer_type_e_IREE_HAL_EXTERNAL_BUFFER_TYPE_NONE: iree_hal_external_buffer_type_e = 0;
+pub const iree_hal_external_buffer_type_e_IREE_HAL_EXTERNAL_BUFFER_TYPE_HOST_ALLOCATION: iree_hal_external_buffer_type_e = 1;
+pub const iree_hal_external_buffer_type_e_IREE_HAL_EXTERNAL_BUFFER_TYPE_DEVICE_ALLOCATION: iree_hal_external_buffer_type_e = 2;
+pub const iree_hal_external_buffer_type_e_IREE_HAL_EXTERNAL_BUFFER_TYPE_OPAQUE_FD: iree_hal_external_buffer_type_e = 3;
+pub const iree_hal_external_buffer_type_e_IREE_HAL_EXTERNAL_BUFFER_TYPE_OPAQUE_WIN32: iree_hal_external_buffer_type_e = 4;
 pub type iree_hal_external_buffer_type_e = ::std::os::raw::c_uint;
 pub use self::iree_hal_external_buffer_type_e as iree_hal_external_buffer_type_t;
-pub const iree_hal_external_buffer_flag_bits_t_IREE_HAL_EXTERNAL_BUFFER_FLAG_NONE:
-    iree_hal_external_buffer_flag_bits_t = 0;
+pub const iree_hal_external_buffer_flag_bits_t_IREE_HAL_EXTERNAL_BUFFER_FLAG_NONE: iree_hal_external_buffer_flag_bits_t = 0;
 pub type iree_hal_external_buffer_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_external_buffer_flags_t = u32;
 #[repr(C)]
@@ -2336,22 +2367,15 @@ impl Default for iree_hal_external_buffer_t {
 pub struct iree_hal_physical_memory_t {
     _unused: [u8; 0],
 }
-pub const iree_hal_memory_protection_bits_t_IREE_HAL_MEMORY_PROTECTION_NONE:
-    iree_hal_memory_protection_bits_t = 0;
-pub const iree_hal_memory_protection_bits_t_IREE_HAL_MEMORY_PROTECTION_READ:
-    iree_hal_memory_protection_bits_t = 1;
-pub const iree_hal_memory_protection_bits_t_IREE_HAL_MEMORY_PROTECTION_WRITE:
-    iree_hal_memory_protection_bits_t = 2;
-pub const iree_hal_memory_protection_bits_t_IREE_HAL_MEMORY_PROTECTION_READ_WRITE:
-    iree_hal_memory_protection_bits_t = 3;
+pub const iree_hal_memory_protection_bits_t_IREE_HAL_MEMORY_PROTECTION_NONE: iree_hal_memory_protection_bits_t = 0;
+pub const iree_hal_memory_protection_bits_t_IREE_HAL_MEMORY_PROTECTION_READ: iree_hal_memory_protection_bits_t = 1;
+pub const iree_hal_memory_protection_bits_t_IREE_HAL_MEMORY_PROTECTION_WRITE: iree_hal_memory_protection_bits_t = 2;
+pub const iree_hal_memory_protection_bits_t_IREE_HAL_MEMORY_PROTECTION_READ_WRITE: iree_hal_memory_protection_bits_t = 3;
 pub type iree_hal_memory_protection_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_memory_protection_t = u64;
-pub const iree_hal_memory_advice_bits_t_IREE_HAL_MEMORY_ADVICE_NORMAL:
-    iree_hal_memory_advice_bits_t = 0;
-pub const iree_hal_memory_advice_bits_t_IREE_HAL_MEMORY_ADVICE_WILL_NEED:
-    iree_hal_memory_advice_bits_t = 1;
-pub const iree_hal_memory_advice_bits_t_IREE_HAL_MEMORY_ADVICE_DONT_NEED:
-    iree_hal_memory_advice_bits_t = 2;
+pub const iree_hal_memory_advice_bits_t_IREE_HAL_MEMORY_ADVICE_NORMAL: iree_hal_memory_advice_bits_t = 0;
+pub const iree_hal_memory_advice_bits_t_IREE_HAL_MEMORY_ADVICE_WILL_NEED: iree_hal_memory_advice_bits_t = 1;
+pub const iree_hal_memory_advice_bits_t_IREE_HAL_MEMORY_ADVICE_DONT_NEED: iree_hal_memory_advice_bits_t = 2;
 pub type iree_hal_memory_advice_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_memory_advice_t = u64;
 #[repr(C)]
@@ -2382,7 +2406,9 @@ unsafe extern "C" {
     ) -> iree_allocator_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_allocator_trim(allocator: *mut iree_hal_allocator_t) -> iree_status_t;
+    pub fn iree_hal_allocator_trim(
+        allocator: *mut iree_hal_allocator_t,
+    ) -> iree_status_t;
 }
 unsafe extern "C" {
     pub fn iree_hal_allocator_query_statistics(
@@ -2440,8 +2466,9 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_allocator_supports_virtual_memory(allocator: *mut iree_hal_allocator_t)
-    -> bool;
+    pub fn iree_hal_allocator_supports_virtual_memory(
+        allocator: *mut iree_hal_allocator_t,
+    ) -> bool;
 }
 unsafe extern "C" {
     pub fn iree_hal_allocator_virtual_memory_query_granularity(
@@ -2529,7 +2556,9 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_hal_allocator_vtable_t {
-    pub destroy: ::std::option::Option<unsafe extern "C" fn(allocator: *mut iree_hal_allocator_t)>,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(allocator: *mut iree_hal_allocator_t),
+    >,
     pub host_allocator: ::std::option::Option<
         unsafe extern "C" fn(allocator: *const iree_hal_allocator_t) -> iree_allocator_t,
     >,
@@ -2566,7 +2595,10 @@ pub struct iree_hal_allocator_vtable_t {
         ) -> iree_status_t,
     >,
     pub deallocate_buffer: ::std::option::Option<
-        unsafe extern "C" fn(allocator: *mut iree_hal_allocator_t, buffer: *mut iree_hal_buffer_t),
+        unsafe extern "C" fn(
+            allocator: *mut iree_hal_allocator_t,
+            buffer: *mut iree_hal_buffer_t,
+        ),
     >,
     pub import_buffer: ::std::option::Option<
         unsafe extern "C" fn(
@@ -2586,8 +2618,9 @@ pub struct iree_hal_allocator_vtable_t {
             out_external_buffer: *mut iree_hal_external_buffer_t,
         ) -> iree_status_t,
     >,
-    pub supports_virtual_memory:
-        ::std::option::Option<unsafe extern "C" fn(allocator: *mut iree_hal_allocator_t) -> bool>,
+    pub supports_virtual_memory: ::std::option::Option<
+        unsafe extern "C" fn(allocator: *mut iree_hal_allocator_t) -> bool,
+    >,
     pub virtual_memory_query_granularity: ::std::option::Option<
         unsafe extern "C" fn(
             allocator: *mut iree_hal_allocator_t,
@@ -2738,7 +2771,9 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_hal_channel_vtable_t {
-    pub destroy: ::std::option::Option<unsafe extern "C" fn(channel: *mut iree_hal_channel_t)>,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(channel: *mut iree_hal_channel_t),
+    >,
     pub split: ::std::option::Option<
         unsafe extern "C" fn(
             base_channel: *mut iree_hal_channel_t,
@@ -2765,10 +2800,14 @@ pub struct iree_hal_channel_provider_t {
     _unused: [u8; 0],
 }
 unsafe extern "C" {
-    pub fn iree_hal_channel_provider_retain(channel_provider: *mut iree_hal_channel_provider_t);
+    pub fn iree_hal_channel_provider_retain(
+        channel_provider: *mut iree_hal_channel_provider_t,
+    );
 }
 unsafe extern "C" {
-    pub fn iree_hal_channel_provider_release(channel_provider: *mut iree_hal_channel_provider_t);
+    pub fn iree_hal_channel_provider_release(
+        channel_provider: *mut iree_hal_channel_provider_t,
+    );
 }
 unsafe extern "C" {
     pub fn iree_hal_channel_provider_query_default_rank_and_count(
@@ -2804,7 +2843,9 @@ pub struct iree_hal_channel_provider_vtable_t {
     >,
 }
 unsafe extern "C" {
-    pub fn iree_hal_channel_provider_destroy(channel_provider: *mut iree_hal_channel_provider_t);
+    pub fn iree_hal_channel_provider_destroy(
+        channel_provider: *mut iree_hal_channel_provider_t,
+    );
 }
 pub const iree_hal_event_flag_bits_t_IREE_HAL_EVENT_FLAG_NONE: iree_hal_event_flag_bits_t = 0;
 pub type iree_hal_event_flag_bits_t = ::std::os::raw::c_uint;
@@ -2831,7 +2872,9 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_hal_event_vtable_t {
-    pub destroy: ::std::option::Option<unsafe extern "C" fn(event: *mut iree_hal_event_t)>,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(event: *mut iree_hal_event_t),
+    >,
 }
 unsafe extern "C" {
     pub fn iree_hal_event_destroy(event: *mut iree_hal_event_t);
@@ -2846,11 +2889,9 @@ pub struct iree_hal_executable_function_t {
 pub struct iree_hal_occupancy_info_t {
     pub reserved: ::std::os::raw::c_int,
 }
-pub const iree_hal_executable_function_flag_bits_e_IREE_HAL_EXECUTABLE_FUNCTION_FLAG_NONE:
-    iree_hal_executable_function_flag_bits_e = 0;
-pub const iree_hal_executable_function_flag_bits_e_IREE_HAL_EXECUTABLE_FUNCTION_FLAG_SEQUENTIAL:
-    iree_hal_executable_function_flag_bits_e = 1;
-pub const iree_hal_executable_function_flag_bits_e_IREE_HAL_EXECUTABLE_FUNCTION_FLAG_WORKGROUP_SIZE_DYNAMIC : iree_hal_executable_function_flag_bits_e = 2 ;
+pub const iree_hal_executable_function_flag_bits_e_IREE_HAL_EXECUTABLE_FUNCTION_FLAG_NONE: iree_hal_executable_function_flag_bits_e = 0;
+pub const iree_hal_executable_function_flag_bits_e_IREE_HAL_EXECUTABLE_FUNCTION_FLAG_SEQUENTIAL: iree_hal_executable_function_flag_bits_e = 1;
+pub const iree_hal_executable_function_flag_bits_e_IREE_HAL_EXECUTABLE_FUNCTION_FLAG_WORKGROUP_SIZE_DYNAMIC: iree_hal_executable_function_flag_bits_e = 2;
 pub type iree_hal_executable_function_flag_bits_e = ::std::os::raw::c_uint;
 pub type iree_hal_executable_function_flags_t = u64;
 #[repr(C)]
@@ -2873,12 +2914,12 @@ impl Default for iree_hal_executable_function_info_t {
         }
     }
 }
-pub const iree_hal_executable_function_parameter_type_e_IREE_HAL_EXECUTABLE_FUNCTION_PARAMETER_TYPE_CONSTANT : iree_hal_executable_function_parameter_type_e = 0 ;
-pub const iree_hal_executable_function_parameter_type_e_IREE_HAL_EXECUTABLE_FUNCTION_PARAMETER_TYPE_BINDING : iree_hal_executable_function_parameter_type_e = 1 ;
-pub const iree_hal_executable_function_parameter_type_e_IREE_HAL_EXECUTABLE_FUNCTION_PARAMETER_TYPE_BUFFER_PTR : iree_hal_executable_function_parameter_type_e = 2 ;
+pub const iree_hal_executable_function_parameter_type_e_IREE_HAL_EXECUTABLE_FUNCTION_PARAMETER_TYPE_CONSTANT: iree_hal_executable_function_parameter_type_e = 0;
+pub const iree_hal_executable_function_parameter_type_e_IREE_HAL_EXECUTABLE_FUNCTION_PARAMETER_TYPE_BINDING: iree_hal_executable_function_parameter_type_e = 1;
+pub const iree_hal_executable_function_parameter_type_e_IREE_HAL_EXECUTABLE_FUNCTION_PARAMETER_TYPE_BUFFER_PTR: iree_hal_executable_function_parameter_type_e = 2;
 pub type iree_hal_executable_function_parameter_type_e = ::std::os::raw::c_uint;
 pub type iree_hal_executable_function_parameter_type_t = u8;
-pub const iree_hal_executable_function_parameter_flag_bits_e_IREE_HAL_EXECUTABLE_FUNCTION_PARAMETER_FLAG_NONE : iree_hal_executable_function_parameter_flag_bits_e = 0 ;
+pub const iree_hal_executable_function_parameter_flag_bits_e_IREE_HAL_EXECUTABLE_FUNCTION_PARAMETER_FLAG_NONE: iree_hal_executable_function_parameter_flag_bits_e = 0;
 pub type iree_hal_executable_function_parameter_flag_bits_e = ::std::os::raw::c_uint;
 pub type iree_hal_executable_function_parameter_flags_t = u16;
 #[repr(C)]
@@ -2948,8 +2989,9 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_hal_executable_vtable_t {
-    pub destroy:
-        ::std::option::Option<unsafe extern "C" fn(executable: *mut iree_hal_executable_t)>,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(executable: *mut iree_hal_executable_t),
+    >,
     pub function_count: ::std::option::Option<
         unsafe extern "C" fn(executable: *mut iree_hal_executable_t) -> iree_host_size_t,
     >,
@@ -2987,25 +3029,18 @@ pub struct iree_hal_executable_vtable_t {
 unsafe extern "C" {
     pub fn iree_hal_executable_destroy(executable: *mut iree_hal_executable_t);
 }
-pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT:
-    iree_hal_command_buffer_mode_bits_t = 0;
-pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT:
-    iree_hal_command_buffer_mode_bits_t = 1;
-pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_ALLOW_INLINE_EXECUTION : iree_hal_command_buffer_mode_bits_t = 16 ;
-pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_UNVALIDATED:
-    iree_hal_command_buffer_mode_bits_t = 32;
-pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_UNRETAINED:
-    iree_hal_command_buffer_mode_bits_t = 64;
-pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_PROFILE_METADATA : iree_hal_command_buffer_mode_bits_t = 128 ;
-pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_DISPATCH_METADATA : iree_hal_command_buffer_mode_bits_t = 256 ;
+pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT: iree_hal_command_buffer_mode_bits_t = 0;
+pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT: iree_hal_command_buffer_mode_bits_t = 1;
+pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_ALLOW_INLINE_EXECUTION: iree_hal_command_buffer_mode_bits_t = 16;
+pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_UNVALIDATED: iree_hal_command_buffer_mode_bits_t = 32;
+pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_UNRETAINED: iree_hal_command_buffer_mode_bits_t = 64;
+pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_PROFILE_METADATA: iree_hal_command_buffer_mode_bits_t = 128;
+pub const iree_hal_command_buffer_mode_bits_t_IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_DISPATCH_METADATA: iree_hal_command_buffer_mode_bits_t = 256;
 pub type iree_hal_command_buffer_mode_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_command_buffer_mode_t = u32;
-pub const iree_hal_command_category_bits_t_IREE_HAL_COMMAND_CATEGORY_TRANSFER:
-    iree_hal_command_category_bits_t = 1;
-pub const iree_hal_command_category_bits_t_IREE_HAL_COMMAND_CATEGORY_DISPATCH:
-    iree_hal_command_category_bits_t = 2;
-pub const iree_hal_command_category_bits_t_IREE_HAL_COMMAND_CATEGORY_ANY:
-    iree_hal_command_category_bits_t = 3;
+pub const iree_hal_command_category_bits_t_IREE_HAL_COMMAND_CATEGORY_TRANSFER: iree_hal_command_category_bits_t = 1;
+pub const iree_hal_command_category_bits_t_IREE_HAL_COMMAND_CATEGORY_DISPATCH: iree_hal_command_category_bits_t = 2;
+pub const iree_hal_command_category_bits_t_IREE_HAL_COMMAND_CATEGORY_ANY: iree_hal_command_category_bits_t = 3;
 pub type iree_hal_command_category_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_command_category_t = u32;
 #[repr(C)]
@@ -3041,18 +3076,21 @@ impl iree_hal_buffer_ref_t {
     #[inline]
     pub unsafe fn reserved_raw(this: *const Self) -> u32 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
-                ::std::ptr::addr_of!((*this)._bitfield_1),
-                0usize,
-                8u8,
-            ) as u32)
+            ::std::mem::transmute(
+                <__BindgenBitfieldUnit<
+                    [u8; 4usize],
+                >>::raw_get(::std::ptr::addr_of!((*this)._bitfield_1), 0usize, 8u8)
+                    as u32,
+            )
         }
     }
     #[inline]
     pub unsafe fn set_reserved_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+            <__BindgenBitfieldUnit<
+                [u8; 4usize],
+            >>::raw_set(
                 ::std::ptr::addr_of_mut!((*this)._bitfield_1),
                 0usize,
                 8u8,
@@ -3074,18 +3112,21 @@ impl iree_hal_buffer_ref_t {
     #[inline]
     pub unsafe fn buffer_slot_raw(this: *const Self) -> u32 {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
-                ::std::ptr::addr_of!((*this)._bitfield_1),
-                8usize,
-                24u8,
-            ) as u32)
+            ::std::mem::transmute(
+                <__BindgenBitfieldUnit<
+                    [u8; 4usize],
+                >>::raw_get(::std::ptr::addr_of!((*this)._bitfield_1), 8usize, 24u8)
+                    as u32,
+            )
         }
     }
     #[inline]
     pub unsafe fn set_buffer_slot_raw(this: *mut Self, val: u32) {
         unsafe {
             let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+            <__BindgenBitfieldUnit<
+                [u8; 4usize],
+            >>::raw_set(
                 ::std::ptr::addr_of_mut!((*this)._bitfield_1),
                 8usize,
                 24u8,
@@ -3094,16 +3135,29 @@ impl iree_hal_buffer_ref_t {
         }
     }
     #[inline]
-    pub fn new_bitfield_1(reserved: u32, buffer_slot: u32) -> __BindgenBitfieldUnit<[u8; 4usize]> {
+    pub fn new_bitfield_1(
+        reserved: u32,
+        buffer_slot: u32,
+    ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
-        __bindgen_bitfield_unit.set(0usize, 8u8, {
-            let reserved: u32 = unsafe { ::std::mem::transmute(reserved) };
-            reserved as u64
-        });
-        __bindgen_bitfield_unit.set(8usize, 24u8, {
-            let buffer_slot: u32 = unsafe { ::std::mem::transmute(buffer_slot) };
-            buffer_slot as u64
-        });
+        __bindgen_bitfield_unit
+            .set(
+                0usize,
+                8u8,
+                {
+                    let reserved: u32 = unsafe { ::std::mem::transmute(reserved) };
+                    reserved as u64
+                },
+            );
+        __bindgen_bitfield_unit
+            .set(
+                8usize,
+                24u8,
+                {
+                    let buffer_slot: u32 = unsafe { ::std::mem::transmute(buffer_slot) };
+                    buffer_slot as u64
+                },
+            );
         __bindgen_bitfield_unit
     }
 }
@@ -3123,46 +3177,31 @@ impl Default for iree_hal_buffer_ref_list_t {
     }
 }
 unsafe extern "C" {
-    pub fn iree_hal_buffer_ref_normalize(buffer_ref: *mut iree_hal_buffer_ref_t) -> iree_status_t;
+    pub fn iree_hal_buffer_ref_normalize(
+        buffer_ref: *mut iree_hal_buffer_ref_t,
+    ) -> iree_status_t;
 }
-pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_COMMAND_ISSUE:
-    iree_hal_execution_stage_bits_t = 1;
-pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_COMMAND_PROCESS:
-    iree_hal_execution_stage_bits_t = 2;
-pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_DISPATCH:
-    iree_hal_execution_stage_bits_t = 4;
-pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_TRANSFER:
-    iree_hal_execution_stage_bits_t = 8;
-pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_COMMAND_RETIRE:
-    iree_hal_execution_stage_bits_t = 16;
-pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_HOST:
-    iree_hal_execution_stage_bits_t = 32;
+pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_COMMAND_ISSUE: iree_hal_execution_stage_bits_t = 1;
+pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_COMMAND_PROCESS: iree_hal_execution_stage_bits_t = 2;
+pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_DISPATCH: iree_hal_execution_stage_bits_t = 4;
+pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_TRANSFER: iree_hal_execution_stage_bits_t = 8;
+pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_COMMAND_RETIRE: iree_hal_execution_stage_bits_t = 16;
+pub const iree_hal_execution_stage_bits_t_IREE_HAL_EXECUTION_STAGE_HOST: iree_hal_execution_stage_bits_t = 32;
 pub type iree_hal_execution_stage_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_execution_stage_t = u32;
-pub const iree_hal_execution_barrier_flag_bits_t_IREE_HAL_EXECUTION_BARRIER_FLAG_NONE:
-    iree_hal_execution_barrier_flag_bits_t = 0;
+pub const iree_hal_execution_barrier_flag_bits_t_IREE_HAL_EXECUTION_BARRIER_FLAG_NONE: iree_hal_execution_barrier_flag_bits_t = 0;
 pub type iree_hal_execution_barrier_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_execution_barrier_flags_t = u64;
-pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_INDIRECT_COMMAND_READ:
-    iree_hal_access_scope_bits_t = 1;
-pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_CONSTANT_READ:
-    iree_hal_access_scope_bits_t = 2;
-pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_DISPATCH_READ:
-    iree_hal_access_scope_bits_t = 4;
-pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE:
-    iree_hal_access_scope_bits_t = 8;
-pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_TRANSFER_READ:
-    iree_hal_access_scope_bits_t = 16;
-pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_TRANSFER_WRITE:
-    iree_hal_access_scope_bits_t = 32;
-pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_HOST_READ:
-    iree_hal_access_scope_bits_t = 64;
-pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_HOST_WRITE:
-    iree_hal_access_scope_bits_t = 128;
-pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_MEMORY_READ:
-    iree_hal_access_scope_bits_t = 256;
-pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_MEMORY_WRITE:
-    iree_hal_access_scope_bits_t = 512;
+pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_INDIRECT_COMMAND_READ: iree_hal_access_scope_bits_t = 1;
+pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_CONSTANT_READ: iree_hal_access_scope_bits_t = 2;
+pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_DISPATCH_READ: iree_hal_access_scope_bits_t = 4;
+pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE: iree_hal_access_scope_bits_t = 8;
+pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_TRANSFER_READ: iree_hal_access_scope_bits_t = 16;
+pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_TRANSFER_WRITE: iree_hal_access_scope_bits_t = 32;
+pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_HOST_READ: iree_hal_access_scope_bits_t = 64;
+pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_HOST_WRITE: iree_hal_access_scope_bits_t = 128;
+pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_MEMORY_READ: iree_hal_access_scope_bits_t = 256;
+pub const iree_hal_access_scope_bits_t_IREE_HAL_ACCESS_SCOPE_MEMORY_WRITE: iree_hal_access_scope_bits_t = 512;
 pub type iree_hal_access_scope_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_access_scope_t = u32;
 #[repr(C)]
@@ -3188,8 +3227,7 @@ impl Default for iree_hal_buffer_barrier_t {
     }
 }
 pub type iree_hal_memory_advise_flags_t = u64;
-pub const iree_hal_memory_advise_flag_bits_t_IREE_HAL_MEMORY_ADVISE_FLAG_NONE:
-    iree_hal_memory_advise_flag_bits_t = 0;
+pub const iree_hal_memory_advise_flag_bits_t_IREE_HAL_MEMORY_ADVISE_FLAG_NONE: iree_hal_memory_advise_flag_bits_t = 0;
 pub type iree_hal_memory_advise_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_fill_flags_t = u64;
 pub const iree_hal_fill_flag_bits_t_IREE_HAL_FILL_FLAG_NONE: iree_hal_fill_flag_bits_t = 0;
@@ -3200,68 +3238,40 @@ pub type iree_hal_update_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_copy_flags_t = u64;
 pub const iree_hal_copy_flag_bits_t_IREE_HAL_COPY_FLAG_NONE: iree_hal_copy_flag_bits_t = 0;
 pub type iree_hal_copy_flag_bits_t = ::std::os::raw::c_uint;
-pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_ALL_GATHER:
-    iree_hal_collective_kind_e = 0;
-pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_ALL_REDUCE:
-    iree_hal_collective_kind_e = 1;
-pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_ALL_TO_ALL:
-    iree_hal_collective_kind_e = 2;
-pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_BROADCAST:
-    iree_hal_collective_kind_e = 3;
-pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_REDUCE: iree_hal_collective_kind_e =
-    4;
-pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_REDUCE_SCATTER:
-    iree_hal_collective_kind_e = 5;
+pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_ALL_GATHER: iree_hal_collective_kind_e = 0;
+pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_ALL_REDUCE: iree_hal_collective_kind_e = 1;
+pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_ALL_TO_ALL: iree_hal_collective_kind_e = 2;
+pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_BROADCAST: iree_hal_collective_kind_e = 3;
+pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_REDUCE: iree_hal_collective_kind_e = 4;
+pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_REDUCE_SCATTER: iree_hal_collective_kind_e = 5;
 pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_SEND: iree_hal_collective_kind_e = 6;
 pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_RECV: iree_hal_collective_kind_e = 7;
-pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_SEND_RECV:
-    iree_hal_collective_kind_e = 8;
-pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_MAX_VALUE:
-    iree_hal_collective_kind_e = 8;
+pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_SEND_RECV: iree_hal_collective_kind_e = 8;
+pub const iree_hal_collective_kind_e_IREE_HAL_COLLECTIVE_KIND_MAX_VALUE: iree_hal_collective_kind_e = 8;
 pub type iree_hal_collective_kind_e = ::std::os::raw::c_uint;
 pub type iree_hal_collective_kind_t = u8;
-pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_NONE:
-    iree_hal_collective_reduction_e = 0;
-pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_SUM:
-    iree_hal_collective_reduction_e = 1;
-pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_PRODUCT:
-    iree_hal_collective_reduction_e = 2;
-pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_MINIMUM:
-    iree_hal_collective_reduction_e = 3;
-pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_MAXIMUM:
-    iree_hal_collective_reduction_e = 4;
-pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_AVERAGE:
-    iree_hal_collective_reduction_e = 5;
-pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_MAX_VALUE:
-    iree_hal_collective_reduction_e = 5;
+pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_NONE: iree_hal_collective_reduction_e = 0;
+pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_SUM: iree_hal_collective_reduction_e = 1;
+pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_PRODUCT: iree_hal_collective_reduction_e = 2;
+pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_MINIMUM: iree_hal_collective_reduction_e = 3;
+pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_MAXIMUM: iree_hal_collective_reduction_e = 4;
+pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_AVERAGE: iree_hal_collective_reduction_e = 5;
+pub const iree_hal_collective_reduction_e_IREE_HAL_COLLECTIVE_REDUCTION_MAX_VALUE: iree_hal_collective_reduction_e = 5;
 pub type iree_hal_collective_reduction_e = ::std::os::raw::c_uint;
 pub type iree_hal_collective_reduction_t = u8;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_SINT_8:
-    iree_hal_collective_element_type_e = 0;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_UINT_8:
-    iree_hal_collective_element_type_e = 1;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_SINT_16:
-    iree_hal_collective_element_type_e = 2;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_UINT_16:
-    iree_hal_collective_element_type_e = 3;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_SINT_32:
-    iree_hal_collective_element_type_e = 4;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_UINT_32:
-    iree_hal_collective_element_type_e = 5;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_SINT_64:
-    iree_hal_collective_element_type_e = 6;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_UINT_64:
-    iree_hal_collective_element_type_e = 7;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_FLOAT_16:
-    iree_hal_collective_element_type_e = 8;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_FLOAT_32:
-    iree_hal_collective_element_type_e = 9;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_FLOAT_64:
-    iree_hal_collective_element_type_e = 10;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_BFLOAT_16:
-    iree_hal_collective_element_type_e = 11;
-pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_MAX_VALUE:
-    iree_hal_collective_element_type_e = 11;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_SINT_8: iree_hal_collective_element_type_e = 0;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_UINT_8: iree_hal_collective_element_type_e = 1;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_SINT_16: iree_hal_collective_element_type_e = 2;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_UINT_16: iree_hal_collective_element_type_e = 3;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_SINT_32: iree_hal_collective_element_type_e = 4;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_UINT_32: iree_hal_collective_element_type_e = 5;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_SINT_64: iree_hal_collective_element_type_e = 6;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_UINT_64: iree_hal_collective_element_type_e = 7;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_FLOAT_16: iree_hal_collective_element_type_e = 8;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_FLOAT_32: iree_hal_collective_element_type_e = 9;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_FLOAT_64: iree_hal_collective_element_type_e = 10;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_BFLOAT_16: iree_hal_collective_element_type_e = 11;
+pub const iree_hal_collective_element_type_e_IREE_HAL_COLLECTIVE_ELEMENT_TYPE_MAX_VALUE: iree_hal_collective_element_type_e = 11;
 pub type iree_hal_collective_element_type_e = ::std::os::raw::c_uint;
 pub type iree_hal_collective_element_type_t = u8;
 #[repr(C)]
@@ -3316,22 +3326,14 @@ impl Default for iree_hal_dispatch_config_t {
     }
 }
 pub type iree_hal_dispatch_flags_t = u64;
-pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_NONE: iree_hal_dispatch_flag_bits_t =
-    0;
-pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_DYNAMIC_INDIRECT_PARAMETERS:
-    iree_hal_dispatch_flag_bits_t = 1;
-pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_STATIC_INDIRECT_PARAMETERS:
-    iree_hal_dispatch_flag_bits_t = 2;
-pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_CUSTOM_DIRECT_ARGUMENTS:
-    iree_hal_dispatch_flag_bits_t = 4;
-pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_DYNAMIC_INDIRECT_ARGUMENTS:
-    iree_hal_dispatch_flag_bits_t = 8;
-pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_STATIC_INDIRECT_ARGUMENTS:
-    iree_hal_dispatch_flag_bits_t = 16;
-pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_ALLOW_INLINE_EXECUTION:
-    iree_hal_dispatch_flag_bits_t = 32;
-pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_BORROW_RESOURCE_LIFETIMES:
-    iree_hal_dispatch_flag_bits_t = 64;
+pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_NONE: iree_hal_dispatch_flag_bits_t = 0;
+pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_DYNAMIC_INDIRECT_PARAMETERS: iree_hal_dispatch_flag_bits_t = 1;
+pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_STATIC_INDIRECT_PARAMETERS: iree_hal_dispatch_flag_bits_t = 2;
+pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_CUSTOM_DIRECT_ARGUMENTS: iree_hal_dispatch_flag_bits_t = 4;
+pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_DYNAMIC_INDIRECT_ARGUMENTS: iree_hal_dispatch_flag_bits_t = 8;
+pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_STATIC_INDIRECT_ARGUMENTS: iree_hal_dispatch_flag_bits_t = 16;
+pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_ALLOW_INLINE_EXECUTION: iree_hal_dispatch_flag_bits_t = 32;
+pub const iree_hal_dispatch_flag_bits_t_IREE_HAL_DISPATCH_FLAG_BORROW_RESOURCE_LIFETIMES: iree_hal_dispatch_flag_bits_t = 64;
 pub type iree_hal_dispatch_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -3444,10 +3446,14 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_command_buffer_retain(command_buffer: *mut iree_hal_command_buffer_t);
+    pub fn iree_hal_command_buffer_retain(
+        command_buffer: *mut iree_hal_command_buffer_t,
+    );
 }
 unsafe extern "C" {
-    pub fn iree_hal_command_buffer_release(command_buffer: *mut iree_hal_command_buffer_t);
+    pub fn iree_hal_command_buffer_release(
+        command_buffer: *mut iree_hal_command_buffer_t,
+    );
 }
 unsafe extern "C" {
     pub fn iree_hal_command_buffer_mode(
@@ -3606,12 +3612,9 @@ unsafe extern "C" {
         binding_table: iree_hal_buffer_binding_table_t,
     ) -> iree_status_t;
 }
-pub const iree_hal_transfer_command_type_t_IREE_HAL_TRANSFER_COMMAND_TYPE_FILL:
-    iree_hal_transfer_command_type_t = 0;
-pub const iree_hal_transfer_command_type_t_IREE_HAL_TRANSFER_COMMAND_TYPE_UPDATE:
-    iree_hal_transfer_command_type_t = 1;
-pub const iree_hal_transfer_command_type_t_IREE_HAL_TRANSFER_COMMAND_TYPE_COPY:
-    iree_hal_transfer_command_type_t = 2;
+pub const iree_hal_transfer_command_type_t_IREE_HAL_TRANSFER_COMMAND_TYPE_FILL: iree_hal_transfer_command_type_t = 0;
+pub const iree_hal_transfer_command_type_t_IREE_HAL_TRANSFER_COMMAND_TYPE_UPDATE: iree_hal_transfer_command_type_t = 1;
+pub const iree_hal_transfer_command_type_t_IREE_HAL_TRANSFER_COMMAND_TYPE_COPY: iree_hal_transfer_command_type_t = 2;
 pub type iree_hal_transfer_command_type_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -3711,13 +3714,18 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_hal_command_buffer_vtable_t {
-    pub destroy:
-        ::std::option::Option<unsafe extern "C" fn(command_buffer: *mut iree_hal_command_buffer_t)>,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(command_buffer: *mut iree_hal_command_buffer_t),
+    >,
     pub begin: ::std::option::Option<
-        unsafe extern "C" fn(command_buffer: *mut iree_hal_command_buffer_t) -> iree_status_t,
+        unsafe extern "C" fn(
+            command_buffer: *mut iree_hal_command_buffer_t,
+        ) -> iree_status_t,
     >,
     pub end: ::std::option::Option<
-        unsafe extern "C" fn(command_buffer: *mut iree_hal_command_buffer_t) -> iree_status_t,
+        unsafe extern "C" fn(
+            command_buffer: *mut iree_hal_command_buffer_t,
+        ) -> iree_status_t,
     >,
     pub begin_debug_group: ::std::option::Option<
         unsafe extern "C" fn(
@@ -3728,7 +3736,9 @@ pub struct iree_hal_command_buffer_vtable_t {
         ) -> iree_status_t,
     >,
     pub end_debug_group: ::std::option::Option<
-        unsafe extern "C" fn(command_buffer: *mut iree_hal_command_buffer_t) -> iree_status_t,
+        unsafe extern "C" fn(
+            command_buffer: *mut iree_hal_command_buffer_t,
+        ) -> iree_status_t,
     >,
     pub execution_barrier: ::std::option::Option<
         unsafe extern "C" fn(
@@ -3879,15 +3889,17 @@ unsafe extern "C" {
     );
 }
 unsafe extern "C" {
-    pub fn iree_hal_command_buffer_destroy(command_buffer: *mut iree_hal_command_buffer_t);
+    pub fn iree_hal_command_buffer_destroy(
+        command_buffer: *mut iree_hal_command_buffer_t,
+    );
 }
-pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ALIAS_PROVIDED_DATA : iree_hal_executable_caching_mode_bits_t = 1 ;
-pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ALLOW_PERSISTENT_CACHING : iree_hal_executable_caching_mode_bits_t = 2 ;
-pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ALLOW_OPTIMIZATION : iree_hal_executable_caching_mode_bits_t = 4 ;
-pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ENABLE_DEBUGGING : iree_hal_executable_caching_mode_bits_t = 8 ;
-pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ENABLE_COVERAGE : iree_hal_executable_caching_mode_bits_t = 16 ;
-pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ENABLE_PROFILING : iree_hal_executable_caching_mode_bits_t = 32 ;
-pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_DISABLE_VERIFICATION : iree_hal_executable_caching_mode_bits_t = 64 ;
+pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ALIAS_PROVIDED_DATA: iree_hal_executable_caching_mode_bits_t = 1;
+pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ALLOW_PERSISTENT_CACHING: iree_hal_executable_caching_mode_bits_t = 2;
+pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ALLOW_OPTIMIZATION: iree_hal_executable_caching_mode_bits_t = 4;
+pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ENABLE_DEBUGGING: iree_hal_executable_caching_mode_bits_t = 8;
+pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ENABLE_COVERAGE: iree_hal_executable_caching_mode_bits_t = 16;
+pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_ENABLE_PROFILING: iree_hal_executable_caching_mode_bits_t = 32;
+pub const iree_hal_executable_caching_mode_bits_t_IREE_HAL_EXECUTABLE_CACHING_MODE_DISABLE_VERIFICATION: iree_hal_executable_caching_mode_bits_t = 64;
 pub type iree_hal_executable_caching_mode_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_executable_caching_mode_t = u32;
 #[repr(C)]
@@ -3927,10 +3939,14 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_executable_cache_retain(executable_cache: *mut iree_hal_executable_cache_t);
+    pub fn iree_hal_executable_cache_retain(
+        executable_cache: *mut iree_hal_executable_cache_t,
+    );
 }
 unsafe extern "C" {
-    pub fn iree_hal_executable_cache_release(executable_cache: *mut iree_hal_executable_cache_t);
+    pub fn iree_hal_executable_cache_release(
+        executable_cache: *mut iree_hal_executable_cache_t,
+    );
 }
 unsafe extern "C" {
     pub fn iree_hal_executable_cache_infer_format(
@@ -3988,13 +4004,13 @@ pub struct iree_hal_executable_cache_vtable_t {
     >,
 }
 unsafe extern "C" {
-    pub fn iree_hal_executable_cache_destroy(executable_cache: *mut iree_hal_executable_cache_t);
+    pub fn iree_hal_executable_cache_destroy(
+        executable_cache: *mut iree_hal_executable_cache_t,
+    );
 }
 pub const iree_async_causal_domain_e_IREE_ASYNC_CAUSAL_DOMAIN_QUEUE: iree_async_causal_domain_e = 0;
-pub const iree_async_causal_domain_e_IREE_ASYNC_CAUSAL_DOMAIN_COLLECTIVE:
-    iree_async_causal_domain_e = 1;
-pub const iree_async_causal_domain_e_IREE_ASYNC_CAUSAL_DOMAIN_EPILOGUE: iree_async_causal_domain_e =
-    2;
+pub const iree_async_causal_domain_e_IREE_ASYNC_CAUSAL_DOMAIN_COLLECTIVE: iree_async_causal_domain_e = 1;
+pub const iree_async_causal_domain_e_IREE_ASYNC_CAUSAL_DOMAIN_EPILOGUE: iree_async_causal_domain_e = 2;
 pub const iree_async_causal_domain_e_IREE_ASYNC_CAUSAL_DOMAIN_HOST: iree_async_causal_domain_e = 3;
 pub type iree_async_causal_domain_e = ::std::os::raw::c_uint;
 pub type iree_async_causal_domain_t = u8;
@@ -4027,16 +4043,14 @@ pub struct iree_async_single_frontier_t {
     pub entries: [iree_async_frontier_entry_t; 1usize],
 }
 unsafe extern "C" {
-    pub fn iree_async_frontier_validate(frontier: *const iree_async_frontier_t) -> iree_status_t;
+    pub fn iree_async_frontier_validate(
+        frontier: *const iree_async_frontier_t,
+    ) -> iree_status_t;
 }
-pub const iree_async_frontier_comparison_e_IREE_ASYNC_FRONTIER_EQUAL:
-    iree_async_frontier_comparison_e = 0;
-pub const iree_async_frontier_comparison_e_IREE_ASYNC_FRONTIER_BEFORE:
-    iree_async_frontier_comparison_e = 1;
-pub const iree_async_frontier_comparison_e_IREE_ASYNC_FRONTIER_AFTER:
-    iree_async_frontier_comparison_e = 2;
-pub const iree_async_frontier_comparison_e_IREE_ASYNC_FRONTIER_CONCURRENT:
-    iree_async_frontier_comparison_e = 3;
+pub const iree_async_frontier_comparison_e_IREE_ASYNC_FRONTIER_EQUAL: iree_async_frontier_comparison_e = 0;
+pub const iree_async_frontier_comparison_e_IREE_ASYNC_FRONTIER_BEFORE: iree_async_frontier_comparison_e = 1;
+pub const iree_async_frontier_comparison_e_IREE_ASYNC_FRONTIER_AFTER: iree_async_frontier_comparison_e = 2;
+pub const iree_async_frontier_comparison_e_IREE_ASYNC_FRONTIER_CONCURRENT: iree_async_frontier_comparison_e = 3;
 pub type iree_async_frontier_comparison_e = ::std::os::raw::c_uint;
 pub type iree_async_frontier_comparison_t = u8;
 unsafe extern "C" {
@@ -4080,12 +4094,9 @@ unsafe extern "C" {
 pub struct iree_async_operation_pool_t {
     _unused: [u8; 0],
 }
-pub const iree_async_completion_flag_bits_e_IREE_ASYNC_COMPLETION_FLAG_NONE:
-    iree_async_completion_flag_bits_e = 0;
-pub const iree_async_completion_flag_bits_e_IREE_ASYNC_COMPLETION_FLAG_MORE:
-    iree_async_completion_flag_bits_e = 1;
-pub const iree_async_completion_flag_bits_e_IREE_ASYNC_COMPLETION_FLAG_ZERO_COPY_ACHIEVED:
-    iree_async_completion_flag_bits_e = 2;
+pub const iree_async_completion_flag_bits_e_IREE_ASYNC_COMPLETION_FLAG_NONE: iree_async_completion_flag_bits_e = 0;
+pub const iree_async_completion_flag_bits_e_IREE_ASYNC_COMPLETION_FLAG_MORE: iree_async_completion_flag_bits_e = 1;
+pub const iree_async_completion_flag_bits_e_IREE_ASYNC_COMPLETION_FLAG_ZERO_COPY_ACHIEVED: iree_async_completion_flag_bits_e = 2;
 pub type iree_async_completion_flag_bits_e = ::std::os::raw::c_uint;
 pub type iree_async_completion_flags_t = u32;
 pub type iree_async_completion_fn_t = ::std::option::Option<
@@ -4096,62 +4107,35 @@ pub type iree_async_completion_fn_t = ::std::option::Option<
         flags: iree_async_completion_flags_t,
     ),
 >;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_NOP: iree_async_operation_type_e =
-    0;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_TIMER: iree_async_operation_type_e =
-    1;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_EVENT_WAIT:
-    iree_async_operation_type_e = 2;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SEMAPHORE_WAIT:
-    iree_async_operation_type_e = 3;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SEMAPHORE_SIGNAL:
-    iree_async_operation_type_e = 4;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SEQUENCE:
-    iree_async_operation_type_e = 5;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_ACCEPT:
-    iree_async_operation_type_e = 6;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_CONNECT:
-    iree_async_operation_type_e = 7;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_RECV:
-    iree_async_operation_type_e = 8;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_RECV_POOL:
-    iree_async_operation_type_e = 9;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_SEND:
-    iree_async_operation_type_e = 10;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_SENDTO:
-    iree_async_operation_type_e = 11;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_RECVFROM:
-    iree_async_operation_type_e = 12;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_CLOSE:
-    iree_async_operation_type_e = 13;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FILE_OPEN:
-    iree_async_operation_type_e = 14;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FILE_READ:
-    iree_async_operation_type_e = 15;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FILE_WRITE:
-    iree_async_operation_type_e = 16;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FILE_CLOSE:
-    iree_async_operation_type_e = 17;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FUTEX_WAIT:
-    iree_async_operation_type_e = 18;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FUTEX_WAKE:
-    iree_async_operation_type_e = 19;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_NOTIFICATION_WAIT:
-    iree_async_operation_type_e = 20;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_NOTIFICATION_SIGNAL:
-    iree_async_operation_type_e = 21;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_HANDLE_POLL:
-    iree_async_operation_type_e = 22;
-pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_MESSAGE:
-    iree_async_operation_type_e = 23;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_NOP: iree_async_operation_type_e = 0;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_TIMER: iree_async_operation_type_e = 1;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_EVENT_WAIT: iree_async_operation_type_e = 2;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SEMAPHORE_WAIT: iree_async_operation_type_e = 3;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SEMAPHORE_SIGNAL: iree_async_operation_type_e = 4;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SEQUENCE: iree_async_operation_type_e = 5;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_ACCEPT: iree_async_operation_type_e = 6;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_CONNECT: iree_async_operation_type_e = 7;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_RECV: iree_async_operation_type_e = 8;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_RECV_POOL: iree_async_operation_type_e = 9;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_SEND: iree_async_operation_type_e = 10;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_SENDTO: iree_async_operation_type_e = 11;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_RECVFROM: iree_async_operation_type_e = 12;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_SOCKET_CLOSE: iree_async_operation_type_e = 13;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FILE_OPEN: iree_async_operation_type_e = 14;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FILE_READ: iree_async_operation_type_e = 15;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FILE_WRITE: iree_async_operation_type_e = 16;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FILE_CLOSE: iree_async_operation_type_e = 17;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FUTEX_WAIT: iree_async_operation_type_e = 18;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_FUTEX_WAKE: iree_async_operation_type_e = 19;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_NOTIFICATION_WAIT: iree_async_operation_type_e = 20;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_NOTIFICATION_SIGNAL: iree_async_operation_type_e = 21;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_HANDLE_POLL: iree_async_operation_type_e = 22;
+pub const iree_async_operation_type_e_IREE_ASYNC_OPERATION_TYPE_MESSAGE: iree_async_operation_type_e = 23;
 pub type iree_async_operation_type_e = ::std::os::raw::c_uint;
 pub type iree_async_operation_type_t = u8;
-pub const iree_async_operation_flag_bits_e_IREE_ASYNC_OPERATION_FLAG_NONE:
-    iree_async_operation_flag_bits_e = 0;
-pub const iree_async_operation_flag_bits_e_IREE_ASYNC_OPERATION_FLAG_MULTISHOT:
-    iree_async_operation_flag_bits_e = 1;
-pub const iree_async_operation_flag_bits_e_IREE_ASYNC_OPERATION_FLAG_LINKED:
-    iree_async_operation_flag_bits_e = 2;
+pub const iree_async_operation_flag_bits_e_IREE_ASYNC_OPERATION_FLAG_NONE: iree_async_operation_flag_bits_e = 0;
+pub const iree_async_operation_flag_bits_e_IREE_ASYNC_OPERATION_FLAG_MULTISHOT: iree_async_operation_flag_bits_e = 1;
+pub const iree_async_operation_flag_bits_e_IREE_ASYNC_OPERATION_FLAG_LINKED: iree_async_operation_flag_bits_e = 2;
 pub type iree_async_operation_flag_bits_e = ::std::os::raw::c_uint;
 pub type iree_async_operation_flags_t = u32;
 pub const iree_async_wait_mode_e_IREE_ASYNC_WAIT_MODE_ALL: iree_async_wait_mode_e = 0;
@@ -4204,15 +4188,14 @@ unsafe extern "C" {
     pub fn iree_async_operation_retain_resources(operation: *mut iree_async_operation_t);
 }
 unsafe extern "C" {
-    pub fn iree_async_operation_release_resources(operation: *mut iree_async_operation_t);
+    pub fn iree_async_operation_release_resources(
+        operation: *mut iree_async_operation_t,
+    );
 }
-pub const iree_async_primitive_type_e_IREE_ASYNC_PRIMITIVE_TYPE_NONE: iree_async_primitive_type_e =
-    0;
+pub const iree_async_primitive_type_e_IREE_ASYNC_PRIMITIVE_TYPE_NONE: iree_async_primitive_type_e = 0;
 pub const iree_async_primitive_type_e_IREE_ASYNC_PRIMITIVE_TYPE_FD: iree_async_primitive_type_e = 1;
-pub const iree_async_primitive_type_e_IREE_ASYNC_PRIMITIVE_TYPE_WIN32_HANDLE:
-    iree_async_primitive_type_e = 2;
-pub const iree_async_primitive_type_e_IREE_ASYNC_PRIMITIVE_TYPE_MACH_PORT:
-    iree_async_primitive_type_e = 3;
+pub const iree_async_primitive_type_e_IREE_ASYNC_PRIMITIVE_TYPE_WIN32_HANDLE: iree_async_primitive_type_e = 2;
+pub const iree_async_primitive_type_e_IREE_ASYNC_PRIMITIVE_TYPE_MACH_PORT: iree_async_primitive_type_e = 3;
 pub type iree_async_primitive_type_e = ::std::os::raw::c_uint;
 pub type iree_async_primitive_type_t = u8;
 #[repr(C)]
@@ -4353,10 +4336,12 @@ impl Default for iree_async_semaphore_link_t {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_async_semaphore_vtable_t {
-    pub destroy:
-        ::std::option::Option<unsafe extern "C" fn(semaphore: *mut iree_async_semaphore_t)>,
-    pub query:
-        ::std::option::Option<unsafe extern "C" fn(semaphore: *mut iree_async_semaphore_t) -> u64>,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(semaphore: *mut iree_async_semaphore_t),
+    >,
+    pub query: ::std::option::Option<
+        unsafe extern "C" fn(semaphore: *mut iree_async_semaphore_t) -> u64,
+    >,
     pub signal: ::std::option::Option<
         unsafe extern "C" fn(
             semaphore: *mut iree_async_semaphore_t,
@@ -4431,7 +4416,10 @@ unsafe extern "C" {
     ) -> u8;
 }
 unsafe extern "C" {
-    pub fn iree_async_semaphore_fail(semaphore: *mut iree_async_semaphore_t, status: iree_status_t);
+    pub fn iree_async_semaphore_fail(
+        semaphore: *mut iree_async_semaphore_t,
+        status: iree_status_t,
+    );
 }
 unsafe extern "C" {
     pub fn iree_async_semaphore_acquire_timepoint(
@@ -4550,39 +4538,24 @@ unsafe extern "C" {
         out_fence: *mut iree_async_primitive_t,
     ) -> iree_status_t;
 }
-pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_NONE:
-    iree_hal_semaphore_flag_bits_t = 0;
-pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_DEVICE_LOCAL:
-    iree_hal_semaphore_flag_bits_t = 1;
-pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_HOST_INTERRUPT:
-    iree_hal_semaphore_flag_bits_t = 2;
-pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_EXPORTABLE:
-    iree_hal_semaphore_flag_bits_t = 4;
-pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_EXPORTABLE_TIMEPOINTS:
-    iree_hal_semaphore_flag_bits_t = 8;
-pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_SINGLE_PRODUCER:
-    iree_hal_semaphore_flag_bits_t = 16;
-pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_DEFAULT:
-    iree_hal_semaphore_flag_bits_t = 10;
+pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_NONE: iree_hal_semaphore_flag_bits_t = 0;
+pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_DEVICE_LOCAL: iree_hal_semaphore_flag_bits_t = 1;
+pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_HOST_INTERRUPT: iree_hal_semaphore_flag_bits_t = 2;
+pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_EXPORTABLE: iree_hal_semaphore_flag_bits_t = 4;
+pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_EXPORTABLE_TIMEPOINTS: iree_hal_semaphore_flag_bits_t = 8;
+pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_SINGLE_PRODUCER: iree_hal_semaphore_flag_bits_t = 16;
+pub const iree_hal_semaphore_flag_bits_t_IREE_HAL_SEMAPHORE_FLAG_DEFAULT: iree_hal_semaphore_flag_bits_t = 10;
 pub type iree_hal_semaphore_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_semaphore_flags_t = u64;
 pub type iree_hal_semaphore_compatibility_t = u32;
-pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_NONE:
-    iree_hal_semaphore_compatibility_bits_t = 0;
-pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_HOST_WAIT:
-    iree_hal_semaphore_compatibility_bits_t = 1;
-pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_DEVICE_WAIT:
-    iree_hal_semaphore_compatibility_bits_t = 2;
-pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_HOST_SIGNAL:
-    iree_hal_semaphore_compatibility_bits_t = 4;
-pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_DEVICE_SIGNAL:
-    iree_hal_semaphore_compatibility_bits_t = 8;
-pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_HOST_ONLY:
-    iree_hal_semaphore_compatibility_bits_t = 5;
-pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_DEVICE_ONLY:
-    iree_hal_semaphore_compatibility_bits_t = 10;
-pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_ALL:
-    iree_hal_semaphore_compatibility_bits_t = 15;
+pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_NONE: iree_hal_semaphore_compatibility_bits_t = 0;
+pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_HOST_WAIT: iree_hal_semaphore_compatibility_bits_t = 1;
+pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_DEVICE_WAIT: iree_hal_semaphore_compatibility_bits_t = 2;
+pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_HOST_SIGNAL: iree_hal_semaphore_compatibility_bits_t = 4;
+pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_DEVICE_SIGNAL: iree_hal_semaphore_compatibility_bits_t = 8;
+pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_HOST_ONLY: iree_hal_semaphore_compatibility_bits_t = 5;
+pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_DEVICE_ONLY: iree_hal_semaphore_compatibility_bits_t = 10;
+pub const iree_hal_semaphore_compatibility_bits_t_IREE_HAL_SEMAPHORE_COMPATIBILITY_ALL: iree_hal_semaphore_compatibility_bits_t = 15;
 pub type iree_hal_semaphore_compatibility_bits_t = ::std::os::raw::c_uint;
 unsafe extern "C" {
     pub fn iree_hal_semaphore_compatibility_parse(
@@ -4596,18 +4569,13 @@ unsafe extern "C" {
         out_temp: *mut iree_bitfield_string_temp_t,
     ) -> iree_string_view_t;
 }
-pub const iree_hal_external_timepoint_type_e_IREE_HAL_EXTERNAL_TIMEPOINT_TYPE_NONE:
-    iree_hal_external_timepoint_type_e = 0;
-pub const iree_hal_external_timepoint_type_e_IREE_HAL_EXTERNAL_TIMEPOINT_TYPE_ASYNC_PRIMITIVE:
-    iree_hal_external_timepoint_type_e = 1;
-pub const iree_hal_external_timepoint_type_e_IREE_HAL_EXTERNAL_TIMEPOINT_TYPE_CUDA_EVENT:
-    iree_hal_external_timepoint_type_e = 2;
-pub const iree_hal_external_timepoint_type_e_IREE_HAL_EXTERNAL_TIMEPOINT_TYPE_HIP_EVENT:
-    iree_hal_external_timepoint_type_e = 3;
+pub const iree_hal_external_timepoint_type_e_IREE_HAL_EXTERNAL_TIMEPOINT_TYPE_NONE: iree_hal_external_timepoint_type_e = 0;
+pub const iree_hal_external_timepoint_type_e_IREE_HAL_EXTERNAL_TIMEPOINT_TYPE_ASYNC_PRIMITIVE: iree_hal_external_timepoint_type_e = 1;
+pub const iree_hal_external_timepoint_type_e_IREE_HAL_EXTERNAL_TIMEPOINT_TYPE_CUDA_EVENT: iree_hal_external_timepoint_type_e = 2;
+pub const iree_hal_external_timepoint_type_e_IREE_HAL_EXTERNAL_TIMEPOINT_TYPE_HIP_EVENT: iree_hal_external_timepoint_type_e = 3;
 pub type iree_hal_external_timepoint_type_e = ::std::os::raw::c_uint;
 pub use self::iree_hal_external_timepoint_type_e as iree_hal_external_timepoint_type_t;
-pub const iree_hal_external_timepoint_flag_bits_t_IREE_HAL_EXTERNAL_TIMEPOINT_FLAG_NONE:
-    iree_hal_external_timepoint_flag_bits_t = 0;
+pub const iree_hal_external_timepoint_flag_bits_t_IREE_HAL_EXTERNAL_TIMEPOINT_FLAG_NONE: iree_hal_external_timepoint_flag_bits_t = 0;
 pub type iree_hal_external_timepoint_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_external_timepoint_flags_t = u32;
 #[repr(C)]
@@ -4677,7 +4645,10 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_semaphore_fail(semaphore: *mut iree_hal_semaphore_t, status: iree_status_t);
+    pub fn iree_hal_semaphore_fail(
+        semaphore: *mut iree_hal_semaphore_t,
+        status: iree_status_t,
+    );
 }
 unsafe extern "C" {
     pub fn iree_hal_semaphore_wait(
@@ -4747,7 +4718,9 @@ unsafe extern "C" {
     );
 }
 unsafe extern "C" {
-    pub fn iree_hal_semaphore_list_poll(semaphore_list: iree_hal_semaphore_list_t) -> bool;
+    pub fn iree_hal_semaphore_list_poll(
+        semaphore_list: iree_hal_semaphore_list_t,
+    ) -> bool;
 }
 unsafe extern "C" {
     pub fn iree_hal_semaphore_list_signal(
@@ -4855,11 +4828,14 @@ unsafe extern "C" {
     pub fn iree_hal_fence_release(fence: *mut iree_hal_fence_t);
 }
 unsafe extern "C" {
-    pub fn iree_hal_fence_semaphore_list(fence: *mut iree_hal_fence_t)
-    -> iree_hal_semaphore_list_t;
+    pub fn iree_hal_fence_semaphore_list(
+        fence: *mut iree_hal_fence_t,
+    ) -> iree_hal_semaphore_list_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_fence_timepoint_count(fence: *const iree_hal_fence_t) -> iree_host_size_t;
+    pub fn iree_hal_fence_timepoint_count(
+        fence: *const iree_hal_fence_t,
+    ) -> iree_host_size_t;
 }
 unsafe extern "C" {
     pub fn iree_hal_fence_insert(
@@ -4881,7 +4857,10 @@ unsafe extern "C" {
     pub fn iree_hal_fence_signal(fence: *mut iree_hal_fence_t) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_fence_fail(fence: *mut iree_hal_fence_t, signal_status: iree_status_t);
+    pub fn iree_hal_fence_fail(
+        fence: *mut iree_hal_fence_t,
+        signal_status: iree_status_t,
+    );
 }
 unsafe extern "C" {
     pub fn iree_hal_fence_wait(
@@ -4910,8 +4889,7 @@ pub const iree_io_file_mode_bits_t_IREE_IO_FILE_MODE_SHARE_WRITE: iree_io_file_m
 pub const iree_io_file_mode_bits_t_IREE_IO_FILE_MODE_OVERWRITE: iree_io_file_mode_bits_t = 256;
 pub const iree_io_file_mode_bits_t_IREE_IO_FILE_MODE_ASYNC: iree_io_file_mode_bits_t = 512;
 pub type iree_io_file_mode_bits_t = ::std::os::raw::c_uint;
-pub const iree_io_file_handle_type_e_IREE_IO_FILE_HANDLE_TYPE_HOST_ALLOCATION:
-    iree_io_file_handle_type_e = 0;
+pub const iree_io_file_handle_type_e_IREE_IO_FILE_HANDLE_TYPE_HOST_ALLOCATION: iree_io_file_handle_type_e = 0;
 pub const iree_io_file_handle_type_e_IREE_IO_FILE_HANDLE_TYPE_FD: iree_io_file_handle_type_e = 1;
 pub type iree_io_file_handle_type_e = ::std::os::raw::c_uint;
 pub use self::iree_io_file_handle_type_e as iree_io_file_handle_type_t;
@@ -5007,10 +4985,14 @@ unsafe extern "C" {
     ) -> iree_io_file_handle_primitive_t;
 }
 unsafe extern "C" {
-    pub fn iree_io_file_handle_flush(handle: *mut iree_io_file_handle_t) -> iree_status_t;
+    pub fn iree_io_file_handle_flush(
+        handle: *mut iree_io_file_handle_t,
+    ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_io_file_handle_uses_async_io(handle: *const iree_io_file_handle_t) -> bool;
+    pub fn iree_io_file_handle_uses_async_io(
+        handle: *const iree_io_file_handle_t,
+    ) -> bool;
 }
 unsafe extern "C" {
     pub fn iree_io_file_handle_create(
@@ -5046,16 +5028,11 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 pub type iree_io_file_mapping_flags_t = u64;
-pub const iree_io_file_mapping_flag_bits_t_IREE_IO_FILE_MAPPING_FLAG_NONE:
-    iree_io_file_mapping_flag_bits_t = 0;
-pub const iree_io_file_mapping_flag_bits_t_IREE_IO_FILE_MAPPING_FLAG_SEQUENTIAL_ACCESS:
-    iree_io_file_mapping_flag_bits_t = 1;
-pub const iree_io_file_mapping_flag_bits_t_IREE_IO_FILE_MAPPING_FLAG_LARGE_PAGES:
-    iree_io_file_mapping_flag_bits_t = 2;
-pub const iree_io_file_mapping_flag_bits_t_IREE_IO_FILE_MAPPING_FLAG_EXCLUDE_FROM_DUMPS:
-    iree_io_file_mapping_flag_bits_t = 4;
-pub const iree_io_file_mapping_flag_bits_t_IREE_IO_FILE_MAPPING_FLAG_PRIVATE:
-    iree_io_file_mapping_flag_bits_t = 8;
+pub const iree_io_file_mapping_flag_bits_t_IREE_IO_FILE_MAPPING_FLAG_NONE: iree_io_file_mapping_flag_bits_t = 0;
+pub const iree_io_file_mapping_flag_bits_t_IREE_IO_FILE_MAPPING_FLAG_SEQUENTIAL_ACCESS: iree_io_file_mapping_flag_bits_t = 1;
+pub const iree_io_file_mapping_flag_bits_t_IREE_IO_FILE_MAPPING_FLAG_LARGE_PAGES: iree_io_file_mapping_flag_bits_t = 2;
+pub const iree_io_file_mapping_flag_bits_t_IREE_IO_FILE_MAPPING_FLAG_EXCLUDE_FROM_DUMPS: iree_io_file_mapping_flag_bits_t = 4;
+pub const iree_io_file_mapping_flag_bits_t_IREE_IO_FILE_MAPPING_FLAG_PRIVATE: iree_io_file_mapping_flag_bits_t = 8;
 pub type iree_io_file_mapping_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -5080,7 +5057,9 @@ unsafe extern "C" {
     pub fn iree_io_file_mapping_release(mapping: *mut iree_io_file_mapping_t);
 }
 unsafe extern "C" {
-    pub fn iree_io_file_mapping_length(mapping: *const iree_io_file_mapping_t) -> iree_host_size_t;
+    pub fn iree_io_file_mapping_length(
+        mapping: *const iree_io_file_mapping_t,
+    ) -> iree_host_size_t;
 }
 unsafe extern "C" {
     pub fn iree_io_file_mapping_contents_ro(
@@ -5100,8 +5079,7 @@ pub struct iree_async_file_t {
 pub const iree_hal_file_mode_bits_t_IREE_HAL_FILE_MODE_OPEN: iree_hal_file_mode_bits_t = 1;
 pub type iree_hal_file_mode_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_file_mode_t = u32;
-pub const iree_hal_external_file_flag_bits_t_IREE_HAL_EXTERNAL_FILE_FLAG_NONE:
-    iree_hal_external_file_flag_bits_t = 0;
+pub const iree_hal_external_file_flag_bits_t_IREE_HAL_EXTERNAL_FILE_FLAG_NONE: iree_hal_external_file_flag_bits_t = 0;
 pub type iree_hal_external_file_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_external_file_flags_t = u32;
 #[repr(C)]
@@ -5126,16 +5104,22 @@ unsafe extern "C" {
     pub fn iree_hal_file_release(file: *mut iree_hal_file_t);
 }
 unsafe extern "C" {
-    pub fn iree_hal_file_allowed_access(file: *mut iree_hal_file_t) -> iree_hal_memory_access_t;
+    pub fn iree_hal_file_allowed_access(
+        file: *mut iree_hal_file_t,
+    ) -> iree_hal_memory_access_t;
 }
 unsafe extern "C" {
     pub fn iree_hal_file_length(file: *mut iree_hal_file_t) -> u64;
 }
 unsafe extern "C" {
-    pub fn iree_hal_file_storage_buffer(file: *mut iree_hal_file_t) -> *mut iree_hal_buffer_t;
+    pub fn iree_hal_file_storage_buffer(
+        file: *mut iree_hal_file_t,
+    ) -> *mut iree_hal_buffer_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_file_async_handle(file: *mut iree_hal_file_t) -> *mut iree_async_file_t;
+    pub fn iree_hal_file_async_handle(
+        file: *mut iree_hal_file_t,
+    ) -> *mut iree_async_file_t;
 }
 unsafe extern "C" {
     pub fn iree_hal_file_validate_access(
@@ -5171,15 +5155,18 @@ pub struct iree_hal_file_vtable_t {
     pub allowed_access: ::std::option::Option<
         unsafe extern "C" fn(file: *mut iree_hal_file_t) -> iree_hal_memory_access_t,
     >,
-    pub length: ::std::option::Option<unsafe extern "C" fn(file: *mut iree_hal_file_t) -> u64>,
+    pub length: ::std::option::Option<
+        unsafe extern "C" fn(file: *mut iree_hal_file_t) -> u64,
+    >,
     pub storage_buffer: ::std::option::Option<
         unsafe extern "C" fn(file: *mut iree_hal_file_t) -> *mut iree_hal_buffer_t,
     >,
     pub async_handle: ::std::option::Option<
         unsafe extern "C" fn(file: *mut iree_hal_file_t) -> *mut iree_async_file_t,
     >,
-    pub supports_synchronous_io:
-        ::std::option::Option<unsafe extern "C" fn(file: *mut iree_hal_file_t) -> bool>,
+    pub supports_synchronous_io: ::std::option::Option<
+        unsafe extern "C" fn(file: *mut iree_hal_file_t) -> bool,
+    >,
     pub read: ::std::option::Option<
         unsafe extern "C" fn(
             file: *mut iree_hal_file_t,
@@ -5208,16 +5195,11 @@ pub struct iree_async_notification_t {
     _unused: [u8; 0],
 }
 pub type iree_hal_pool_acquire_result_t = u32;
-pub const iree_hal_pool_acquire_result_e_IREE_HAL_POOL_ACQUIRE_OK: iree_hal_pool_acquire_result_e =
-    0;
-pub const iree_hal_pool_acquire_result_e_IREE_HAL_POOL_ACQUIRE_OK_FRESH:
-    iree_hal_pool_acquire_result_e = 1;
-pub const iree_hal_pool_acquire_result_e_IREE_HAL_POOL_ACQUIRE_OK_NEEDS_WAIT:
-    iree_hal_pool_acquire_result_e = 2;
-pub const iree_hal_pool_acquire_result_e_IREE_HAL_POOL_ACQUIRE_EXHAUSTED:
-    iree_hal_pool_acquire_result_e = 3;
-pub const iree_hal_pool_acquire_result_e_IREE_HAL_POOL_ACQUIRE_OVER_BUDGET:
-    iree_hal_pool_acquire_result_e = 4;
+pub const iree_hal_pool_acquire_result_e_IREE_HAL_POOL_ACQUIRE_OK: iree_hal_pool_acquire_result_e = 0;
+pub const iree_hal_pool_acquire_result_e_IREE_HAL_POOL_ACQUIRE_OK_FRESH: iree_hal_pool_acquire_result_e = 1;
+pub const iree_hal_pool_acquire_result_e_IREE_HAL_POOL_ACQUIRE_OK_NEEDS_WAIT: iree_hal_pool_acquire_result_e = 2;
+pub const iree_hal_pool_acquire_result_e_IREE_HAL_POOL_ACQUIRE_EXHAUSTED: iree_hal_pool_acquire_result_e = 3;
+pub const iree_hal_pool_acquire_result_e_IREE_HAL_POOL_ACQUIRE_OVER_BUDGET: iree_hal_pool_acquire_result_e = 4;
 pub type iree_hal_pool_acquire_result_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -5229,20 +5211,14 @@ pub struct iree_hal_pool_reservation_t {
     pub reserved: [u16; 3usize],
 }
 pub type iree_hal_pool_reserve_flags_t = u32;
-pub const iree_hal_pool_reserve_flag_bits_e_IREE_HAL_POOL_RESERVE_FLAG_NONE:
-    iree_hal_pool_reserve_flag_bits_e = 0;
-pub const iree_hal_pool_reserve_flag_bits_e_IREE_HAL_POOL_RESERVE_FLAG_ALLOW_WAIT_FRONTIER:
-    iree_hal_pool_reserve_flag_bits_e = 1;
-pub const iree_hal_pool_reserve_flag_bits_e_IREE_HAL_POOL_RESERVE_FLAG_DISALLOW_GROWTH:
-    iree_hal_pool_reserve_flag_bits_e = 2;
+pub const iree_hal_pool_reserve_flag_bits_e_IREE_HAL_POOL_RESERVE_FLAG_NONE: iree_hal_pool_reserve_flag_bits_e = 0;
+pub const iree_hal_pool_reserve_flag_bits_e_IREE_HAL_POOL_RESERVE_FLAG_ALLOW_WAIT_FRONTIER: iree_hal_pool_reserve_flag_bits_e = 1;
+pub const iree_hal_pool_reserve_flag_bits_e_IREE_HAL_POOL_RESERVE_FLAG_DISALLOW_GROWTH: iree_hal_pool_reserve_flag_bits_e = 2;
 pub type iree_hal_pool_reserve_flag_bits_e = ::std::os::raw::c_uint;
 pub type iree_hal_pool_acquire_flags_t = u32;
-pub const iree_hal_pool_acquire_flag_bits_e_IREE_HAL_POOL_ACQUIRE_FLAG_NONE:
-    iree_hal_pool_acquire_flag_bits_e = 0;
-pub const iree_hal_pool_acquire_flag_bits_e_IREE_HAL_POOL_ACQUIRE_FLAG_WAIT_FRONTIER_TAINTED:
-    iree_hal_pool_acquire_flag_bits_e = 1;
-pub const iree_hal_pool_acquire_flag_bits_e_IREE_HAL_POOL_ACQUIRE_FLAG_GROWTH_REQUIRED:
-    iree_hal_pool_acquire_flag_bits_e = 2;
+pub const iree_hal_pool_acquire_flag_bits_e_IREE_HAL_POOL_ACQUIRE_FLAG_NONE: iree_hal_pool_acquire_flag_bits_e = 0;
+pub const iree_hal_pool_acquire_flag_bits_e_IREE_HAL_POOL_ACQUIRE_FLAG_WAIT_FRONTIER_TAINTED: iree_hal_pool_acquire_flag_bits_e = 1;
+pub const iree_hal_pool_acquire_flag_bits_e_IREE_HAL_POOL_ACQUIRE_FLAG_GROWTH_REQUIRED: iree_hal_pool_acquire_flag_bits_e = 2;
 pub type iree_hal_pool_acquire_flag_bits_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -5261,9 +5237,8 @@ impl Default for iree_hal_pool_acquire_info_t {
     }
 }
 pub type iree_hal_pool_materialize_flags_t = u32;
-pub const iree_hal_pool_materialize_flag_bits_e_IREE_HAL_POOL_MATERIALIZE_FLAG_NONE:
-    iree_hal_pool_materialize_flag_bits_e = 0;
-pub const iree_hal_pool_materialize_flag_bits_e_IREE_HAL_POOL_MATERIALIZE_FLAG_TRANSFER_RESERVATION_OWNERSHIP : iree_hal_pool_materialize_flag_bits_e = 1 ;
+pub const iree_hal_pool_materialize_flag_bits_e_IREE_HAL_POOL_MATERIALIZE_FLAG_NONE: iree_hal_pool_materialize_flag_bits_e = 0;
+pub const iree_hal_pool_materialize_flag_bits_e_IREE_HAL_POOL_MATERIALIZE_FLAG_TRANSFER_RESERVATION_OWNERSHIP: iree_hal_pool_materialize_flag_bits_e = 1;
 pub type iree_hal_pool_materialize_flag_bits_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -5368,8 +5343,9 @@ unsafe extern "C" {
     pub fn iree_hal_pool_trim(pool: *mut iree_hal_pool_t) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_pool_notification(pool: *mut iree_hal_pool_t)
-    -> *mut iree_async_notification_t;
+    pub fn iree_hal_pool_notification(
+        pool: *mut iree_hal_pool_t,
+    ) -> *mut iree_async_notification_t;
 }
 unsafe extern "C" {
     pub fn iree_hal_pool_allocate_buffer(
@@ -5420,12 +5396,18 @@ pub struct iree_hal_pool_vtable_t {
         ),
     >,
     pub query_stats: ::std::option::Option<
-        unsafe extern "C" fn(pool: *const iree_hal_pool_t, out_stats: *mut iree_hal_pool_stats_t),
+        unsafe extern "C" fn(
+            pool: *const iree_hal_pool_t,
+            out_stats: *mut iree_hal_pool_stats_t,
+        ),
     >,
-    pub trim:
-        ::std::option::Option<unsafe extern "C" fn(pool: *mut iree_hal_pool_t) -> iree_status_t>,
+    pub trim: ::std::option::Option<
+        unsafe extern "C" fn(pool: *mut iree_hal_pool_t) -> iree_status_t,
+    >,
     pub notification: ::std::option::Option<
-        unsafe extern "C" fn(pool: *mut iree_hal_pool_t) -> *mut iree_async_notification_t,
+        unsafe extern "C" fn(
+            pool: *mut iree_hal_pool_t,
+        ) -> *mut iree_async_notification_t,
     >,
 }
 unsafe extern "C" {
@@ -5437,33 +5419,30 @@ pub struct iree_hal_profile_sink_t {
     _unused: [u8; 0],
 }
 pub type iree_hal_device_profiling_data_families_t = u64;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_NONE:
-    iree_hal_device_profiling_data_family_bits_t = 0;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS : iree_hal_device_profiling_data_family_bits_t = 1 ;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_HOST_EXECUTION_EVENTS : iree_hal_device_profiling_data_family_bits_t = 2 ;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_DEVICE_QUEUE_EVENTS : iree_hal_device_profiling_data_family_bits_t = 4 ;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS : iree_hal_device_profiling_data_family_bits_t = 8 ;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES : iree_hal_device_profiling_data_family_bits_t = 16 ;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA : iree_hal_device_profiling_data_family_bits_t = 32 ;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES : iree_hal_device_profiling_data_family_bits_t = 64 ;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_MEMORY_EVENTS : iree_hal_device_profiling_data_family_bits_t = 128 ;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_DEVICE_METRICS : iree_hal_device_profiling_data_family_bits_t = 256 ;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_COMMAND_REGION_EVENTS : iree_hal_device_profiling_data_family_bits_t = 512 ;
-pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_RANGES : iree_hal_device_profiling_data_family_bits_t = 1024 ;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_NONE: iree_hal_device_profiling_data_family_bits_t = 0;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS: iree_hal_device_profiling_data_family_bits_t = 1;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_HOST_EXECUTION_EVENTS: iree_hal_device_profiling_data_family_bits_t = 2;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_DEVICE_QUEUE_EVENTS: iree_hal_device_profiling_data_family_bits_t = 4;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS: iree_hal_device_profiling_data_family_bits_t = 8;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES: iree_hal_device_profiling_data_family_bits_t = 16;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA: iree_hal_device_profiling_data_family_bits_t = 32;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES: iree_hal_device_profiling_data_family_bits_t = 64;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_MEMORY_EVENTS: iree_hal_device_profiling_data_family_bits_t = 128;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_DEVICE_METRICS: iree_hal_device_profiling_data_family_bits_t = 256;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_COMMAND_REGION_EVENTS: iree_hal_device_profiling_data_family_bits_t = 512;
+pub const iree_hal_device_profiling_data_family_bits_t_IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_RANGES: iree_hal_device_profiling_data_family_bits_t = 1024;
 pub type iree_hal_device_profiling_data_family_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_device_profiling_flags_t = u32;
-pub const iree_hal_device_profiling_flag_bits_t_IREE_HAL_DEVICE_PROFILING_FLAG_NONE:
-    iree_hal_device_profiling_flag_bits_t = 0;
-pub const iree_hal_device_profiling_flag_bits_t_IREE_HAL_DEVICE_PROFILING_FLAG_LIGHTWEIGHT_STATISTICS : iree_hal_device_profiling_flag_bits_t = 1 ;
+pub const iree_hal_device_profiling_flag_bits_t_IREE_HAL_DEVICE_PROFILING_FLAG_NONE: iree_hal_device_profiling_flag_bits_t = 0;
+pub const iree_hal_device_profiling_flag_bits_t_IREE_HAL_DEVICE_PROFILING_FLAG_LIGHTWEIGHT_STATISTICS: iree_hal_device_profiling_flag_bits_t = 1;
 pub type iree_hal_device_profiling_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_profile_capture_filter_flags_t = u32;
-pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_NONE:
-    iree_hal_profile_capture_filter_flag_bits_t = 0;
-pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_EXECUTABLE_FUNCTION_PATTERN : iree_hal_profile_capture_filter_flag_bits_t = 1 ;
-pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_COMMAND_BUFFER_ID : iree_hal_profile_capture_filter_flag_bits_t = 2 ;
-pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_COMMAND_INDEX : iree_hal_profile_capture_filter_flag_bits_t = 4 ;
-pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_PHYSICAL_DEVICE_ORDINAL : iree_hal_profile_capture_filter_flag_bits_t = 8 ;
-pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_QUEUE_ORDINAL : iree_hal_profile_capture_filter_flag_bits_t = 16 ;
+pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_NONE: iree_hal_profile_capture_filter_flag_bits_t = 0;
+pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_EXECUTABLE_FUNCTION_PATTERN: iree_hal_profile_capture_filter_flag_bits_t = 1;
+pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_COMMAND_BUFFER_ID: iree_hal_profile_capture_filter_flag_bits_t = 2;
+pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_COMMAND_INDEX: iree_hal_profile_capture_filter_flag_bits_t = 4;
+pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_PHYSICAL_DEVICE_ORDINAL: iree_hal_profile_capture_filter_flag_bits_t = 8;
+pub const iree_hal_profile_capture_filter_flag_bits_t_IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_QUEUE_ORDINAL: iree_hal_profile_capture_filter_flag_bits_t = 16;
 pub type iree_hal_profile_capture_filter_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -5486,7 +5465,7 @@ impl Default for iree_hal_profile_capture_filter_t {
     }
 }
 pub type iree_hal_profile_counter_set_selection_flags_t = u32;
-pub const iree_hal_profile_counter_set_selection_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SET_SELECTION_FLAG_NONE : iree_hal_profile_counter_set_selection_flag_bits_t = 0 ;
+pub const iree_hal_profile_counter_set_selection_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SET_SELECTION_FLAG_NONE: iree_hal_profile_counter_set_selection_flag_bits_t = 0;
 pub type iree_hal_profile_counter_set_selection_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -5552,79 +5531,47 @@ pub struct iree_hal_topology_edge_t {
     pub lo: iree_hal_topology_edge_scheduling_word_t,
     pub hi: iree_hal_topology_edge_interop_word_t,
 }
-pub const iree_hal_topology_interop_mode_bits_t_IREE_HAL_TOPOLOGY_INTEROP_MODE_NATIVE:
-    iree_hal_topology_interop_mode_bits_t = 0;
-pub const iree_hal_topology_interop_mode_bits_t_IREE_HAL_TOPOLOGY_INTEROP_MODE_IMPORT:
-    iree_hal_topology_interop_mode_bits_t = 1;
-pub const iree_hal_topology_interop_mode_bits_t_IREE_HAL_TOPOLOGY_INTEROP_MODE_COPY:
-    iree_hal_topology_interop_mode_bits_t = 2;
-pub const iree_hal_topology_interop_mode_bits_t_IREE_HAL_TOPOLOGY_INTEROP_MODE_NONE:
-    iree_hal_topology_interop_mode_bits_t = 3;
+pub const iree_hal_topology_interop_mode_bits_t_IREE_HAL_TOPOLOGY_INTEROP_MODE_NATIVE: iree_hal_topology_interop_mode_bits_t = 0;
+pub const iree_hal_topology_interop_mode_bits_t_IREE_HAL_TOPOLOGY_INTEROP_MODE_IMPORT: iree_hal_topology_interop_mode_bits_t = 1;
+pub const iree_hal_topology_interop_mode_bits_t_IREE_HAL_TOPOLOGY_INTEROP_MODE_COPY: iree_hal_topology_interop_mode_bits_t = 2;
+pub const iree_hal_topology_interop_mode_bits_t_IREE_HAL_TOPOLOGY_INTEROP_MODE_NONE: iree_hal_topology_interop_mode_bits_t = 3;
 pub type iree_hal_topology_interop_mode_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_topology_interop_mode_t = u8;
-pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_SAME_DIE:
-    iree_hal_topology_link_class_bits_t = 0;
-pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_NVLINK_IF:
-    iree_hal_topology_link_class_bits_t = 1;
-pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_PCIE_SAME_ROOT:
-    iree_hal_topology_link_class_bits_t = 2;
-pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_PCIE_CROSS_ROOT:
-    iree_hal_topology_link_class_bits_t = 3;
-pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_HOST_STAGED:
-    iree_hal_topology_link_class_bits_t = 4;
-pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_FABRIC:
-    iree_hal_topology_link_class_bits_t = 5;
-pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_OTHER:
-    iree_hal_topology_link_class_bits_t = 6;
-pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_ISOLATED:
-    iree_hal_topology_link_class_bits_t = 7;
+pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_SAME_DIE: iree_hal_topology_link_class_bits_t = 0;
+pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_NVLINK_IF: iree_hal_topology_link_class_bits_t = 1;
+pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_PCIE_SAME_ROOT: iree_hal_topology_link_class_bits_t = 2;
+pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_PCIE_CROSS_ROOT: iree_hal_topology_link_class_bits_t = 3;
+pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_HOST_STAGED: iree_hal_topology_link_class_bits_t = 4;
+pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_FABRIC: iree_hal_topology_link_class_bits_t = 5;
+pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_OTHER: iree_hal_topology_link_class_bits_t = 6;
+pub const iree_hal_topology_link_class_bits_t_IREE_HAL_TOPOLOGY_LINK_CLASS_ISOLATED: iree_hal_topology_link_class_bits_t = 7;
 pub type iree_hal_topology_link_class_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_topology_link_class_t = u8;
-pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_NONE:
-    iree_hal_topology_handle_type_bits_t = 0;
-pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_NATIVE:
-    iree_hal_topology_handle_type_bits_t = 1;
-pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_OPAQUE_FD:
-    iree_hal_topology_handle_type_bits_t = 2;
-pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_OPAQUE_WIN32:
-    iree_hal_topology_handle_type_bits_t = 4;
-pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_DMA_BUF:
-    iree_hal_topology_handle_type_bits_t = 8;
-pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_RDMA_MR:
-    iree_hal_topology_handle_type_bits_t = 16;
-pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_SHM:
-    iree_hal_topology_handle_type_bits_t = 32;
-pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_METAL_IOSURFACE:
-    iree_hal_topology_handle_type_bits_t = 64;
-pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER : iree_hal_topology_handle_type_bits_t = 128 ;
+pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_NONE: iree_hal_topology_handle_type_bits_t = 0;
+pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_NATIVE: iree_hal_topology_handle_type_bits_t = 1;
+pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_OPAQUE_FD: iree_hal_topology_handle_type_bits_t = 2;
+pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_OPAQUE_WIN32: iree_hal_topology_handle_type_bits_t = 4;
+pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_DMA_BUF: iree_hal_topology_handle_type_bits_t = 8;
+pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_RDMA_MR: iree_hal_topology_handle_type_bits_t = 16;
+pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_SHM: iree_hal_topology_handle_type_bits_t = 32;
+pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_METAL_IOSURFACE: iree_hal_topology_handle_type_bits_t = 64;
+pub const iree_hal_topology_handle_type_bits_t_IREE_HAL_TOPOLOGY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER: iree_hal_topology_handle_type_bits_t = 128;
 pub type iree_hal_topology_handle_type_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_topology_handle_type_t = u8;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_NONE:
-    iree_hal_topology_capability_bits_t = 0;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_SAME_RUNTIME_DOMAIN:
-    iree_hal_topology_capability_bits_t = 1;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_UNIFIED_MEMORY:
-    iree_hal_topology_capability_bits_t = 2;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_PEER_COHERENT:
-    iree_hal_topology_capability_bits_t = 4;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_HOST_COHERENT:
-    iree_hal_topology_capability_bits_t = 8;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_P2P_COPY:
-    iree_hal_topology_capability_bits_t = 16;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_CONCURRENT_SAFE:
-    iree_hal_topology_capability_bits_t = 32;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_ATOMIC_DEVICE:
-    iree_hal_topology_capability_bits_t = 64;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_ATOMIC_SYSTEM:
-    iree_hal_topology_capability_bits_t = 128;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_TIMELINE_SEMAPHORE:
-    iree_hal_topology_capability_bits_t = 256;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_BINARY_SEMAPHORE_ONLY:
-    iree_hal_topology_capability_bits_t = 512;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_REMOTE_DMA:
-    iree_hal_topology_capability_bits_t = 1024;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_SHARED_VIRTUAL_ADDRESS : iree_hal_topology_capability_bits_t = 2048 ;
-pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_PEER_ACCESS_REQUIRES_GRANT : iree_hal_topology_capability_bits_t = 4096 ;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_NONE: iree_hal_topology_capability_bits_t = 0;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_SAME_RUNTIME_DOMAIN: iree_hal_topology_capability_bits_t = 1;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_UNIFIED_MEMORY: iree_hal_topology_capability_bits_t = 2;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_PEER_COHERENT: iree_hal_topology_capability_bits_t = 4;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_HOST_COHERENT: iree_hal_topology_capability_bits_t = 8;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_P2P_COPY: iree_hal_topology_capability_bits_t = 16;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_CONCURRENT_SAFE: iree_hal_topology_capability_bits_t = 32;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_ATOMIC_DEVICE: iree_hal_topology_capability_bits_t = 64;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_ATOMIC_SYSTEM: iree_hal_topology_capability_bits_t = 128;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_TIMELINE_SEMAPHORE: iree_hal_topology_capability_bits_t = 256;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_BINARY_SEMAPHORE_ONLY: iree_hal_topology_capability_bits_t = 512;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_REMOTE_DMA: iree_hal_topology_capability_bits_t = 1024;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_SHARED_VIRTUAL_ADDRESS: iree_hal_topology_capability_bits_t = 2048;
+pub const iree_hal_topology_capability_bits_t_IREE_HAL_TOPOLOGY_CAPABILITY_PEER_ACCESS_REQUIRES_GRANT: iree_hal_topology_capability_bits_t = 4096;
 pub type iree_hal_topology_capability_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_topology_capability_t = u16;
 #[repr(C)]
@@ -5671,14 +5618,10 @@ unsafe extern "C" {
 }
 pub type iree_hal_device_id_t = usize;
 pub type iree_hal_device_feature_t = u64;
-pub const iree_hal_device_feature_bits_t_IREE_HAL_DEVICE_FEATURE_NONE:
-    iree_hal_device_feature_bits_t = 0;
-pub const iree_hal_device_feature_bits_t_IREE_HAL_DEVICE_FEATURE_SUPPORTS_DEBUGGING:
-    iree_hal_device_feature_bits_t = 1;
-pub const iree_hal_device_feature_bits_t_IREE_HAL_DEVICE_FEATURE_SUPPORTS_COVERAGE:
-    iree_hal_device_feature_bits_t = 2;
-pub const iree_hal_device_feature_bits_t_IREE_HAL_DEVICE_FEATURE_SUPPORTS_PROFILING:
-    iree_hal_device_feature_bits_t = 4;
+pub const iree_hal_device_feature_bits_t_IREE_HAL_DEVICE_FEATURE_NONE: iree_hal_device_feature_bits_t = 0;
+pub const iree_hal_device_feature_bits_t_IREE_HAL_DEVICE_FEATURE_SUPPORTS_DEBUGGING: iree_hal_device_feature_bits_t = 1;
+pub const iree_hal_device_feature_bits_t_IREE_HAL_DEVICE_FEATURE_SUPPORTS_COVERAGE: iree_hal_device_feature_bits_t = 2;
+pub const iree_hal_device_feature_bits_t_IREE_HAL_DEVICE_FEATURE_SUPPORTS_PROFILING: iree_hal_device_feature_bits_t = 4;
 pub type iree_hal_device_feature_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -5727,7 +5670,7 @@ impl Default for iree_hal_device_create_params_t {
     }
 }
 pub type iree_hal_device_external_capture_flags_t = u64;
-pub const iree_hal_device_external_capture_flag_bits_t_IREE_HAL_DEVICE_EXTERNAL_CAPTURE_FLAG_NONE : iree_hal_device_external_capture_flag_bits_t = 0 ;
+pub const iree_hal_device_external_capture_flag_bits_t_IREE_HAL_DEVICE_EXTERNAL_CAPTURE_FLAG_NONE: iree_hal_device_external_capture_flag_bits_t = 0;
 pub type iree_hal_device_external_capture_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -5748,16 +5691,12 @@ impl Default for iree_hal_device_external_capture_options_t {
 }
 pub type iree_hal_alloca_flags_t = u64;
 pub const iree_hal_alloca_flag_bits_t_IREE_HAL_ALLOCA_FLAG_NONE: iree_hal_alloca_flag_bits_t = 0;
-pub const iree_hal_alloca_flag_bits_t_IREE_HAL_ALLOCA_FLAG_INDETERMINATE_LIFETIME:
-    iree_hal_alloca_flag_bits_t = 1;
-pub const iree_hal_alloca_flag_bits_t_IREE_HAL_ALLOCA_FLAG_ALLOW_POOL_WAIT_FRONTIER:
-    iree_hal_alloca_flag_bits_t = 2;
+pub const iree_hal_alloca_flag_bits_t_IREE_HAL_ALLOCA_FLAG_INDETERMINATE_LIFETIME: iree_hal_alloca_flag_bits_t = 1;
+pub const iree_hal_alloca_flag_bits_t_IREE_HAL_ALLOCA_FLAG_ALLOW_POOL_WAIT_FRONTIER: iree_hal_alloca_flag_bits_t = 2;
 pub type iree_hal_alloca_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_dealloca_flags_t = u64;
-pub const iree_hal_dealloca_flag_bits_t_IREE_HAL_DEALLOCA_FLAG_NONE: iree_hal_dealloca_flag_bits_t =
-    0;
-pub const iree_hal_dealloca_flag_bits_t_IREE_HAL_DEALLOCA_FLAG_PREFER_ORIGIN:
-    iree_hal_dealloca_flag_bits_t = 1;
+pub const iree_hal_dealloca_flag_bits_t_IREE_HAL_DEALLOCA_FLAG_NONE: iree_hal_dealloca_flag_bits_t = 0;
+pub const iree_hal_dealloca_flag_bits_t_IREE_HAL_DEALLOCA_FLAG_PREFER_ORIGIN: iree_hal_dealloca_flag_bits_t = 1;
 pub type iree_hal_dealloca_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_read_flags_t = u64;
 pub const iree_hal_read_flag_bits_t_IREE_HAL_READ_FLAG_NONE: iree_hal_read_flag_bits_t = 0;
@@ -5766,14 +5705,10 @@ pub type iree_hal_write_flags_t = u64;
 pub const iree_hal_write_flag_bits_t_IREE_HAL_WRITE_FLAG_NONE: iree_hal_write_flag_bits_t = 0;
 pub type iree_hal_write_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_host_call_flags_t = u64;
-pub const iree_hal_host_call_flag_bits_e_IREE_HAL_HOST_CALL_FLAG_NONE:
-    iree_hal_host_call_flag_bits_e = 0;
-pub const iree_hal_host_call_flag_bits_e_IREE_HAL_HOST_CALL_FLAG_NON_BLOCKING:
-    iree_hal_host_call_flag_bits_e = 1;
-pub const iree_hal_host_call_flag_bits_e_IREE_HAL_HOST_CALL_FLAG_WAIT_ACTIVE:
-    iree_hal_host_call_flag_bits_e = 2;
-pub const iree_hal_host_call_flag_bits_e_IREE_HAL_HOST_CALL_FLAG_RELAXED:
-    iree_hal_host_call_flag_bits_e = 4;
+pub const iree_hal_host_call_flag_bits_e_IREE_HAL_HOST_CALL_FLAG_NONE: iree_hal_host_call_flag_bits_e = 0;
+pub const iree_hal_host_call_flag_bits_e_IREE_HAL_HOST_CALL_FLAG_NON_BLOCKING: iree_hal_host_call_flag_bits_e = 1;
+pub const iree_hal_host_call_flag_bits_e_IREE_HAL_HOST_CALL_FLAG_WAIT_ACTIVE: iree_hal_host_call_flag_bits_e = 2;
+pub const iree_hal_host_call_flag_bits_e_IREE_HAL_HOST_CALL_FLAG_RELAXED: iree_hal_host_call_flag_bits_e = 4;
 pub type iree_hal_host_call_flag_bits_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -5831,36 +5766,22 @@ impl Default for iree_hal_queue_pool_backend_t {
 }
 pub type iree_hal_execute_flags_t = u64;
 pub const iree_hal_execute_flag_bits_t_IREE_HAL_EXECUTE_FLAG_NONE: iree_hal_execute_flag_bits_t = 0;
-pub const iree_hal_execute_flag_bits_t_IREE_HAL_EXECUTE_FLAG_BORROW_BINDING_TABLE_LIFETIME:
-    iree_hal_execute_flag_bits_t = 1;
+pub const iree_hal_execute_flag_bits_t_IREE_HAL_EXECUTE_FLAG_BORROW_BINDING_TABLE_LIFETIME: iree_hal_execute_flag_bits_t = 1;
 pub type iree_hal_execute_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_device_capability_bits_t = u64;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_NONE:
-    iree_hal_device_capability_bits_e = 0;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_TIMELINE_SEMAPHORES:
-    iree_hal_device_capability_bits_e = 1;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_UNIFIED_MEMORY:
-    iree_hal_device_capability_bits_e = 2;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_HOST_COHERENT:
-    iree_hal_device_capability_bits_e = 4;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_PEER_COHERENT:
-    iree_hal_device_capability_bits_e = 8;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_P2P_COPY:
-    iree_hal_device_capability_bits_e = 16;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_HOST_ZERO_COPY_OK:
-    iree_hal_device_capability_bits_e = 32;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_PEER_ADDRESSABLE:
-    iree_hal_device_capability_bits_e = 1024;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_SHARED_VIRTUAL_ADDRESS:
-    iree_hal_device_capability_bits_e = 2048;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_CONCURRENT_SAFE:
-    iree_hal_device_capability_bits_e = 64;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_ATOMIC_SCOPE_DEVICE:
-    iree_hal_device_capability_bits_e = 128;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_ATOMIC_SCOPE_SYSTEM:
-    iree_hal_device_capability_bits_e = 256;
-pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_ISOLATED:
-    iree_hal_device_capability_bits_e = 512;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_NONE: iree_hal_device_capability_bits_e = 0;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_TIMELINE_SEMAPHORES: iree_hal_device_capability_bits_e = 1;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_UNIFIED_MEMORY: iree_hal_device_capability_bits_e = 2;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_HOST_COHERENT: iree_hal_device_capability_bits_e = 4;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_PEER_COHERENT: iree_hal_device_capability_bits_e = 8;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_P2P_COPY: iree_hal_device_capability_bits_e = 16;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_HOST_ZERO_COPY_OK: iree_hal_device_capability_bits_e = 32;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_PEER_ADDRESSABLE: iree_hal_device_capability_bits_e = 1024;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_SHARED_VIRTUAL_ADDRESS: iree_hal_device_capability_bits_e = 2048;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_CONCURRENT_SAFE: iree_hal_device_capability_bits_e = 64;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_ATOMIC_SCOPE_DEVICE: iree_hal_device_capability_bits_e = 128;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_ATOMIC_SCOPE_SYSTEM: iree_hal_device_capability_bits_e = 256;
+pub const iree_hal_device_capability_bits_e_IREE_HAL_DEVICE_CAPABILITY_ISOLATED: iree_hal_device_capability_bits_e = 512;
 pub type iree_hal_device_capability_bits_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -5924,10 +5845,14 @@ unsafe extern "C" {
     pub fn iree_hal_device_id(device: *mut iree_hal_device_t) -> iree_string_view_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_device_host_allocator(device: *mut iree_hal_device_t) -> iree_allocator_t;
+    pub fn iree_hal_device_host_allocator(
+        device: *mut iree_hal_device_t,
+    ) -> iree_allocator_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_device_allocator(device: *mut iree_hal_device_t) -> *mut iree_hal_allocator_t;
+    pub fn iree_hal_device_allocator(
+        device: *mut iree_hal_device_t,
+    ) -> *mut iree_hal_allocator_t;
 }
 unsafe extern "C" {
     pub fn iree_hal_device_replace_allocator(
@@ -6149,10 +6074,14 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_device_profiling_flush(device: *mut iree_hal_device_t) -> iree_status_t;
+    pub fn iree_hal_device_profiling_flush(
+        device: *mut iree_hal_device_t,
+    ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_device_profiling_end(device: *mut iree_hal_device_t) -> iree_status_t;
+    pub fn iree_hal_device_profiling_end(
+        device: *mut iree_hal_device_t,
+    ) -> iree_status_t;
 }
 unsafe extern "C" {
     pub fn iree_hal_device_external_capture_begin(
@@ -6161,7 +6090,9 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_hal_device_external_capture_end(device: *mut iree_hal_device_t) -> iree_status_t;
+    pub fn iree_hal_device_external_capture_end(
+        device: *mut iree_hal_device_t,
+    ) -> iree_status_t;
 }
 #[repr(C)]
 #[derive(Debug)]
@@ -6205,7 +6136,9 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_hal_device_vtable_t {
-    pub destroy: ::std::option::Option<unsafe extern "C" fn(device: *mut iree_hal_device_t)>,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(device: *mut iree_hal_device_t),
+    >,
     pub id: ::std::option::Option<
         unsafe extern "C" fn(device: *mut iree_hal_device_t) -> iree_string_view_t,
     >,
@@ -6568,34 +6501,20 @@ unsafe extern "C" {
         mapping: *mut iree_hal_buffer_mapping_t,
     ) -> iree_status_t;
 }
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_UNKNOWN:
-    iree_hal_numerical_type_bits_t = 0;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_INTEGER:
-    iree_hal_numerical_type_bits_t = 16;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_INTEGER_SIGNED:
-    iree_hal_numerical_type_bits_t = 17;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_INTEGER_UNSIGNED:
-    iree_hal_numerical_type_bits_t = 18;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_BOOLEAN:
-    iree_hal_numerical_type_bits_t = 19;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT:
-    iree_hal_numerical_type_bits_t = 32;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_IEEE:
-    iree_hal_numerical_type_bits_t = 33;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_BRAIN:
-    iree_hal_numerical_type_bits_t = 34;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_COMPLEX:
-    iree_hal_numerical_type_bits_t = 35;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_8_E5M2:
-    iree_hal_numerical_type_bits_t = 36;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_8_E4M3FN:
-    iree_hal_numerical_type_bits_t = 37;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_8_E5M2_FNUZ:
-    iree_hal_numerical_type_bits_t = 38;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_8_E4M3_FNUZ:
-    iree_hal_numerical_type_bits_t = 39;
-pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_8_E8M0_FNU:
-    iree_hal_numerical_type_bits_t = 40;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_UNKNOWN: iree_hal_numerical_type_bits_t = 0;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_INTEGER: iree_hal_numerical_type_bits_t = 16;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_INTEGER_SIGNED: iree_hal_numerical_type_bits_t = 17;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_INTEGER_UNSIGNED: iree_hal_numerical_type_bits_t = 18;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_BOOLEAN: iree_hal_numerical_type_bits_t = 19;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT: iree_hal_numerical_type_bits_t = 32;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_IEEE: iree_hal_numerical_type_bits_t = 33;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_BRAIN: iree_hal_numerical_type_bits_t = 34;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_COMPLEX: iree_hal_numerical_type_bits_t = 35;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_8_E5M2: iree_hal_numerical_type_bits_t = 36;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_8_E4M3FN: iree_hal_numerical_type_bits_t = 37;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_8_E5M2_FNUZ: iree_hal_numerical_type_bits_t = 38;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_8_E4M3_FNUZ: iree_hal_numerical_type_bits_t = 39;
+pub const iree_hal_numerical_type_bits_t_IREE_HAL_NUMERICAL_TYPE_FLOAT_8_E8M0_FNU: iree_hal_numerical_type_bits_t = 40;
 pub type iree_hal_numerical_type_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_numerical_type_t = u8;
 pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_NONE: iree_hal_element_types_t = 0;
@@ -6603,65 +6522,37 @@ pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_OPAQUE_8: iree_hal_elem
 pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_OPAQUE_16: iree_hal_element_types_t = 16;
 pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_OPAQUE_32: iree_hal_element_types_t = 32;
 pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_OPAQUE_64: iree_hal_element_types_t = 64;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_BOOL_8: iree_hal_element_types_t =
-    318767112;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_INT_4: iree_hal_element_types_t =
-    268435460;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_SINT_4: iree_hal_element_types_t =
-    285212676;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_UINT_4: iree_hal_element_types_t =
-    301989892;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_INT_8: iree_hal_element_types_t =
-    268435464;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_SINT_8: iree_hal_element_types_t =
-    285212680;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_UINT_8: iree_hal_element_types_t =
-    301989896;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_INT_16: iree_hal_element_types_t =
-    268435472;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_SINT_16: iree_hal_element_types_t =
-    285212688;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_UINT_16: iree_hal_element_types_t =
-    301989904;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_INT_32: iree_hal_element_types_t =
-    268435488;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_SINT_32: iree_hal_element_types_t =
-    285212704;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_UINT_32: iree_hal_element_types_t =
-    301989920;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_INT_64: iree_hal_element_types_t =
-    268435520;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_SINT_64: iree_hal_element_types_t =
-    285212736;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_UINT_64: iree_hal_element_types_t =
-    301989952;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_16: iree_hal_element_types_t =
-    553648144;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_32: iree_hal_element_types_t =
-    553648160;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_64: iree_hal_element_types_t =
-    553648192;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_BFLOAT_16: iree_hal_element_types_t =
-    570425360;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_COMPLEX_FLOAT_64:
-    iree_hal_element_types_t = 587202624;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_COMPLEX_FLOAT_128:
-    iree_hal_element_types_t = 587202688;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_8_E5M2: iree_hal_element_types_t =
-    603979784;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_8_E4M3_FN: iree_hal_element_types_t =
-    620757000;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_8_E5M2_FNUZ:
-    iree_hal_element_types_t = 637534216;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_8_E4M3_FNUZ:
-    iree_hal_element_types_t = 654311432;
-pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_8_E8M0_FNU:
-    iree_hal_element_types_t = 671088648;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_BOOL_8: iree_hal_element_types_t = 318767112;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_INT_4: iree_hal_element_types_t = 268435460;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_SINT_4: iree_hal_element_types_t = 285212676;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_UINT_4: iree_hal_element_types_t = 301989892;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_INT_8: iree_hal_element_types_t = 268435464;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_SINT_8: iree_hal_element_types_t = 285212680;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_UINT_8: iree_hal_element_types_t = 301989896;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_INT_16: iree_hal_element_types_t = 268435472;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_SINT_16: iree_hal_element_types_t = 285212688;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_UINT_16: iree_hal_element_types_t = 301989904;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_INT_32: iree_hal_element_types_t = 268435488;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_SINT_32: iree_hal_element_types_t = 285212704;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_UINT_32: iree_hal_element_types_t = 301989920;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_INT_64: iree_hal_element_types_t = 268435520;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_SINT_64: iree_hal_element_types_t = 285212736;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_UINT_64: iree_hal_element_types_t = 301989952;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_16: iree_hal_element_types_t = 553648144;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_32: iree_hal_element_types_t = 553648160;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_64: iree_hal_element_types_t = 553648192;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_BFLOAT_16: iree_hal_element_types_t = 570425360;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_COMPLEX_FLOAT_64: iree_hal_element_types_t = 587202624;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_COMPLEX_FLOAT_128: iree_hal_element_types_t = 587202688;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_8_E5M2: iree_hal_element_types_t = 603979784;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_8_E4M3_FN: iree_hal_element_types_t = 620757000;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_8_E5M2_FNUZ: iree_hal_element_types_t = 637534216;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_8_E4M3_FNUZ: iree_hal_element_types_t = 654311432;
+pub const iree_hal_element_types_t_IREE_HAL_ELEMENT_TYPE_FLOAT_8_E8M0_FNU: iree_hal_element_types_t = 671088648;
 pub type iree_hal_element_types_t = ::std::os::raw::c_uint;
 pub type iree_hal_element_type_t = u32;
 pub const iree_hal_encoding_types_t_IREE_HAL_ENCODING_TYPE_OPAQUE: iree_hal_encoding_types_t = 0;
-pub const iree_hal_encoding_types_t_IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR:
-    iree_hal_encoding_types_t = 1;
+pub const iree_hal_encoding_types_t_IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR: iree_hal_encoding_types_t = 1;
 pub type iree_hal_encoding_types_t = ::std::os::raw::c_uint;
 pub type iree_hal_encoding_type_t = u32;
 pub type iree_hal_dim_t = iree_device_size_t;
@@ -7093,7 +6984,9 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_hal_driver_vtable_t {
-    pub destroy: ::std::option::Option<unsafe extern "C" fn(driver: *mut iree_hal_driver_t)>,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(driver: *mut iree_hal_driver_t),
+    >,
     pub query_available_devices: ::std::option::Option<
         unsafe extern "C" fn(
             driver: *mut iree_hal_driver_t,
@@ -7271,10 +7164,8 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 pub type iree_hal_profile_device_flags_t = u32;
-pub const iree_hal_profile_device_flag_bits_t_IREE_HAL_PROFILE_DEVICE_FLAG_NONE:
-    iree_hal_profile_device_flag_bits_t = 0;
-pub const iree_hal_profile_device_flag_bits_t_IREE_HAL_PROFILE_DEVICE_FLAG_PHYSICAL_DEVICE_UUID:
-    iree_hal_profile_device_flag_bits_t = 1;
+pub const iree_hal_profile_device_flag_bits_t_IREE_HAL_PROFILE_DEVICE_FLAG_NONE: iree_hal_profile_device_flag_bits_t = 0;
+pub const iree_hal_profile_device_flag_bits_t_IREE_HAL_PROFILE_DEVICE_FLAG_PHYSICAL_DEVICE_UUID: iree_hal_profile_device_flag_bits_t = 1;
 pub type iree_hal_profile_device_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7295,9 +7186,8 @@ pub struct iree_hal_profile_queue_record_t {
     pub stream_id: u64,
 }
 pub type iree_hal_profile_executable_flags_t = u32;
-pub const iree_hal_profile_executable_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_FLAG_NONE:
-    iree_hal_profile_executable_flag_bits_t = 0;
-pub const iree_hal_profile_executable_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_FLAG_CODE_OBJECT_HASH : iree_hal_profile_executable_flag_bits_t = 1 ;
+pub const iree_hal_profile_executable_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_FLAG_NONE: iree_hal_profile_executable_flag_bits_t = 0;
+pub const iree_hal_profile_executable_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_FLAG_CODE_OBJECT_HASH: iree_hal_profile_executable_flag_bits_t = 1;
 pub type iree_hal_profile_executable_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7310,8 +7200,8 @@ pub struct iree_hal_profile_executable_record_t {
     pub code_object_hash: [u64; 2usize],
 }
 pub type iree_hal_profile_executable_code_object_flags_t = u32;
-pub const iree_hal_profile_executable_code_object_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_CODE_OBJECT_FLAG_NONE : iree_hal_profile_executable_code_object_flag_bits_t = 0 ;
-pub const iree_hal_profile_executable_code_object_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_CODE_OBJECT_FLAG_CODE_OBJECT_HASH : iree_hal_profile_executable_code_object_flag_bits_t = 1 ;
+pub const iree_hal_profile_executable_code_object_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_CODE_OBJECT_FLAG_NONE: iree_hal_profile_executable_code_object_flag_bits_t = 0;
+pub const iree_hal_profile_executable_code_object_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_CODE_OBJECT_FLAG_CODE_OBJECT_HASH: iree_hal_profile_executable_code_object_flag_bits_t = 1;
 pub type iree_hal_profile_executable_code_object_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7334,8 +7224,8 @@ pub struct iree_hal_profile_executable_code_object_load_record_t {
     pub load_size: u64,
 }
 pub type iree_hal_profile_executable_function_flags_t = u32;
-pub const iree_hal_profile_executable_function_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_FUNCTION_FLAG_NONE : iree_hal_profile_executable_function_flag_bits_t = 0 ;
-pub const iree_hal_profile_executable_function_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_FUNCTION_FLAG_FUNCTION_HASH : iree_hal_profile_executable_function_flag_bits_t = 1 ;
+pub const iree_hal_profile_executable_function_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_FUNCTION_FLAG_NONE: iree_hal_profile_executable_function_flag_bits_t = 0;
+pub const iree_hal_profile_executable_function_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_FUNCTION_FLAG_FUNCTION_HASH: iree_hal_profile_executable_function_flag_bits_t = 1;
 pub type iree_hal_profile_executable_function_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7352,8 +7242,7 @@ pub struct iree_hal_profile_executable_function_record_t {
     pub function_hash: [u64; 2usize],
 }
 pub type iree_hal_profile_command_buffer_flags_t = u32;
-pub const iree_hal_profile_command_buffer_flag_bits_t_IREE_HAL_PROFILE_COMMAND_BUFFER_FLAG_NONE:
-    iree_hal_profile_command_buffer_flag_bits_t = 0;
+pub const iree_hal_profile_command_buffer_flag_bits_t_IREE_HAL_PROFILE_COMMAND_BUFFER_FLAG_NONE: iree_hal_profile_command_buffer_flag_bits_t = 0;
 pub type iree_hal_profile_command_buffer_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7368,29 +7257,26 @@ pub struct iree_hal_profile_command_buffer_record_t {
     pub reserved0: u32,
 }
 pub type iree_hal_profile_command_operation_type_t = u32;
-pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_NONE:
-    iree_hal_profile_command_operation_type_e = 0;
-pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_BARRIER : iree_hal_profile_command_operation_type_e = 1 ;
-pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_DISPATCH : iree_hal_profile_command_operation_type_e = 2 ;
-pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_FILL:
-    iree_hal_profile_command_operation_type_e = 3;
-pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_COPY:
-    iree_hal_profile_command_operation_type_e = 4;
-pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_UPDATE : iree_hal_profile_command_operation_type_e = 5 ;
-pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_PROFILE_MARKER : iree_hal_profile_command_operation_type_e = 6 ;
-pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_BRANCH : iree_hal_profile_command_operation_type_e = 7 ;
-pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_COND_BRANCH : iree_hal_profile_command_operation_type_e = 8 ;
-pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_RETURN : iree_hal_profile_command_operation_type_e = 9 ;
+pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_NONE: iree_hal_profile_command_operation_type_e = 0;
+pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_BARRIER: iree_hal_profile_command_operation_type_e = 1;
+pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_DISPATCH: iree_hal_profile_command_operation_type_e = 2;
+pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_FILL: iree_hal_profile_command_operation_type_e = 3;
+pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_COPY: iree_hal_profile_command_operation_type_e = 4;
+pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_UPDATE: iree_hal_profile_command_operation_type_e = 5;
+pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_PROFILE_MARKER: iree_hal_profile_command_operation_type_e = 6;
+pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_BRANCH: iree_hal_profile_command_operation_type_e = 7;
+pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_COND_BRANCH: iree_hal_profile_command_operation_type_e = 8;
+pub const iree_hal_profile_command_operation_type_e_IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_RETURN: iree_hal_profile_command_operation_type_e = 9;
 pub type iree_hal_profile_command_operation_type_e = ::std::os::raw::c_uint;
 pub type iree_hal_profile_command_operation_flags_t = u32;
-pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_NONE : iree_hal_profile_command_operation_flag_bits_t = 0 ;
-pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_EXECUTION_BARRIER : iree_hal_profile_command_operation_flag_bits_t = 1 ;
-pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_INDIRECT_PARAMETERS : iree_hal_profile_command_operation_flag_bits_t = 2 ;
-pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_DYNAMIC_BINDINGS : iree_hal_profile_command_operation_flag_bits_t = 4 ;
-pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_STATIC_BINDINGS : iree_hal_profile_command_operation_flag_bits_t = 8 ;
-pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_PREPUBLISHED_ARGUMENTS : iree_hal_profile_command_operation_flag_bits_t = 16 ;
-pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_CONTROL_FLOW : iree_hal_profile_command_operation_flag_bits_t = 32 ;
-pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_BLOCK_STRUCTURE : iree_hal_profile_command_operation_flag_bits_t = 64 ;
+pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_NONE: iree_hal_profile_command_operation_flag_bits_t = 0;
+pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_EXECUTION_BARRIER: iree_hal_profile_command_operation_flag_bits_t = 1;
+pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_INDIRECT_PARAMETERS: iree_hal_profile_command_operation_flag_bits_t = 2;
+pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_DYNAMIC_BINDINGS: iree_hal_profile_command_operation_flag_bits_t = 4;
+pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_STATIC_BINDINGS: iree_hal_profile_command_operation_flag_bits_t = 8;
+pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_PREPUBLISHED_ARGUMENTS: iree_hal_profile_command_operation_flag_bits_t = 16;
+pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_CONTROL_FLOW: iree_hal_profile_command_operation_flag_bits_t = 32;
+pub const iree_hal_profile_command_operation_flag_bits_t_IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_BLOCK_STRUCTURE: iree_hal_profile_command_operation_flag_bits_t = 64;
 pub type iree_hal_profile_command_operation_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7417,12 +7303,12 @@ pub struct iree_hal_profile_command_operation_record_t {
     pub reserved0: u32,
 }
 pub type iree_hal_profile_clock_correlation_flags_t = u32;
-pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_NONE : iree_hal_profile_clock_correlation_flag_bits_t = 0 ;
-pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_DEVICE_TICK : iree_hal_profile_clock_correlation_flag_bits_t = 1 ;
-pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_HOST_CPU_TIMESTAMP : iree_hal_profile_clock_correlation_flag_bits_t = 2 ;
-pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_HOST_SYSTEM_TIMESTAMP : iree_hal_profile_clock_correlation_flag_bits_t = 4 ;
-pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_HOST_TIME_BRACKET : iree_hal_profile_clock_correlation_flag_bits_t = 8 ;
-pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_DEVICE_TICK_UNALIGNED : iree_hal_profile_clock_correlation_flag_bits_t = 16 ;
+pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_NONE: iree_hal_profile_clock_correlation_flag_bits_t = 0;
+pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_DEVICE_TICK: iree_hal_profile_clock_correlation_flag_bits_t = 1;
+pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_HOST_CPU_TIMESTAMP: iree_hal_profile_clock_correlation_flag_bits_t = 2;
+pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_HOST_SYSTEM_TIMESTAMP: iree_hal_profile_clock_correlation_flag_bits_t = 4;
+pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_HOST_TIME_BRACKET: iree_hal_profile_clock_correlation_flag_bits_t = 8;
+pub const iree_hal_profile_clock_correlation_flag_bits_t_IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_DEVICE_TICK_UNALIGNED: iree_hal_profile_clock_correlation_flag_bits_t = 16;
 pub type iree_hal_profile_clock_correlation_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7440,10 +7326,9 @@ pub struct iree_hal_profile_clock_correlation_record_t {
     pub host_time_end_ns: i64,
 }
 pub type iree_hal_profile_dispatch_event_flags_t = u32;
-pub const iree_hal_profile_dispatch_event_flag_bits_t_IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_NONE:
-    iree_hal_profile_dispatch_event_flag_bits_t = 0;
-pub const iree_hal_profile_dispatch_event_flag_bits_t_IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_COMMAND_BUFFER : iree_hal_profile_dispatch_event_flag_bits_t = 1 ;
-pub const iree_hal_profile_dispatch_event_flag_bits_t_IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_INDIRECT_PARAMETERS : iree_hal_profile_dispatch_event_flag_bits_t = 2 ;
+pub const iree_hal_profile_dispatch_event_flag_bits_t_IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_NONE: iree_hal_profile_dispatch_event_flag_bits_t = 0;
+pub const iree_hal_profile_dispatch_event_flag_bits_t_IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_COMMAND_BUFFER: iree_hal_profile_dispatch_event_flag_bits_t = 1;
+pub const iree_hal_profile_dispatch_event_flag_bits_t_IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_INDIRECT_PARAMETERS: iree_hal_profile_dispatch_event_flag_bits_t = 2;
 pub type iree_hal_profile_dispatch_event_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7462,41 +7347,28 @@ pub struct iree_hal_profile_dispatch_event_t {
     pub end_tick: u64,
 }
 pub type iree_hal_profile_queue_event_type_t = u32;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_NONE:
-    iree_hal_profile_queue_event_type_e = 0;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_BARRIER:
-    iree_hal_profile_queue_event_type_e = 1;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_DISPATCH:
-    iree_hal_profile_queue_event_type_e = 2;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_EXECUTE:
-    iree_hal_profile_queue_event_type_e = 3;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_COPY:
-    iree_hal_profile_queue_event_type_e = 4;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_FILL:
-    iree_hal_profile_queue_event_type_e = 5;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_UPDATE:
-    iree_hal_profile_queue_event_type_e = 6;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_READ:
-    iree_hal_profile_queue_event_type_e = 7;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_WRITE:
-    iree_hal_profile_queue_event_type_e = 8;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_ALLOCA:
-    iree_hal_profile_queue_event_type_e = 9;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_DEALLOCA:
-    iree_hal_profile_queue_event_type_e = 10;
-pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_HOST_CALL:
-    iree_hal_profile_queue_event_type_e = 11;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_NONE: iree_hal_profile_queue_event_type_e = 0;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_BARRIER: iree_hal_profile_queue_event_type_e = 1;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_DISPATCH: iree_hal_profile_queue_event_type_e = 2;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_EXECUTE: iree_hal_profile_queue_event_type_e = 3;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_COPY: iree_hal_profile_queue_event_type_e = 4;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_FILL: iree_hal_profile_queue_event_type_e = 5;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_UPDATE: iree_hal_profile_queue_event_type_e = 6;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_READ: iree_hal_profile_queue_event_type_e = 7;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_WRITE: iree_hal_profile_queue_event_type_e = 8;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_ALLOCA: iree_hal_profile_queue_event_type_e = 9;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_DEALLOCA: iree_hal_profile_queue_event_type_e = 10;
+pub const iree_hal_profile_queue_event_type_e_IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_HOST_CALL: iree_hal_profile_queue_event_type_e = 11;
 pub type iree_hal_profile_queue_event_type_e = ::std::os::raw::c_uint;
 pub type iree_hal_profile_queue_event_flags_t = u32;
-pub const iree_hal_profile_queue_event_flag_bits_t_IREE_HAL_PROFILE_QUEUE_EVENT_FLAG_NONE:
-    iree_hal_profile_queue_event_flag_bits_t = 0;
-pub const iree_hal_profile_queue_event_flag_bits_t_IREE_HAL_PROFILE_QUEUE_EVENT_FLAG_SOFTWARE_DEFERRED : iree_hal_profile_queue_event_flag_bits_t = 1 ;
+pub const iree_hal_profile_queue_event_flag_bits_t_IREE_HAL_PROFILE_QUEUE_EVENT_FLAG_NONE: iree_hal_profile_queue_event_flag_bits_t = 0;
+pub const iree_hal_profile_queue_event_flag_bits_t_IREE_HAL_PROFILE_QUEUE_EVENT_FLAG_SOFTWARE_DEFERRED: iree_hal_profile_queue_event_flag_bits_t = 1;
 pub type iree_hal_profile_queue_event_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_profile_queue_dependency_strategy_t = u32;
-pub const iree_hal_profile_queue_dependency_strategy_e_IREE_HAL_PROFILE_QUEUE_DEPENDENCY_STRATEGY_NONE : iree_hal_profile_queue_dependency_strategy_e = 0 ;
-pub const iree_hal_profile_queue_dependency_strategy_e_IREE_HAL_PROFILE_QUEUE_DEPENDENCY_STRATEGY_INLINE : iree_hal_profile_queue_dependency_strategy_e = 1 ;
-pub const iree_hal_profile_queue_dependency_strategy_e_IREE_HAL_PROFILE_QUEUE_DEPENDENCY_STRATEGY_DEVICE_BARRIER : iree_hal_profile_queue_dependency_strategy_e = 2 ;
-pub const iree_hal_profile_queue_dependency_strategy_e_IREE_HAL_PROFILE_QUEUE_DEPENDENCY_STRATEGY_SOFTWARE_DEFER : iree_hal_profile_queue_dependency_strategy_e = 3 ;
+pub const iree_hal_profile_queue_dependency_strategy_e_IREE_HAL_PROFILE_QUEUE_DEPENDENCY_STRATEGY_NONE: iree_hal_profile_queue_dependency_strategy_e = 0;
+pub const iree_hal_profile_queue_dependency_strategy_e_IREE_HAL_PROFILE_QUEUE_DEPENDENCY_STRATEGY_INLINE: iree_hal_profile_queue_dependency_strategy_e = 1;
+pub const iree_hal_profile_queue_dependency_strategy_e_IREE_HAL_PROFILE_QUEUE_DEPENDENCY_STRATEGY_DEVICE_BARRIER: iree_hal_profile_queue_dependency_strategy_e = 2;
+pub const iree_hal_profile_queue_dependency_strategy_e_IREE_HAL_PROFILE_QUEUE_DEPENDENCY_STRATEGY_SOFTWARE_DEFER: iree_hal_profile_queue_dependency_strategy_e = 3;
 pub type iree_hal_profile_queue_dependency_strategy_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7541,10 +7413,10 @@ pub struct iree_hal_profile_queue_device_event_t {
     pub end_tick: u64,
 }
 pub type iree_hal_profile_host_execution_event_flags_t = u32;
-pub const iree_hal_profile_host_execution_event_flag_bits_t_IREE_HAL_PROFILE_HOST_EXECUTION_EVENT_FLAG_NONE : iree_hal_profile_host_execution_event_flag_bits_t = 0 ;
-pub const iree_hal_profile_host_execution_event_flag_bits_t_IREE_HAL_PROFILE_HOST_EXECUTION_EVENT_FLAG_COMMAND_BUFFER : iree_hal_profile_host_execution_event_flag_bits_t = 1 ;
-pub const iree_hal_profile_host_execution_event_flag_bits_t_IREE_HAL_PROFILE_HOST_EXECUTION_EVENT_FLAG_INDIRECT_PARAMETERS : iree_hal_profile_host_execution_event_flag_bits_t = 2 ;
-pub const iree_hal_profile_host_execution_event_flag_bits_t_IREE_HAL_PROFILE_HOST_EXECUTION_EVENT_FLAG_DEFERRED : iree_hal_profile_host_execution_event_flag_bits_t = 4 ;
+pub const iree_hal_profile_host_execution_event_flag_bits_t_IREE_HAL_PROFILE_HOST_EXECUTION_EVENT_FLAG_NONE: iree_hal_profile_host_execution_event_flag_bits_t = 0;
+pub const iree_hal_profile_host_execution_event_flag_bits_t_IREE_HAL_PROFILE_HOST_EXECUTION_EVENT_FLAG_COMMAND_BUFFER: iree_hal_profile_host_execution_event_flag_bits_t = 1;
+pub const iree_hal_profile_host_execution_event_flag_bits_t_IREE_HAL_PROFILE_HOST_EXECUTION_EVENT_FLAG_INDIRECT_PARAMETERS: iree_hal_profile_host_execution_event_flag_bits_t = 2;
+pub const iree_hal_profile_host_execution_event_flag_bits_t_IREE_HAL_PROFILE_HOST_EXECUTION_EVENT_FLAG_DEFERRED: iree_hal_profile_host_execution_event_flag_bits_t = 4;
 pub type iree_hal_profile_host_execution_event_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7574,11 +7446,11 @@ pub struct iree_hal_profile_host_execution_event_t {
     pub reserved0: u32,
 }
 pub type iree_hal_profile_command_region_event_flags_t = u32;
-pub const iree_hal_profile_command_region_event_flag_bits_t_IREE_HAL_PROFILE_COMMAND_REGION_EVENT_FLAG_NONE : iree_hal_profile_command_region_event_flag_bits_t = 0 ;
-pub const iree_hal_profile_command_region_event_flag_bits_t_IREE_HAL_PROFILE_COMMAND_REGION_EVENT_FLAG_COMMAND_BUFFER : iree_hal_profile_command_region_event_flag_bits_t = 1 ;
-pub const iree_hal_profile_command_region_event_flag_bits_t_IREE_HAL_PROFILE_COMMAND_REGION_EVENT_FLAG_BLOCK_TRANSITION : iree_hal_profile_command_region_event_flag_bits_t = 2 ;
-pub const iree_hal_profile_command_region_event_flag_bits_t_IREE_HAL_PROFILE_COMMAND_REGION_EVENT_FLAG_TERMINAL : iree_hal_profile_command_region_event_flag_bits_t = 4 ;
-pub const iree_hal_profile_command_region_event_flag_bits_t_IREE_HAL_PROFILE_COMMAND_REGION_EVENT_FLAG_HAS_NEXT_REGION : iree_hal_profile_command_region_event_flag_bits_t = 8 ;
+pub const iree_hal_profile_command_region_event_flag_bits_t_IREE_HAL_PROFILE_COMMAND_REGION_EVENT_FLAG_NONE: iree_hal_profile_command_region_event_flag_bits_t = 0;
+pub const iree_hal_profile_command_region_event_flag_bits_t_IREE_HAL_PROFILE_COMMAND_REGION_EVENT_FLAG_COMMAND_BUFFER: iree_hal_profile_command_region_event_flag_bits_t = 1;
+pub const iree_hal_profile_command_region_event_flag_bits_t_IREE_HAL_PROFILE_COMMAND_REGION_EVENT_FLAG_BLOCK_TRANSITION: iree_hal_profile_command_region_event_flag_bits_t = 2;
+pub const iree_hal_profile_command_region_event_flag_bits_t_IREE_HAL_PROFILE_COMMAND_REGION_EVENT_FLAG_TERMINAL: iree_hal_profile_command_region_event_flag_bits_t = 4;
+pub const iree_hal_profile_command_region_event_flag_bits_t_IREE_HAL_PROFILE_COMMAND_REGION_EVENT_FLAG_HAS_NEXT_REGION: iree_hal_profile_command_region_event_flag_bits_t = 8;
 pub type iree_hal_profile_command_region_event_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7623,12 +7495,10 @@ pub struct iree_hal_profile_command_region_event_t__bindgen_ty_2 {
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_hal_profile_command_region_event_t__bindgen_ty_2__bindgen_ty_1 {
     pub count: u32,
-    pub remaining_tiles:
-        iree_hal_profile_command_region_event_t__bindgen_ty_2__bindgen_ty_1__bindgen_ty_1,
+    pub remaining_tiles: iree_hal_profile_command_region_event_t__bindgen_ty_2__bindgen_ty_1__bindgen_ty_1,
     pub first_start_host_time_ns: i64,
     pub last_end_host_time_ns: i64,
-    pub time_sums:
-        iree_hal_profile_command_region_event_t__bindgen_ty_2__bindgen_ty_1__bindgen_ty_2,
+    pub time_sums: iree_hal_profile_command_region_event_t__bindgen_ty_2__bindgen_ty_1__bindgen_ty_2,
 }
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7667,39 +7537,28 @@ pub struct iree_hal_profile_command_region_event_t__bindgen_ty_5 {
     pub keep_warm_count: u32,
 }
 pub type iree_hal_profile_memory_event_type_t = u32;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_NONE:
-    iree_hal_profile_memory_event_type_e = 0;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_SLAB_ACQUIRE:
-    iree_hal_profile_memory_event_type_e = 1;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_SLAB_RELEASE:
-    iree_hal_profile_memory_event_type_e = 2;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_POOL_RESERVE:
-    iree_hal_profile_memory_event_type_e = 3;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_POOL_MATERIALIZE : iree_hal_profile_memory_event_type_e = 4 ;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_POOL_RELEASE:
-    iree_hal_profile_memory_event_type_e = 5;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_POOL_WAIT:
-    iree_hal_profile_memory_event_type_e = 6;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_QUEUE_ALLOCA:
-    iree_hal_profile_memory_event_type_e = 7;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_QUEUE_DEALLOCA:
-    iree_hal_profile_memory_event_type_e = 8;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_BUFFER_ALLOCATE : iree_hal_profile_memory_event_type_e = 9 ;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_BUFFER_FREE:
-    iree_hal_profile_memory_event_type_e = 10;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_BUFFER_IMPORT:
-    iree_hal_profile_memory_event_type_e = 11;
-pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_BUFFER_UNIMPORT : iree_hal_profile_memory_event_type_e = 12 ;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_NONE: iree_hal_profile_memory_event_type_e = 0;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_SLAB_ACQUIRE: iree_hal_profile_memory_event_type_e = 1;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_SLAB_RELEASE: iree_hal_profile_memory_event_type_e = 2;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_POOL_RESERVE: iree_hal_profile_memory_event_type_e = 3;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_POOL_MATERIALIZE: iree_hal_profile_memory_event_type_e = 4;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_POOL_RELEASE: iree_hal_profile_memory_event_type_e = 5;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_POOL_WAIT: iree_hal_profile_memory_event_type_e = 6;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_QUEUE_ALLOCA: iree_hal_profile_memory_event_type_e = 7;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_QUEUE_DEALLOCA: iree_hal_profile_memory_event_type_e = 8;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_BUFFER_ALLOCATE: iree_hal_profile_memory_event_type_e = 9;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_BUFFER_FREE: iree_hal_profile_memory_event_type_e = 10;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_BUFFER_IMPORT: iree_hal_profile_memory_event_type_e = 11;
+pub const iree_hal_profile_memory_event_type_e_IREE_HAL_PROFILE_MEMORY_EVENT_TYPE_BUFFER_UNIMPORT: iree_hal_profile_memory_event_type_e = 12;
 pub type iree_hal_profile_memory_event_type_e = ::std::os::raw::c_uint;
 pub type iree_hal_profile_memory_event_flags_t = u32;
-pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_NONE:
-    iree_hal_profile_memory_event_flag_bits_t = 0;
-pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_QUEUE_OPERATION : iree_hal_profile_memory_event_flag_bits_t = 1 ;
-pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_WAIT_FRONTIER : iree_hal_profile_memory_event_flag_bits_t = 2 ;
-pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_WAIT_NOTIFICATION : iree_hal_profile_memory_event_flag_bits_t = 4 ;
-pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_POOL_RESERVATION : iree_hal_profile_memory_event_flag_bits_t = 8 ;
-pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_POOL_STATS : iree_hal_profile_memory_event_flag_bits_t = 16 ;
-pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_EXTERNALLY_OWNED : iree_hal_profile_memory_event_flag_bits_t = 32 ;
+pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_NONE: iree_hal_profile_memory_event_flag_bits_t = 0;
+pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_QUEUE_OPERATION: iree_hal_profile_memory_event_flag_bits_t = 1;
+pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_WAIT_FRONTIER: iree_hal_profile_memory_event_flag_bits_t = 2;
+pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_WAIT_NOTIFICATION: iree_hal_profile_memory_event_flag_bits_t = 4;
+pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_POOL_RESERVATION: iree_hal_profile_memory_event_flag_bits_t = 8;
+pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_POOL_STATS: iree_hal_profile_memory_event_flag_bits_t = 16;
+pub const iree_hal_profile_memory_event_flag_bits_t_IREE_HAL_PROFILE_MEMORY_EVENT_FLAG_EXTERNALLY_OWNED: iree_hal_profile_memory_event_flag_bits_t = 32;
 pub type iree_hal_profile_memory_event_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7731,24 +7590,22 @@ pub struct iree_hal_profile_memory_event_t {
     pub pool_slab_count: u32,
 }
 pub type iree_hal_profile_event_relationship_type_t = u32;
-pub const iree_hal_profile_event_relationship_type_e_IREE_HAL_PROFILE_EVENT_RELATIONSHIP_TYPE_NONE : iree_hal_profile_event_relationship_type_e = 0 ;
-pub const iree_hal_profile_event_relationship_type_e_IREE_HAL_PROFILE_EVENT_RELATIONSHIP_TYPE_QUEUE_SUBMISSION_DISPATCH : iree_hal_profile_event_relationship_type_e = 1 ;
-pub const iree_hal_profile_event_relationship_type_e_IREE_HAL_PROFILE_EVENT_RELATIONSHIP_TYPE_QUEUE_SUBMISSION_QUEUE_DEVICE_EVENT : iree_hal_profile_event_relationship_type_e = 2 ;
-pub const iree_hal_profile_event_relationship_type_e_IREE_HAL_PROFILE_EVENT_RELATIONSHIP_TYPE_QUEUE_EVENT_HOST_EXECUTION_EVENT : iree_hal_profile_event_relationship_type_e = 3 ;
-pub const iree_hal_profile_event_relationship_type_e_IREE_HAL_PROFILE_EVENT_RELATIONSHIP_TYPE_QUEUE_SUBMISSION_HOST_EXECUTION_EVENT : iree_hal_profile_event_relationship_type_e = 4 ;
+pub const iree_hal_profile_event_relationship_type_e_IREE_HAL_PROFILE_EVENT_RELATIONSHIP_TYPE_NONE: iree_hal_profile_event_relationship_type_e = 0;
+pub const iree_hal_profile_event_relationship_type_e_IREE_HAL_PROFILE_EVENT_RELATIONSHIP_TYPE_QUEUE_SUBMISSION_DISPATCH: iree_hal_profile_event_relationship_type_e = 1;
+pub const iree_hal_profile_event_relationship_type_e_IREE_HAL_PROFILE_EVENT_RELATIONSHIP_TYPE_QUEUE_SUBMISSION_QUEUE_DEVICE_EVENT: iree_hal_profile_event_relationship_type_e = 2;
+pub const iree_hal_profile_event_relationship_type_e_IREE_HAL_PROFILE_EVENT_RELATIONSHIP_TYPE_QUEUE_EVENT_HOST_EXECUTION_EVENT: iree_hal_profile_event_relationship_type_e = 3;
+pub const iree_hal_profile_event_relationship_type_e_IREE_HAL_PROFILE_EVENT_RELATIONSHIP_TYPE_QUEUE_SUBMISSION_HOST_EXECUTION_EVENT: iree_hal_profile_event_relationship_type_e = 4;
 pub type iree_hal_profile_event_relationship_type_e = ::std::os::raw::c_uint;
 pub type iree_hal_profile_event_endpoint_type_t = u32;
-pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_NONE:
-    iree_hal_profile_event_endpoint_type_e = 0;
-pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_QUEUE_SUBMISSION : iree_hal_profile_event_endpoint_type_e = 1 ;
-pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_QUEUE_EVENT : iree_hal_profile_event_endpoint_type_e = 2 ;
-pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_DISPATCH_EVENT : iree_hal_profile_event_endpoint_type_e = 3 ;
-pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_COMMAND_OPERATION : iree_hal_profile_event_endpoint_type_e = 4 ;
-pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_MEMORY_EVENT : iree_hal_profile_event_endpoint_type_e = 5 ;
-pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_ARTIFACT:
-    iree_hal_profile_event_endpoint_type_e = 6;
-pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_QUEUE_DEVICE_EVENT : iree_hal_profile_event_endpoint_type_e = 7 ;
-pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_HOST_EXECUTION_EVENT : iree_hal_profile_event_endpoint_type_e = 8 ;
+pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_NONE: iree_hal_profile_event_endpoint_type_e = 0;
+pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_QUEUE_SUBMISSION: iree_hal_profile_event_endpoint_type_e = 1;
+pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_QUEUE_EVENT: iree_hal_profile_event_endpoint_type_e = 2;
+pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_DISPATCH_EVENT: iree_hal_profile_event_endpoint_type_e = 3;
+pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_COMMAND_OPERATION: iree_hal_profile_event_endpoint_type_e = 4;
+pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_MEMORY_EVENT: iree_hal_profile_event_endpoint_type_e = 5;
+pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_ARTIFACT: iree_hal_profile_event_endpoint_type_e = 6;
+pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_QUEUE_DEVICE_EVENT: iree_hal_profile_event_endpoint_type_e = 7;
+pub const iree_hal_profile_event_endpoint_type_e_IREE_HAL_PROFILE_EVENT_ENDPOINT_TYPE_HOST_EXECUTION_EVENT: iree_hal_profile_event_endpoint_type_e = 8;
 pub type iree_hal_profile_event_endpoint_type_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7767,8 +7624,7 @@ pub struct iree_hal_profile_event_relationship_record_t {
     pub target_secondary_id: u64,
 }
 pub type iree_hal_profile_counter_set_flags_t = u32;
-pub const iree_hal_profile_counter_set_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SET_FLAG_NONE:
-    iree_hal_profile_counter_set_flag_bits_t = 0;
+pub const iree_hal_profile_counter_set_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SET_FLAG_NONE: iree_hal_profile_counter_set_flag_bits_t = 0;
 pub type iree_hal_profile_counter_set_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7782,20 +7638,14 @@ pub struct iree_hal_profile_counter_set_record_t {
     pub name_length: u32,
 }
 pub type iree_hal_profile_counter_flags_t = u32;
-pub const iree_hal_profile_counter_flag_bits_t_IREE_HAL_PROFILE_COUNTER_FLAG_NONE:
-    iree_hal_profile_counter_flag_bits_t = 0;
-pub const iree_hal_profile_counter_flag_bits_t_IREE_HAL_PROFILE_COUNTER_FLAG_RAW:
-    iree_hal_profile_counter_flag_bits_t = 1;
+pub const iree_hal_profile_counter_flag_bits_t_IREE_HAL_PROFILE_COUNTER_FLAG_NONE: iree_hal_profile_counter_flag_bits_t = 0;
+pub const iree_hal_profile_counter_flag_bits_t_IREE_HAL_PROFILE_COUNTER_FLAG_RAW: iree_hal_profile_counter_flag_bits_t = 1;
 pub type iree_hal_profile_counter_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_profile_counter_unit_t = u32;
-pub const iree_hal_profile_counter_unit_e_IREE_HAL_PROFILE_COUNTER_UNIT_NONE:
-    iree_hal_profile_counter_unit_e = 0;
-pub const iree_hal_profile_counter_unit_e_IREE_HAL_PROFILE_COUNTER_UNIT_COUNT:
-    iree_hal_profile_counter_unit_e = 1;
-pub const iree_hal_profile_counter_unit_e_IREE_HAL_PROFILE_COUNTER_UNIT_CYCLES:
-    iree_hal_profile_counter_unit_e = 2;
-pub const iree_hal_profile_counter_unit_e_IREE_HAL_PROFILE_COUNTER_UNIT_BYTES:
-    iree_hal_profile_counter_unit_e = 3;
+pub const iree_hal_profile_counter_unit_e_IREE_HAL_PROFILE_COUNTER_UNIT_NONE: iree_hal_profile_counter_unit_e = 0;
+pub const iree_hal_profile_counter_unit_e_IREE_HAL_PROFILE_COUNTER_UNIT_COUNT: iree_hal_profile_counter_unit_e = 1;
+pub const iree_hal_profile_counter_unit_e_IREE_HAL_PROFILE_COUNTER_UNIT_CYCLES: iree_hal_profile_counter_unit_e = 2;
+pub const iree_hal_profile_counter_unit_e_IREE_HAL_PROFILE_COUNTER_UNIT_BYTES: iree_hal_profile_counter_unit_e = 3;
 pub type iree_hal_profile_counter_unit_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7813,19 +7663,16 @@ pub struct iree_hal_profile_counter_record_t {
     pub description_length: u32,
 }
 pub type iree_hal_profile_counter_sample_flags_t = u32;
-pub const iree_hal_profile_counter_sample_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_NONE:
-    iree_hal_profile_counter_sample_flag_bits_t = 0;
-pub const iree_hal_profile_counter_sample_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_DISPATCH_EVENT : iree_hal_profile_counter_sample_flag_bits_t = 1 ;
-pub const iree_hal_profile_counter_sample_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_COMMAND_OPERATION : iree_hal_profile_counter_sample_flag_bits_t = 2 ;
-pub const iree_hal_profile_counter_sample_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_DEVICE_TICK_RANGE : iree_hal_profile_counter_sample_flag_bits_t = 4 ;
+pub const iree_hal_profile_counter_sample_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_NONE: iree_hal_profile_counter_sample_flag_bits_t = 0;
+pub const iree_hal_profile_counter_sample_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_DISPATCH_EVENT: iree_hal_profile_counter_sample_flag_bits_t = 1;
+pub const iree_hal_profile_counter_sample_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_COMMAND_OPERATION: iree_hal_profile_counter_sample_flag_bits_t = 2;
+pub const iree_hal_profile_counter_sample_flag_bits_t_IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_DEVICE_TICK_RANGE: iree_hal_profile_counter_sample_flag_bits_t = 4;
 pub type iree_hal_profile_counter_sample_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_profile_counter_sample_scope_t = u32;
-pub const iree_hal_profile_counter_sample_scope_e_IREE_HAL_PROFILE_COUNTER_SAMPLE_SCOPE_NONE:
-    iree_hal_profile_counter_sample_scope_e = 0;
-pub const iree_hal_profile_counter_sample_scope_e_IREE_HAL_PROFILE_COUNTER_SAMPLE_SCOPE_DISPATCH:
-    iree_hal_profile_counter_sample_scope_e = 1;
-pub const iree_hal_profile_counter_sample_scope_e_IREE_HAL_PROFILE_COUNTER_SAMPLE_SCOPE_COMMAND_OPERATION : iree_hal_profile_counter_sample_scope_e = 2 ;
-pub const iree_hal_profile_counter_sample_scope_e_IREE_HAL_PROFILE_COUNTER_SAMPLE_SCOPE_DEVICE_TIME_RANGE : iree_hal_profile_counter_sample_scope_e = 3 ;
+pub const iree_hal_profile_counter_sample_scope_e_IREE_HAL_PROFILE_COUNTER_SAMPLE_SCOPE_NONE: iree_hal_profile_counter_sample_scope_e = 0;
+pub const iree_hal_profile_counter_sample_scope_e_IREE_HAL_PROFILE_COUNTER_SAMPLE_SCOPE_DISPATCH: iree_hal_profile_counter_sample_scope_e = 1;
+pub const iree_hal_profile_counter_sample_scope_e_IREE_HAL_PROFILE_COUNTER_SAMPLE_SCOPE_COMMAND_OPERATION: iree_hal_profile_counter_sample_scope_e = 2;
+pub const iree_hal_profile_counter_sample_scope_e_IREE_HAL_PROFILE_COUNTER_SAMPLE_SCOPE_DEVICE_TIME_RANGE: iree_hal_profile_counter_sample_scope_e = 3;
 pub type iree_hal_profile_counter_sample_scope_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7851,19 +7698,14 @@ pub struct iree_hal_profile_counter_sample_record_t {
     pub reserved1: u32,
 }
 pub type iree_hal_profile_device_class_t = u32;
-pub const iree_hal_profile_device_class_e_IREE_HAL_PROFILE_DEVICE_CLASS_NONE:
-    iree_hal_profile_device_class_e = 0;
-pub const iree_hal_profile_device_class_e_IREE_HAL_PROFILE_DEVICE_CLASS_CPU:
-    iree_hal_profile_device_class_e = 1;
-pub const iree_hal_profile_device_class_e_IREE_HAL_PROFILE_DEVICE_CLASS_GPU:
-    iree_hal_profile_device_class_e = 2;
-pub const iree_hal_profile_device_class_e_IREE_HAL_PROFILE_DEVICE_CLASS_NPU:
-    iree_hal_profile_device_class_e = 3;
-pub const iree_hal_profile_device_class_e_IREE_HAL_PROFILE_DEVICE_CLASS_OTHER:
-    iree_hal_profile_device_class_e = 2147483647;
+pub const iree_hal_profile_device_class_e_IREE_HAL_PROFILE_DEVICE_CLASS_NONE: iree_hal_profile_device_class_e = 0;
+pub const iree_hal_profile_device_class_e_IREE_HAL_PROFILE_DEVICE_CLASS_CPU: iree_hal_profile_device_class_e = 1;
+pub const iree_hal_profile_device_class_e_IREE_HAL_PROFILE_DEVICE_CLASS_GPU: iree_hal_profile_device_class_e = 2;
+pub const iree_hal_profile_device_class_e_IREE_HAL_PROFILE_DEVICE_CLASS_NPU: iree_hal_profile_device_class_e = 3;
+pub const iree_hal_profile_device_class_e_IREE_HAL_PROFILE_DEVICE_CLASS_OTHER: iree_hal_profile_device_class_e = 2147483647;
 pub type iree_hal_profile_device_class_e = ::std::os::raw::c_uint;
 pub type iree_hal_profile_device_metric_source_flags_t = u32;
-pub const iree_hal_profile_device_metric_source_flag_bits_t_IREE_HAL_PROFILE_DEVICE_METRIC_SOURCE_FLAG_NONE : iree_hal_profile_device_metric_source_flag_bits_t = 0 ;
+pub const iree_hal_profile_device_metric_source_flag_bits_t_IREE_HAL_PROFILE_DEVICE_METRIC_SOURCE_FLAG_NONE: iree_hal_profile_device_metric_source_flag_bits_t = 0;
 pub type iree_hal_profile_device_metric_source_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7879,76 +7721,45 @@ pub struct iree_hal_profile_device_metric_source_record_t {
     pub name_length: u32,
 }
 pub type iree_hal_profile_metric_flags_t = u32;
-pub const iree_hal_profile_metric_flag_bits_t_IREE_HAL_PROFILE_METRIC_FLAG_NONE:
-    iree_hal_profile_metric_flag_bits_t = 0;
+pub const iree_hal_profile_metric_flag_bits_t_IREE_HAL_PROFILE_METRIC_FLAG_NONE: iree_hal_profile_metric_flag_bits_t = 0;
 pub type iree_hal_profile_metric_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_profile_metric_unit_t = u32;
-pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_NONE:
-    iree_hal_profile_metric_unit_e = 0;
-pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_COUNT:
-    iree_hal_profile_metric_unit_e = 1;
-pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_HERTZ:
-    iree_hal_profile_metric_unit_e = 2;
-pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_BYTES:
-    iree_hal_profile_metric_unit_e = 3;
-pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_BYTES_PER_SECOND:
-    iree_hal_profile_metric_unit_e = 4;
-pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_MILLIPERCENT:
-    iree_hal_profile_metric_unit_e = 5;
-pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_MILLIDEGREES_CELSIUS:
-    iree_hal_profile_metric_unit_e = 6;
-pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_MICROWATTS:
-    iree_hal_profile_metric_unit_e = 7;
-pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_MICROJOULES:
-    iree_hal_profile_metric_unit_e = 8;
-pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_BITFIELD:
-    iree_hal_profile_metric_unit_e = 9;
-pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_ENUM:
-    iree_hal_profile_metric_unit_e = 10;
+pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_NONE: iree_hal_profile_metric_unit_e = 0;
+pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_COUNT: iree_hal_profile_metric_unit_e = 1;
+pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_HERTZ: iree_hal_profile_metric_unit_e = 2;
+pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_BYTES: iree_hal_profile_metric_unit_e = 3;
+pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_BYTES_PER_SECOND: iree_hal_profile_metric_unit_e = 4;
+pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_MILLIPERCENT: iree_hal_profile_metric_unit_e = 5;
+pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_MILLIDEGREES_CELSIUS: iree_hal_profile_metric_unit_e = 6;
+pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_MICROWATTS: iree_hal_profile_metric_unit_e = 7;
+pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_MICROJOULES: iree_hal_profile_metric_unit_e = 8;
+pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_BITFIELD: iree_hal_profile_metric_unit_e = 9;
+pub const iree_hal_profile_metric_unit_e_IREE_HAL_PROFILE_METRIC_UNIT_ENUM: iree_hal_profile_metric_unit_e = 10;
 pub type iree_hal_profile_metric_unit_e = ::std::os::raw::c_uint;
 pub type iree_hal_profile_metric_value_kind_t = u32;
-pub const iree_hal_profile_metric_value_kind_e_IREE_HAL_PROFILE_METRIC_VALUE_KIND_NONE:
-    iree_hal_profile_metric_value_kind_e = 0;
-pub const iree_hal_profile_metric_value_kind_e_IREE_HAL_PROFILE_METRIC_VALUE_KIND_I64:
-    iree_hal_profile_metric_value_kind_e = 1;
-pub const iree_hal_profile_metric_value_kind_e_IREE_HAL_PROFILE_METRIC_VALUE_KIND_U64:
-    iree_hal_profile_metric_value_kind_e = 2;
-pub const iree_hal_profile_metric_value_kind_e_IREE_HAL_PROFILE_METRIC_VALUE_KIND_F64:
-    iree_hal_profile_metric_value_kind_e = 3;
+pub const iree_hal_profile_metric_value_kind_e_IREE_HAL_PROFILE_METRIC_VALUE_KIND_NONE: iree_hal_profile_metric_value_kind_e = 0;
+pub const iree_hal_profile_metric_value_kind_e_IREE_HAL_PROFILE_METRIC_VALUE_KIND_I64: iree_hal_profile_metric_value_kind_e = 1;
+pub const iree_hal_profile_metric_value_kind_e_IREE_HAL_PROFILE_METRIC_VALUE_KIND_U64: iree_hal_profile_metric_value_kind_e = 2;
+pub const iree_hal_profile_metric_value_kind_e_IREE_HAL_PROFILE_METRIC_VALUE_KIND_F64: iree_hal_profile_metric_value_kind_e = 3;
 pub type iree_hal_profile_metric_value_kind_e = ::std::os::raw::c_uint;
 pub type iree_hal_profile_metric_semantic_t = u32;
-pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_NONE:
-    iree_hal_profile_metric_semantic_e = 0;
-pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_INSTANT:
-    iree_hal_profile_metric_semantic_e = 1;
-pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_AVERAGE:
-    iree_hal_profile_metric_semantic_e = 2;
-pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_CUMULATIVE:
-    iree_hal_profile_metric_semantic_e = 3;
-pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_DELTA:
-    iree_hal_profile_metric_semantic_e = 4;
-pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_STATE:
-    iree_hal_profile_metric_semantic_e = 5;
+pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_NONE: iree_hal_profile_metric_semantic_e = 0;
+pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_INSTANT: iree_hal_profile_metric_semantic_e = 1;
+pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_AVERAGE: iree_hal_profile_metric_semantic_e = 2;
+pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_CUMULATIVE: iree_hal_profile_metric_semantic_e = 3;
+pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_DELTA: iree_hal_profile_metric_semantic_e = 4;
+pub const iree_hal_profile_metric_semantic_e_IREE_HAL_PROFILE_METRIC_SEMANTIC_STATE: iree_hal_profile_metric_semantic_e = 5;
 pub type iree_hal_profile_metric_semantic_e = ::std::os::raw::c_uint;
 pub type iree_hal_profile_metric_plot_hint_t = u32;
-pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_NONE:
-    iree_hal_profile_metric_plot_hint_e = 0;
-pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_NUMBER:
-    iree_hal_profile_metric_plot_hint_e = 1;
-pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_MEMORY:
-    iree_hal_profile_metric_plot_hint_e = 2;
-pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_PERCENTAGE:
-    iree_hal_profile_metric_plot_hint_e = 3;
-pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_FREQUENCY:
-    iree_hal_profile_metric_plot_hint_e = 4;
-pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_TEMPERATURE:
-    iree_hal_profile_metric_plot_hint_e = 5;
-pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_POWER:
-    iree_hal_profile_metric_plot_hint_e = 6;
-pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_ENERGY:
-    iree_hal_profile_metric_plot_hint_e = 7;
-pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_BANDWIDTH:
-    iree_hal_profile_metric_plot_hint_e = 8;
+pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_NONE: iree_hal_profile_metric_plot_hint_e = 0;
+pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_NUMBER: iree_hal_profile_metric_plot_hint_e = 1;
+pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_MEMORY: iree_hal_profile_metric_plot_hint_e = 2;
+pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_PERCENTAGE: iree_hal_profile_metric_plot_hint_e = 3;
+pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_FREQUENCY: iree_hal_profile_metric_plot_hint_e = 4;
+pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_TEMPERATURE: iree_hal_profile_metric_plot_hint_e = 5;
+pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_POWER: iree_hal_profile_metric_plot_hint_e = 6;
+pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_ENERGY: iree_hal_profile_metric_plot_hint_e = 7;
+pub const iree_hal_profile_metric_plot_hint_e_IREE_HAL_PROFILE_METRIC_PLOT_HINT_BANDWIDTH: iree_hal_profile_metric_plot_hint_e = 8;
 pub type iree_hal_profile_metric_plot_hint_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7965,7 +7776,7 @@ pub struct iree_hal_profile_device_metric_descriptor_record_t {
     pub description_length: u32,
 }
 pub type iree_hal_profile_device_metric_value_flags_t = u32;
-pub const iree_hal_profile_device_metric_value_flag_bits_t_IREE_HAL_PROFILE_DEVICE_METRIC_VALUE_FLAG_NONE : iree_hal_profile_device_metric_value_flag_bits_t = 0 ;
+pub const iree_hal_profile_device_metric_value_flag_bits_t_IREE_HAL_PROFILE_DEVICE_METRIC_VALUE_FLAG_NONE: iree_hal_profile_device_metric_value_flag_bits_t = 0;
 pub type iree_hal_profile_device_metric_value_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7976,9 +7787,9 @@ pub struct iree_hal_profile_device_metric_value_t {
     pub reserved0: u32,
 }
 pub type iree_hal_profile_device_metric_sample_flags_t = u32;
-pub const iree_hal_profile_device_metric_sample_flag_bits_t_IREE_HAL_PROFILE_DEVICE_METRIC_SAMPLE_FLAG_NONE : iree_hal_profile_device_metric_sample_flag_bits_t = 0 ;
-pub const iree_hal_profile_device_metric_sample_flag_bits_t_IREE_HAL_PROFILE_DEVICE_METRIC_SAMPLE_FLAG_SOURCE_TIMESTAMP : iree_hal_profile_device_metric_sample_flag_bits_t = 1 ;
-pub const iree_hal_profile_device_metric_sample_flag_bits_t_IREE_HAL_PROFILE_DEVICE_METRIC_SAMPLE_FLAG_PARTIAL : iree_hal_profile_device_metric_sample_flag_bits_t = 2 ;
+pub const iree_hal_profile_device_metric_sample_flag_bits_t_IREE_HAL_PROFILE_DEVICE_METRIC_SAMPLE_FLAG_NONE: iree_hal_profile_device_metric_sample_flag_bits_t = 0;
+pub const iree_hal_profile_device_metric_sample_flag_bits_t_IREE_HAL_PROFILE_DEVICE_METRIC_SAMPLE_FLAG_SOURCE_TIMESTAMP: iree_hal_profile_device_metric_sample_flag_bits_t = 1;
+pub const iree_hal_profile_device_metric_sample_flag_bits_t_IREE_HAL_PROFILE_DEVICE_METRIC_SAMPLE_FLAG_PARTIAL: iree_hal_profile_device_metric_sample_flag_bits_t = 2;
 pub type iree_hal_profile_device_metric_sample_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -7995,13 +7806,13 @@ pub struct iree_hal_profile_device_metric_sample_record_t {
     pub value_count: u32,
 }
 pub type iree_hal_profile_executable_trace_flags_t = u32;
-pub const iree_hal_profile_executable_trace_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_NONE : iree_hal_profile_executable_trace_flag_bits_t = 0 ;
-pub const iree_hal_profile_executable_trace_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_DISPATCH_EVENT : iree_hal_profile_executable_trace_flag_bits_t = 1 ;
-pub const iree_hal_profile_executable_trace_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_COMMAND_OPERATION : iree_hal_profile_executable_trace_flag_bits_t = 2 ;
+pub const iree_hal_profile_executable_trace_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_NONE: iree_hal_profile_executable_trace_flag_bits_t = 0;
+pub const iree_hal_profile_executable_trace_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_DISPATCH_EVENT: iree_hal_profile_executable_trace_flag_bits_t = 1;
+pub const iree_hal_profile_executable_trace_flag_bits_t_IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_COMMAND_OPERATION: iree_hal_profile_executable_trace_flag_bits_t = 2;
 pub type iree_hal_profile_executable_trace_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_hal_profile_executable_trace_format_t = u32;
-pub const iree_hal_profile_executable_trace_format_e_IREE_HAL_PROFILE_EXECUTABLE_TRACE_FORMAT_NONE : iree_hal_profile_executable_trace_format_e = 0 ;
-pub const iree_hal_profile_executable_trace_format_e_IREE_HAL_PROFILE_EXECUTABLE_TRACE_FORMAT_AMDGPU_ATT : iree_hal_profile_executable_trace_format_e = 1 ;
+pub const iree_hal_profile_executable_trace_format_e_IREE_HAL_PROFILE_EXECUTABLE_TRACE_FORMAT_NONE: iree_hal_profile_executable_trace_format_e = 0;
+pub const iree_hal_profile_executable_trace_format_e_IREE_HAL_PROFILE_EXECUTABLE_TRACE_FORMAT_AMDGPU_ATT: iree_hal_profile_executable_trace_format_e = 1;
 pub type iree_hal_profile_executable_trace_format_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -8023,25 +7834,22 @@ pub struct iree_hal_profile_executable_trace_record_t {
     pub data_length: u64,
 }
 pub type iree_hal_profile_builtin_metric_id_t = u64;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_NONE:
-    iree_hal_profile_builtin_metric_id_e = 0;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_CLOCK_COMPUTE_CURRENT : iree_hal_profile_builtin_metric_id_e = 1 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_CLOCK_MEMORY_CURRENT : iree_hal_profile_builtin_metric_id_e = 2 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_TEMPERATURE_EDGE : iree_hal_profile_builtin_metric_id_e = 3 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_TEMPERATURE_HOTSPOT : iree_hal_profile_builtin_metric_id_e = 4 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_TEMPERATURE_MEMORY : iree_hal_profile_builtin_metric_id_e = 5 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_POWER_SOCKET:
-    iree_hal_profile_builtin_metric_id_e = 6;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_ENERGY_SOCKET:
-    iree_hal_profile_builtin_metric_id_e = 7;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_ACTIVITY_COMPUTE : iree_hal_profile_builtin_metric_id_e = 8 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_ACTIVITY_MEMORY : iree_hal_profile_builtin_metric_id_e = 9 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_MEMORY_LOCAL_USED : iree_hal_profile_builtin_metric_id_e = 10 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_MEMORY_LOCAL_TOTAL : iree_hal_profile_builtin_metric_id_e = 11 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_MEMORY_TRAFFIC_READ : iree_hal_profile_builtin_metric_id_e = 12 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_MEMORY_TRAFFIC_WRITE : iree_hal_profile_builtin_metric_id_e = 13 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_THROTTLE_STATUS : iree_hal_profile_builtin_metric_id_e = 14 ;
-pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_PERFORMANCE_TIER : iree_hal_profile_builtin_metric_id_e = 15 ;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_NONE: iree_hal_profile_builtin_metric_id_e = 0;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_CLOCK_COMPUTE_CURRENT: iree_hal_profile_builtin_metric_id_e = 1;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_CLOCK_MEMORY_CURRENT: iree_hal_profile_builtin_metric_id_e = 2;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_TEMPERATURE_EDGE: iree_hal_profile_builtin_metric_id_e = 3;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_TEMPERATURE_HOTSPOT: iree_hal_profile_builtin_metric_id_e = 4;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_TEMPERATURE_MEMORY: iree_hal_profile_builtin_metric_id_e = 5;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_POWER_SOCKET: iree_hal_profile_builtin_metric_id_e = 6;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_ENERGY_SOCKET: iree_hal_profile_builtin_metric_id_e = 7;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_ACTIVITY_COMPUTE: iree_hal_profile_builtin_metric_id_e = 8;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_ACTIVITY_MEMORY: iree_hal_profile_builtin_metric_id_e = 9;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_MEMORY_LOCAL_USED: iree_hal_profile_builtin_metric_id_e = 10;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_MEMORY_LOCAL_TOTAL: iree_hal_profile_builtin_metric_id_e = 11;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_MEMORY_TRAFFIC_READ: iree_hal_profile_builtin_metric_id_e = 12;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_MEMORY_TRAFFIC_WRITE: iree_hal_profile_builtin_metric_id_e = 13;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_THROTTLE_STATUS: iree_hal_profile_builtin_metric_id_e = 14;
+pub const iree_hal_profile_builtin_metric_id_e_IREE_HAL_PROFILE_BUILTIN_METRIC_ID_PERFORMANCE_TIER: iree_hal_profile_builtin_metric_id_e = 15;
 pub type iree_hal_profile_builtin_metric_id_e = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -8102,10 +7910,8 @@ unsafe extern "C" {
     ) -> iree_string_view_t;
 }
 pub type iree_hal_profile_chunk_flags_t = u64;
-pub const iree_hal_profile_chunk_flag_bits_t_IREE_HAL_PROFILE_CHUNK_FLAG_NONE:
-    iree_hal_profile_chunk_flag_bits_t = 0;
-pub const iree_hal_profile_chunk_flag_bits_t_IREE_HAL_PROFILE_CHUNK_FLAG_TRUNCATED:
-    iree_hal_profile_chunk_flag_bits_t = 1;
+pub const iree_hal_profile_chunk_flag_bits_t_IREE_HAL_PROFILE_CHUNK_FLAG_NONE: iree_hal_profile_chunk_flag_bits_t = 0;
+pub const iree_hal_profile_chunk_flag_bits_t_IREE_HAL_PROFILE_CHUNK_FLAG_TRUNCATED: iree_hal_profile_chunk_flag_bits_t = 1;
 pub type iree_hal_profile_chunk_flag_bits_t = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -8161,7 +7967,9 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct iree_hal_profile_sink_vtable_t {
-    pub destroy: ::std::option::Option<unsafe extern "C" fn(sink: *mut iree_hal_profile_sink_t)>,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(sink: *mut iree_hal_profile_sink_t),
+    >,
     pub begin_session: ::std::option::Option<
         unsafe extern "C" fn(
             sink: *mut iree_hal_profile_sink_t,
@@ -8337,11 +8145,11 @@ pub struct iree_vm_instance_t {
     _unused: [u8; 0],
 }
 pub const iree_vm_ref_type_bits_t_IREE_VM_REF_TYPE_NULL: iree_vm_ref_type_bits_t = 0;
-pub const iree_vm_ref_type_bits_t_IREE_VM_REF_TYPE_ANY: iree_vm_ref_type_bits_t =
-    18446744073709551608;
+pub const iree_vm_ref_type_bits_t_IREE_VM_REF_TYPE_ANY: iree_vm_ref_type_bits_t = 18446744073709551608;
 pub type iree_vm_ref_type_bits_t = ::std::os::raw::c_ulong;
-pub type iree_vm_ref_destroy_t =
-    ::std::option::Option<unsafe extern "C" fn(ptr: *mut ::std::os::raw::c_void)>;
+pub type iree_vm_ref_destroy_t = ::std::option::Option<
+    unsafe extern "C" fn(ptr: *mut ::std::os::raw::c_void),
+>;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct iree_vm_ref_type_descriptor_t {
@@ -8374,18 +8182,21 @@ impl iree_vm_ref_type_descriptor_t {
     #[inline]
     pub unsafe fn offsetof_counter_raw(this: *const Self) -> usize {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 8usize]>>::raw_get(
-                ::std::ptr::addr_of!((*this)._bitfield_1),
-                0usize,
-                3u8,
-            ) as u64)
+            ::std::mem::transmute(
+                <__BindgenBitfieldUnit<
+                    [u8; 8usize],
+                >>::raw_get(::std::ptr::addr_of!((*this)._bitfield_1), 0usize, 3u8)
+                    as u64,
+            )
         }
     }
     #[inline]
     pub unsafe fn set_offsetof_counter_raw(this: *mut Self, val: usize) {
         unsafe {
             let val: u64 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 8usize]>>::raw_set(
+            <__BindgenBitfieldUnit<
+                [u8; 8usize],
+            >>::raw_set(
                 ::std::ptr::addr_of_mut!((*this)._bitfield_1),
                 0usize,
                 3u8,
@@ -8407,18 +8218,21 @@ impl iree_vm_ref_type_descriptor_t {
     #[inline]
     pub unsafe fn reserved_raw(this: *const Self) -> usize {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 8usize]>>::raw_get(
-                ::std::ptr::addr_of!((*this)._bitfield_1),
-                3usize,
-                61u8,
-            ) as u64)
+            ::std::mem::transmute(
+                <__BindgenBitfieldUnit<
+                    [u8; 8usize],
+                >>::raw_get(::std::ptr::addr_of!((*this)._bitfield_1), 3usize, 61u8)
+                    as u64,
+            )
         }
     }
     #[inline]
     pub unsafe fn set_reserved_raw(this: *mut Self, val: usize) {
         unsafe {
             let val: u64 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 8usize]>>::raw_set(
+            <__BindgenBitfieldUnit<
+                [u8; 8usize],
+            >>::raw_set(
                 ::std::ptr::addr_of_mut!((*this)._bitfield_1),
                 3usize,
                 61u8,
@@ -8432,14 +8246,26 @@ impl iree_vm_ref_type_descriptor_t {
         reserved: usize,
     ) -> __BindgenBitfieldUnit<[u8; 8usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit.set(0usize, 3u8, {
-            let offsetof_counter: u64 = unsafe { ::std::mem::transmute(offsetof_counter) };
-            offsetof_counter as u64
-        });
-        __bindgen_bitfield_unit.set(3usize, 61u8, {
-            let reserved: u64 = unsafe { ::std::mem::transmute(reserved) };
-            reserved as u64
-        });
+        __bindgen_bitfield_unit
+            .set(
+                0usize,
+                3u8,
+                {
+                    let offsetof_counter: u64 = unsafe {
+                        ::std::mem::transmute(offsetof_counter)
+                    };
+                    offsetof_counter as u64
+                },
+            );
+        __bindgen_bitfield_unit
+            .set(
+                3usize,
+                61u8,
+                {
+                    let reserved: u64 = unsafe { ::std::mem::transmute(reserved) };
+                    reserved as u64
+                },
+            );
         __bindgen_bitfield_unit
     }
 }
@@ -8468,10 +8294,16 @@ impl Default for iree_vm_ref_t {
     }
 }
 unsafe extern "C" {
-    pub fn iree_vm_ref_object_retain(ptr: *mut ::std::os::raw::c_void, type_: iree_vm_ref_type_t);
+    pub fn iree_vm_ref_object_retain(
+        ptr: *mut ::std::os::raw::c_void,
+        type_: iree_vm_ref_type_t,
+    );
 }
 unsafe extern "C" {
-    pub fn iree_vm_ref_object_release(ptr: *mut ::std::os::raw::c_void, type_: iree_vm_ref_type_t);
+    pub fn iree_vm_ref_object_release(
+        ptr: *mut ::std::os::raw::c_void,
+        type_: iree_vm_ref_type_t,
+    );
 }
 unsafe extern "C" {
     pub fn iree_vm_ref_wrap_assign(
@@ -8528,18 +8360,16 @@ unsafe extern "C" {
     pub fn iree_vm_ref_is_null(ref_: *const iree_vm_ref_t) -> bool;
 }
 unsafe extern "C" {
-    pub fn iree_vm_ref_equal(lhs: *const iree_vm_ref_t, rhs: *const iree_vm_ref_t) -> bool;
+    pub fn iree_vm_ref_equal(
+        lhs: *const iree_vm_ref_t,
+        rhs: *const iree_vm_ref_t,
+    ) -> bool;
 }
-pub const iree_vm_buffer_access_bits_t_IREE_VM_BUFFER_ACCESS_MUTABLE: iree_vm_buffer_access_bits_t =
-    1;
-pub const iree_vm_buffer_access_bits_t_IREE_VM_BUFFER_ACCESS_ORIGIN_MODULE:
-    iree_vm_buffer_access_bits_t = 2;
-pub const iree_vm_buffer_access_bits_t_IREE_VM_BUFFER_ACCESS_ORIGIN_GUEST:
-    iree_vm_buffer_access_bits_t = 4;
-pub const iree_vm_buffer_access_bits_t_IREE_VM_BUFFER_ACCESS_ORIGIN_HOST:
-    iree_vm_buffer_access_bits_t = 8;
-pub const iree_vm_buffer_access_bits_t_IREE_VM_BUFFER_ACCESS_COALLOCATED:
-    iree_vm_buffer_access_bits_t = 16;
+pub const iree_vm_buffer_access_bits_t_IREE_VM_BUFFER_ACCESS_MUTABLE: iree_vm_buffer_access_bits_t = 1;
+pub const iree_vm_buffer_access_bits_t_IREE_VM_BUFFER_ACCESS_ORIGIN_MODULE: iree_vm_buffer_access_bits_t = 2;
+pub const iree_vm_buffer_access_bits_t_IREE_VM_BUFFER_ACCESS_ORIGIN_GUEST: iree_vm_buffer_access_bits_t = 4;
+pub const iree_vm_buffer_access_bits_t_IREE_VM_BUFFER_ACCESS_ORIGIN_HOST: iree_vm_buffer_access_bits_t = 8;
+pub const iree_vm_buffer_access_bits_t_IREE_VM_BUFFER_ACCESS_COALLOCATED: iree_vm_buffer_access_bits_t = 16;
 pub type iree_vm_buffer_access_bits_t = ::std::os::raw::c_uint;
 pub type iree_vm_buffer_access_t = u32;
 #[repr(C)]
@@ -8620,8 +8450,9 @@ unsafe extern "C" {
     pub fn iree_vm_buffer_contents(buffer: *const iree_vm_buffer_t) -> iree_byte_span_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_buffer_const_contents(buffer: *const iree_vm_buffer_t)
-    -> iree_const_byte_span_t;
+    pub fn iree_vm_buffer_const_contents(
+        buffer: *const iree_vm_buffer_t,
+    ) -> iree_const_byte_span_t;
 }
 unsafe extern "C" {
     pub fn iree_vm_buffer_copy_bytes(
@@ -8735,7 +8566,9 @@ unsafe extern "C" {
     pub fn iree_vm_instance_release(instance: *mut iree_vm_instance_t);
 }
 unsafe extern "C" {
-    pub fn iree_vm_instance_allocator(instance: *mut iree_vm_instance_t) -> iree_allocator_t;
+    pub fn iree_vm_instance_allocator(
+        instance: *mut iree_vm_instance_t,
+    ) -> iree_allocator_t;
 }
 unsafe extern "C" {
     pub fn iree_vm_instance_register_type(
@@ -8769,23 +8602,20 @@ unsafe extern "C" {
     ) -> iree_vm_ref_type_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_resolve_builtin_types(instance: *mut iree_vm_instance_t) -> iree_status_t;
+    pub fn iree_vm_resolve_builtin_types(
+        instance: *mut iree_vm_instance_t,
+    ) -> iree_status_t;
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct iree_vm_stack_t {
     _unused: [u8; 0],
 }
-pub const iree_vm_function_linkage_e_IREE_VM_FUNCTION_LINKAGE_INTERNAL: iree_vm_function_linkage_e =
-    0;
-pub const iree_vm_function_linkage_e_IREE_VM_FUNCTION_LINKAGE_IMPORT: iree_vm_function_linkage_e =
-    1;
-pub const iree_vm_function_linkage_e_IREE_VM_FUNCTION_LINKAGE_EXPORT: iree_vm_function_linkage_e =
-    2;
-pub const iree_vm_function_linkage_e_IREE_VM_FUNCTION_LINKAGE_IMPORT_OPTIONAL:
-    iree_vm_function_linkage_e = 3;
-pub const iree_vm_function_linkage_e_IREE_VM_FUNCTION_LINKAGE_EXPORT_OPTIONAL:
-    iree_vm_function_linkage_e = 4;
+pub const iree_vm_function_linkage_e_IREE_VM_FUNCTION_LINKAGE_INTERNAL: iree_vm_function_linkage_e = 0;
+pub const iree_vm_function_linkage_e_IREE_VM_FUNCTION_LINKAGE_IMPORT: iree_vm_function_linkage_e = 1;
+pub const iree_vm_function_linkage_e_IREE_VM_FUNCTION_LINKAGE_EXPORT: iree_vm_function_linkage_e = 2;
+pub const iree_vm_function_linkage_e_IREE_VM_FUNCTION_LINKAGE_IMPORT_OPTIONAL: iree_vm_function_linkage_e = 3;
+pub const iree_vm_function_linkage_e_IREE_VM_FUNCTION_LINKAGE_EXPORT_OPTIONAL: iree_vm_function_linkage_e = 4;
 pub type iree_vm_function_linkage_e = ::std::os::raw::c_uint;
 pub use self::iree_vm_function_linkage_e as iree_vm_function_linkage_t;
 #[repr(C)]
@@ -8827,12 +8657,9 @@ pub struct iree_vm_module_signature_t {
     pub export_function_count: iree_host_size_t,
     pub internal_function_count: iree_host_size_t,
 }
-pub const iree_vm_module_dependency_flag_bits_t_IREE_VM_MODULE_DEPENDENCY_FLAG_NONE:
-    iree_vm_module_dependency_flag_bits_t = 0;
-pub const iree_vm_module_dependency_flag_bits_t_IREE_VM_MODULE_DEPENDENCY_FLAG_REQUIRED:
-    iree_vm_module_dependency_flag_bits_t = 1;
-pub const iree_vm_module_dependency_flag_bits_t_IREE_VM_MODULE_DEPENDENCY_FLAG_OPTIONAL:
-    iree_vm_module_dependency_flag_bits_t = 2;
+pub const iree_vm_module_dependency_flag_bits_t_IREE_VM_MODULE_DEPENDENCY_FLAG_NONE: iree_vm_module_dependency_flag_bits_t = 0;
+pub const iree_vm_module_dependency_flag_bits_t_IREE_VM_MODULE_DEPENDENCY_FLAG_REQUIRED: iree_vm_module_dependency_flag_bits_t = 1;
+pub const iree_vm_module_dependency_flag_bits_t_IREE_VM_MODULE_DEPENDENCY_FLAG_OPTIONAL: iree_vm_module_dependency_flag_bits_t = 2;
 pub type iree_vm_module_dependency_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_vm_module_dependency_flags_t = u32;
 #[repr(C)]
@@ -8909,9 +8736,8 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 pub type iree_vm_source_offset_t = i64;
-pub const iree_vm_source_location_format_flag_bits_e_IREE_VM_SOURCE_LOCATION_FORMAT_FLAG_NONE:
-    iree_vm_source_location_format_flag_bits_e = 0;
-pub const iree_vm_source_location_format_flag_bits_e_IREE_VM_SOURCE_LOCATION_FORMAT_FLAG_SINGLE_LINE : iree_vm_source_location_format_flag_bits_e = 1 ;
+pub const iree_vm_source_location_format_flag_bits_e_IREE_VM_SOURCE_LOCATION_FORMAT_FLAG_NONE: iree_vm_source_location_format_flag_bits_e = 0;
+pub const iree_vm_source_location_format_flag_bits_e_IREE_VM_SOURCE_LOCATION_FORMAT_FLAG_SINGLE_LINE: iree_vm_source_location_format_flag_bits_e = 1;
 pub type iree_vm_source_location_format_flag_bits_e = ::std::os::raw::c_uint;
 pub type iree_vm_source_location_format_flags_t = u32;
 #[repr(C)]
@@ -8955,12 +8781,16 @@ pub use self::iree_vm_signal_e as iree_vm_signal_t;
 pub struct iree_vm_module_t {
     pub self_: *mut ::std::os::raw::c_void,
     pub ref_count: iree_atomic_ref_count_t,
-    pub destroy: ::std::option::Option<unsafe extern "C" fn(self_: *mut ::std::os::raw::c_void)>,
+    pub destroy: ::std::option::Option<
+        unsafe extern "C" fn(self_: *mut ::std::os::raw::c_void),
+    >,
     pub name: ::std::option::Option<
         unsafe extern "C" fn(self_: *mut ::std::os::raw::c_void) -> iree_string_view_t,
     >,
     pub signature: ::std::option::Option<
-        unsafe extern "C" fn(self_: *mut ::std::os::raw::c_void) -> iree_vm_module_signature_t,
+        unsafe extern "C" fn(
+            self_: *mut ::std::os::raw::c_void,
+        ) -> iree_vm_module_signature_t,
     >,
     pub enumerate_dependencies: ::std::option::Option<
         unsafe extern "C" fn(
@@ -9089,7 +8919,9 @@ unsafe extern "C" {
     pub fn iree_vm_module_name(module: *const iree_vm_module_t) -> iree_string_view_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_module_signature(module: *const iree_vm_module_t) -> iree_vm_module_signature_t;
+    pub fn iree_vm_module_signature(
+        module: *const iree_vm_module_t,
+    ) -> iree_vm_module_signature_t;
 }
 unsafe extern "C" {
     pub fn iree_vm_module_lookup_attr_by_name(
@@ -9136,7 +8968,9 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_function_name(function: *const iree_vm_function_t) -> iree_string_view_t;
+    pub fn iree_vm_function_name(
+        function: *const iree_vm_function_t,
+    ) -> iree_string_view_t;
 }
 unsafe extern "C" {
     pub fn iree_vm_function_signature(
@@ -9156,12 +8990,9 @@ unsafe extern "C" {
         out_attr: *mut iree_string_pair_t,
     ) -> iree_status_t;
 }
-pub const iree_vm_invocation_flag_bits_t_IREE_VM_INVOCATION_FLAG_NONE:
-    iree_vm_invocation_flag_bits_t = 0;
-pub const iree_vm_invocation_flag_bits_t_IREE_VM_INVOCATION_FLAG_TRACE_EXECUTION:
-    iree_vm_invocation_flag_bits_t = 1;
-pub const iree_vm_invocation_flag_bits_t_IREE_VM_INVOCATION_FLAG_TRACE_INLINE:
-    iree_vm_invocation_flag_bits_t = 2;
+pub const iree_vm_invocation_flag_bits_t_IREE_VM_INVOCATION_FLAG_NONE: iree_vm_invocation_flag_bits_t = 0;
+pub const iree_vm_invocation_flag_bits_t_IREE_VM_INVOCATION_FLAG_TRACE_EXECUTION: iree_vm_invocation_flag_bits_t = 1;
+pub const iree_vm_invocation_flag_bits_t_IREE_VM_INVOCATION_FLAG_TRACE_INLINE: iree_vm_invocation_flag_bits_t = 2;
 pub type iree_vm_invocation_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_vm_invocation_flags_t = u32;
 pub const iree_vm_stack_frame_type_e_IREE_VM_STACK_FRAME_EXTERNAL: iree_vm_stack_frame_type_e = 0;
@@ -9225,8 +9056,9 @@ impl Default for iree_vm_wait_result_t {
         }
     }
 }
-pub type iree_vm_stack_frame_cleanup_fn_t =
-    ::std::option::Option<unsafe extern "C" fn(frame: *mut iree_vm_stack_frame_t)>;
+pub type iree_vm_stack_frame_cleanup_fn_t = ::std::option::Option<
+    unsafe extern "C" fn(frame: *mut iree_vm_stack_frame_t),
+>;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct iree_vm_state_resolver_t {
@@ -9286,10 +9118,14 @@ unsafe extern "C" {
     pub fn iree_vm_stack_top(stack: *mut iree_vm_stack_t) -> *mut iree_vm_stack_frame_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_stack_current_frame(stack: *mut iree_vm_stack_t) -> *mut iree_vm_stack_frame_t;
+    pub fn iree_vm_stack_current_frame(
+        stack: *mut iree_vm_stack_t,
+    ) -> *mut iree_vm_stack_frame_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_stack_parent_frame(stack: *mut iree_vm_stack_t) -> *mut iree_vm_stack_frame_t;
+    pub fn iree_vm_stack_parent_frame(
+        stack: *mut iree_vm_stack_t,
+    ) -> *mut iree_vm_stack_frame_t;
 }
 unsafe extern "C" {
     pub fn iree_vm_stack_query_module_state(
@@ -9351,10 +9187,8 @@ pub struct iree_vm_context_t {
     _unused: [u8; 0],
 }
 pub const iree_vm_context_flag_bits_t_IREE_VM_CONTEXT_FLAG_NONE: iree_vm_context_flag_bits_t = 0;
-pub const iree_vm_context_flag_bits_t_IREE_VM_CONTEXT_FLAG_TRACE_EXECUTION:
-    iree_vm_context_flag_bits_t = 1;
-pub const iree_vm_context_flag_bits_t_IREE_VM_CONTEXT_FLAG_CONCURRENT: iree_vm_context_flag_bits_t =
-    2;
+pub const iree_vm_context_flag_bits_t_IREE_VM_CONTEXT_FLAG_TRACE_EXECUTION: iree_vm_context_flag_bits_t = 1;
+pub const iree_vm_context_flag_bits_t_IREE_VM_CONTEXT_FLAG_CONCURRENT: iree_vm_context_flag_bits_t = 2;
 pub type iree_vm_context_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_vm_context_flags_t = u32;
 pub type iree_vm_context_id_t = isize;
@@ -9390,16 +9224,22 @@ unsafe extern "C" {
     pub fn iree_vm_context_release(context: *mut iree_vm_context_t);
 }
 unsafe extern "C" {
-    pub fn iree_vm_context_instance(context: *const iree_vm_context_t) -> *mut iree_vm_instance_t;
+    pub fn iree_vm_context_instance(
+        context: *const iree_vm_context_t,
+    ) -> *mut iree_vm_instance_t;
 }
 unsafe extern "C" {
     pub fn iree_vm_context_id(context: *const iree_vm_context_t) -> iree_vm_context_id_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_context_flags(context: *const iree_vm_context_t) -> iree_vm_context_flags_t;
+    pub fn iree_vm_context_flags(
+        context: *const iree_vm_context_t,
+    ) -> iree_vm_context_flags_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_context_module_count(context: *const iree_vm_context_t) -> iree_host_size_t;
+    pub fn iree_vm_context_module_count(
+        context: *const iree_vm_context_t,
+    ) -> iree_host_size_t;
 }
 unsafe extern "C" {
     pub fn iree_vm_context_module_at(
@@ -9510,18 +9350,21 @@ impl iree_vm_type_def_t {
     #[inline]
     pub unsafe fn value_type_bits_raw(this: *const Self) -> usize {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 8usize]>>::raw_get(
-                ::std::ptr::addr_of!((*this)._bitfield_1),
-                0usize,
-                3u8,
-            ) as u64)
+            ::std::mem::transmute(
+                <__BindgenBitfieldUnit<
+                    [u8; 8usize],
+                >>::raw_get(::std::ptr::addr_of!((*this)._bitfield_1), 0usize, 3u8)
+                    as u64,
+            )
         }
     }
     #[inline]
     pub unsafe fn set_value_type_bits_raw(this: *mut Self, val: usize) {
         unsafe {
             let val: u64 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 8usize]>>::raw_set(
+            <__BindgenBitfieldUnit<
+                [u8; 8usize],
+            >>::raw_set(
                 ::std::ptr::addr_of_mut!((*this)._bitfield_1),
                 0usize,
                 3u8,
@@ -9543,18 +9386,21 @@ impl iree_vm_type_def_t {
     #[inline]
     pub unsafe fn ref_type_bits_raw(this: *const Self) -> usize {
         unsafe {
-            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 8usize]>>::raw_get(
-                ::std::ptr::addr_of!((*this)._bitfield_1),
-                3usize,
-                61u8,
-            ) as u64)
+            ::std::mem::transmute(
+                <__BindgenBitfieldUnit<
+                    [u8; 8usize],
+                >>::raw_get(::std::ptr::addr_of!((*this)._bitfield_1), 3usize, 61u8)
+                    as u64,
+            )
         }
     }
     #[inline]
     pub unsafe fn set_ref_type_bits_raw(this: *mut Self, val: usize) {
         unsafe {
             let val: u64 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 8usize]>>::raw_set(
+            <__BindgenBitfieldUnit<
+                [u8; 8usize],
+            >>::raw_set(
                 ::std::ptr::addr_of_mut!((*this)._bitfield_1),
                 3usize,
                 61u8,
@@ -9568,14 +9414,28 @@ impl iree_vm_type_def_t {
         ref_type_bits: usize,
     ) -> __BindgenBitfieldUnit<[u8; 8usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit.set(0usize, 3u8, {
-            let value_type_bits: u64 = unsafe { ::std::mem::transmute(value_type_bits) };
-            value_type_bits as u64
-        });
-        __bindgen_bitfield_unit.set(3usize, 61u8, {
-            let ref_type_bits: u64 = unsafe { ::std::mem::transmute(ref_type_bits) };
-            ref_type_bits as u64
-        });
+        __bindgen_bitfield_unit
+            .set(
+                0usize,
+                3u8,
+                {
+                    let value_type_bits: u64 = unsafe {
+                        ::std::mem::transmute(value_type_bits)
+                    };
+                    value_type_bits as u64
+                },
+            );
+        __bindgen_bitfield_unit
+            .set(
+                3usize,
+                61u8,
+                {
+                    let ref_type_bits: u64 = unsafe {
+                        ::std::mem::transmute(ref_type_bits)
+                    };
+                    ref_type_bits as u64
+                },
+            );
         __bindgen_bitfield_unit
     }
 }
@@ -9683,7 +9543,10 @@ unsafe extern "C" {
     pub fn iree_vm_list_clear(list: *mut iree_vm_list_t);
 }
 unsafe extern "C" {
-    pub fn iree_vm_list_swap_storage(list_a: *mut iree_vm_list_t, list_b: *mut iree_vm_list_t);
+    pub fn iree_vm_list_swap_storage(
+        list_a: *mut iree_vm_list_t,
+        list_b: *mut iree_vm_list_t,
+    );
 }
 unsafe extern "C" {
     pub fn iree_vm_list_copy(
@@ -9935,7 +9798,10 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_loop_drain(loop_: iree_vm_loop_t, timeout: iree_timeout_t) -> iree_status_t;
+    pub fn iree_vm_loop_drain(
+        loop_: iree_vm_loop_t,
+        timeout: iree_timeout_t,
+    ) -> iree_status_t;
 }
 pub const iree_vm_loop_command_e_IREE_VM_LOOP_COMMAND_CALL: iree_vm_loop_command_e = 0;
 pub const iree_vm_loop_command_e_IREE_VM_LOOP_COMMAND_WAIT_UNTIL: iree_vm_loop_command_e = 1;
@@ -10188,13 +10054,19 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_invocation_retain(invocation: *mut iree_vm_invocation_t) -> iree_status_t;
+    pub fn iree_vm_invocation_retain(
+        invocation: *mut iree_vm_invocation_t,
+    ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_invocation_release(invocation: *mut iree_vm_invocation_t) -> iree_status_t;
+    pub fn iree_vm_invocation_release(
+        invocation: *mut iree_vm_invocation_t,
+    ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn iree_vm_invocation_query_status(invocation: *mut iree_vm_invocation_t) -> iree_status_t;
+    pub fn iree_vm_invocation_query_status(
+        invocation: *mut iree_vm_invocation_t,
+    ) -> iree_status_t;
 }
 unsafe extern "C" {
     pub fn iree_vm_invocation_outputs(
@@ -10210,10 +10082,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn iree_vm_invocation_cancel(invocation: *mut iree_vm_invocation_t);
 }
-pub const iree_vm_native_import_flag_bits_e_IREE_VM_NATIVE_IMPORT_REQUIRED:
-    iree_vm_native_import_flag_bits_e = 1;
-pub const iree_vm_native_import_flag_bits_e_IREE_VM_NATIVE_IMPORT_OPTIONAL:
-    iree_vm_native_import_flag_bits_e = 2;
+pub const iree_vm_native_import_flag_bits_e_IREE_VM_NATIVE_IMPORT_REQUIRED: iree_vm_native_import_flag_bits_e = 1;
+pub const iree_vm_native_import_flag_bits_e_IREE_VM_NATIVE_IMPORT_OPTIONAL: iree_vm_native_import_flag_bits_e = 2;
 pub type iree_vm_native_import_flag_bits_e = ::std::os::raw::c_uint;
 pub type iree_vm_native_import_flags_t = u32;
 #[repr(C)]
@@ -10255,10 +10125,8 @@ pub type iree_vm_native_function_target_t = ::std::option::Option<
         module_state: *mut ::std::os::raw::c_void,
     ) -> iree_status_t,
 >;
-pub const iree_vm_native_function_flag_bits_t_IREE_VM_NATIVE_FUNCTION_CALL_BEGIN:
-    iree_vm_native_function_flag_bits_t = 1;
-pub const iree_vm_native_function_flag_bits_t_IREE_VM_NATIVE_FUNCTION_CALL_RESUME:
-    iree_vm_native_function_flag_bits_t = 2;
+pub const iree_vm_native_function_flag_bits_t_IREE_VM_NATIVE_FUNCTION_CALL_BEGIN: iree_vm_native_function_flag_bits_t = 1;
+pub const iree_vm_native_function_flag_bits_t_IREE_VM_NATIVE_FUNCTION_CALL_RESUME: iree_vm_native_function_flag_bits_t = 2;
 pub type iree_vm_native_function_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_vm_native_function_flags_t = u32;
 pub type iree_vm_native_function_shim_t = ::std::option::Option<
@@ -12785,8 +12653,7 @@ unsafe extern "C" {
 pub struct iree_runtime_session_t {
     _unused: [u8; 0],
 }
-pub const iree_runtime_call_flag_bits_t_IREE_RUNTIME_CALL_FLAG_RESERVED:
-    iree_runtime_call_flag_bits_t = 0;
+pub const iree_runtime_call_flag_bits_t_IREE_RUNTIME_CALL_FLAG_RESERVED: iree_runtime_call_flag_bits_t = 0;
 pub type iree_runtime_call_flag_bits_t = ::std::os::raw::c_uint;
 pub type iree_runtime_call_flags_t = u32;
 #[repr(C)]
@@ -12827,10 +12694,14 @@ unsafe extern "C" {
     pub fn iree_runtime_call_reset(call: *mut iree_runtime_call_t);
 }
 unsafe extern "C" {
-    pub fn iree_runtime_call_inputs(call: *const iree_runtime_call_t) -> *mut iree_vm_list_t;
+    pub fn iree_runtime_call_inputs(
+        call: *const iree_runtime_call_t,
+    ) -> *mut iree_vm_list_t;
 }
 unsafe extern "C" {
-    pub fn iree_runtime_call_outputs(call: *const iree_runtime_call_t) -> *mut iree_vm_list_t;
+    pub fn iree_runtime_call_outputs(
+        call: *const iree_runtime_call_t,
+    ) -> *mut iree_vm_list_t;
 }
 unsafe extern "C" {
     pub fn iree_runtime_call_invoke(
@@ -12914,8 +12785,7 @@ unsafe extern "C" {
         out_device: *mut *mut iree_hal_device_t,
     ) -> iree_status_t;
 }
-pub const iree_runtime_session_builtins_bits_t_IREE_RUNTIME_SESSION_BUILTIN_ALL:
-    iree_runtime_session_builtins_bits_t = 18446744073709551615;
+pub const iree_runtime_session_builtins_bits_t_IREE_RUNTIME_SESSION_BUILTIN_ALL: iree_runtime_session_builtins_bits_t = 18446744073709551615;
 pub type iree_runtime_session_builtins_bits_t = ::std::os::raw::c_ulong;
 pub type iree_runtime_session_builtins_t = u64;
 #[repr(C)]
@@ -12970,7 +12840,9 @@ unsafe extern "C" {
     ) -> *mut iree_hal_allocator_t;
 }
 unsafe extern "C" {
-    pub fn iree_runtime_session_trim(session: *mut iree_runtime_session_t) -> iree_status_t;
+    pub fn iree_runtime_session_trim(
+        session: *mut iree_runtime_session_t,
+    ) -> iree_status_t;
 }
 unsafe extern "C" {
     pub fn iree_runtime_session_append_module(
@@ -13032,12 +12904,9 @@ pub const rocket_runtime_devices_e_ROCKET_RUNTIME_DEVICES_NPU_AND_CPU: rocket_ru
 pub const rocket_runtime_devices_e_ROCKET_RUNTIME_DEVICES_CPU_ONLY: rocket_runtime_devices_e = 1;
 pub type rocket_runtime_devices_e = ::std::os::raw::c_uint;
 pub use self::rocket_runtime_devices_e as rocket_runtime_devices_t;
-pub const rocket_runtime_cpu_policy_e_ROCKET_RUNTIME_CPU_POLICY_FASTEST:
-    rocket_runtime_cpu_policy_e = 0;
-pub const rocket_runtime_cpu_policy_e_ROCKET_RUNTIME_CPU_POLICY_LIST: rocket_runtime_cpu_policy_e =
-    1;
-pub const rocket_runtime_cpu_policy_e_ROCKET_RUNTIME_CPU_POLICY_IREE_DEFAULT:
-    rocket_runtime_cpu_policy_e = 2;
+pub const rocket_runtime_cpu_policy_e_ROCKET_RUNTIME_CPU_POLICY_FASTEST: rocket_runtime_cpu_policy_e = 0;
+pub const rocket_runtime_cpu_policy_e_ROCKET_RUNTIME_CPU_POLICY_LIST: rocket_runtime_cpu_policy_e = 1;
+pub const rocket_runtime_cpu_policy_e_ROCKET_RUNTIME_CPU_POLICY_IREE_DEFAULT: rocket_runtime_cpu_policy_e = 2;
 pub type rocket_runtime_cpu_policy_e = ::std::os::raw::c_uint;
 pub use self::rocket_runtime_cpu_policy_e as rocket_runtime_cpu_policy_t;
 #[repr(C)]
@@ -13160,7 +13029,9 @@ unsafe extern "C" {
     ) -> iree_status_t;
 }
 unsafe extern "C" {
-    pub fn rocket_runtime_session_trim(session: *mut rocket_runtime_session_t) -> iree_status_t;
+    pub fn rocket_runtime_session_trim(
+        session: *mut rocket_runtime_session_t,
+    ) -> iree_status_t;
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -13200,10 +13071,14 @@ unsafe extern "C" {
     pub fn rocket_runtime_call_reset(call: *mut rocket_runtime_call_t);
 }
 unsafe extern "C" {
-    pub fn rocket_runtime_call_inputs(call: *const rocket_runtime_call_t) -> *mut iree_vm_list_t;
+    pub fn rocket_runtime_call_inputs(
+        call: *const rocket_runtime_call_t,
+    ) -> *mut iree_vm_list_t;
 }
 unsafe extern "C" {
-    pub fn rocket_runtime_call_outputs(call: *const rocket_runtime_call_t) -> *mut iree_vm_list_t;
+    pub fn rocket_runtime_call_outputs(
+        call: *const rocket_runtime_call_t,
+    ) -> *mut iree_vm_list_t;
 }
 unsafe extern "C" {
     pub fn rocket_runtime_call_invoke(
