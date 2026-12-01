@@ -1,5 +1,12 @@
-//! Finds the installed IreeRocketRuntime package, generates bindings from its
-//! headers and links its shared library.
+//! Finds the installed IreeRocketRuntime package and links its shared library.
+//!
+//! The bindings themselves are checked in (`src/bindings/<arch>.rs`, one per
+//! target the runtime is built for: aarch64 for the board, x86_64 for a host
+//! build that runs CPU-only): this repository
+//! owns `rocket/runtime.h`, and the IREE runtime API under it is pinned by the
+//! library's SONAME (`libiree_rocket_runtime.so.<IREE major><minor>`), so one
+//! crate version describes exactly one runtime. The build script checks the
+//! package it finds is that runtime rather than trusting it.
 //!
 //! The package is found, in order, at:
 //!
@@ -10,14 +17,34 @@
 //!    `pkg-config` crate needs `PKG_CONFIG_ALLOW_CROSS=1` (or a
 //!    target-specific `PKG_CONFIG_PATH_<target>`).
 //!
-//! Bindings are generated against the package's own headers rather than
-//! checked in, because IREE has no stable C ABI across releases: the headers
-//! that came with the library are the only ones that describe it.
+//! On docs.rs (`DOCS_RS`) nothing is found or linked: documentation needs only
+//! the checked-in bindings.
+//!
+//! With the `regenerate-bindings` feature, bindgen regenerates the bindings
+//! from the package's own headers, the crate compiles against those instead,
+//! and `ROCKET_RUNTIME_BINDINGS_OUT=<path>` also writes them there. That is
+//! how `src/bindings/*.rs` are refreshed after an IREE bump, and how CI checks they
+//! have not drifted (iree-build.yml, "Link-test the runtime package"): the
+//! headers are the same for every target, so one package regenerates both,
+//! with `--target` choosing the layouts.
 
 use std::{
     env, fs,
     path::{Path, PathBuf},
 };
+
+/// The IREE `<major><minor>` the checked-in bindings were generated from: the
+/// SONAME suffix of the library they describe.
+const IREE_SOVERSION: &str = "314";
+
+/// `ROCKET_RUNTIME_API_VERSION` in the `rocket/runtime.h` they were generated
+/// from.
+const ROCKET_RUNTIME_API_VERSION: u32 = 1;
+
+/// The allocator the library was built with: its .pc file's
+/// `-DIREE_ALLOCATOR_SYSTEM_CTL=`, which `iree_allocator_system()` in
+/// `src/lib.rs` names.
+const ALLOCATOR_SYSTEM_CTL: &str = "iree_allocator_libc_ctl";
 
 struct Package {
     include_dirs: Vec<PathBuf>,
@@ -28,12 +55,16 @@ struct Package {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=ROCKET_RUNTIME_DIR");
-    println!("cargo:rerun-if-changed=wrapper.h");
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
+    if env::var_os("DOCS_RS").is_some() {
+        return;
+    }
 
     let package = match env::var_os("ROCKET_RUNTIME_DIR") {
         Some(dir) => from_prefix(Path::new(&dir)),
         None => from_pkg_config(),
     };
+    check_matches_bindings(&package);
 
     // Dynamic only. The package's static archive carries the Rocket driver's
     // own copy of the Rust standard library, which would collide with this
@@ -47,9 +78,69 @@ fn main() {
     // their tests and examples can find the .so without LD_LIBRARY_PATH.
     println!("cargo:libdir={}", package.lib_dir.display());
 
+    #[cfg(feature = "regenerate-bindings")]
+    regenerate(&package);
+}
+
+/// Refuses a package the checked-in bindings do not describe: another IREE
+/// (a different SONAME), another `rocket/runtime.h` API version, or another
+/// system allocator.
+fn check_matches_bindings(package: &Package) {
+    let soname = package
+        .lib_dir
+        .join(format!("libiree_rocket_runtime.so.{IREE_SOVERSION}"));
+    assert!(
+        soname.exists(),
+        "{} has no {}: this rocket-runtime-sys's bindings describe the runtime \
+         built on IREE {IREE_SOVERSION}. Use the rocket-runtime-sys release that \
+         matches the installed runtime.",
+        package.lib_dir.display(),
+        soname.file_name().unwrap().to_string_lossy()
+    );
+    for dir in &package.include_dirs {
+        let header = dir.join("rocket/runtime.h");
+        let Ok(text) = fs::read_to_string(&header) else {
+            continue;
+        };
+        println!("cargo:rerun-if-changed={}", header.display());
+        let api = text.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("#define ROCKET_RUNTIME_API_VERSION")
+                .and_then(|value| value.trim().parse::<u32>().ok())
+        });
+        assert_eq!(
+            api,
+            Some(ROCKET_RUNTIME_API_VERSION),
+            "{} declares ROCKET_RUNTIME_API_VERSION {api:?}; these bindings \
+             describe version {ROCKET_RUNTIME_API_VERSION}",
+            header.display()
+        );
+    }
+    let ctl = package
+        .defines
+        .iter()
+        .find(|(name, _)| name == "IREE_ALLOCATOR_SYSTEM_CTL")
+        .and_then(|(_, value)| value.as_deref());
+    assert_eq!(
+        ctl,
+        Some(ALLOCATOR_SYSTEM_CTL),
+        "the package's IREE_ALLOCATOR_SYSTEM_CTL is {ctl:?}; these bindings \
+         call {ALLOCATOR_SYSTEM_CTL}"
+    );
+}
+
+#[cfg(feature = "regenerate-bindings")]
+fn regenerate(package: &Package) {
+    println!("cargo:rerun-if-changed=wrapper.h");
+    println!("cargo:rerun-if-env-changed=ROCKET_RUNTIME_BINDINGS_OUT");
+    // The target decides layouts (`pthread_mutex_t` is 48 bytes on aarch64,
+    // 40 on x86_64) and `va_list`, so each target gets its own file.
+    let target = env::var("TARGET").unwrap();
     let mut builder = bindgen::Builder::default()
         .header("wrapper.h")
-        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .raw_line("// Generated by rocket-runtime-sys's build script (feature")
+        .raw_line("// `regenerate-bindings`) from the IreeRocketRuntime package's headers,")
+        .raw_line(format!("// for {target}. Do not edit: see build.rs."))
         .allowlist_function("(iree|rocket_runtime)_.*")
         .allowlist_type("(iree|rocket_runtime)_.*")
         .allowlist_var("(IREE|ROCKET_RUNTIME)_.*")
@@ -68,34 +159,11 @@ fn main() {
     let bindings = builder
         .generate()
         .expect("generating bindings from rocket/runtime.h");
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    bindings
-        .write_to_file(out_dir.join("bindings.rs"))
-        .expect("writing bindings.rs");
-
-    // iree_allocator_system() is `static inline` in C, so bindgen cannot bind
-    // it. It is two fields, one of which names the allocator the library was
-    // built with -- the same IREE_ALLOCATOR_SYSTEM_CTL definition the headers
-    // need -- so it is generated here from that definition.
-    let ctl = package
-        .defines
-        .iter()
-        .find(|(name, _)| name == "IREE_ALLOCATOR_SYSTEM_CTL")
-        .and_then(|(_, value)| value.clone())
-        .expect(
-            "the package defines no IREE_ALLOCATOR_SYSTEM_CTL; its pkg-config \
-             Cflags must carry -DIREE_ALLOCATOR_SYSTEM_CTL=<allocator ctl>",
-        );
-    fs::write(
-        out_dir.join("allocator_system.rs"),
-        format!(
-            "/// The allocator IREE was built with (`iree_allocator_system()` in C).\n\
-             pub fn iree_allocator_system() -> iree_allocator_t {{\n    \
-                 iree_allocator_t {{ self_: ::core::ptr::null_mut(), ctl: Some({ctl}) }}\n\
-             }}\n"
-        ),
-    )
-    .expect("writing allocator_system.rs");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("bindings.rs");
+    bindings.write_to_file(&out).expect("writing bindings.rs");
+    if let Some(copy) = env::var_os("ROCKET_RUNTIME_BINDINGS_OUT") {
+        fs::copy(&out, &copy).expect("writing ROCKET_RUNTIME_BINDINGS_OUT");
+    }
 }
 
 /// An unpacked package: `include/iree-rocket-runtime/` and `lib/` under one
@@ -143,13 +211,18 @@ fn from_pkg_config() -> Package {
                  (with PKG_CONFIG_ALLOW_CROSS=1 when cross-compiling).\n{e}"
             )
         });
+    // pkg-config drops `-L` for a system directory, which is where the
+    // Debian package installs the library (/usr/lib/<triplet>); the .pc's
+    // own `libdir` still names it.
+    let lib_dir = library.link_paths.into_iter().next().unwrap_or_else(|| {
+        PathBuf::from(
+            pkg_config::get_variable("iree-rocket-runtime", "libdir")
+                .expect("iree-rocket-runtime.pc names no library directory"),
+        )
+    });
     Package {
         include_dirs: library.include_paths,
-        lib_dir: library
-            .link_paths
-            .into_iter()
-            .next()
-            .expect("iree-rocket-runtime.pc names no library directory"),
+        lib_dir,
         defines: library.defines.into_iter().collect(),
     }
 }

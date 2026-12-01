@@ -1,0 +1,257 @@
+name: Release
+
+# Builds and publishes a tagged release (issue #218 scopes 0.1.0):
+#
+#   GitHub release (draft)  the rocket-compiler wheel and the runtime's two
+#                           .debs, libiree-rocket-runtime<N> and -dev, with
+#                           SHA256SUMS. Left as a draft: the notes (kernel
+#                           patches, glibc, compatibility) are written by hand
+#                           before it is published.
+#   PyPI                    the rocket-compiler wheel, by trusted publishing
+#                           (no token). Environment `pypi`.
+#   crates.io               rocket-runtime-sys, then rocket-runtime.
+#                           Environment `crates-io`, secret
+#                           CARGO_REGISTRY_TOKEN: crates.io's trusted
+#                           publishing cannot create a crate, so the first
+#                           release needs a token (switch to
+#                           rust-lang/crates-io-auth-action once both exist).
+#
+# Not shipped, though debian/control builds them: the rocket-compiler .deb
+# and iree-rocket-tools (#218).
+#
+# A `vX.Y.Z` tag builds and publishes. workflow_dispatch with a version is a
+# dry run from any branch: it builds everything with that version, checks the
+# versions agree, runs `twine check` and `cargo publish --dry-run`, and
+# publishes nothing.
+#
+# One-time setup, outside this file:
+#   - PyPI: a (pending) trusted publisher for project `rocket-compiler`:
+#     owner boydjohnson, repository iree-rocket, workflow release.yml,
+#     environment pypi.
+#   - GitHub environments `pypi` and `crates-io`, with required reviewers so
+#     each publish waits for approval; CARGO_REGISTRY_TOKEN in `crates-io`.
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to dry-run, e.g. 0.1.0 (publishes nothing)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The tag, or the dry run's input, must be every package's version: the
+  # wheel's (rocket-compiler/Cargo.toml), the crates' (their workspace) and
+  # the .debs' (debian/changelog, <version>-1, released). build-debs.sh and
+  # iree-build.yml's wheel step check their halves again, so a mismatch fails
+  # before hours of build, not after.
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the versions agree
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT}" = "push" ]; then
+            version="${REF_NAME#v}"
+            publish=true
+          else
+            version="${INPUT_VERSION}"
+            publish=false
+          fi
+          [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::'${version}' is not X.Y.Z"; exit 1; }
+          sudo apt-get install -y --no-install-recommends dpkg-dev >/dev/null
+          compiler="$(sed -n 's/^version = "\(.*\)"$/\1/p' rocket-compiler/Cargo.toml | head -n1)"
+          crates="$(sed -n 's/^version = "\(.*\)"$/\1/p' rocket-runtime/rust/Cargo.toml | head -n1)"
+          deb="$(dpkg-parsechangelog -S Version)"
+          dist="$(dpkg-parsechangelog -S Distribution)"
+          echo "version ${version}: rocket-compiler ${compiler}, crates ${crates}, debian ${deb} (${dist})"
+          fail=0
+          [ "${compiler}" = "${version}" ] || { echo "::error::rocket-compiler/Cargo.toml is ${compiler}"; fail=1; }
+          [ "${crates}" = "${version}" ] || { echo "::error::rocket-runtime/rust/Cargo.toml is ${crates}"; fail=1; }
+          [ "${deb}" = "${version}-1" ] || { echo "::error::debian/changelog is ${deb}, not ${version}-1"; fail=1; }
+          [ "${dist}" != "UNRELEASED" ] || { echo "::error::debian/changelog is UNRELEASED"; fail=1; }
+          grep -q "rocket-runtime-sys = { path = \"../rocket-runtime-sys\", version = \"=${version}\" }" \
+            rocket-runtime/rust/rocket-runtime/Cargo.toml \
+            || { echo "::error::rocket-runtime does not pin rocket-runtime-sys =${version}"; fail=1; }
+          [ "${fail}" = 0 ] || exit 1
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "publish=${publish}" >> "${GITHUB_OUTPUT}"
+
+  compiler-host:
+    needs: version
+    uses: ./.github/workflows/iree-build.yml
+    with:
+      target: compiler-host
+      release-version: ${{ needs.version.outputs.version }}
+      retention-days: 30
+
+  runtime-deb:
+    needs: version
+    uses: ./.github/workflows/iree-build.yml
+    with:
+      target: runtime-deb
+      runner: ubuntu-24.04-arm
+      timeout-minutes: 60
+      release-version: ${{ needs.version.outputs.version }}
+      retention-days: 30
+
+  # The files the release carries, checked, and the draft release itself.
+  github-release:
+    needs: [version, compiler-host, runtime-deb]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PUBLISH: ${{ needs.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rocket-compiler-wheel-x86_64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: iree-rocket-runtime-debs-arm64
+          path: debs
+      - name: Collect the release files
+        run: |
+          set -euo pipefail
+          ls dist debs
+          # Exactly one wheel, at exactly this version.
+          [ "$(ls dist/*.whl | wc -l)" = 1 ] && ls dist/rocket_compiler-"${VERSION}"-*.whl >/dev/null \
+            || { echo "::error::expected one rocket_compiler-${VERSION} wheel"; exit 1; }
+          mkdir release
+          cp dist/*.whl release/
+          # The runtime library and its -dev package only (#218): not
+          # iree-rocket-tools, not debug symbols.
+          for pkg in libiree-rocket-runtime314 libiree-rocket-runtime-dev; do
+            deb="$(ls "debs/${pkg}_${VERSION}-1_arm64.deb")"
+            cp "${deb}" release/
+          done
+          (cd release && sha256sum * > SHA256SUMS)
+          cat release/SHA256SUMS
+      - name: Check the wheel's metadata
+        run: pipx run twine check --strict release/*.whl
+      - name: Create the draft release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Draft: write the notes before publishing (issue #218): which kernel
+          the patches under kernel-patches/7.3/ apply to and what breaks
+          without them; the newest GLIBC_x.y the compiler and the runtime
+          need; the pinned IREE (3.14), the plan ABI, and that a .vmfb runs
+          only on the runtime from the same release.
+
+          - rocket-compiler ${VERSION}: \`pip install rocket-compiler==${VERSION}\`
+          - libiree-rocket-runtime314 and libiree-rocket-runtime-dev (arm64 .debs, below)
+          - rocket-runtime-sys and rocket-runtime ${VERSION} on crates.io
+          EOF
+          gh release create "v${VERSION}" release/* --draft \
+            --title "iree-rocket ${VERSION}" --notes-file notes.md --verify-tag
+      - name: Upload the release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ needs.version.outputs.version }}
+          path: release
+          compression-level: 0
+          retention-days: 30
+
+  pypi:
+    needs: [version, github-release]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/rocket-compiler/${{ needs.version.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rocket-compiler-wheel-x86_64
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@v1.12.4
+
+  # Packaged and verified against the release's own runtime .debs, installed
+  # the way a user installs them (so pkg-config finds the library in a system
+  # directory), on arm64, the crates' target. The checked-in bindings are
+  # regenerated and compared first: a stale file must not reach crates.io.
+  crates:
+    needs: [version, runtime-deb]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: iree-rocket-runtime-debs-arm64
+          path: debs
+      - name: Install the runtime .debs and libclang
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev pkg-config \
+            ./debs/libiree-rocket-runtime314_*.deb ./debs/libiree-rocket-runtime-dev_*.deb
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+      - name: Check the checked-in bindings
+        working-directory: rocket-runtime/rust
+        run: |
+          set -euo pipefail
+          ROCKET_RUNTIME_BINDINGS_OUT="${RUNNER_TEMP}/aarch64.rs" \
+            cargo build -p rocket-runtime-sys --features regenerate-bindings
+          diff -u rocket-runtime-sys/src/bindings/aarch64.rs "${RUNNER_TEMP}/aarch64.rs"
+      - name: cargo publish --dry-run
+        working-directory: rocket-runtime/rust
+        run: cargo publish --workspace --dry-run --locked
+
+  crates-publish:
+    needs: [version, crates, github-release]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04-arm
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: iree-rocket-runtime-debs-arm64
+          path: debs
+      - name: Install the runtime .debs
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config \
+            ./debs/libiree-rocket-runtime314_*.deb ./debs/libiree-rocket-runtime-dev_*.deb
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+      # --workspace publishes rocket-runtime-sys before rocket-runtime, which
+      # depends on it, and waits for the index between them.
+      - name: cargo publish
+        working-directory: rocket-runtime/rust
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --workspace --locked
