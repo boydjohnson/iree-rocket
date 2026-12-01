@@ -78,6 +78,15 @@ on:
         required: false
         default: ""
         type: string
+      release-candidate:
+        description: >-
+          With release-version, N of a release candidate (release.yml, a
+          vX.Y.Z-rcN tag): the wheel becomes X.Y.Zrc<N> and the .debs
+          X.Y.Z~rc<N>-1, built from files that say X.Y.Z. Empty for a final
+          release or a nightly.
+        required: false
+        default: ""
+        type: string
       max-glibc:
         description: >-
           Newest GLIBC_x.y symbol version a shipped binary may require; the
@@ -457,6 +466,7 @@ jobs:
         if: inputs.target == 'compiler-host'
         env:
           RELEASE_VERSION: ${{ inputs.release-version }}
+          RELEASE_CANDIDATE: ${{ inputs.release-candidate }}
         run: .github/scripts/build-debs.sh compiler dist-deb
 
       # Installed the way a user installs it, then debian/tests/smoke: an
@@ -506,6 +516,7 @@ jobs:
         if: inputs.target == 'compiler-host'
         env:
           RELEASE_VERSION: ${{ inputs.release-version }}
+          RELEASE_CANDIDATE: ${{ inputs.release-candidate }}
         run: |
           set -euo pipefail
           pin="$(sed -n 's/.*"iree-base-compiler==\([^"]*\)".*/\1/p' pip/pyproject.toml)"
@@ -522,6 +533,9 @@ jobs:
               exit 1
             fi
             version="${RELEASE_VERSION}"
+            if [ -n "${RELEASE_CANDIDATE}" ]; then
+              version="${RELEASE_VERSION}rc${RELEASE_CANDIDATE}"
+            fi
           fi
           python3 tools/build_wheel.py --from "${COMPILER_PKG}.tar.gz" \
             --version "${version}" --require-pin-check --out dist-wheel
@@ -564,6 +578,7 @@ jobs:
         if: inputs.target == 'runtime-deb'
         env:
           RELEASE_VERSION: ${{ inputs.release-version }}
+          RELEASE_CANDIDATE: ${{ inputs.release-candidate }}
           ROCKET_IREE_CMAKE_ARGS: >-
             -DCMAKE_C_COMPILER_LAUNCHER=ccache
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
