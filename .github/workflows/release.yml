@@ -200,9 +200,13 @@ jobs:
           cp dist/*.whl release/
           # The runtime library and its -dev package only (#218): not
           # iree-rocket-tools, not debug symbols.
+          # GitHub replaces a `~` in an asset's name with `.` on upload, so a
+          # candidate's X.Y.Z~rc<N>-1 .deb is renamed first: SHA256SUMS and
+          # the notes then name the files as they are served. The package's
+          # own version, inside the .deb, keeps its `~`.
           for pkg in libiree-rocket-runtime314 libiree-rocket-runtime-dev; do
             deb="$(ls "debs/${pkg}_${DEB_VERSION}_arm64.deb")"
-            cp "${deb}" release/
+            cp "${deb}" "release/$(basename "${deb}" | tr '~' '.')"
           done
           (cd release && sha256sum * > SHA256SUMS)
           cat release/SHA256SUMS
@@ -241,7 +245,7 @@ jobs:
           PyPI or crates.io: install the wheel and the .debs below.
 
           - \`pip install rocket_compiler-${WHEEL_VERSION}-*.whl\` (rocket-compiler ${WHEEL_VERSION})
-          - \`sudo apt install ./libiree-rocket-runtime314_${DEB_VERSION}_arm64.deb ./libiree-rocket-runtime-dev_${DEB_VERSION}_arm64.deb\`
+          - \`sudo apt install ./libiree-rocket-runtime314_${DEB_VERSION//\~/.}_arm64.deb ./libiree-rocket-runtime-dev_${DEB_VERSION//\~/.}_arm64.deb\` (package version ${DEB_VERSION})
           - The crates are published with the final release only.
           EOF
           gh release create "${TAG}" release/* --prerelease \
