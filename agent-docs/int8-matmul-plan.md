@@ -345,6 +345,38 @@ MobileNetV2 and the ImageNet gate's numbers do not move. With
 fingerprint would refuse anything else). `--quantize-matmul` and the new
 `--no-quantize-matmul` override; the compile says when it turns it on.
 
+### Convolutions int8 refused that fp16 accepts (2026-11-30)
+
+Two kinds, from the int8 compile's placement report:
+
+- **Patchify convolutions** (kernel == stride, unpadded): ViT's 16x16 s16
+  patch embedding, ConvNeXt's 4x4 s4 stem and its three 2x2 s2
+  downsamples. `rocket-patchify-conv-to-matmul` turned them into matmuls,
+  which fp16 claims and int8 has no matcher for (the int8 path claims
+  projections as 1x1 convolutions). **Fixed**: an int8 patchify conv now
+  becomes the same space-to-depth and a 1x1 convolution over
+  `[N, OH, OW, kh*kw*C]`, which the requantized 1x1 matchers take. ViT
+  int8 places 1 more dense conv (and all 50 sites under
+  `--quantize-matmul`), ConvNeXt 4.
+- **ConvNeXt's 18 depthwise 7x7 stride-1 convolutions**: admission has
+  characterized int8 depthwise only at kernels 1 and 3
+  (`rocket_core::admission`); fp16 7x7 is admitted on
+  `depthwise_7x7_convnext_probe`. Open: the int8 twin
+  (`depthwise_7x7_int8_probe_hw`) has to pass before an admission entry.
+
+Board, NPU 1 GHz, real calibration, 2000 ImageNet images, medians of three
+interleaved rounds:
+
+| model | arm | before | after | top-1 / top-5 before | after |
+|---|---|---|---|---|---|
+| ViT-B/16 | int8 | 171-172 ms | **162-163 ms** | 80.70 / 95.30 | 80.70 / 95.30 |
+| ViT-B/16 | int8 + matmul | 78.5-82.6 ms | **72.1-73.1 ms** | 80.60 / 95.00 | 81.00 / 95.05 |
+| ConvNeXt-tiny | int8 | 83.2-83.8 ms | **71.9-72.5 ms** | 82.35 / 95.90 | 82.15 / 95.95 |
+| ConvNeXt-tiny | int8 + matmul | 67.3-68.7 ms | **56.0-56.6 ms** | 82.15 / 95.65 | 82.10 / 95.80 |
+
+Accuracy moves within the +-0.9 sampling noise. `--data-type int8` (which
+now means int8 + matmul for both) is 2.3x fp16 on ViT and 1.5x on ConvNeXt.
+
 ## Open questions
 
 - **The flag.** Settled in Phase 3: on by default for a model with more

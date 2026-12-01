@@ -26,6 +26,12 @@
 // through the same demotion, planning and `@match_rocket_matmul` as any
 // other, with the row-major output and input the driver already has.
 //
+// An int8 convolution (`rocket-fuse-qdq-conv`'s i8 x i8 -> i32 form, its
+// requantization after it) takes the same space-to-depth but becomes a 1x1
+// convolution over `[N, OH, OW, kh*kw*C]` with a `[1, 1, kh*kw*C, F]`
+// filter: the int8 path claims projections as 1x1 convolutions and has no
+// int8 matmul matcher, so a matmul would stay on the CPU.
+//
 // The rearrangement is one CPU transpose over the input, which for a patch
 // embedding is the image itself (BLIP's 384x384x3 fp16 is 0.9 MB) and which
 // IREE fuses with the channels-last transpose that precedes it.
@@ -174,9 +180,45 @@ struct PatchifyConv : OpRewritePattern<linalg::Conv2DNhwcHwcfOp> {
                                     ArrayRef<int64_t>{0, 1, 3, 2, 4, 5})
             .getResult()[0];
 
+    int64_t depth = kh * kw * channels;
+    // An int8 convolution (`rocket-fuse-qdq-conv`'s canonical form, i8 x i8
+    // into i32 with the requantization after it) becomes a 1x1 convolution
+    // over the patches instead of a matmul: the requantized int8 path claims
+    // a projection as a 1x1 convolution (the form `FuseQdqMatmul` writes an FC
+    // in), and has no int8 matmul matcher. The result keeps the
+    // convolution's type, so the requantization reading it is untouched.
+    if (isa<IntegerType>(inputElement)) {
+      // [N, OH, OW, kh*kw*C]
+      Value patches = tensor::CollapseShapeOp::create(
+          rewriter, loc,
+          RankedTensorType::get({batch, oh, ow, depth}, inputElement),
+          patchMajor, SmallVector<ReassociationIndices>{{0}, {1}, {2}, {3, 4, 5}});
+      // HWCF [kh, kw, C, F] -> [1, 1, kh*kw*C, F], no movement.
+      Type filterElement = filterType.getElementType();
+      Value flat = tensor::CollapseShapeOp::create(
+          rewriter, loc, RankedTensorType::get({depth, features}, filterElement),
+          filter, SmallVector<ReassociationIndices>{{0, 1, 2}, {3}});
+      Value filter1x1 = tensor::ExpandShapeOp::create(
+          rewriter, loc, RankedTensorType::get({1, 1, depth, features}, filterElement),
+          flat, SmallVector<ReassociationIndices>{{0, 1, 2}, {3}});
+      auto unit = rewriter.getI64TensorAttr({1, 1});
+      auto pointwise = linalg::Conv2DNhwcHwcfOp::create(
+          rewriter, loc, TypeRange{initType}, ValueRange{patches, filter1x1},
+          ValueRange{init}, unit, unit);
+      // The section and placement marks riding on the convolution, and
+      // nothing of linalg's own: its memoized indexing maps describe the old
+      // window and would fail the 1x1 one's verifier.
+      for (NamedAttribute attr : conv->getDiscardableAttrs()) {
+        if (attr.getName().getValue().starts_with("rocket.")) {
+          pointwise->setAttr(attr.getName(), attr.getValue());
+        }
+      }
+      rewriter.replaceOp(conv, pointwise->getResults());
+      return success();
+    }
+
     // -> [N*OH*OW, kh*kw*C]
     int64_t rows = times(batch, times(oh, ow));
-    int64_t depth = kh * kw * channels;
     Value lhs = tensor::CollapseShapeOp::create(
         rewriter, loc, RankedTensorType::get({rows, depth}, inputElement),
         patchMajor, SmallVector<ReassociationIndices>{{0, 1, 2}, {3, 4, 5}});
