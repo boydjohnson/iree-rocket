@@ -387,9 +387,28 @@ Two kinds, from the int8 compile's placement report:
 
   Accurate, but no faster: the pad 3 (filled with the input zero point)
   that fused into the CPU conv is now a CPU dispatch of its own in front
-  of each NPU one, as MobileNetV2's was before its depthwise pad fold
-  (21.0 -> 9.1 ms int8). A pad-3 fold for the 7x7 requant target is the
-  next lever.
+  of each NPU one.
+
+  **Pad-3 fold.** `rocket-fold-conv-pad` now marks a 7x7 stride-1 NHWC
+  depthwise at pad 3 at *any* int8 fill, and a new pad-3 target takes the
+  fill as a runtime `input_zero_point` push constant (every ConvNeXt layer
+  has its own; the pad1 targets bake -128). A DAG template can pin a pad
+  region's constant but not bind it, so the matcher leaves the pad out of
+  its template and the action reads the source and the fill off the pad.
+  The CNA pad is exact on the board at fills -2, 37, -128 and 0
+  (`depthwise_7x7_int8_probe_hw`, `ROCKET_DW_PAD=3`), and ConvNeXt's logits
+  are bit-identical with and without the fold. CPU dispatch sites 130 ->
+  115.
+
+  | arm | depthwise on CPU | NPU, CPU pad | NPU + pad fold |
+  |---|---|---|---|
+  | int8 | 72.6-73.8 ms | 74.5-74.6 ms | 72.7-73.4 ms |
+  | int8 + matmul | 55.9-56.0 ms | 57.5-58.3 ms | 54.8-56.1 ms |
+
+  So the 18 depthwise convs break even on the NPU: on four A76 cores the
+  CPU's 7x7 depthwise was already about as cheap as an NPU dispatch plus
+  its layout traffic. What is left between them is the CPU LayerNorm each
+  feeds, which keeps every depthwise edge from chaining NPU-to-NPU.
 
 Board, NPU 1 GHz, real calibration, 2000 ImageNet images, medians of three
 interleaved rounds:

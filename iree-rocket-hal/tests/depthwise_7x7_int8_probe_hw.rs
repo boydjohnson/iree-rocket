@@ -68,7 +68,8 @@
 //! Debugging knobs: `ROCKET_DW_SHAPE=side,channels` (one custom shape),
 //! `ROCKET_DW_BANKS=data,weight` (force the CBUF split), `ROCKET_DW_POKE=
 //! 0xOFFSET=0xVALUE,...` (overwrite register writes), `ROCKET_DW_SETTLE_MS`,
-//! `ROCKET_DW_REPS`, `ROCKET_DW_VERBOSE` (print the plan's banks and tiles).
+//! `ROCKET_DW_REPS`, `ROCKET_DW_VERBOSE` (print the plan's banks and tiles),
+//! `ROCKET_DW_PAD`/`ROCKET_DW_ZP` (the CNA pads, filling with a zero point).
 
 use std::{fs::OpenOptions, mem, os::unix::io::AsRawFd, ptr, time::Instant};
 
@@ -154,11 +155,38 @@ fn kernel() -> usize {
         .unwrap_or(7)
 }
 
+/// `ROCKET_DW_PAD=3` has the CNA do the padding: the stage's side is the
+/// padded one, the tensor handed over is `side - 2 * pad` square, and the
+/// border is filled with `ROCKET_DW_ZP` (default -2), programmed as the input
+/// zero point -- what `rocket-fold-conv-pad` hands the pad-3 target.
+fn cna_pad() -> (usize, i32) {
+    let pad = std::env::var("ROCKET_DW_PAD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let zp = std::env::var("ROCKET_DW_ZP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(-2);
+    (pad, if pad > 0 { zp } else { 0 })
+}
+
 fn run_stage(form: Form, side: usize, channels: usize) -> Result<Outcome, String> {
     let k = kernel();
+    let (pad, zp) = cna_pad();
+    let unpadded = side - 2 * pad;
+    // The padded input the reference convolves: the tensor inside, the
+    // zero point outside.
+    let padded_at = |y: usize, x: usize, c: usize| -> i8 {
+        if (pad..pad + unpadded).contains(&y) && (pad..pad + unpadded).contains(&x) {
+            input_at(y - pad, x - pad, c)
+        } else {
+            zp as i8
+        }
+    };
     let multiplier = Multiplier::from_ratio(if form == Form::Requant { RATIO } else { 1.0 });
     let quantization = Quantization {
-        input_zero_point: 0,
+        input_zero_point: zp,
         output_zero_point: if form == Form::Requant {
             OUTPUT_ZERO_POINT
         } else {
@@ -175,14 +203,14 @@ fn run_stage(form: Form, side: usize, channels: usize) -> Result<Outcome, String
         Form::Requant => Precision::Int8(quantization),
     };
     let shape = Shape::try_with_precision(
-        side as u32,
-        side as u32,
+        unpadded as u32,
+        unpadded as u32,
         1,
         channels as u32,
         channels as u32,
         precision,
     )
-    .and_then(|s| s.try_with_padding([0, 0]))
+    .and_then(|s| s.try_with_padding([pad as _, pad as _]))
     .and_then(|s| s.try_with_depthwise())
     .map_err(|e| format!("shape refused: {e}"))?;
     let kernels = [k, k];
@@ -205,14 +233,14 @@ fn run_stage(form: Form, side: usize, channels: usize) -> Result<Outcome, String
         );
     }
     let out_side = side - k + 1;
-    let in_pixels = side * side;
+    let in_pixels = unpadded * unpadded;
     let out_pixels = out_side * out_side;
 
     let mut dense_input = vec![0u8; in_pixels * channels];
-    for y in 0..side {
-        for x in 0..side {
+    for y in 0..unpadded {
+        for x in 0..unpadded {
             for c in 0..channels {
-                dense_input[(y * side + x) * channels + c] = input_at(y, x, c) as u8;
+                dense_input[(y * unpadded + x) * channels + c] = input_at(y, x, c) as u8;
             }
         }
     }
@@ -396,7 +424,7 @@ fn run_stage(form: Form, side: usize, channels: usize) -> Result<Outcome, String
                 let mut accumulator = 0i64;
                 for ky in 0..k {
                     for kx in 0..k {
-                        accumulator += i64::from(input_at(oy + ky, ox + kx, c))
+                        accumulator += i64::from(padded_at(oy + ky, ox + kx, c))
                             * i64::from(weight_at(ky, kx, c));
                     }
                 }
