@@ -61,8 +61,9 @@
 //!
 //! So int8 depthwise above 3x3 has only written its whole plane as int8;
 //! no setting tried here gets an int32 accumulator out of it (the vendor
-//! stack has no capture of one to diff against). ConvNeXt's convs would need the
-//! requantized form (a calibrated output scale) to offload.
+//! stack has no capture of one to diff against). ConvNeXt's convs run
+//! in the requantized form instead: `Int8Requant` 7x7 stride 1 is admitted
+//! on this probe's requant result.
 //!
 //! Debugging knobs: `ROCKET_DW_SHAPE=side,channels` (one custom shape),
 //! `ROCKET_DW_BANKS=data,weight` (force the CBUF split), `ROCKET_DW_POKE=
