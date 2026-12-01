@@ -251,7 +251,31 @@ nightly builds the GELU executable and runs in 38 ms. The ~14 ms gap is
 more than lever 2b's 8 ms, so other folds likely key on the MatMul + Add
 form too. Either the export should stop fusing (no `MatMulAddFusion`) or
 the folds should read the Gemm form; the second also covers ORT-optimized
-models from elsewhere. Open.
+models from elsewhere.
+
+**Fixed (2026-12-01): `FoldGemmGeluEpilogue`** (rocket-fuse-qdq-conv's
+first greedy run, beside `FoldGeluEpilogue`). In the Gemm spelling
+`quantize_static` quantizes the bias as the Gemm's int32 input, so the
+chain is `Q2(collapse(GELU(expand(DQ1(Q1(matmul + DQ(bq)))))))`; the fold
+rebuilds the five GELU ops at rank 2 on `matmul + DQ(bq)` and drops `Q1`, the
+same arithmetic change as `FoldGeluEpilogue`. That is `FuseQdqMatmul`'s
+rank-2 `Q(GELU(matmul + DQ(bias)))`, which it already put on the
+requantized GELU executable. Offload-only, as the MatMul spelling's fold is.
+The GELU fold was the whole gap: nothing else needed the Gemm form.
+
+| BERT-base at 128, NPU 1 GHz, nightly runtime 9f82e7a | ms |
+|---|---|
+| one command, before | 51.4-51.7 |
+| **one command, with the fold** | **38.2-38.3** |
+| ORT's QDQ of the registry export, with the fold | 37.6-38.1 |
+| `bq_static.mlir` | 37.7-38.0 |
+
+The one-command and ORT-QDQ modules give bit-identical outputs on three
+token sets; `bq_static` (the MatMul spelling) builds the same module as
+before apart from the library hash in `module.fb`. SST-2 with the fold:
+91.74% (91.86% without it, one sentence; ORT's int8 91.63%). Lit: two
+`rocket_fuse_qdq_conv.mlir` cases, the Gemm spelling with and without the
+NPU, the first failing against the previous library.
 
 1 GHz against 600 MHz on `bq_static`: 38 ms against #215's 40.0 ms. BERT at
 128 is mostly CPU time and driver host time
