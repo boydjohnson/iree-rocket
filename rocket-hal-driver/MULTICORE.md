@@ -2,9 +2,10 @@
 
 Design note, 2026-09-06; built 2026-09-07. Status: **M0, M1 and M2 are
 implemented** (§10-§12: the worker pool in `src/pool.rs`, per-context scratch
-in `src/scratch_pool.rs`, tile fan-out in `src/command_buffer.rs`). The
-default is still one context, `ROCKET_NPU_CORES=1`; set `3` for a ViT-shaped
-model, where fan-out measured 1.22x/1.34x at four/eight CPU cores (§12).
+in `src/scratch_pool.rs`, tile fan-out in `src/command_buffer.rs`). **Since
+2026-11-30 the default is one context per NPU core** (`auto`, 3 on RK3588;
+§13), with the home worker unpinned and the weight cache's sibling windows
+reserved at admission; `ROCKET_NPU_CORES=1` restores the old default.
 `ROCKET_FANOUT=0` turns fan-out off at N>1. Since 2026-11-29 (ISSUES.md
 P11) a channel-split matmul fans out by slice with per-context resident
 coefficient windows, tile fan-out skips dispatches whose coefficients are a
@@ -12,9 +13,10 @@ compiled binding (it copied them whole per dispatch), and
 `ROCKET_PLACEMENT=home` keeps command buffers on context 0. Since
 2026-11-30 `home` is the default placement (M1's round robin is
 `ROCKET_PLACEMENT=round-robin`): on eight models at N=3 round robin was
-1.13-8.3x slower than home and never faster beyond noise. Only M3, kernel-side placement
-(§7), is open. Resolves ISSUES.md P1 ("one fd is one scheduler entity is one
-core"). Sections 2-9 are the original proposal and its measurements, kept
+1.13-8.3x slower than home and never faster beyond noise. ISSUES.md P1
+("one fd is one scheduler entity is one core") closed with §13. M3,
+kernel-side placement (§7), is not built; §13 measures what it would
+remove. Sections 2-9 are the original proposal and its measurements, kept
 as the design record.
 
 ## 1. What the driver did before M0 (historical)
@@ -135,6 +137,9 @@ ROCKET_NPU_CORES=auto  one per NPU core, read by counting the `*.npu`
                        (3 on RK3588, 2 on RK3576, 1 on RK3568); the kernel
                        does not export num_cores.
 ```
+
+(As proposed. Since 2026-11-30 the default is `auto`, §13, and a value
+that is neither `auto` nor `1..=8` warns and uses `auto`.)
 
 Read once at device create, same convention as every other `ROCKET_*`
 knob. Also accepted as a device-URI parameter (`rocket://?cores=3`) once
@@ -300,7 +305,7 @@ totals and the fraction of wall during which >= 2 jobs were in flight
 | **M0** (done, §10) | `NpuContext` + worker pool at N=1. `queue_execute` enqueues instead of running/spawning; `run_after_wait` stays for the host-memcpy ops. No second file yet. | MobileNetV2 fp16/int8/requant and ViT within noise of today's numbers on planck, `taskset -c 4-7` and `0-7`. This is the regression gate for everything after it. |
 | **M1** (built, §11) | N contexts, dispatch-level placement (5.4 level 1, assignment (a)), barrier groups honoured, `stage_binding` copy hop at the four direct sites, per-context weight cache, global quiescence rule, `dpu_mode_multicore_hw`. | Bit-exact against N=1 on every e2e model; `overlap` > 0 on ViT. |
 | **M2** (built, §12) | Task-level fan-out (5.4 level 2) with regcmd relocation (b), band packing, gather compaction, per-context scratch pools. | Bit-exact; requant MobileNetV2 faster than N=1 at N=3 on a full machine; `layout_bench`-style microbench shows pack/compact scaling. |
-| **M3** (optional) | Kernel-side placement, §7. | -- |
+| **M3** (optional, not built) | Kernel-side placement, §7. What it would remove is measured in §13: the siblings' coefficient windows and replica scratch (0.23-1.0 GB of device memory on the four models that fan out) and the first call's fill of them (+57 to +417 ms). | -- |
 
 ## 7. The alternative: a 30-line kernel patch
 
@@ -326,6 +331,19 @@ depthwise quiescence rule becomes per-core again. The userspace design
 above keeps `Placement` as a trait precisely so this becomes a third
 implementation rather than a rewrite. It is not the recommended first step
 only because it forks the uAPI; it is the better end state.
+
+**2026-11-30: what it would buy, measured** (§13). With `auto` the default,
+every sibling-side cost the userspace design pays is now paid by default
+on the models that fan out: device memory for each sibling's coefficient
+windows and replica scratch (ViT +233 MiB, BLIP +730, Qwen3-0.6B decode
++754, prefill +1037, as GEM `Shmem` over five calls) and a first call that
+fills them (ViT +57 ms, BLIP +227, decode +409, prefill +417). One file
+per process would remove all of it, along with the per-dispatch replica
+copies that the steady state still pays. That is a measured reason, not
+a requirement: no surveyed model's steady state is worse at three
+contexts than at one, and the weight cache budget caps the windows. It stays optional until a model or board
+makes that memory matter (a 4 GB RK3588 board running an LLM is the
+likely first case).
 
 ## 8. Measurement plan (before M1 is judged) -- steps 1 and 2 in §9, step 3 by the M1 and M2 gates in §11-12
 
@@ -681,3 +699,122 @@ ViT-shaped model should run with `3`. The next levers, in order:
 `outside` growing 0.7 ms per dispatch at N=3 (IREE's CPU dispatches next
 to two more cores of DMA), and §7's kernel-side placement, which would
 remove the replica copies altogether.
+
+## 13. The default: one context per NPU core (2026-11-30)
+
+ISSUES.md P1 asked what had to be true before N > 1 became the default:
+the HAL CTS and the e2e gates at N = 3, and the memory and first-call cost
+of the siblings. All of it was measured on orangepi twice: on the
+600 MHz module, and again after a devfreq `rocket.ko` (`~/rocket-ko/
+armbian-ppu-088-dvfs-7.3.6`, NPU devfreq governor `performance`,
+`cur_freq` 1000 MHz) replaced it mid-task. The tables below are the
+1000 MHz ones; the 600 MHz ones agree (ISSUES.md P1 in the archive).
+CPU governor `performance`, NPU IRQs on cpu6, `--task_topology_cpu_ids=
+4,5,6,7`, interleaved rounds, the board idle before each run.
+
+**Gates.** The HAL CTS (buffer 20, command_buffer 37, core 28,
+conv_schema_harness 10, queue 41 and queue x50) passes at 1, 3 and the new
+default on both modules, with the baseline's skips. The conv, pooling and
+matmul e2e gates pass at 1 and at the default, and every Rocket output is
+byte-identical between the two (234, 56 and 69 files). At N = 3, 17 of the
+conv cases and all 17 matmul cases put NPU work on a sibling
+(`ROCKET_PROFILE`'s waits by context); pooling never fans out. Eight
+models are byte-identical across N = 1, the default and a capped weight
+cache, all 57 of Qwen3's outputs included.
+
+**What a sibling costs** (`p1-default/memrun.py`: wall, `ru_maxrss` and the
+peak rise of `/proc/meminfo` `Shmem`, which counts every GEM page whether
+mapped or not; medians of three):
+
+| model | first call, N = 1 -> default | device memory over 5 calls (Shmem) | weight cache peak |
+|---|---:|---:|---:|
+| MobileNetV2 fp16 | 21.0 -> 21.2 ms | 29 -> 31 MiB | 1.6 MiB |
+| MobileNetV2 QDQ | 16.5 -> 16.6 | 18 -> 18 | -- (no fan-out) |
+| QDQ BERT-base 128 | 53.6 -> 53.4 | 111 -> 110 | -- (no fan-out) |
+| ResNet50 fp16 | 66.2 -> 69.0 | 109 -> 112 | 2.6 |
+| ViT-B/16 fp16 | 219 -> 276 | 281 -> 515 | 110 |
+| Qwen3-0.6B decode | 177 -> 586 | 1157 -> 1911 | 750 |
+| Qwen3-0.6B prefill-128 | 835 -> 1252 | 1478 -> 2515 | 750 |
+| BLIP fp16 | 888 -> 1115 | 821 -> 1550 | 281 |
+
+Opening the two extra files costs 7 us (three `open()`s of
+`/dev/accel/accel0` in 21 us against 14 for one, 40 trials). Peak RSS
+does not move on any model: the GEM pages are not mapped into the
+process, so `Shmem` is the number to read. A sibling costs nothing
+measurable until a dispatch fans out to it; the memory is its windows of
+the split matmuls (the weight cache column) plus its replica scratch.
+One Qwen3 prefill cold call took 2.6 s at the default (the other two
+1.25 s).
+
+**Steady state** (`iree-benchmark-module`, median of three interleaved
+rounds of five; MobileNetV2 QDQ 20 rounds, means, because it is bimodal per
+process):
+
+| model | N = 1 | default, home worker pinned | **default** | |
+|---|---:|---:|---:|---:|
+| MobileNetV2 fp16 | 8.64 ms | 8.70 | **8.22** | 1.05x |
+| MobileNetV2 QDQ (mean of 20) | 8.27 | 8.70 | **8.12** | level |
+| QDQ BERT-base 128 (lever 2b) | 37.9 | 37.7 | **37.7** | level |
+| ResNet50-224 fp16 | 41.0 | 40.5 | **40.7** | level |
+| ViT-B/16 fp16 | 182 | 161 | **162** | 1.12x |
+| Qwen3-0.6B decode, P = 127 | 148 | 82.7 | **82.4-85.8** | 1.72-1.80x |
+| Qwen3-0.6B prefill-128 | 701-703 | 652 | **607-629** | 1.11-1.16x |
+| BLIP fp16 | 716-724 | 696 | **691** | 1.03-1.05x |
+
+Two of the default's cells span two sessions of the same arm.
+
+**Two fixes on the way.**
+
+- *The home worker floats.* `pin_worker` pins a worker to one big core
+  whenever there is more than one worker, so at N = 3 worker 0 sat on
+  cpu4, which `--task_topology_cpu_ids=4,5,6,7` also gives an IREE
+  worker. Under `home` worker 0 runs every unit, and it could no longer
+  move out of the way. MobileNetV2 QDQ, which never fans out, averaged
+  8.70-9.29 ms against 8.09-8.27 at N = 1. With every worker floating
+  (`ROCKET_PIN_WORKERS=0`) it was 8.06-8.14. Now `Placement::busy_workers`
+  says how many workers run units (1 under `Home`), and those float like a
+  lone worker. The siblings, which run none, keep their pins.
+- *The weight cache budget is a cap.* `resident_or_room` checked each
+  split against resident bytes, but windows are published only after their
+  dispatch runs. Every split recorded before the first execute was
+  therefore admitted against the same free room, and the overflow was
+  refused at publish and re-copied every call. Worse, a plan already split
+  past one job's channels (the LM head) never asked at all. At
+  `ROCKET_WEIGHT_CACHE_MB=512` decode was 281-283 ms against 148 at N = 1,
+  on main as well. Now an admitted window reserves its room until it is
+  published (`weight_cache::Reservations`), bias blocks count the
+  reservations, and both split paths ask through
+  `command_buffer::sibling_windows_fit`. Decode at a 768 / 512 / 256 MiB
+  budget is 93 / 106 / 132 ms with 0 refusals, and device memory falls
+  with the budget (+1910 / +1672 / +1413 MiB). Prefill at 512 MiB is
+  651 ms against 701 at one context. The cap now trades speed for memory
+  smoothly and never falls below N = 1.
+
+**Decision: `auto` is the default** (`pool::parse_contexts`):
+`ROCKET_NPU_CORES` unset means one context per NPU core, 3 on RK3588, at
+least 1. `ROCKET_NPU_CORES=1` restores the old default, and an
+unparseable value warns and uses `auto`. Every model is level or faster,
+the gates are byte-identical, and the cost lands only where the speedup
+does. A deployment that cannot spare the memory sets
+`ROCKET_WEIGHT_CACHE_MB` (windows) or `ROCKET_NPU_CORES=1` (everything).
+No per-module policy is needed: a module with nothing to fan out already
+pays nothing.
+
+What a single-shot process pays: the first call's extra fill is about
+three steady-state calls' saving on ViT (57 ms), and about six on decode
+(409 ms against 66 per token) and prefill (417 against ~90). A
+one-inference CLI run of an LLM is slower at the default. A served model
+or a generation loop is not.
+
+**What is left.** Nothing under P1 but M3 (§7), now with a measured
+reason: it would remove the sibling windows, the replica scratch and their
+first-call fill. Kernel placement would also let one file carry all of a
+process's work.
+
+**An observation about the clock, not about multicore.** On the devfreq
+module at a reported 1000 MHz, the N = 1 times are only 1-5% faster than
+at 600 MHz (decode 148 vs 147, ViT 182 vs 185, ResNet50 41.0 vs 43.2), and
+the per-context NPU waits fell 2-10%. The 200 -> 600 MHz step bought
+ResNet50 2.3x. Either the hardware is not running at the rate devfreq
+reports, or these models are no longer NPU-clock-bound. Not checked
+here: `clk_summary` needs root.

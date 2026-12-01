@@ -616,7 +616,7 @@ safe. Three knobs:
 |---|---|
 | `ROCKET_WEIGHT_CACHE=0` | Disable; pack on every dispatch, as before. |
 | `ROCKET_WEIGHT_CACHE=verify` | Pack anyway on a hit and compare against the cached bytes the regcmd reads, failing loudly on any difference. |
-| `ROCKET_WEIGHT_CACHE_MB=N` | Byte budget, default 256 MiB plus 512 MiB per sibling NPU context. |
+| `ROCKET_WEIGHT_CACHE_MB=N` | Byte budget, default 256 MiB plus 512 MiB per sibling NPU context. With siblings it is also the cap on their coefficient windows: a channel split whose windows do not fit stays at home, and since 2026-11-30 an admitted window holds its room until it is published (ISSUES.md P1). |
 
 Two more record-time constants are kept across inferences (ISSUES.md P14
 lever 6). Each site's packed bias block -- fp16 bias widened to BRDMA's
@@ -654,10 +654,11 @@ units in submission order, signalling IREE's semaphores when each is done
 (`rocket-hal-driver/src/pool.rs`; the design and its measurements are in
 `rocket-hal-driver/MULTICORE.md`). With `ROCKET_NPU_CORES=N` there are N
 such workers, each on its own open of the device -- its own DRM scheduler
-entity, so its own NPU core -- and each command buffer is placed on one of
-them when it is created. Results are bit-identical at any N; whether N > 1
-is faster depends on whether IREE gives the device independent command
-buffers to run at once, which the profile's `overlap` line reports.
+entity, so its own NPU core -- and N defaults to the NPU's core count (3 on
+RK3588) since 2026-11-30. Each command buffer is placed when it is created:
+on context 0 under the default `home` placement, so the siblings run only
+what a dispatch fans out to them (below). Results are bit-identical at any
+N.
 
 A dispatch with several CBUF tiles spreads them over the sibling contexts
 (each tile is an independent job): the siblings get a copy of the input
@@ -678,8 +679,8 @@ its own at one context.
 
 | Variable | Effect |
 |---|---|
-| `ROCKET_NPU_CORES=N` | Worker contexts, 1..=8. Default 1. |
-| `ROCKET_NPU_CORES=auto` | One per NPU core (3 on RK3588). |
+| `ROCKET_NPU_CORES=auto` | One worker context per NPU core (3 on RK3588). The default since 2026-11-30 (ISSUES.md P1): siblings cost memory and first-call time only on models that fan out to them. |
+| `ROCKET_NPU_CORES=N` | Worker contexts, 1..=8. `1` is the old default: no sibling windows, no sibling scratch. |
 | `ROCKET_FANOUT=0` | Keep every tile of a dispatch on its command buffer's own context. |
 | `ROCKET_SLICE_FANOUT=0` | Keep a channel-split matmul's slices (P11, N past 4096) at home; other fan-out unchanged. Also turns off the policy splits below. |
 | `ROCKET_SLICE_SPLIT=0` | Don't split a matmul inside one job's channels just to fan it out (`fc::output_channel_fanout_jobs`); only N past 4096 splits. |
