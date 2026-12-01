@@ -23,6 +23,11 @@
 //! # }
 //! ```
 //!
+//! A function's first call pays one-time setup (weight packing, plan memos,
+//! buffer pools) that later calls do not, and the driver's scratch pool
+//! finishes growing only on the second. [`Function::warm_up`] pays for both
+//! before the first call whose result is wanted.
+//!
 //! The library is linked dynamically and found at build time through
 //! `ROCKET_RUNTIME_DIR` or pkg-config (see the `rocket-runtime-sys` crate).
 //! A module must come from the rocket-compiler, and so the IREE version, the
@@ -36,10 +41,14 @@
 mod buffer;
 mod error;
 mod session;
+mod signature;
 
 pub use buffer::{BufferView, Element, ElementType};
 pub use error::{Error, Result, StatusCode};
-pub use session::{CpuPlacement, Devices, Function, Instance, Session, SessionOptions};
+pub use session::{
+    CpuPlacement, Devices, Function, Instance, Session, SessionOptions, WARM_UP_CALLS, WarmUp,
+};
+pub use signature::TensorSpec;
 
 /// The raw bindings, for anything this crate does not wrap.
 pub use rocket_runtime_sys as sys;

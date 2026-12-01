@@ -201,6 +201,48 @@ def bert_encoder_recipe(checkpoint: str, tokens: int):
     return build
 
 
+def bert_classifier_recipe(checkpoint: str, tokens: int):
+    """A BERT fine-tuned for sequence classification: ids and a mask in,
+    logits out.
+
+    The accuracy model for transformer int8 (agent-docs/int8-matmul-plan.md,
+    Phase 2): `bert_base` is a pretrained encoder with no task head, so
+    nothing scores it. This is the same encoder plus the pooler and the
+    classifier Gemm, fine-tuned on SST-2, scored by `tools/accuracy_gate/
+    sst2_gate.py` on SST-2's 872 validation sentences. `token_type_ids` are
+    left out (zeros, as for one sentence), so the inputs are the encoder's.
+    """
+
+    def build(dtype):
+        import torch
+        from transformers import AutoModelForSequenceClassification
+
+        model = AutoModelForSequenceClassification.from_pretrained(checkpoint).eval()
+        if dtype is torch.float16:
+            model = model.half()
+
+        class Classifier(torch.nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, input_ids, attention_mask):
+                return self.inner(input_ids=input_ids, attention_mask=attention_mask).logits
+
+        example = (
+            torch.randint(0, 20000, (1, tokens), dtype=torch.int64),
+            torch.ones(1, tokens, dtype=torch.int64),
+        )
+        return (
+            Classifier(model).eval(),
+            example,
+            ["input_ids", "attention_mask"],
+            ["logits"],
+        )
+
+    return build
+
+
 def whisper_encoder_recipe(checkpoint: str):
     """Whisper's audio encoder: a log-mel spectrogram in, hidden states out.
 
@@ -385,6 +427,7 @@ REGISTRY = {
     # that moved to 4096 on 2026-09-09.
     "bert_base": bert_encoder_recipe("google-bert/bert-base-uncased", 128),
     "bert_base_384": bert_encoder_recipe("google-bert/bert-base-uncased", 384),
+    "bert_base_sst2": bert_classifier_recipe("textattack/bert-base-uncased-SST-2", 128),
     # The multimodal pilot (agent-docs/survey-multimodal.md): one model per
     # modality the survey did not cover, chosen for ops the ten above lack.
     # A sentence embedder: BERT's op set at hidden size 384, below every cap.

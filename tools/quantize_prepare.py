@@ -109,9 +109,9 @@ def synthetic_samples(count: int, shape: list[int]) -> np.ndarray:
 
 
 def refuse_stale(out: Path) -> None:
-    stale = sorted(out.glob("*.npy")) if out.is_dir() else []
+    stale = sorted([*out.glob("*.npy"), *out.glob("*.npz")]) if out.is_dir() else []
     if stale:
-        raise SystemExit(f"{out} already holds {len(stale)} .npy file(s); calibrate reads them all")
+        raise SystemExit(f"{out} already holds {len(stale)} .npy/.npz file(s); calibrate reads them all")
 
 
 # The manifest `rocket-compiler` reads beside the `.npy` files to record where
@@ -137,6 +137,38 @@ def write_samples(
     manifest = {"version": 1, "source": source, "detail": detail, "count": len(samples)}
     (out / MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n")
     print(f"wrote {len(samples)} calibration input(s) to {out} ({source})")
+
+
+def write_text_samples(text: Path, tokenizer_name: str, length: int, count: int, out: Path) -> None:
+    """One `.npz` per line of |text|: what |tokenizer_name| returns for it,
+    padded and truncated to |length|, every array int64 `[1, length]`, named
+    as the tokenizer names it (`numpy.savez`, which `calibrate` reads by
+    model input name)."""
+    from transformers import AutoTokenizer
+
+    lines = [line.strip() for line in text.read_text(encoding="utf-8").splitlines() if line.strip()][:count]
+    if not lines:
+        raise SystemExit(f"{text}: no non-empty lines")
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    # Without its vocabulary files (a cache holding only the model, read
+    # offline), transformers builds a tokenizer of just the special tokens,
+    # which turns every word into [UNK] without a warning.
+    if len(tokenizer) < 1000:
+        raise SystemExit(
+            f"tokenizer {tokenizer_name!r} has only {len(tokenizer)} tokens: its vocabulary files are "
+            "probably missing from the Hugging Face cache (HF_HUB_OFFLINE set?), and every word "
+            "would calibrate as [UNK]. Fetch them once online."
+        )
+    refuse_stale(out)
+    out.mkdir(parents=True, exist_ok=True)
+    width = max(5, len(str(len(lines) - 1)))
+    for i, line in enumerate(lines):
+        encoded = tokenizer(line, padding="max_length", truncation=True, max_length=length, return_tensors="np")
+        arrays = {name: np.asarray(value, dtype=np.int64) for name, value in encoded.items()}
+        np.savez(out / f"calib_{i:0{width}d}.npz", **arrays)
+    manifest = {"version": 1, "source": "text", "detail": tokenizer_name, "count": len(lines)}
+    (out / MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n")
+    print(f"wrote {len(lines)} calibration input(s) to {out} (text: {tokenizer_name}, {sorted(arrays)})")
 
 
 def onnxruntime_library() -> Path | None:
@@ -167,6 +199,14 @@ def main() -> None:
         help="an already-preprocessed float32 array, [N, ...input dims without batch]",
     )
     source.add_argument(
+        "--calibration-text",
+        type=Path,
+        metavar="FILE",
+        help="a text file, one calibration sample per non-empty line, tokenized with "
+        "--tokenizer into one .npz per sample (every array the tokenizer returns: "
+        "input_ids, attention_mask, ...), for a transformer's int64 inputs",
+    )
+    source.add_argument(
         "--synthetic-calibration",
         type=int,
         metavar="N",
@@ -180,10 +220,22 @@ def main() -> None:
         "e.g. ResNet50_Weights.DEFAULT",
     )
     parser.add_argument(
+        "--tokenizer",
+        metavar="NAME",
+        help="with --calibration-text: a Hugging Face tokenizer, e.g. google-bert/bert-base-uncased",
+    )
+    parser.add_argument(
+        "--sequence-length",
+        type=int,
+        metavar="N",
+        help="with --calibration-text: pad and truncate every sample to N tokens, the length "
+        "the model was exported or imported at",
+    )
+    parser.add_argument(
         "--calibration-count",
         type=int,
         default=500,
-        help="with --calibration-dir: use the first N images in name order (default 500)",
+        help="with --calibration-dir or --calibration-text: use the first N images or lines (default 500)",
     )
     parser.add_argument(
         "--print-onnxruntime-lib",
@@ -205,7 +257,9 @@ def main() -> None:
         parser.error("--input and --output go together")
     if inputs_only and args.synthetic_calibration:
         parser.error("--synthetic-calibration takes its shape from the model: pass --input and --output")
-    has_source = args.calibration_dir or args.calibration_npy or args.synthetic_calibration
+    has_source = args.calibration_dir or args.calibration_npy or args.synthetic_calibration or args.calibration_text
+    if args.calibration_text and not (args.tokenizer and args.sequence_length):
+        parser.error("--calibration-text needs --tokenizer and --sequence-length")
     if bool(args.calibration_out) != bool(has_source):
         parser.error("--calibration-out goes with one of --calibration-dir, --calibration-npy, --synthetic-calibration")
     if args.calibration_dir and not args.torchvision_weights:
@@ -224,7 +278,11 @@ def main() -> None:
         name, shape = input_shape(model)
         print(f"input {name}: {shape}")
 
-    if args.calibration_out:
+    if args.calibration_out and args.calibration_text:
+        write_text_samples(
+            args.calibration_text, args.tokenizer, args.sequence_length, args.calibration_count, args.calibration_out
+        )
+    elif args.calibration_out:
         if args.calibration_dir:
             samples = image_samples(args.calibration_dir, args.calibration_count, args.torchvision_weights)
             source, detail = "images", args.torchvision_weights

@@ -67,7 +67,7 @@ Until then a type is "hardware-validated" and is not advertised to users.
 | Type | Today | Worth adding? |
 |---|---|---|
 | **fp16** | Tier 1. The default for a float model. A conversion, not a quantization: no calibration. Costs 0.04-0.06pp top-1. | Done. |
-| **int8** | Tier 1. `calibrate` + `compile --quantize-ranges`. Per-channel default: -0.35..-0.64pp R50, -0.09..-0.25pp mnv2. Convs, max pool, residual add, classifier Gemm. **No MatMul**, so transformers stay fp16 on this path. | Done for CNNs. MatMul taps are the gap: today a QDQ BERT reaches int8 only through BYO. |
+| **int8** | Tier 1. `compile --data-type int8 --calibration-file`. Per-channel default: -0.35..-0.64pp R50, -0.09..-0.25pp mnv2. Convs, max pool, residual add, classifier Gemm; with `--quantize-matmul`, MatMul and Gemm as ORT writes them for a transformer: SST-2 BERT -0.57pp, ViT-B/16 -0.20pp, ConvNeXt -0.15pp ([int8-matmul-plan.md](int8-matmul-plan.md)). | Done. `--quantize-matmul` is on by default for a model with more matmuls than a classifier. |
 | **bf16** | Hardware-validated (dense and depthwise to C=512). No compiler path. | **Next.** Same speed class as fp16 without fp16's overflow (the C14 LayerNorm case). A conversion, so no calibration. Matters most for transformers and LLMs. |
 | **int16** | Hardware-validated, with a usable int16 output. | Yes, as **mixed precision**: int8 for most of the model, int16 for the layers that lose the most. `--place` sections already scope a precision to a set of nodes. Needs per-layer sensitivity to pick the layers. |
 | **tf32** | Hardware-validated (caps 1024/1792). | Maybe. It is the "don't quantize" option: near-f32 accuracy and some NPU speedup. A conversion, so cheap to offer once the fp32 result path is in the compiler. |

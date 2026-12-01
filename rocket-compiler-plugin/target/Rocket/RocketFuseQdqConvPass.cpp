@@ -121,16 +121,19 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectResourceBlobManager.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 
 namespace mlir::iree_compiler::IREE::HAL {
 namespace {
@@ -2319,6 +2322,160 @@ struct FoldGeluEpilogue : public OpRewritePattern<QuantizeAffineOp> {
   }
 };
 
+/// Rebuilds the elementwise ops between `from` and `to` (a chain
+/// `matchGeluChain` accepted, `to` its result and `from` its input) over
+/// `replacement`, a rank-2 value standing for `from`: each op keeps its kind
+/// and its rank-0 scalar operands, and every other operand and the result
+/// take the rank-2 identity. Returns `to`'s counterpart.
+static Value rebuildChainAtRank2(PatternRewriter &rewriter, Location loc,
+                                 Value to, Value from, Value replacement) {
+  MLIRContext *context = rewriter.getContext();
+  llvm::SetVector<Operation *> chain;
+  std::function<void(Value)> visit = [&](Value v) {
+    if (v == from) {
+      return;
+    }
+    auto op = v.getDefiningOp<linalg::ElementwiseOp>();
+    if (!op || chain.contains(op)) {
+      return;
+    }
+    for (Value in : op.getDpsInputs()) {
+      visit(in);
+    }
+    chain.insert(op);
+  };
+  visit(to);
+  AffineMap identity2 = AffineMap::getMultiDimIdentityMap(2, context);
+  AffineMap scalar2 = AffineMap::get(2, 0, {}, context);
+  IRMapping mapping;
+  mapping.map(from, replacement);
+  SmallVector<OpFoldResult> sizes =
+      tensor::getMixedSizes(rewriter, loc, replacement);
+  Type f32 = rewriter.getF32Type();
+  for (Operation *op : chain) {
+    auto elementwise = cast<linalg::ElementwiseOp>(op);
+    SmallVector<Value> inputs;
+    SmallVector<AffineMap> maps;
+    for (Value in : elementwise.getDpsInputs()) {
+      if (cast<RankedTensorType>(in.getType()).getRank() == 0) {
+        inputs.push_back(in);
+        maps.push_back(scalar2);
+      } else {
+        inputs.push_back(mapping.lookup(in));
+        maps.push_back(identity2);
+      }
+    }
+    maps.push_back(identity2);
+    Value empty = tensor::EmptyOp::create(rewriter, loc, sizes, f32);
+    Value result =
+        linalg::ElementwiseOp::create(rewriter, loc, inputs, ValueRange{empty},
+                                      elementwise.getKind(),
+                                      rewriter.getAffineMapArrayAttr(maps))
+            ->getResult(0);
+    mapping.map(elementwise->getResult(0), result);
+  }
+  return mapping.lookup(to);
+}
+
+/// `FoldGeluEpilogue` for the other spelling of a QDQ FFN up: ONNX
+/// Runtime's `MatMulAddFusion` (which `tools/export_onnx.py bert_base`'s
+/// constant folding runs) writes FFN up as `Reshape -> Gemm (bias inside)
+/// -> Reshape`, so `quantize_static` quantizes the bias as the Gemm's int32
+/// input and the matmul's round trip comes after it:
+///
+///   %s  = elementwise <add>(%mm : [M, N], dequantize_affine(%bq : [N] i32))
+///   %d1 = dequantize_affine(quantize_affine(%s, s1, z1), s1, z1)
+///   %g  = GELU(expand_shape(%d1) : [1, M, N])  // `matchGeluChain`'s ops
+///   %q2 = quantize_affine(collapse_shape(%g) : [M, N], s2, z2)
+///
+/// Rewritten, the GELU rebuilt at rank 2 on the sum:
+///
+///   %q2 = quantize_affine(GELU(%s) : [M, N], s2, z2)
+///
+/// which is `FuseQdqMatmul`'s rank-2 `Q(GELU(matmul + DQ(bias)))`: the
+/// requantized NPU path with GELU in the DPU's LUT, and FFN up writing the
+/// codes FFN down reads. The bias needs no regridding: `quantize_static`
+/// already put it on `sx * sw[n]`, and `FuseQdqMatmul` checks that.
+///
+/// Same conditions and the same arithmetic change as `FoldGeluEpilogue`:
+/// offload-only (under `rocket.no_npu` or a `--place` rule that keeps it off
+/// the chain stays as it is), and not bit-exact, since `Q1` is gone and GELU
+/// sees the unrounded sum.
+struct FoldGemmGeluEpilogue : public OpRewritePattern<QuantizeAffineOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(QuantizeAffineOp quant,
+                                PatternRewriter &rewriter) const override {
+    std::optional<Affine8> output = matchOutputQuant(quant);
+    if (!output || output->isUnsigned) {
+      return failure();
+    }
+    // [M, N] over the unit batch: collapse_shape [[0, 1], [2]] of [1, M, N].
+    auto isUnitBatch = [](ArrayRef<ReassociationIndices> reassociation) {
+      return reassociation.size() == 2 && reassociation[0].size() == 2 &&
+             reassociation[1].size() == 1;
+    };
+    auto collapse = output->codes.getDefiningOp<tensor::CollapseShapeOp>();
+    if (!collapse || collapse.getSrcType().getRank() != 3 ||
+        collapse.getSrcType().getDimSize(0) != 1 ||
+        !isUnitBatch(collapse.getReassociationIndices()) ||
+        !rocket_shape::hasOneDataUse(output->codes) ||
+        !rocket_shape::hasOneDataUse(collapse.getSrc())) {
+      return failure();
+    }
+    Value gelu = collapse.getSrc();
+    Value x = matchGeluChain(gelu);
+    auto expand = x ? x.getDefiningOp<tensor::ExpandShapeOp>() : nullptr;
+    if (!expand || expand.getSrcType().getRank() != 2 ||
+        !isUnitBatch(expand.getReassociationIndices()) ||
+        !rocket_shape::hasOneDataUse(expand.getSrc())) {
+      return failure();
+    }
+    // The matmul's own round trip, int8 in and out at one scale.
+    std::optional<Affine8> middle = matchActivationDequant(
+        expand.getSrc().getDefiningOp<DequantizeAffineOp>());
+    if (!middle || middle->isUnsigned ||
+        !rocket_shape::hasOneDataUse(middle->codes)) {
+      return failure();
+    }
+    auto roundTrip = middle->codes.getDefiningOp<QuantizeAffineOp>();
+    std::optional<Affine8> rounded =
+        roundTrip ? matchOutputQuant(roundTrip) : std::nullopt;
+    if (!rounded || rounded->isUnsigned || rounded->scale != middle->scale ||
+        rounded->zeroPoint != middle->zeroPoint ||
+        !rocket_shape::hasOneDataUse(rounded->codes)) {
+      return failure();
+    }
+    // The Gemm's sum: a rank-2 matmul plus a DQ'd int32 bias over rows.
+    Value sum = rounded->codes;
+    auto add = sum.getDefiningOp<linalg::ElementwiseOp>();
+    MLIRContext *context = rewriter.getContext();
+    AffineMap identity2 = AffineMap::getMultiDimIdentityMap(2, context);
+    AffineMap row = AffineMap::get(2, 0, {getAffineDimExpr(1, context)}, context);
+    if (!add || add.getKind() != linalg::ElementwiseKind::add ||
+        add.getNumDpsInputs() != 2 ||
+        add.getIndexingMapsArray() !=
+            SmallVector<AffineMap>{identity2, row, identity2}) {
+      return failure();
+    }
+    auto matmul = add.getDpsInputs()[0].getDefiningOp<linalg::MatmulOp>();
+    auto bias = add.getDpsInputs()[1].getDefiningOp<DequantizeAffineOp>();
+    if (!matmul || matmul.hasUserDefinedMaps() || !bias ||
+        !bias.getInputType().getElementType().isSignlessInteger(32)) {
+      return failure();
+    }
+    // Offload-only, as `matchProjectionBias` is.
+    if (rocketSectionRefusal(matmul) || rocketFloatNumerics(matmul)) {
+      return failure();
+    }
+    rewriter.setInsertionPoint(quant);
+    Value rebuilt = rebuildChainAtRank2(rewriter, quant.getLoc(), gelu, x, sum);
+    rewriter.modifyOpInPlace(quant,
+                             [&] { quant.getInputMutable().assign(rebuilt); });
+    return success();
+  }
+};
+
 struct RocketFuseQdqConvPass
     : public PassWrapper<RocketFuseQdqConvPass, OperationPass<>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RocketFuseQdqConvPass)
@@ -2347,7 +2504,8 @@ struct RocketFuseQdqConvPass
     // Q/DQ round trip, which FuseQdqMatmul would otherwise claim as it is.
     {
       RewritePatternSet fold(context);
-      fold.add<FoldProjectionBias, FoldGeluEpilogue>(context);
+      fold.add<FoldProjectionBias, FoldGeluEpilogue, FoldGemmGeluEpilogue>(
+          context);
       if (failed(applyPatternsGreedily(getOperation(), std::move(fold),
                                        config))) {
         return signalPassFailure();

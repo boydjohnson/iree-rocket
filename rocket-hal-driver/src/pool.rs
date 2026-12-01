@@ -33,11 +33,13 @@
 //! is therefore exactly today's semantics minus the thread churn.
 //!
 //! ```text
-//! ROCKET_NPU_CORES=N      worker contexts, 1..=8. Default 1. N above the
-//!                         core count is allowed: a fourth queue on three
-//!                         cores fills each core's submit bubble (§9).
 //! ROCKET_NPU_CORES=auto   one per NPU core (counted under
-//!                         /sys/bus/platform/devices/*.npu).
+//!                         /sys/bus/platform/devices/*.npu; 3 on RK3588).
+//!                         The default since 2026-11-30 ([`parse_contexts`]).
+//! ROCKET_NPU_CORES=N      worker contexts, 1..=8. N above the core count
+//!                         is allowed: a fourth queue on three cores fills
+//!                         each core's submit bubble (§9). 1 is the old
+//!                         default.
 //! ROCKET_PLACEMENT=home   every command buffer on context 0; the siblings
 //!                         run only fanned-out work. The default.
 //! ROCKET_PLACEMENT=round-robin
@@ -80,6 +82,13 @@ pub const MAX_CONTEXTS: usize = 8;
 /// (MULTICORE.md §7) slots in as a third implementation.
 pub trait Placement: Send + Sync {
     fn place(&self, workers: usize) -> usize;
+
+    /// How many workers this policy sends units to: `workers` when it
+    /// spreads command buffers, 1 when only context 0 ever gets one. Sizes
+    /// the CPU pinning ([`WorkerPool::new`]).
+    fn busy_workers(&self, workers: usize) -> usize {
+        workers
+    }
 }
 
 /// Units go to workers in turn (M1; `ROCKET_PLACEMENT=round-robin`). With
@@ -123,6 +132,10 @@ pub struct Home;
 impl Placement for Home {
     fn place(&self, _workers: usize) -> usize {
         0
+    }
+
+    fn busy_workers(&self, _workers: usize) -> usize {
+        1
     }
 }
 
@@ -184,20 +197,43 @@ pub struct WorkerPool {
     placement: Box<dyn Placement>,
 }
 
-/// Reads `ROCKET_NPU_CORES`; see the module doc comment.
+/// Reads `ROCKET_NPU_CORES`; see [`parse_contexts`].
 pub fn requested_contexts() -> usize {
-    match std::env::var("ROCKET_NPU_CORES") {
-        Ok(value) if value == "auto" => npu_core_count().clamp(1, MAX_CONTEXTS),
-        Ok(value) => match value.parse::<usize>() {
+    parse_contexts(
+        std::env::var("ROCKET_NPU_CORES").ok().as_deref(),
+        npu_core_count(),
+    )
+}
+
+/// How many contexts a `ROCKET_NPU_CORES` value asks for on a platform with
+/// `cores` NPU cores. Unset is `auto`: one context per core, at least one
+/// (3 on RK3588). An explicit `1..=8` wins; anything else warns and uses
+/// `auto`.
+///
+/// `auto` has been the default since 2026-11-30 (ISSUES.md P1). With
+/// `home` placement a sibling context costs an `open()` (microseconds) and
+/// an idle pinned worker until a dispatch fans out to it, and only then
+/// memory: its windows of the split matmuls (bounded by the weight cache
+/// budget) and its replica scratch. Of eight models, the four that fan out
+/// were 1.03-1.80x faster at three contexts and paid 0.23-1.0 GB of
+/// device memory and 57-417 ms more on the first call; the four that do
+/// not were level and paid nothing measurable. The CTS and the conv,
+/// pooling and matmul gates are byte-identical at 1 and 3.
+/// `ROCKET_NPU_CORES=1` restores the old default.
+pub fn parse_contexts(value: Option<&str>, cores: usize) -> usize {
+    let auto = cores.clamp(1, MAX_CONTEXTS);
+    match value {
+        None | Some("auto") => auto,
+        Some(value) => match value.parse::<usize>() {
             Ok(n) if (1..=MAX_CONTEXTS).contains(&n) => n,
             _ => {
                 eprintln!(
-                    "rocket: ROCKET_NPU_CORES={value:?} is not 1..={MAX_CONTEXTS} or `auto`; using 1"
+                    "rocket: ROCKET_NPU_CORES={value:?} is not 1..={MAX_CONTEXTS} or `auto`; \
+                     using auto ({auto})"
                 );
-                1
+                auto
             }
         },
-        Err(_) => 1,
     }
 }
 
@@ -218,13 +254,24 @@ pub fn npu_core_count() -> usize {
 impl WorkerPool {
     /// Spawns one worker per context. Each worker pins itself once, for its
     /// whole life (`cpu_affinity::pin_worker`): to the big cluster when it
-    /// is alone, to its own big core when it has company.
+    /// is the only one that runs units, to its own big core when others do.
+    ///
+    /// Under [`Home`] only worker 0 runs units -- a fanned-out dispatch's
+    /// sibling jobs are submitted on the siblings' files by worker 0 itself
+    /// -- so worker 0 floats like a lone worker. Pinned to one core, it
+    /// shared cpu4 with an IREE CPU worker it could no longer move away
+    /// from: MobileNetV2 QDQ, which never fans out, averaged 8.91 ms at
+    /// three contexts against 8.09 at one, and 8.06 with every worker
+    /// floating (8 interleaved rounds each, 600 MHz). With only worker 0
+    /// floating: 8.12 against 8.27 at one context and 8.70 pinned (20
+    /// rounds each, 1000 MHz; 2026-11-30, ISSUES.md P1).
     pub fn new(contexts: Vec<Arc<NpuContext>>, placement: Box<dyn Placement>) -> WorkerPool {
         assert!(
             !contexts.is_empty() && contexts.len() <= MAX_CONTEXTS,
             "a worker pool needs 1..={MAX_CONTEXTS} contexts"
         );
         let count = contexts.len();
+        let busy = placement.busy_workers(count);
         let workers = contexts
             .into_iter()
             .enumerate()
@@ -233,7 +280,12 @@ impl WorkerPool {
                 let worker_context = Arc::clone(&context);
                 let handle = std::thread::Builder::new()
                     .name(format!("rocket-npu-{}", context.id))
-                    .spawn(move || worker_main(worker_context, index, count, receiver))
+                    .spawn(move || {
+                        // A worker that runs no units keeps the pinning it
+                        // had, so the siblings stay off each other's cores.
+                        let pin_among = if index < busy { busy } else { count };
+                        worker_main(worker_context, index, pin_among, receiver)
+                    })
                     .expect("spawn rocket NPU worker");
                 Worker {
                     context,
@@ -406,6 +458,28 @@ mod tests {
     #[test]
     fn home_placement_never_leaves_context_zero() {
         assert!((0..5).all(|_| Home.place(3) == 0));
+    }
+
+    #[test]
+    fn only_home_keeps_its_one_busy_worker_unpinned() {
+        assert_eq!(Home.busy_workers(3), 1);
+        assert_eq!(RoundRobin::new().busy_workers(3), 3);
+        assert_eq!(RoundRobin::new().busy_workers(1), 1);
+    }
+
+    #[test]
+    fn contexts_default_to_one_per_core_and_an_explicit_count_wins() {
+        assert_eq!(parse_contexts(None, 3), 3);
+        assert_eq!(parse_contexts(Some("auto"), 3), 3);
+        assert_eq!(parse_contexts(None, 2), 2);
+        // No `*.npu` devices found: still one context.
+        assert_eq!(parse_contexts(None, 0), 1);
+        assert_eq!(parse_contexts(None, 12), MAX_CONTEXTS);
+        assert_eq!(parse_contexts(Some("1"), 3), 1);
+        assert_eq!(parse_contexts(Some("4"), 3), 4);
+        assert_eq!(parse_contexts(Some("0"), 3), 3);
+        assert_eq!(parse_contexts(Some("9"), 3), 3);
+        assert_eq!(parse_contexts(Some("bogus"), 3), 3);
     }
 
     #[test]

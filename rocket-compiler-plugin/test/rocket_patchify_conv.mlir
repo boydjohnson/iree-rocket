@@ -70,3 +70,25 @@ util.func public @symbolic_channels_decline(%x: tensor<1x?x?x?xf16>, %w: tensor<
   %0 = linalg.conv_2d_nhwc_hwcf {dilations = dense<1> : vector<2xi64>, strides = dense<16> : vector<2xi64>} ins(%x, %w : tensor<1x?x?x?xf16>, tensor<16x16x3x768xf16>) outs(%init : tensor<1x?x?x768xf32>) -> tensor<1x?x?x768xf32>
   util.return %0 : tensor<1x?x?x768xf32>
 }
+
+// An int8 patch embedding, as `rocket-fuse-qdq-conv` leaves a QDQ one (i8 x
+// i8 into i32, its requantization after): the same space-to-depth, then a
+// 1x1 convolution over the [kh*kw*C] patches rather than a matmul, because
+// the requantized int8 path claims a projection as a 1x1 convolution and has
+// no int8 matmul matcher. The result keeps the convolution's type; a
+// `rocket.*` mark carries over, linalg's own attributes do not.
+// CHECK-LABEL: util.func public @int8_patch_embedding
+// CHECK-NOT: linalg.matmul
+// CHECK: %[[PATCHES:.+]] = tensor.expand_shape %{{.+}} {{\[\[}}0], [1, 2], [3, 4], [5]] output_shape [1, 14, 16, 14, 16, 3] : tensor<1x224x224x3xi8>
+// CHECK: %[[MAJOR:.+]] = linalg.transpose ins(%[[PATCHES]] : tensor<1x14x16x14x16x3xi8>) {{.+}} permutation = [0, 1, 3, 2, 4, 5]
+// CHECK: %[[DEPTH:.+]] = tensor.collapse_shape %[[MAJOR]] {{\[\[}}0], [1], [2], [3, 4, 5]] : tensor<1x14x14x16x16x3xi8> into tensor<1x14x14x768xi8>
+// CHECK: %[[FLAT:.+]] = tensor.collapse_shape %{{.+}} {{\[\[}}0, 1, 2], [3]] : tensor<16x16x3x768xi8> into tensor<768x768xi8>
+// CHECK: %[[POINT:.+]] = tensor.expand_shape %[[FLAT]] {{\[\[}}0, 1, 2], [3]] output_shape [1, 1, 768, 768] : tensor<768x768xi8> into tensor<1x1x768x768xi8>
+// CHECK: linalg.conv_2d_nhwc_hwcf
+// CHECK-SAME: rocket.mark = "kept"
+// CHECK-SAME: strides = dense<1> : tensor<2xi64>
+// CHECK-SAME: ins(%[[DEPTH]], %[[POINT]] : tensor<1x14x14x768xi8>, tensor<1x1x768x768xi8>) outs(%{{.+}} : tensor<1x14x14x768xi32>) -> tensor<1x14x14x768xi32>
+util.func public @int8_patch_embedding(%x: tensor<1x224x224x3xi8>, %w: tensor<16x16x3x768xi8>, %init: tensor<1x14x14x768xi32>) -> tensor<1x14x14x768xi32> {
+  %0 = linalg.conv_2d_nhwc_hwcf {dilations = dense<1> : tensor<2xi64>, rocket.mark = "kept", strides = dense<16> : tensor<2xi64>} ins(%x, %w : tensor<1x224x224x3xi8>, tensor<16x16x3x768xi8>) outs(%init : tensor<1x14x14x768xi32>) -> tensor<1x14x14x768xi32>
+  util.return %0 : tensor<1x14x14x768xi32>
+}

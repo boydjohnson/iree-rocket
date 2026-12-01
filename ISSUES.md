@@ -51,9 +51,10 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 |---|---|---|---|---|
 | 1 | [P3](#p3-s3--whole-bo-cache-sync--pages-not-bytes-the-regcmd-and-constant-buffer-halves-are-resolved-output-and-replica-syncs-remain) | S3 | Remaining whole-BO syncs | Needs an offset/length in `PREP_BO`/`FINI_BO`; none is a large share of any model |
 | 2 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
-| 3 | [P1](#p1-s3--one-fd-is-one-scheduler-entity-is-one-core) | S3 | Kernel-side placement (M3); the default core count is still 1 | Since P11 closed (2026-11-30), N = 3 with the default `home` placement is level or faster on 7 of 8 models (ViT 1.13x, Qwen3 decode 1.78x) and within noise on MobileNetV2 QDQ. Before defaulting to `auto`: the HAL CTS and the conv and pooling e2e gates at N = 3, and the memory cost of resident sibling windows |
-| 4 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
-| 5 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
+| 3 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
+| 4 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
+| 5 | [P16](#p16-s3--the-scratch-pool-reaches-its-working-size-only-on-a-functions-second-call) | S3 | A function's second call still allocates scratch (ResNet50 +4 ms), so `warm_up` needs two calls | Allocate scratch when a command buffer executes, not when it is recorded |
+| 6 | [C19](#c19-s4--qwen3-prefill-segfaults-on-an-all-zero-attention_mask) | S4 | Qwen3 prefill segfaults on an all-zero `attention_mask`, CPU-only build too | Find the out-of-bounds read; decide whether the import should clamp or reject |
 
 **What the ranking assumes.** The offload now beats a fair `--no-offload` arm
 on every surveyed model, so a new offload's bar is "does this op do more work
@@ -90,6 +91,7 @@ means the same-named section of that file.
 | C16 | S2 | A pooling program with an unread trailing row poisoned the core | 2026-11-23 |
 | C17 | S1 | Dense (`Cin <= 4`) feature DMA reads past its input; the int8 stem hang | 2026-11-23 |
 | C18 | S2 | Whisper-tiny's CPU arm was not less accurate: every fp16 arm's max\|err\| is one ill-conditioned element (token 534) whose error moves 0.015-0.57 when the input moves by one f16 ulp; mean error is the same in every arm and the f32 import is exact | 2026-11-29 |
+| P1 | S3 | One fd is one scheduler entity is one core: the N-context pool, fan-out and `home` placement are built, and `auto` (one context per NPU core, 3 on RK3588) is the default core count. CTS and the conv, pooling and matmul e2e gates byte-identical at 1 and 3; eight models byte-identical, level or faster at 1000 MHz (ViT 1.12x, Qwen3 decode 1.72-1.80x, prefill 1.11-1.16x). Siblings cost device memory and first-call time only where work fans out to them (0.23-1.0 GB, +57-417 ms). Two fixes on the way: the home worker is no longer pinned to one core (MobileNetV2 QDQ's loss), and the weight cache budget really caps sibling windows (reserved at admission, asked by LLM heads too; decode at 512 MiB was 2x slower than N = 1, now 1.40x faster). M3 (kernel-side placement) not built | 2026-11-30 |
 | P2 | S3 | Cross-op chaining proven for fp16; ResNet50 169 -> 114 ms bit-identically | 2026-09-08 |
 | P5 | S3 | A pool submit does not cost 507 ms on this board | 2026-09-04 |
 | P6 | S3 | Constant-weight repacking (30% of MobileNetV2 fp16) closed itself | 2026-09-07 |
@@ -196,78 +198,6 @@ diagnostics only.
 
 Either recommit them or amend the memories to say they were lost. I have amended
 the memories that made load-bearing claims.
-
----
-
-## P1 (S3) — one fd is one scheduler entity is one core
-
-`rocket-hal-driver` opens `/dev/accel/accel0` exactly once
-(`DEVICE_PATH` in `device.rs`'s `create`; since M2 below, context 0 is that
-fd and contexts 1..N are fresh opens) [verified], and `iree-rocket-hal`'s `submit_jobs` documents
-the intent as:
-
-> N *jobs* are independent work items the kernel scheduler can place on
-> different cores -- that is the only lever userspace has
-
-`perf/iova-and-multicore.md` §"Multicore: N fds for N cores, not a core-mask"
-[notes] says that specific thing does not work, and says it was measured as the
-first attempt:
-
-> The driver creates **one `drm_sched` per core** but **one scheduling *entity*
-> per fd**, and a DRM entity pins to one core while it has queued work. ... So
-> **one fd with many jobs serializes onto a single core.** A first probe that
-> submitted N jobs in one submit on one fd scaled 1.00 / 1.99 / 3.07x: it did
-> *not* spread across cores (that 3.07 was an artifact of job batching, not
-> multicore).
->
-> **Driving N threads, each with its own fd/entity**, makes the kernel dispatch
-> across all 3 cores: measured **39.5 -> 84.3 -> 116.1 -> 120.9 jobs/s** at
-> 1/2/3/4 threads.
-
-So the doc comment on `submit_jobs` is wrong about the mechanism, and the
-`submit_jobs` entry point cannot deliver multicore however it is called. The
-lever is N file descriptors, one per worker thread.
-
-The notes add two constraints worth designing against: multicore only helps a
-**multi-tile** conv (a single-CBUF-pass conv is one job on one core), and it is
-**mutually exclusive with P2** — a cube must be one contiguous BO on one fd, so
-a cube-chained sequence is inherently single-fd. Pick per shape.
-
-Also worth knowing while you are there: each fd carries its own independent 4 GB
-IOVA window, so N fds also multiply addressable device memory.
-
-**Progress 2026-09-07** (`rocket-hal-driver/MULTICORE.md` §9-§11). The
-hardware term is measured: N opens scale 1 / 2.0 / 3.0x on three cores for
-both a conv and a matmul, and the fc host phases pipeline to 4.0x. The driver
-now has the N-context worker pool (`ROCKET_NPU_CORES`), placement per command
-buffer, the copy hop for the four direct-binding sites, a per-context weight
-cache and a device-global time-based depthwise dwell -- bit-exact at any N,
-gated on four models and the three e2e gates. It buys nothing yet: IREE
-orders command buffers on one device timeline and the two-device
-partitioning gives this device one dispatch per command buffer, so `overlap`
-is 0.0 % on ViT at N=3. Dispatch-level placement is therefore not the lever
-on these programs; the notes' "multicore only helps a multi-tile conv" above
-is exactly right, and the remaining work was M2, splitting one dispatch's
-CBUF tiles across contexts.
-
-**M2 landed the same day** (`MULTICORE.md` §12, 2026-09-07): a multi-tile
-conv or matmul fans its tiles out over sibling contexts (`ROCKET_FANOUT`, on
-whenever N > 1), bit-exact, with ViT 1.22x faster at four CPU cores and 1.34x
-at eight at `ROCKET_NPU_CORES=3`. The default stays N=1, because
-MobileNetV2's sub-millisecond dispatches gain only noise. (This M2 is
-`MULTICORE.md`'s, not this file's 200 MHz-clock M2; see the naming hazard
-under "Suggested order" in the archive.) The `submit_jobs` doc comment that said jobs spread
-across cores was corrected 2026-11-27: it now says jobs on one fd serialize
-and the lever is N fds. What is still open under P1 is kernel-side placement
-(M3, `MULTICORE.md` §7).
-
-**2026-11-30 (P11, in the archive):** command buffers now stay on context 0
-by default (`ROCKET_PLACEMENT=home`), and only fanned-out work runs on the
-siblings; `ROCKET_PLACEMENT=round-robin` restores M1. Under round robin a
-sibling re-staged each dispatch's compiled weights every dispatch, which is
-what made N = 3 lose (QDQ BERT +9 ms, Qwen3 decode 690 ms). At home N = 3
-is level on BERT (53.5 vs 53.4 ms) and 1.13x on ViT, and the default core
-count stays 1 (the reasons are in P11's entry).
 
 ---
 
@@ -480,6 +410,81 @@ so they must disagree somewhere.
 ---
 
 ---
+
+## P16 (S3) — the scratch pool reaches its working size only on a function's second call
+
+Measured 2026-11-30 on orangepi (NPU 1 GHz, cpus 4-7) while adding
+`Function::warm_up` to the Rust binding [measured]. The first call of a
+function fills the weight, bias and plan caches and IREE's buffer pools, and
+none of them misses again. But the call after it is still slow: ResNet50
+fp16's call 2 takes 44-47 ms against a steady 40, MobileNetV2's is
+0.5-1 ms over, and Qwen3 prefill's 25-35 ms (1 core) or 50-70 ms (3 cores).
+`ROCKET_PROFILE` at 1, 2 and 3 calls shows that only the scratch pool is
+still growing: ResNet50 allocates 81 scratch buffers on call 1, 11 more on
+call 2, and none after.
+
+A trace of every scratch acquire and release (`#[track_caller]` sites, with
+call markers) rules out a leak or a key that changes [verified]:
+
+- Every site requests the same sizes, the same number of times, on every
+  call (for ResNet50, 23 buffers of 512 KiB and 132 regcmd pages per call).
+- Every buffer is back on the free list at the end of every call.
+- What differs is how many are live at once. 512 KiB buffers peak at 15 on
+  call 1 and at 23 from call 2 on. In call 1 acquires and releases
+  interleave (`++++++++------+++++--...`). From call 2 on, all 23 are
+  acquired before the first is released.
+
+The cause is where scratch is allocated. `command_buffer.rs` allocates the
+input-pack and output scratch while IREE records a command buffer (sites
+3725 and 4015), and bakes their DMA addresses into the register program.
+They go back to the pool when the NPU worker has executed the command buffer
+and IREE has released it. On call 1, recording is slow (every dispatch is
+planned for the first time, about 28 ms of `record`), so the worker keeps
+up. From call 2 on, recording is nearly free, IREE records the whole
+inference while the NPU runs its first dispatch, and the scratch for every
+dispatch is live at once. A pool sized by call 1 is short by that difference.
+
+So `warm_up` makes two calls (`WARM_UP_CALLS`), which measures at steady
+state on MobileNetV2, ResNet50 and QDQ BERT at 1 and 3 cores
+(`rocket-runtime/rust/README.md`). Decided 2026-12-01: `warm_up` keeps two
+calls until the fix below lands; then `WARM_UP_CALLS` becomes 1.
+
+Qwen3 prefill at `ROCKET_NPU_CORES=3` (measured 2026-12-01) is worse: its
+scratch pool keeps growing for six calls. With `ROCKET_PROFILE`, it has 1073
+buffers allocated after two calls, then +174, +39, +33 and +14 on calls 3-6.
+With three cores consuming the recorded work in parallel, the peak number of
+live buffers keeps creeping up, so after `warm_up` the first call is still
+6-7% above steady. At one core the growth all but stops after call 2 (+10,
++6). Execute-time allocation removes this growth as well. Separately, the
+bias cache misses on every prefill call at both core counts (about 45-240
+`miss (new)` per call). That is a steady-state cost, not a warm-up one, and
+is not investigated yet.
+
+**Next step.** Allocate scratch when the command buffer executes, and patch
+its addresses into the register program then. `relocate()` already does
+this for multicore replicas. Call 1 would then hold what steady state holds,
+one call would warm, and steady-state scratch memory would fall from a whole
+inference's worth to one dispatch's. It touches every dispatch kind that
+allocates at record time (conv input pack and output, pooling, element-wise,
+matmul), the pack and compaction descriptors, the job's BO handle lists and
+the replicas, so it needs the HAL CTS and the e2e gates at N = 1 and N = 3.
+A pool pre-sized at an "end of inference" was considered and rejected: the
+driver cannot see that boundary, and its queue drains mid-call on call 1.
+
+## C19 (S4) — Qwen3 prefill segfaults on an all-zero `attention_mask`
+
+Found 2026-11-30 by warming Qwen3-0.6B prefill (seq 128, past 0) with zeros
+[verified]. `iree-run-module` itself segfaults (rc 139) whenever
+`attention_mask` is all zeros, on the NPU module and on the `--no-offload`
+CPU module alike. Zero `input_ids` and `position_ids` with the real mask run
+fine. So it is the compiled model's CPU code, not the NPU path. The likely
+mechanism is ORT's GQA form computing a sequence length from the mask (its
+sum minus one, so -1) and gathering with it unchecked [hypothesis].
+
+An all-zero mask is not a meaningful input, but a segfault is a poor answer
+to it, and anything that feeds zeros by default trips on it. That includes
+the Rust binding's `WarmUp::Shapes`, whose docs now say to warm such a model
+with representative inputs.
 
 ## Method note
 
