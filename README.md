@@ -17,35 +17,48 @@ Apache-2.0 with the LLVM exception, like IREE itself.
 
 Ten ONNX models compile, offload and run correctly on an RK3588, each
 measured against a CPU baseline built by the **same compiler pipeline** with
-offload disabled. Medians on four Cortex-A76 cores, NPU at 600 MHz, on IREE
-v3.14.0 ([the full run](agent-docs/iree-3.14-bump.md#10-model-survey-vs-survey2026-11-25-main-orangepi-600-mhz-performance),
-with the eight-core column, the per-op site counts and the previous
-toolchain's numbers beside each):
+offload disabled. Medians on four Cortex-A76 cores, NPU at 1 GHz (the
+[`dvfs-v2`](kernel-patches/7.3/dvfs-v2) kernel patches), measured on the
+v0.1.0 release candidate's own packages
+([the release survey](agent-docs/release-survey-0.1.0.md), with the
+eight-core column, the method and the accuracy runs):
 
 | model | NPU | CPU baseline | |
 |---|---|---|---|
-| mobilenet_v2 fp16 | 10.3 ms | 41.8 ms | 4.1x |
-| resnet50 fp16 | 51.6 ms | 818 ms | 15.9x |
-| resnext50_32x4d fp16 | 59.7 ms | 455 ms | 7.6x |
-| wide_resnet50_2 fp16 | 86.1 ms | 2083 ms | 24.2x |
-| convnext_tiny fp16 | 90.2 ms | 247 ms | 2.7x |
-| vit_b_16 fp16 | 189 ms | 1667 ms | 8.8x |
-| vit_l_16 fp16 | 641 ms | 11385 ms | 17.8x |
-| blip fp16 | 779 ms | 4980 ms | 6.4x |
-| bert_base f32 | 103 ms | 1397 ms | 13.6x |
-| bert_base_384 f32 | 403 ms | 5248 ms | 13.0x |
+| mobilenet_v2 fp16 | 8.1 ms | 42.6 ms | 5.2x |
+| resnet50 fp16 | 39.6 ms | 839 ms | 21.2x |
+| resnext50_32x4d fp16 | 44.4 ms | 456 ms | 10.3x |
+| wide_resnet50_2 fp16 | 74.2 ms | 2016 ms | 27.2x |
+| convnext_tiny fp16 | 78.8 ms | 264 ms | 3.4x |
+| vit_b_16 fp16 | 166 ms | 1570 ms | 9.5x |
+| vit_l_16 fp16 | 472 ms | 11171 ms | 23.7x |
+| blip fp16 | 652 ms | 4363 ms | 6.7x |
+| bert_base f32 | 91.9 ms | 1253 ms | 13.6x |
+| bert_base_384 f32 | 370 ms | 4641 ms | 12.5x |
 
 All twenty arms agreed with an ONNX Runtime oracle on the predicted class,
-with no NPU timeouts, and the candidate, accepted and NPU-site counts are
-identical to the previous toolchain's on all ten models.
+with no NPU timeouts.
 
-Two things to read with that table. **The ratios move when either arm moves,
-and the IREE 3.14 bump moved the CPU arm more than the NPU arm.** Every NPU
-arm is equal or faster than it was on 3.12 (transformers 3-7% faster), while
-most CNN baselines got 9-23% faster on their own, so MobileNetV2's ratio fell
-from 5.6x to 4.1x on a *faster CPU*, not a slower NPU. The exception is
-Wide ResNet50-2, whose CPU arm got slower (1904 -> 2083 ms at four A76s), as
-did BERT's and BLIP's -- their ratios rose for the same reason.
+**int8**, quantized by the compiler itself from a float32 export
+(`compile --data-type int8 --calibration-file`), scored on real data against
+the same model's f32 ONNX Runtime run:
+
+| model | data | f32 top-1 | int8 top-1 | int8 NPU | fp16 NPU |
+|---|---|---|---|---|---|
+| resnet50 | ImageNet, 10000 | 81.27% | 80.86% | 15.0 ms | 39.6 ms |
+| mobilenet_v2 | ImageNet, 10000 | 72.03% | 71.79% | 7.6 ms | 8.1 ms |
+| vgg19 | ImageNet, 2000 | 72.15% | 72.05% | 59.4 ms | |
+| vit_b_16 | ImageNet, 2000 | 80.80% | 80.45% | 72.1 ms | 166 ms |
+| convnext_tiny | ImageNet, 2000 | 82.30% | 81.60% | 54.3 ms | 78.8 ms |
+| bert_base (SST-2), seq 128 | SST-2, 872 | 92.43% | 91.97% | 38.3 ms | 91.9 ms (f32) |
+
+ONNX Runtime's own int8 of the same models scores 80.58% (ResNet50) and
+71.80% (MobileNetV2) on the same images, and 91.63% on SST-2. Sampling
+noise on the 2000-image sets is about ±0.9 points.
+
+**The ratios move when either arm moves.** The CPU baselines drift by up to
+12% between surveys on their own (BLIP and BERT got 10-12% faster since the
+previous one), so quote a ratio with its date.
 
 **The precision of the baseline is part of the claim.** MobileNetV2's
 baseline above is the model's own fp16 export, and IREE's CPU codegen is
@@ -79,13 +92,20 @@ builds IREE. Full version, with the ONNX Runtime oracle and the baseline arm,
 in [`agent-docs/onnx-to-numbers.md`](agent-docs/onnx-to-numbers.md).
 
 > **First, the board.** Every result above was measured on the mainline
-> `rocket` module **plus three out-of-tree patches** (PPU completion, the NPU
-> clock parameters, reset-before-IOMMU-detach). On a stock module, pooling
-> jobs are killed by the watchdog at ~500 ms, timings roughly double, and a
-> job timeout can corrupt the submitting process. All three are in
+> `rocket` module **plus out-of-tree patches**: PPU completion, NPU clock
+> control (the [`dvfs-v2`](kernel-patches/7.3/dvfs-v2) devfreq series, or the
+> older clock parameters), and reset-before-IOMMU-detach. On a stock module,
+> pooling jobs are killed by the watchdog at ~500 ms, timings roughly double,
+> and a job timeout can corrupt the submitting process. Both patch sets are in
 > [`kernel-patches/7.3/`](kernel-patches/7.3) with instructions;
 > [`agent-docs/board-setup.md`](agent-docs/board-setup.md) says what each
 > does, what breaks without it, and how to check what your board has.
+
+**From a release:** `pip install rocket-compiler` on an x86_64 Linux host,
+and the `libiree-rocket-runtime314` `.deb` from the
+[release page](https://github.com/boydjohnson/iree-rocket/releases) on the
+board; the release notes walk through it. The steps below use a nightly
+instead, which also carries the command-line runners.
 
 ```sh
 # 1. The last green nightly: an x86_64 Linux compiler and an aarch64 runtime.
@@ -176,8 +196,9 @@ and [`rocket-runtime/rust`](rocket-runtime/rust) the Rust bindings.
 - **[`LIMITS.md`](LIMITS.md) records measurements, not capability.** A shape
   outside it is untested rather than unsupported; the register fields are
   almost always wider than the constants.
-- **No tagged release yet**, and nightly artifacts expire after 14 days, so a
-  link to a nightly run is not a durable reference.
+- **Releases are the durable reference.** Nightly artifacts expire after 14
+  days, so link a [release](https://github.com/boydjohnson/iree-rocket/releases)
+  rather than a nightly run.
 
 ## How this fits upstream
 
