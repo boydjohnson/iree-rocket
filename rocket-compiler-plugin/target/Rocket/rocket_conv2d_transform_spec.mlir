@@ -12535,6 +12535,78 @@ module attributes {transform.with_named_sequence} {
     transform.yield %ins, %outs : !transform.any_value, !transform.any_value
   }
 
+  // 7x7 counterpart: ConvNeXt's eighteen depthwise convolutions, stride 1,
+  // their pad 3 left as a CPU `tensor.pad` filled with the input zero point.
+  // Only the requantized form: `depthwise_7x7_int8_probe_hw` measures it
+  // bit-exact at all four ConvNeXt stages (62x62x96 .. 13x13x768), while an
+  // accumulator 7x7 depthwise writes only 16 output pixels per task
+  // whenever the DPU output is wider than int8, so there is no accumulator
+  // twin. Admission bounds it at 768 channels.
+  transform.named_sequence @match_dynamic_depthwise_conv2d_7x7_int8_requant(
+      %root: !transform.any_op {transform.readonly})
+      -> (!transform.any_value, !transform.any_value) {
+    transform.match.operation_name %root ["linalg.generic"] : !transform.any_op
+    %conv = transform.get_producer_of_operand %root[0]
+        : (!transform.any_op) -> !transform.any_op
+    transform.match.operation_name %conv ["linalg.depthwise_conv_2d_nhwc_hwc"] : !transform.any_op
+    transform.rocket.match.admitted %conv <{precision = "int8_requant"}> : !transform.any_op
+    %batch, %out_img, %out_ch, %filter, %in_ch, %depth, %strides, %dilations =
+        transform.iree.match.convolution %conv,
+          lhs_type = i8, rhs_type = i8, output_type = i32
+          : !transform.any_op -> !transform.param<i64>
+    transform.iree.match.dims_equal %batch, [1] : !transform.param<i64>
+    transform.iree.match.dims_equal %out_img, [-1, -1] : !transform.param<i64>
+    transform.iree.match.dims_equal %out_ch, [] : !transform.param<i64>
+    transform.iree.match.dims_equal %filter, [7, 7] : !transform.param<i64>
+    transform.iree.match.dims_equal %in_ch, [] : !transform.param<i64>
+    transform.iree.match.dims_equal %depth, [-1] : !transform.param<i64>
+    transform.iree.match.dims_equal %strides, [1, 1] : !transform.param<i64>
+    transform.iree.match.dims_equal %dilations, [1, 1] : !transform.param<i64>
+
+
+    %ins, %outs = transform.iree.match.cast_compatible_dag_from_root %root {
+      ^bb0(%input: tensor<1x?x?x?xi8>, %weights: tensor<?x?x?xi8>,
+           %acc_init: tensor<1x?x?x?xi32>, %bias: tensor<?xi32>,
+           %channel_scale: tensor<?xf32>,
+           %output_scale: f32, %output_zero_point: i32,
+           %int8_min: f32, %int8_max: f32,
+           %out_init: tensor<1x?x?x?xi8>):
+        %accumulator = linalg.depthwise_conv_2d_nhwc_hwc
+            {dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>}
+            ins(%input, %weights : tensor<1x?x?x?xi8>, tensor<?x?x?xi8>)
+            outs(%acc_init : tensor<1x?x?x?xi32>) -> tensor<1x?x?x?xi32>
+        %quantized = linalg.generic {
+            indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+                             affine_map<(d0, d1, d2, d3) -> (d3)>,
+                             affine_map<(d0, d1, d2, d3) -> (d3)>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> ()>,
+                             affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+            iterator_types = ["parallel", "parallel", "parallel", "parallel"]}
+            ins(%accumulator, %bias, %channel_scale, %output_scale, %output_zero_point,
+                %int8_min, %int8_max
+                : tensor<1x?x?x?xi32>, tensor<?xi32>, tensor<?xf32>, f32, i32, f32, f32)
+            outs(%out_init : tensor<1x?x?x?xi8>) {
+          ^bb1(%raw: i32, %channel_bias: i32, %channel_mul: f32, %scale: f32, %zero_point: i32,
+               %low: f32, %high: f32, %unused: i8):
+            %biased = arith.addi %raw, %channel_bias : i32
+            %real = arith.sitofp %biased : i32 to f32
+            %channel_scaled = arith.mulf %real, %channel_mul : f32
+            %scaled = arith.mulf %channel_scaled, %scale : f32
+            %rounded = math.roundeven %scaled : f32
+            %zero_point_f32 = arith.sitofp %zero_point : i32 to f32
+            %offset = arith.addf %rounded, %zero_point_f32 : f32
+            %low_clamped = arith.maximumf %offset, %low : f32
+            %clamped = arith.minimumf %low_clamped, %high : f32
+            %narrowed = arith.fptosi %clamped : f32 to i8
+            linalg.yield %narrowed : i8
+        } -> tensor<1x?x?x?xi8>
+    } : (!transform.any_op) -> (!transform.any_value, !transform.any_value)
+    transform.yield %ins, %outs : !transform.any_value, !transform.any_value
+  }
+
   // The 3x3 requantized depthwise matcher with the `tensor.pad` in front of
   // the convolution claimed too, once `rocket-fold-conv-pad` has marked the
   // pair: the depthwise twin of @match_dynamic_conv2d_3x3_pad1_int8_requant.
@@ -13699,7 +13771,8 @@ module attributes {transform.with_named_sequence} {
             @match_dynamic_depthwise_conv2d_3x3_pad1_int8_requant -> @cast_and_call_dynamic_depthwise_conv2d_int8_requant_pad1,
             @match_dynamic_depthwise_conv2d_3x3_pad1_int8_requant_s2 -> @cast_and_call_dynamic_depthwise_conv2d_int8_requant_pad1_s2,
             @match_dynamic_depthwise_conv2d_int8_requant -> @cast_and_call_dynamic_depthwise_conv2d_int8_requant,
-            @match_dynamic_depthwise_conv2d_3x3_int8_requant -> @cast_and_call_dynamic_depthwise_conv2d_int8_requant
+            @match_dynamic_depthwise_conv2d_3x3_int8_requant -> @cast_and_call_dynamic_depthwise_conv2d_int8_requant,
+            @match_dynamic_depthwise_conv2d_7x7_int8_requant -> @cast_and_call_dynamic_depthwise_conv2d_int8_requant
           : (!transform.any_op) -> (!transform.any_op)
         // `cast_and_call` rewires uses; it does not erase what it replaced.
         // Without this the convolution and its epilogue are still standing

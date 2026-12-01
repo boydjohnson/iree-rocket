@@ -372,9 +372,24 @@ Two kinds, from the int8 compile's placement report:
   whenever the DPU output is wider than int8 -- int16, fp16, int32 and fp32
   alike, values correct -- and no CBUF split, feature-grain count, output
   geometry, bypass or settle time moves it. No setting tried gets an int32
-  accumulator out of int8 depthwise above 3x3. What remains is to
-  give the depthwise output a calibrated Q so it takes the requantized
-  form, at some accuracy cost to gate.
+  accumulator out of int8 depthwise above 3x3. The quantizer already
+  gives every conv a calibrated output Q (a requant epilogue follows the
+  i32 conv), so the requantized form only needed claiming: a 7x7 twin of
+  the 3x3 requant depthwise matcher and an `Int8Requant` 7x7 stride-1
+  admission entry to 768 channels. All 18 now run on the NPU (CPU
+  candidates 18 -> 0). Board, 1 GHz, 2000 images, three interleaved
+  rounds:
+
+  | arm | patchify only | + 7x7 depthwise | top-1 / top-5 |
+  |---|---|---|---|
+  | int8 | 71.5-73.6 ms | 74.3-75.1 ms | 82.15 / 95.95 -> 82.50 / 95.80 |
+  | int8 + matmul | 56.3-59.5 ms | 57.5-58.5 ms | 82.10 / 95.80 -> 81.65 / 95.80 |
+
+  Accurate, but no faster: the pad 3 (filled with the input zero point)
+  that fused into the CPU conv is now a CPU dispatch of its own in front
+  of each NPU one, as MobileNetV2's was before its depthwise pad fold
+  (21.0 -> 9.1 ms int8). A pad-3 fold for the 7x7 requant target is the
+  next lever.
 
 Board, NPU 1 GHz, real calibration, 2000 ImageNet images, medians of three
 interleaved rounds:

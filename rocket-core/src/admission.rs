@@ -332,6 +332,18 @@ pub fn conv_ceilings(
         // for the same coefficient-model reason; depthwise `Cout` is always
         // `Cin`, so the output-atom floor does not apply.
         (PrecisionClass::Int8Requant, true, 1 | 3) => ceilings(1344, 1344),
+        // **int8 requantized, depthwise 7x7, stride 1**: ConvNeXt's.
+        // Bit-exact at its four stages, 62x62x96 to 13x13x768
+        // (`depthwise_7x7_int8_requant_convnext`); the bound is that grid,
+        // fp16's [`conv::DEPTHWISE_7X7_MAX_CHANNELS`]. Requantized only: the
+        // accumulator form at 5x5 and 7x7 writes just 16 output pixels per
+        // task whenever the DPU output is wider than int8
+        // (`depthwise_7x7_int8_probe_hw`'s doc), so `Int8Accumulator` keeps
+        // `1 | 3`.
+        (PrecisionClass::Int8Requant, true, 7) if stride == 1 => ceilings(
+            conv::DEPTHWISE_7X7_MAX_CHANNELS,
+            conv::DEPTHWISE_7X7_MAX_CHANNELS,
+        ),
         // **The 7x7 stride-2 image stem**, int8 only, on the dense feature
         // path. ResNet's stem (`Cin` 3 -> 64 at 230x230) ran on the CPU in
         // every build, ~60% of int8 ResNet50's remaining CPU time.
@@ -635,7 +647,19 @@ mod tests {
         assert!(admit_conv(&conv(Precision::Fp16, true, 7, 1, 768, 768)).is_ok());
         assert!(admit_conv(&conv(Precision::Fp16, true, 7, 1, 1024, 1024)).is_err());
         assert!(admit_conv(&conv(Precision::Fp16, true, 7, 2, 96, 96)).is_err());
-        assert!(admit_conv(&conv(int8(true), true, 7, 1, 96, 96)).is_err());
+    }
+
+    /// At int8 it is admitted requantized, over the same grid, and never in
+    /// the accumulator form, which drops output above 3x3.
+    #[test]
+    fn convnext_depthwise_7x7_is_admitted_requantized_only() {
+        for channels in [96, 192, 384, 768] {
+            assert!(admit_conv(&conv(int8(true), true, 7, 1, channels, channels)).is_ok());
+            assert!(admit_conv(&conv(int8(false), true, 7, 1, channels, channels)).is_err());
+        }
+        assert!(admit_conv(&conv(int8(true), true, 7, 1, 1024, 1024)).is_err());
+        assert!(admit_conv(&conv(int8(true), true, 7, 2, 96, 96)).is_err());
+        assert!(admit_conv(&conv(int8(true), true, 5, 1, 96, 96)).is_err());
     }
 
     /// The space-to-depth stem's 4x4 stride-1 convolution is admitted at fp16
