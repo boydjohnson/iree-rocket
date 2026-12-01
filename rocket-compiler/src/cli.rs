@@ -413,8 +413,19 @@ pub struct QuantizeArgs {
     /// and output, a constant weight per channel, a Gemm bias int32
     /// (agent-docs/int8-matmul-plan.md). Convolutions keep uint8. Changes the
     /// tap list, so `calibrate` takes it too.
-    #[arg(long)]
+    ///
+    /// With `--data-type int8` it is on by default when the model has a MatMul
+    /// or more than one Gemm (a transformer, or a CNN with MLP blocks such as
+    /// ConvNeXt; not a CNN whose one Gemm is its classifier), and with
+    /// `--quantize-ranges` it follows what the ranges file was calibrated
+    /// for. `--no-quantize-matmul` turns it off.
+    #[arg(long, conflicts_with = "no_quantize_matmul")]
     pub quantize_matmul: bool,
+
+    /// Leave MatMul and Gemm float under `--data-type int8`, where
+    /// `--quantize-matmul` would otherwise be on by default.
+    #[arg(long)]
+    pub no_quantize_matmul: bool,
 
     /// With `--quantize-ranges`: leave this node float. `Op:ordinal` (`Conv:0`
     /// is the first Conv in the model) or the ONNX node name a

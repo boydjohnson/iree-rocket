@@ -104,6 +104,13 @@ pub fn validate(args: &QuantizeArgs) -> Result<(), String> {
         ("--ranges-out", args.ranges_out.is_some()),
         ("--recalibrate", args.recalibrate),
     ];
+    if args.no_quantize_matmul && args.data_type != Some(DataType::Int8) {
+        return Err(
+            "--no-quantize-matmul goes with --data-type int8, where --quantize-matmul \
+                    can be on by default"
+                .to_string(),
+        );
+    }
     if !calibrating && let Some((flag, _)) = calibration_only.iter().find(|(_, set)| *set) {
         return Err(format!("{flag} goes with --calibration-file"));
     }
@@ -153,6 +160,69 @@ pub fn validate(args: &QuantizeArgs) -> Result<(), String> {
     {
         // `plugin_flags` words this one.
         plugin_flags(args)?;
+    }
+    Ok(())
+}
+
+/// How many `onnx.MatMul` and `onnx.Gemm` ops an import holds, counted on
+/// its text (an import is one op per line), without parsing it.
+pub fn matmul_census(mlir: &Path) -> Result<(usize, usize), String> {
+    let file = fs::File::open(mlir).map_err(|e| format!("{}: {e}", mlir.display()))?;
+    let (mut matmuls, mut gemms) = (0, 0);
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| format!("{}: {e}", mlir.display()))?;
+        if line.contains("torch.operator \"onnx.MatMul\"") {
+            matmuls += 1;
+        } else if line.contains("torch.operator \"onnx.Gemm\"") {
+            gemms += 1;
+        }
+    }
+    Ok((matmuls, gemms))
+}
+
+/// Whether a model with these counts gets `--quantize-matmul` by default:
+/// any MatMul, or more than the one Gemm a CNN's classifier is
+/// (int8-matmul-plan.md Phase 3: ViT-B/16 -0.20 pp top-1 at 2.1x, ConvNeXt
+/// -0.15 pp at 1.24x, SST-2 BERT -0.57 pp at 1.35x).
+pub fn matmul_by_default(matmuls: usize, gemms: usize) -> bool {
+    matmuls > 0 || gemms > 1
+}
+
+/// Settles `--quantize-matmul` before anything reads it. Explicit flags
+/// win. Otherwise, with `--data-type int8` and `--calibration-file`, it is on
+/// when the model's matmuls are more than a classifier; with
+/// `--quantize-ranges`, it is what the file was calibrated for (else the
+/// fingerprint refuses the file). Says so when it turns it on.
+pub fn settle_matmul(common: &mut CommonArgs) -> Result<(), Box<dyn Error>> {
+    let args = &common.quantize;
+    if args.quantize_matmul || args.no_quantize_matmul {
+        return Ok(());
+    }
+    if let Some(ranges) = &args.quantize_ranges {
+        let recorded = fs::read_to_string(ranges)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|j| j["options"]["matmul"].as_bool())
+            .unwrap_or(false);
+        if recorded {
+            eprintln!(
+                "--quantize-ranges {}: calibrated with --quantize-matmul, so it is on",
+                ranges.display()
+            );
+            common.quantize.quantize_matmul = true;
+        }
+        return Ok(());
+    }
+    if args.data_type != Some(DataType::Int8) || args.calibration_file.is_empty() {
+        return Ok(());
+    }
+    let (matmuls, gemms) = matmul_census(&common.input)?;
+    if matmul_by_default(matmuls, gemms) {
+        eprintln!(
+            "--data-type int8: quantizing MatMul and Gemm too ({matmuls} MatMul, {gemms} Gemm); \
+             --no-quantize-matmul keeps them float"
+        );
+        common.quantize.quantize_matmul = true;
     }
     Ok(())
 }
@@ -874,6 +944,105 @@ mod tests {
             "{json}"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn matmul_defaults_on_for_more_than_a_classifier() {
+        assert!(!matmul_by_default(0, 0), "a CNN without a head Gemm");
+        assert!(
+            !matmul_by_default(0, 1),
+            "ResNet, MobileNetV2: one classifier Gemm"
+        );
+        assert!(matmul_by_default(0, 37), "ConvNeXt: MLP Gemms");
+        assert!(matmul_by_default(24, 49), "ViT");
+        assert!(matmul_by_default(72, 0), "BERT, MatMul spelling");
+    }
+
+    #[test]
+    fn settle_matmul_follows_flags_ranges_and_the_census() {
+        let dir = scratch("settle");
+        let model = |name: &str, matmuls: usize, gemms: usize| {
+            let path = dir.join(name);
+            let mut text = String::from("module {\n");
+            for _ in 0..matmuls {
+                text.push_str("  %0 = torch.operator \"onnx.MatMul\"(%a, %b)\n");
+            }
+            for _ in 0..gemms {
+                text.push_str("  %1 = torch.operator \"onnx.Gemm\"(%a, %b, %c)\n");
+            }
+            text.push_str("}\n");
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let common = |input: PathBuf, quantize: QuantizeArgs| CommonArgs {
+            input,
+            quantize,
+            ..crate::tests::common_args("rocket_device", "cpu_device", "aarch64-linux-gnu")
+        };
+        let calibrating = QuantizeArgs {
+            data_type: Some(DataType::Int8),
+            calibration_file: vec![PathBuf::from("c.npy")],
+            ..Default::default()
+        };
+        let vit = model("vit.mlir", 24, 49);
+        let cnn = model("cnn.mlir", 0, 1);
+        assert_eq!(matmul_census(&vit).unwrap(), (24, 49));
+
+        let mut c = common(vit.clone(), calibrating.clone());
+        settle_matmul(&mut c).unwrap();
+        assert!(c.quantize.quantize_matmul, "a ViT gets it");
+        let mut c = common(cnn.clone(), calibrating.clone());
+        settle_matmul(&mut c).unwrap();
+        assert!(
+            !c.quantize.quantize_matmul,
+            "a CNN's classifier alone does not"
+        );
+        let mut c = common(
+            vit.clone(),
+            QuantizeArgs {
+                no_quantize_matmul: true,
+                ..calibrating.clone()
+            },
+        );
+        settle_matmul(&mut c).unwrap();
+        assert!(!c.quantize.quantize_matmul, "--no-quantize-matmul wins");
+        let mut c = common(
+            vit.clone(),
+            QuantizeArgs {
+                data_type: None,
+                ..calibrating.clone()
+            },
+        );
+        settle_matmul(&mut c).unwrap();
+        assert!(!c.quantize.quantize_matmul, "only under --data-type int8");
+
+        // --quantize-ranges: what the file was calibrated for.
+        let with = dir.join("with.json");
+        std::fs::write(&with, r#"{"version": 1, "options": {"matmul": true}}"#).unwrap();
+        let without = dir.join("without.json");
+        std::fs::write(&without, r#"{"version": 1, "options": {}}"#).unwrap();
+        for (ranges, expect) in [(with, true), (without, false)] {
+            let mut c = common(
+                cnn.clone(),
+                QuantizeArgs {
+                    quantize_ranges: Some(ranges),
+                    ..Default::default()
+                },
+            );
+            settle_matmul(&mut c).unwrap();
+            assert_eq!(c.quantize.quantize_matmul, expect);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_quantize_matmul_needs_data_type_int8() {
+        let err = validate(&QuantizeArgs {
+            no_quantize_matmul: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.contains("--data-type int8"), "{err}");
     }
 
     #[test]

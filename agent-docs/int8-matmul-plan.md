@@ -1,8 +1,8 @@
 # int8 MatMul in our quantizer: the plan (2026-11-30)
 
-Status: **Phases 0-2 done (2026-11-30,
+Status: **done** (Phases 0-2 2026-11-30, Phase 3 2026-12-01:
 [0](#phase-0-results-2026-11-30), [1](#phase-1-results-2026-11-30),
-[2](#phase-2-results-2026-11-30)); Phase 3 (defaults) open.** Follow-up 3 of
+[2](#phase-2-results-2026-11-30), [3](#phase-3-results-2026-12-01)). Follow-up 3 of
 [onnx-quantization-dx.md](onnx-quantization-dx.md): bring transformers onto
 tier 1, so `compile --data-type int8 --calibration-file` quantizes a BERT the
 way it already quantizes a ResNet. Today it refuses one ("calibration found
@@ -302,16 +302,53 @@ NPU int8 and ORT's CPU int8 agree on 98.2% of predictions: the same
 quantized model, different integer kernels. The int8 cost is in line with
 per-tensor-activation int8 on the CNNs (accuracy-gate-imagenet.md).
 
-### Phase 3 (later): defaults
+### Phase 3: the default
 
-- Whether `--data-type int8` should turn `--quantize-matmul` on whenever the
-  model has a MatMul, once the gate says it is safe.
+Whether `--data-type int8` should turn `--quantize-matmul` on by itself.
+
+### Phase 3 results (2026-12-01)
+
+**Speed** (orangepi, NPU 1 GHz, synthetic calibration, medians of three
+interleaved rounds). Both registry exports put their projections in Gemms
+(ViT: 49 Gemms and 24 activation x activation MatMuls; ConvNeXt-tiny: 37
+Gemms, no MatMul):
+
+| model | fp16 | int8 today | int8 + `--quantize-matmul` |
+|---|---|---|---|
+| ViT-B/16 | 163-166 ms | 169-172 ms | **80.6-80.8 ms** |
+| ConvNeXt-tiny | 83.8-84.5 ms | 84.5-86.0 ms | **69.2-70.0 ms** |
+
+Without it, `--data-type int8` is *slower* than fp16 on both: their
+convolutions quantize and leave the NPU (ViT's 16x16 stride-16 patch
+embedding and ConvNeXt's 7x7 depthwise convs are refused at int8; they
+were fp16 NPU candidates), while the matmuls stay fp16.
+
+**Accuracy**: ImageNet validation, 2000 images with each model's own
+transform and the ImageNet gate's 500 calibration images
+(`accuracy_gate.py prepare --weights ...`), `eval_classifier` on the
+board:
+
+| model | f32 ORT | fp16 NPU | int8 today | int8 + `--quantize-matmul` |
+|---|---|---|---|---|
+| ViT-B/16 top-1 / top-5 | 80.80 / 95.45 | 80.70 / 95.45 | 80.70 / 95.30 | **80.60 / 95.00** |
+| ConvNeXt-tiny top-1 / top-5 | 82.30 / 95.95 | 82.30 / 95.95 | 82.35 / 95.90 | **82.15 / 95.65** |
+
+`--quantize-matmul` costs 0.20 and 0.15 points of top-1 (sampling noise at
+2000 images is about +-0.9), with SST-2 BERT's -0.57 from Phase 2.
+
+**The rule** (`quantize::settle_matmul`): under `--data-type int8
+--calibration-file`, `--quantize-matmul` is on when the import has any
+`onnx.MatMul` or more than one `onnx.Gemm`, so a transformer or a CNN with
+MLP blocks, and not a CNN whose one Gemm is its classifier: ResNet50,
+MobileNetV2 and the ImageNet gate's numbers do not move. With
+`--quantize-ranges` it follows the file's recorded `matmul` option (the
+fingerprint would refuse anything else). `--quantize-matmul` and the new
+`--no-quantize-matmul` override; the compile says when it turns it on.
 
 ## Open questions
 
-- **The flag.** Opt-in `--quantize-matmul` first, like
-  `--quantize-classifier`, so no CNN build moves. The alternative is to make
-  it automatic from the start; the accuracy evidence isn't there yet.
+- **The flag.** Settled in Phase 3: on by default for a model with more
+  matmuls than a classifier.
 - **The f32 source.** Our `export_onnx.py bert_base` export (MatMul + Add
   bias, no Gemms) is not what ORT quantized. Phase 0 gates against ORT on
   ORT's own preprocessed source; whether our plain export reaches the same

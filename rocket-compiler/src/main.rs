@@ -1210,6 +1210,7 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     check_offload_flags(&resolved.common)?;
     check_quantize_flags(&resolved.common)?;
     identity::validate_module_name(&resolved.common.module_name)?;
+    quantize::settle_matmul(&mut resolved.common)?;
     let calibration = quantize::PendingCalibration::plan(&mut resolved.common, Some(&args.output))?;
     let lib_path = resolve_lib_path(resolved.common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
@@ -1332,6 +1333,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
     check_offload_flags(&resolved.common)?;
     check_quantize_flags(&resolved.common)?;
     identity::validate_module_name(&resolved.common.module_name)?;
+    quantize::settle_matmul(&mut resolved.common)?;
     let calibration = quantize::PendingCalibration::plan(&mut resolved.common, None)?;
     let lib_path = resolve_lib_path(resolved.common.iree_compiler_lib.as_deref())?;
     let lib_identity = identity::library_identity(&lib_path)?;
@@ -1445,7 +1447,7 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
 
-    fn common_args(rocket: &str, cpu: &str, triple: &str) -> cli::CommonArgs {
+    pub(crate) fn common_args(rocket: &str, cpu: &str, triple: &str) -> cli::CommonArgs {
         cli::CommonArgs {
             iree_compiler_lib: None,
             input: PathBuf::from("model.mlir"),
