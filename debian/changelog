@@ -1,6 +1,7 @@
-iree-rocket (0.1.0~git20261127.1726aaa+iree3.14.0-1) UNRELEASED; urgency=medium
+iree-rocket (0.1.0-1) unstable; urgency=medium
 
-  * Initial packaging, as one source for the compiler and the runtime:
+  * First release, 0.1.0. Initial packaging, as one source for the compiler
+    and the runtime:
     - rocket-compiler, with a private libIREECompiler.so (IREE v3.14.0 plus
       the Rocket target plugin) and iree-lld under
       /usr/lib/<triplet>/rocket-compiler, and the transform spec under
@@ -12,4 +13,4 @@ iree-rocket (0.1.0~git20261127.1726aaa+iree3.14.0-1) UNRELEASED; urgency=medium
     Build profiles pkg.iree-rocket.nocompiler and pkg.iree-rocket.noruntime
     build either half alone.
 
- -- Boyd Johnson <boyd@boundarybit.io>  Fri, 27 Nov 2026 12:57:22 -0600
+ -- Boyd Johnson <boyd@boundarybit.io>  Tue, 01 Dec 2026 10:00:00 -0600

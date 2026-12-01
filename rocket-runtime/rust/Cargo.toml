@@ -13,3 +13,7 @@ members = ["rocket-runtime-sys", "rocket-runtime"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0 WITH LLVM-exception"
+repository = "https://github.com/boydjohnson/iree-rocket"
+homepage = "https://github.com/boydjohnson/iree-rocket/tree/main/rocket-runtime"
+# Edition 2024.
+rust-version = "1.85"

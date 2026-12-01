@@ -4,10 +4,28 @@ description = "Raw FFI bindings to libiree_rocket_runtime.so: rocket/runtime.h a
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+readme = "../README.md"
+keywords = ["iree", "npu", "rk3588", "rockchip", "ffi"]
+categories = ["external-ffi-bindings", "hardware-support"]
 # One copy of the native library per build graph, and the channel the safe
 # crate's build script reads the library directory through (DEP_IREE_ROCKET_RUNTIME_LIBDIR).
 links = "iree_rocket_runtime"
 
+# The board's target. docs.rs builds no library, so `regenerate-bindings`
+# stays off there and the checked-in aarch64 bindings are documented.
+[package.metadata.docs.rs]
+default-target = "aarch64-unknown-linux-gnu"
+targets = ["aarch64-unknown-linux-gnu"]
+features = []
+
+[features]
+# Regenerate the bindings from the found package's headers instead of using
+# the checked-in src/bindings/<arch>.rs (see build.rs). Needs libclang.
+regenerate-bindings = ["dep:bindgen"]
+
 [build-dependencies]
-bindgen = "0.72.1"
+bindgen = { version = "0.72.1", optional = true }
 pkg-config = "0.3"

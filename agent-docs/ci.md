@@ -5,12 +5,13 @@ configured the way it is. `README.md` carries the outside-facing summary --
 which workflow gates what, and the live badges; this is the version for
 someone changing a workflow or debugging a red run.
 
-Three workflows, under [`.github/workflows/`](../.github/workflows).
+Four workflows, under [`.github/workflows/`](../.github/workflows).
 
 | Workflow | Trigger | Jobs | Typical runtime |
 |---|---|---|---|
 | `ci.yml` -- CI | every push to `main`, every pull request | `check, build, test`; `same model, same bytes`; `cargo fmt --check` | ~1.5 min (~3 min for the determinism job, which downloads a 100 MB nightly) |
 | `nightly.yml` -- Nightly artifacts | `cron 0 7 * * *` (07:00 UTC), `workflow_dispatch` | `compiler-host`, then `runtime-aarch64`; `runtime-deb` alongside | ~20 min warm ccache, up to ~3 h cold |
+| `release.yml` -- Release | a `vX.Y.Z` tag (publishes); a `vX.Y.Z-rcN` tag (GitHub pre-release only); `workflow_dispatch` with a version (dry run) | `version`; `compiler-host`, `runtime-deb`; `github-release`, `crates`; `pypi`, `crates-publish` (tag only, approved) | like the nightly's two build jobs |
 | `iree-build.yml` -- IREE build (reusable) | `workflow_call` only, so its runs are attributed to the caller and it has no badge of its own | one `build` job per `target` input | see above |
 
 ### CI -- `ci.yml`
@@ -161,6 +162,50 @@ successful run's ccache, so it is warm.
 Every artifact is a single `.tar.gz` -- `actions/upload-artifact` zips its
 input and the zip round-trip drops the executable bit. Each carries a
 `VERSION.txt` naming the repo SHA, the `iree-src` pin and the run URL.
+
+### Release -- `release.yml`
+
+Issue #218 scopes what a release ships: the `rocket-compiler` wheel (PyPI),
+the runtime's `libiree-rocket-runtime<N>` and `-dev` `.deb`s (on the GitHub
+release), and the `rocket-runtime-sys` / `rocket-runtime` crates
+(crates.io). Not the `rocket-compiler` or `iree-rocket-tools` `.deb`s.
+
+- `version` checks the tag (or the dry run's input) is every package's
+  version: `rocket-compiler/Cargo.toml`, the crates' workspace,
+  `debian/changelog` (`<version>-1`, not `UNRELEASED`) and the safe crate's
+  `=<version>` pin on the sys crate. Seconds, so a mismatch fails before
+  hours of build.
+- `compiler-host` and `runtime-deb` are the nightly's jobs with
+  `release-version` set: the wheel takes the version exactly instead of
+  `<base>.dev<stamp>`, and `build-debs.sh` keeps the changelog's version
+  instead of `<base>~git<stamp>` (and refuses one that does not match).
+- `github-release` collects the wheel and the two runtime `.deb`s with
+  `SHA256SUMS`, runs `twine check --strict`, and (tag only) creates a
+  **draft** release from `release-notes/vX.Y.Z.md`. The notes are written
+  ahead and reviewed by PR; `version` refuses a final tag whose notes file is
+  missing or still has a `TODO(release)` marker (a dry run only warns).
+- `crates` installs the release's runtime `.deb`s on an arm64 runner,
+  regenerates the sys crate's checked-in bindings and diffs them, then runs
+  `cargo publish --workspace --dry-run`, which verifies both crates against
+  the installed package (pkg-config, system library directory).
+- **Release candidates.** A `vX.Y.Z-rcN` tag builds from the same files
+  (which keep saying `X.Y.Z`) with each format's own candidate spelling --
+  wheel `X.Y.Zrc<N>`, `.debs` `X.Y.Z~rc<N>-1` -- and publishes a GitHub
+  **pre-release** with them at once. PyPI and crates.io are skipped: neither
+  lets a version be reused, and a GitHub release can be deleted. For both
+  apt and pip a nightly sorts before rc1, rc1 before rc2, and every
+  candidate before the release.
+- `pypi` (trusted publishing) and `crates-publish` (`CARGO_REGISTRY_TOKEN`,
+  since crates.io's trusted publishing cannot create a crate) run only for a
+  final tag, each in its own environment (`pypi`, `crates-io`) so they wait for
+  approval.
+
+One-time setup outside the repository: a pending trusted publisher on PyPI
+for `rocket-compiler` (workflow `release.yml`, environment `pypi`); the two
+environments with required reviewers; the token in `crates-io`.
+
+After a release, give `debian/changelog` a new `UNRELEASED` entry for the
+next version, so the nightlies' `<base>~git...` sorts after the release.
 
 ### IREE build (reusable) -- `iree-build.yml`
 

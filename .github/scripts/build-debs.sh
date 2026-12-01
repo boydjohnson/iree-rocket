@@ -10,7 +10,7 @@
 #                                   iree-rocket-tools, built natively
 #                                   (arm64 only)
 #
-# The checked-in changelog names one fixed snapshot. Each nightly .deb gets
+# The checked-in changelog names the release being prepared. Each nightly .deb gets
 # its own version instead, so apt sees every nightly as newer than the last:
 # <base>~git<commit time, UTC, to the minute>.<short sha>+iree<IREE>-1. The
 # time, not just the date, so two commits on one day still sort by when they
@@ -55,6 +55,27 @@ OLD_VERSION="$(dpkg-parsechangelog -S Version)"
 BASE="${OLD_VERSION%%[~+-]*}"
 NEW_VERSION="${BASE}~git${COMMIT_TIME}.${SHORT_SHA}+iree${IREE_VERSION}-1"
 
+# A release (RELEASE_VERSION=0.1.0, from release.yml) keeps the checked-in
+# version instead, and refuses to build unless the changelog is that release,
+# released: <RELEASE_VERSION>-1, not UNRELEASED. A nightly snapshot of the
+# same base, <base>~git..., sorts before it.
+if [ -n "${RELEASE_VERSION:-}" ]; then
+  DIST="$(dpkg-parsechangelog -S Distribution)"
+  if [ "${OLD_VERSION}" != "${RELEASE_VERSION}-1" ] || [ "${DIST}" = "UNRELEASED" ]; then
+    echo "::error::release ${RELEASE_VERSION}: debian/changelog is ${OLD_VERSION} (${DIST}), not ${RELEASE_VERSION}-1 released" >&2
+    exit 1
+  fi
+  NEW_VERSION="${OLD_VERSION}"
+  # A release candidate (RELEASE_CANDIDATE=N, a vX.Y.Z-rcN tag) is built
+  # from the same released changelog and stamped <version>~rc<N>-1, which
+  # sorts before the release's <version>-1 and after its nightlies'
+  # <version>~git....
+  if [ -n "${RELEASE_CANDIDATE:-}" ]; then
+    NEW_VERSION="${RELEASE_VERSION}~rc${RELEASE_CANDIDATE}-1"
+  fi
+fi
+
+if [ "${NEW_VERSION}" != "${OLD_VERSION}" ]; then
 python3 - "${OLD_VERSION}" "${NEW_VERSION}" <<'EOF'
 import sys
 old, new = sys.argv[1], sys.argv[2]
@@ -66,6 +87,7 @@ if head not in lines[0]:
 lines[0] = lines[0].replace(head, f"({new})", 1)
 open(path, "w").write("\n".join(lines))
 EOF
+fi
 echo "version: ${OLD_VERSION} -> ${NEW_VERSION}"
 
 # The packages land in the checkout's parent directory, which holds nothing

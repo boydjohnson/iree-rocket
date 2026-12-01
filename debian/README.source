@@ -149,7 +149,10 @@ The nightly builds all of them: rocket-compiler from both compiler jobs'
 existing IREE builds, the runtime packages in a native arm64 job (see
 agent-docs/ci.md, .github/scripts/build-debs.sh). Each nightly .deb is
 versioned <base>~git<commit time, UTC>.<sha>+iree<IREE version>-1, installed with
-apt on the runner and run through debian/tests.
+apt on the runner and run through debian/tests. A release (.github/workflows/
+release.yml) keeps the changelog's own <version>-1 instead, and build-debs.sh
+refuses to build one unless the changelog says that version, released; a
+snapshot of the same base sorts before it.
 
 The autopkgtests (debian/tests) repeat these against the installed packages.
 They also run IREE's own runner and benchmark on the same module, and build

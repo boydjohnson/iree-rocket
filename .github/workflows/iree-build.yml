@@ -68,6 +68,25 @@ on:
         required: false
         default: ubuntu-24.04
         type: string
+      release-version:
+        description: >-
+          A release build (release.yml): the version the wheel and the .debs
+          carry, e.g. 0.1.0, instead of the nightly's <base>.dev<stamp> and
+          <base>~git<stamp>. The wheel takes it exactly; build-debs.sh checks
+          debian/changelog already says <version>-1, released. Empty for a
+          nightly.
+        required: false
+        default: ""
+        type: string
+      release-candidate:
+        description: >-
+          With release-version, N of a release candidate (release.yml, a
+          vX.Y.Z-rcN tag): the wheel becomes X.Y.Zrc<N> and the .debs
+          X.Y.Z~rc<N>-1, built from files that say X.Y.Z. Empty for a final
+          release or a nightly.
+        required: false
+        default: ""
+        type: string
       max-glibc:
         description: >-
           Newest GLIBC_x.y symbol version a shipped binary may require; the
@@ -445,6 +464,9 @@ jobs:
       # library it ships.
       - name: Build the rocket-compiler .deb
         if: inputs.target == 'compiler-host'
+        env:
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          RELEASE_CANDIDATE: ${{ inputs.release-candidate }}
         run: .github/scripts/build-debs.sh compiler dist-deb
 
       # Installed the way a user installs it, then debian/tests/smoke: an
@@ -492,6 +514,9 @@ jobs:
 
       - name: Build the rocket-compiler wheel
         if: inputs.target == 'compiler-host'
+        env:
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          RELEASE_CANDIDATE: ${{ inputs.release-candidate }}
         run: |
           set -euo pipefail
           pin="$(sed -n 's/.*"iree-base-compiler==\([^"]*\)".*/\1/p' pip/pyproject.toml)"
@@ -500,8 +525,20 @@ jobs:
             "refs/tags/v${pin}:refs/tags/v${pin}"
           base="$(sed -n 's/^version = "\(.*\)"$/\1/p' rocket-compiler/Cargo.toml | head -n1)"
           stamp="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d%H%M)"
+          version="${base}.dev${stamp}"
+          if [ -n "${RELEASE_VERSION}" ]; then
+            # A release is rocket-compiler's own version, exactly.
+            if [ "${RELEASE_VERSION}" != "${base}" ]; then
+              echo "::error::release ${RELEASE_VERSION}: rocket-compiler/Cargo.toml is ${base}"
+              exit 1
+            fi
+            version="${RELEASE_VERSION}"
+            if [ -n "${RELEASE_CANDIDATE}" ]; then
+              version="${RELEASE_VERSION}rc${RELEASE_CANDIDATE}"
+            fi
+          fi
           python3 tools/build_wheel.py --from "${COMPILER_PKG}.tar.gz" \
-            --version "${base}.dev${stamp}" --require-pin-check --out dist-wheel
+            --version "${version}" --require-pin-check --out dist-wheel
           ls -lh dist-wheel
 
       # Installed into a fresh venv with its dependencies from PyPI, then an
@@ -540,6 +577,8 @@ jobs:
       - name: Build the runtime .debs
         if: inputs.target == 'runtime-deb'
         env:
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          RELEASE_CANDIDATE: ${{ inputs.release-candidate }}
           ROCKET_IREE_CMAKE_ARGS: >-
             -DCMAKE_C_COMPILER_LAUNCHER=ccache
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
@@ -741,12 +780,28 @@ jobs:
             echo "linked against ${pc}: $(stat -c %s "${PKG}/embed-${pc}") bytes"
           done
           # The Rust bindings (rocket-runtime/rust) against the same unpacked
-          # package: bindgen over its headers, every target linked to its .so.
+          # package: the checked-in bindings, every target linked to its .so.
           ROCKET_RUNTIME_DIR="${ROOT}" \
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
             cargo build --release --manifest-path rocket-runtime/rust/Cargo.toml \
               --target aarch64-unknown-linux-gnu --all-targets \
               --features rocket-runtime/half
+          # The checked-in bindings (rocket-runtime-sys/src/bindings/<arch>.rs)
+          # must be what bindgen makes of these headers today: an IREE bump or
+          # a rocket/runtime.h change that forgets to regenerate them fails
+          # here. The headers are the same for every target, so this package
+          # regenerates both; --target picks the layouts. Library-only builds,
+          # so the x86_64 one links nothing against the aarch64 .so.
+          for target in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
+            arch="${target%%-*}"
+            ROCKET_RUNTIME_DIR="${ROOT}" \
+            ROCKET_RUNTIME_BINDINGS_OUT="${PKG}/bindings-${arch}.rs" \
+              cargo build --release --manifest-path rocket-runtime/rust/Cargo.toml \
+                -p rocket-runtime-sys --target "${target}" --features regenerate-bindings
+            diff -u "rocket-runtime/rust/rocket-runtime-sys/src/bindings/${arch}.rs" \
+              "${PKG}/bindings-${arch}.rs" \
+              || { echo "::error::rocket-runtime-sys's ${arch} bindings are stale; regenerate them (rocket-runtime/rust/README.md, Building)"; exit 1; }
+          done
 
       - name: Upload iree runtime (aarch64)
         if: inputs.target == 'runtime-aarch64'
