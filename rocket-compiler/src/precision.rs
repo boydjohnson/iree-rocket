@@ -105,7 +105,11 @@ fn quantized_by_us(
         .nodes
         .iter()
         .filter(|n| !n.name.is_empty())
-        .filter(|n| n.op_type == "Conv" || (n.op_type == "Gemm" && args.quantize_classifier))
+        .filter(|n| {
+            n.op_type == "Conv"
+                || (n.op_type == "Gemm" && (args.quantize_classifier || args.quantize_matmul))
+                || (n.op_type == "MatMul" && args.quantize_matmul)
+        })
         .filter(|n| !left_float.contains(n.name.as_str()))
         .map(|n| n.name.clone())
         .collect()
