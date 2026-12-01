@@ -1233,7 +1233,28 @@ check cannot see a write that has not run yet, so those sites packed every
 dispatch. That was the remaining `pack.bias` on those models. The spec now
 binds a slice of a module-level zero constant instead (`@rocket_zero_bias_f16`
 and `@rocket_zero_bias_i32`), so the bias cache hits from the second call on.
-Measured on Qwen3 prefill only; BLIP and ResNet50 fp16 should follow.
+
+Measured 2026-12-01 on orangepi (#235). Setup:
+- NPU 1 GHz.
+- Both arms come from one relinked compiler, with the spec before and after
+  #235.
+- 3 alternating rounds, 16 calls per round (50 for ResNet50).
+- Refusals and packs are counted over a separate 6-call `ROCKET_PROFILE` run.
+
+| Model, NPU cores | Refusals | Bias packs | Steady median, before -> after |
+|---|---|---|---|
+| Qwen3 prefill, 1 | 360 -> 0 | 693 -> 33 | 687-696 -> 685-686 ms |
+| Qwen3 prefill, 3 | 360 -> 0 | 551 -> 13 | 577-580 -> 573 ms |
+| BLIP 384, 1 | 162 -> 0 | 297 -> 6 | 706-717 -> 704-709 ms |
+| BLIP 384, 3 | 162 -> 0 | 296 -> 5 | 649-659 -> 647-649 ms |
+| ResNet50 fp16, 1 | 6 -> 0 | 59 -> 54 | 42.0-42.5 -> 41.8-43.2 ms |
+| ResNet50 fp16, 3 | 6 -> 0 | 59 -> 54 | 41.9-42.1 -> 41.7-41.8 ms |
+
+Every pack left is on the first call. ResNet50 has one bias-less site, and
+its other packs are its real biases, packed once, so it does not move. On
+the transformers the gain is 2-12 ms per round, about 1% at three cores and
+inside the noise at one. Outputs are byte-identical between the two specs, in
+every run of all three models.
 
 **Reproducing.** Board directory `orangepi:~/p14-lever6/`:
 - `rt/{base,base2,new,final}` are the runtimes;
