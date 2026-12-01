@@ -4,11 +4,24 @@ description = "Run rocket-compiler modules on the RK3588 NPU from Rust: a safe w
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+readme = "../README.md"
+keywords = ["iree", "npu", "rk3588", "rockchip", "inference"]
+categories = ["api-bindings", "hardware-support", "science"]
+
+[package.metadata.docs.rs]
+default-target = "aarch64-unknown-linux-gnu"
+targets = ["aarch64-unknown-linux-gnu"]
+features = ["half"]
 
 [features]
 # Element impls for half::f16 / half::bf16, so f16 models take and return typed slices.
 half = ["dep:half"]
 
 [dependencies]
-rocket-runtime-sys = { path = "../rocket-runtime-sys" }
+# The bindings describe one runtime release, and the two crates are released
+# together at one version.
+rocket-runtime-sys = { path = "../rocket-runtime-sys", version = "=0.1.0" }
 half = { version = "2", optional = true }
