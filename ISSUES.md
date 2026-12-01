@@ -446,7 +446,8 @@ dispatch is live at once. A pool sized by call 1 is short by that difference.
 
 So `warm_up` makes two calls (`WARM_UP_CALLS`), which measures at steady
 state on MobileNetV2, ResNet50 and QDQ BERT at 1 and 3 cores
-(`rocket-runtime/rust/README.md`).
+(`rocket-runtime/rust/README.md`). Decided 2026-12-01: `warm_up` keeps two
+calls until the fix below lands; then `WARM_UP_CALLS` becomes 1.
 
 **Next step.** Allocate scratch when the command buffer executes, and patch
 its addresses into the register program then. `relocate()` already does
