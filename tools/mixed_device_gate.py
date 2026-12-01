@@ -63,9 +63,10 @@ import shlex
 import statistics
 import subprocess
 import sys
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import npu_quiet  # tools/, beside this script
 
 import numpy as np
 
@@ -425,28 +426,17 @@ def restore_clocks(host: str, before: Conditions) -> None:
 
 
 def wait_for_quiet_npu(host: str, budget_seconds: float = 30.0) -> None:
-    """Blocks until every NPU core reads `suspended`.
+    """Blocks until the NPU is quiet, or `budget_seconds` pass; see `npu_quiet`.
 
-    `active` on an idle board means a job hung recently and the device is
-    still recovering; the state crosses processes, so a timing started now
-    measures the recovery (agent-docs/board-setup.md).
+    Quiet means every core reads `suspended` -- or, under the `performance`
+    devfreq governor, which keeps every core runtime-active, no
+    `NPU job timed out` in the kernel log for a few seconds.
     """
-    deadline = time.monotonic() + budget_seconds
-    script = "cat /sys/devices/platform/*.npu/power/runtime_status | tr '\\n' ' '"
-    while True:
-        status = subprocess.run(
-            ["ssh", host, script], capture_output=True, text=True
-        ).stdout.split()
-        if status and all(state == "suspended" for state in status):
-            return
-        if time.monotonic() >= deadline:
-            print(
-                f"warning: NPU did not quiesce within {budget_seconds:.0f}s "
-                f"(runtime_status: {' '.join(status)}); continuing anyway",
-                file=sys.stderr,
-            )
-            return
-        time.sleep(1.0)
+    npu_quiet.wait_for_quiet_npu(
+        host,
+        budget_seconds,
+        consequence="and a timing started now measures the recovery",
+    )
 
 
 def discover_gpu_device(host: str, runtime_name: str, remote_dir: str) -> str:

@@ -10,7 +10,7 @@ nightly). Tag `v0.1.0-rc1` is commit `3056ae7`.
 ## Setup
 
 - **Board:** orangepi (RK3588), Armbian `7.3.6-edge-rockchip64` with the
-  [`dvfs-v2`](../kernel-patches/7.3/dvfs-v2) patch set; NPU devfreq governor
+  [`dvfs-v2`](../kernel-patches/7.3/README.md) patch set (now the whole of `kernel-patches/7.3/`); NPU devfreq governor
   `performance` at **1 GHz**; CPU governor `performance`; NPU interrupts on
   cpu6; 41-42 C at idle.
 - **Timing:** `--task_topology_cpu_ids=4,5,6,7` (the four Cortex-A76) unless
