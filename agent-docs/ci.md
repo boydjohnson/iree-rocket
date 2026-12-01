@@ -11,7 +11,7 @@ Four workflows, under [`.github/workflows/`](../.github/workflows).
 |---|---|---|---|
 | `ci.yml` -- CI | every push to `main`, every pull request | `check, build, test`; `same model, same bytes`; `cargo fmt --check` | ~1.5 min (~3 min for the determinism job, which downloads a 100 MB nightly) |
 | `nightly.yml` -- Nightly artifacts | `cron 0 7 * * *` (07:00 UTC), `workflow_dispatch` | `compiler-host`, then `runtime-aarch64`; `runtime-deb` alongside | ~20 min warm ccache, up to ~3 h cold |
-| `release.yml` -- Release | a `vX.Y.Z` tag (publishes); `workflow_dispatch` with a version (dry run) | `version`; `compiler-host`, `runtime-deb`; `github-release`, `crates`; `pypi`, `crates-publish` (tag only, approved) | like the nightly's two build jobs |
+| `release.yml` -- Release | a `vX.Y.Z` tag (publishes); a `vX.Y.Z-rcN` tag (GitHub pre-release only); `workflow_dispatch` with a version (dry run) | `version`; `compiler-host`, `runtime-deb`; `github-release`, `crates`; `pypi`, `crates-publish` (tag only, approved) | like the nightly's two build jobs |
 | `iree-build.yml` -- IREE build (reusable) | `workflow_call` only, so its runs are attributed to the caller and it has no badge of its own | one `build` job per `target` input | see above |
 
 ### CI -- `ci.yml`
@@ -186,9 +186,16 @@ release), and the `rocket-runtime-sys` / `rocket-runtime` crates
   regenerates the sys crate's checked-in bindings and diffs them, then runs
   `cargo publish --workspace --dry-run`, which verifies both crates against
   the installed package (pkg-config, system library directory).
+- **Release candidates.** A `vX.Y.Z-rcN` tag builds from the same files
+  (which keep saying `X.Y.Z`) with each format's own candidate spelling --
+  wheel `X.Y.Zrc<N>`, `.debs` `X.Y.Z~rc<N>-1` -- and publishes a GitHub
+  **pre-release** with them at once. PyPI and crates.io are skipped: neither
+  lets a version be reused, and a GitHub release can be deleted. For both
+  apt and pip a nightly sorts before rc1, rc1 before rc2, and every
+  candidate before the release.
 - `pypi` (trusted publishing) and `crates-publish` (`CARGO_REGISTRY_TOKEN`,
   since crates.io's trusted publishing cannot create a crate) run only for a
-  tag, each in its own environment (`pypi`, `crates-io`) so they wait for
+  final tag, each in its own environment (`pypi`, `crates-io`) so they wait for
   approval.
 
 One-time setup outside the repository: a pending trusted publisher on PyPI

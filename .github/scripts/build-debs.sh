@@ -66,6 +66,13 @@ if [ -n "${RELEASE_VERSION:-}" ]; then
     exit 1
   fi
   NEW_VERSION="${OLD_VERSION}"
+  # A release candidate (RELEASE_CANDIDATE=N, a vX.Y.Z-rcN tag) is built
+  # from the same released changelog and stamped <version>~rc<N>-1, which
+  # sorts before the release's <version>-1 and after its nightlies'
+  # <version>~git....
+  if [ -n "${RELEASE_CANDIDATE:-}" ]; then
+    NEW_VERSION="${RELEASE_VERSION}~rc${RELEASE_CANDIDATE}-1"
+  fi
 fi
 
 if [ "${NEW_VERSION}" != "${OLD_VERSION}" ]; then
