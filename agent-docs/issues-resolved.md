@@ -10,7 +10,7 @@ Contents, in file order:
 
 - **P8**, the per-dispatch cost law. Closed as a verdict, 2026-11-25; the
   mechanism stands.
-- **Closed, narratives kept**: P2, P7, C15, P10, P12, P15, P13, P11, P14, P1, P16, whose full text
+- **Closed, narratives kept**: P2, P7, C15, P10, P12, P15, P13, P11, P14, P1, P16, P17, whose full text
   other files cite.
 - **Resolved**: everything else, newest first.
 - **Suggested order, as of 2026-11-27**: the old priority list, kept for its
@@ -658,7 +658,9 @@ verbatim apart from its header and relative links; P14 moved 2026-11-30,
 with its header, opening paragraph and lever-2b row updated, a "Lever 2b,
 done" paragraph added, and relative links; P1 moved 2026-11-30, verbatim
 apart from its header, one relative reference and a "Done 2026-11-30"
-section added. Read each one's header for its outcome.
+section added. P17 moved 2026-12-01, with its header updated and its "Next
+step" paragraph replaced by the latency rounds. Read each one's
+header for its outcome.
 
 ---
 
@@ -3153,6 +3155,115 @@ allocating after call 1 on those two models. ISSUES.md P17.
 Board artifacts: `orangepi:~/p16-2026-12-01/` (`cts.sh`, `ab.sh`, `prof.sh`,
 `time.sh`, their logs and outputs; `rt/` and `lib/` hold main's and this
 change's `iree-run-module` and runtime library).
+
+---
+
+## P17 (S3) — CLOSED 2026-12-01 (deallocas give memory back in program order, behind a frontier: transient allocations flat from call 1 on four models, one `warm_up` call reaches steady state on QDQ BERT and Qwen3 prefill, steady state level, outputs byte-identical): IREE's transient-buffer cache kept growing after a function's first call on QDQ BERT and Qwen3 prefill
+
+Found 2026-12-01 while closing P16 [measured]. With scratch taken at execute
+time, `warm_up`'s single call sizes the scratch pool for every later call on
+all four measured models. It did not quite reach steady state on two of
+them: after one call, QDQ BERT-base 128's first real call was up to 2 ms
+above steady, and Qwen3-0.6B prefill's at `ROCKET_NPU_CORES=3` 19-29 ms
+(3-5%). What still grew was the `buffer cache` (`buffer_cache.rs`, P9), the
+driver's free list of GEM objects behind IREE's `queue_alloca` transients.
+
+**Cause [verified].** A trace of every take, give, alloca, dealloca and
+destroy, split by call (`ROCKET_BUFFER_TRACE=1 RUN_CALL_MARKERS=1`, read
+with `tools/buffer_trace.py`), shows QDQ BERT making the same 49
+`queue_alloca`s every call, all of three sizes (96, 288 and 384 KiB). No size
+appears only after call 1. What changes is how many are out at once:
+
+- Counted as freed when the program issues each `queue_dealloca` (program
+  order), the peak is 6 (4 / 1 / 1) on every call.
+- Counted as freed when the GEM object actually came back, it was 35 on
+  call 1, 42 on call 2 and 48 on call 3 (25 / 11 / 12).
+
+Every fresh allocation after call 1 was for a size that already had 8-24
+objects out, all of them waiting on a dealloca that had been issued but not
+yet run. `queue_alloca` took memory as soon as it was issued, while
+`queue_dealloca` gave it back only when its waits were reached. So the set
+was everything the host had issued minus everything the device had finished,
+and it grew with how far the host ran ahead. That distance is shortest on
+call 1, when every dispatch is planned. It is P16's record-ahead again, one
+layer up. This confirms the hypothesis filed here, a peak-live difference.
+
+**Fix [verified].** `queue_dealloca` gives its GEM object back to the cache
+when it is *issued*, together with its wait list as a frontier
+(`buffer::give_back_ordered`). Only `queue_alloca` may take an entry whose
+frontier is still pending (`allocator::allocate_behind_frontier`), and it
+adds the frontier to its own waits. Its signal, which everything using the
+new buffer waits on, therefore comes after the old buffer's last use. This is
+IREE's own death-frontier contract for pools. Synchronous `allocate_buffer`
+and `trim` only ever see entries that are free now, and an entry whose
+frontier failed is never handed out. `ROCKET_BUFFER_ORDERED=0` restores
+give-back at destroy in the same binary.
+
+**Measured 2026-12-01** on orangepi (NPU 1 GHz, cpus 4-7, `examples/run.rs`,
+the P16 models). Fresh buffer-cache allocations after 1 / 2 / 6 calls, one
+`ROCKET_PROFILE` process per count. "Base" is P16 (`d8163b1`, merged to main as #244, driver unchanged); "off"
+is this change with `ROCKET_BUFFER_ORDERED=0`, which matched base:
+
+| Model | cores | main `9770bff` | base | this change |
+|---|---|---|---|---|
+| QDQ BERT | 1 | 31 / 42 / 49 | 37 / 47 / 49 | 9 / 9 / 9 |
+| QDQ BERT | 3 | 33 / 45 / 49 | 38 / 45 / 50 | 9 / 9 / 9 |
+| Qwen3 prefill | 1 | 199 / 219 / 229 | 216 / 226 / 229 | 68 / 68 / 68 |
+| Qwen3 prefill | 3 | 148 / 186 / 221 | 165 / 213 / 226 | 68 / 68 / 68 |
+| MobileNetV2 fp16 | 1, 3 | 11 / 11 / 11 | 11 / 11 / 11 | 10 / 10 / 10 |
+| ResNet50 fp16 | 1, 3 | 32 / 32 / 32 | 32 / 32 / 32 | 20 / 20 / 20 |
+
+The counts are flat from call 1 on every model, and lower: the cache now
+holds the program-order working set. For BERT that is 6 transients of about
+1.0 MiB, where it used to hold up to 48 (about 9.9 MiB).
+
+Correctness: the HAL CTS (buffer 20, command_buffer 37, core 28, queue 41,
+conv schema 10, queue x50) has 0 failures at `ROCKET_NPU_CORES` 1 and 3.
+All 96 profile runs (four models; main, base, this change and off; 1, 2 and
+6 calls; 1 and 3 cores) give one output digest per model. The conv, pooling
+and matmul e2e gates were not run.
+
+**Latency, measured 2026-12-01** on orangepi, with the same setup as the
+counts. Each run is one `examples/run.rs` process; the base and this-change
+arms alternate over 3 rounds, cold and after one `warm_up`, at 1 and 3 cores.
+Each run makes 20 calls (16 for Qwen3), and Qwen3 is warmed with
+`--warm-up=inputs`. Times are in ms. "After 1" is the first call after
+`warm_up`. "Gap" is that call minus its own run's median. Ranges are min-max
+over the 3 rounds.
+
+| Model, cores | cold first call, base / this | after 1, base / this | gap, base / this | steady, base / this |
+|---|---|---|---|---|
+| MobileNetV2, 1 | 17.0-20.7 / 16.5-17.4 | 8.9-9.1 / 8.0-9.1 | +0.3 to +0.6 / -0.5 to +0.6 | 8.2-8.6 / 8.0-8.6 |
+| MobileNetV2, 3 | 17.8-18.5 / 18.0-21.7 | 8.2-9.0 / 8.1-9.0 | -0.2 to +1.1 / +0.1 to +0.8 | 7.8-8.4 / 8.0-8.5 |
+| ResNet50, 1 | 54.6-58.3 / 54.9-57.6 | 40.6-43.5 / 39.0-42.2 | +0.6 to +3.4 / -0.7 to +2.0 | 39.8-40.2 / 39.5-40.3 |
+| ResNet50, 3 | 56.3-58.5 / 58.2-58.9 | 40.1-43.0 / 40.1-40.1 | -0.2 to +2.7 / -0.2 to +0.1 | 39.8-40.3 / 40.0-41.9 |
+| QDQ BERT, 1 | 48.1-56.4 / 44.1-54.6 | 37.5-37.7 / 36.9-37.4 | 0.0 to +0.5 / -0.3 to +0.3 | 37.1-37.6 / 36.9-37.2 |
+| QDQ BERT, 3 | 48.8-50.4 / 44.8-46.6 | 37.9-41.8 / 36.5-37.9 | +0.6 to +4.3 / -0.7 to +0.6 | 37.0-37.5 / 36.8-37.5 |
+| Qwen3 prefill, 1 | 804-807 / 742-769 | 680-698 / 672-684 | -5.4 to +11.7 / -10.6 to -1.0 | 678-692 / 679-685 |
+| Qwen3 prefill, 3 | 1169-1191 / 1149-1158 | 587-595 / 562-581 | +16.5 to +26.5 / -9.4 to +5.5 | 568-573 / 566-576 |
+
+One call now reaches steady state on all four models. The first call after
+`warm_up` is within its run's own spread of the median, about ±1 ms on BERT
+and ±10 ms on Qwen3 prefill. Base was +17 to +27 ms on prefill at 3 cores and
+up to +4.3 on BERT at 3 cores.
+
+Steady state is level: the medians of the runs' medians are within 0.5 ms on
+every model (ResNet50 at 3 cores, 40.31 vs 39.98, is the widest). The
+41.9 ms steady ceiling there comes from one cold run whose first half ran
+2.5 ms slow.
+
+The cold first call is faster on the two models whose cache used to grow,
+because call 1 itself now reuses buffers: BERT is about 4 ms faster, and
+Qwen3 prefill 20-60 ms. On the CNNs it is level within the rounds' spread.
+
+No run was retried for overlap. Each run's per-call list was scanned for a
+mid-run step change, and none was larger than ResNet50's 2.5 ms.
+
+Board artifacts: `orangepi:~/p17-2026-12-01/` (`ab.sh` with arms main / base / new / off,
+`prof.sh`, `time.sh`, `cts.sh`; `log/` holds every run, and
+`log/old-contaminated/` the first BERT rounds, one of which outside load
+disturbed).
+
 
 ---
 
