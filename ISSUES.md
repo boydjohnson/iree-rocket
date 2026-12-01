@@ -449,6 +449,17 @@ state on MobileNetV2, ResNet50 and QDQ BERT at 1 and 3 cores
 (`rocket-runtime/rust/README.md`). Decided 2026-12-01: `warm_up` keeps two
 calls until the fix below lands; then `WARM_UP_CALLS` becomes 1.
 
+Qwen3 prefill at `ROCKET_NPU_CORES=3` (measured 2026-12-01) is worse: its
+scratch pool keeps growing for six calls. With `ROCKET_PROFILE`, it has 1073
+buffers allocated after two calls, then +174, +39, +33 and +14 on calls 3-6.
+With three cores consuming the recorded work in parallel, the peak number of
+live buffers keeps creeping up, so after `warm_up` the first call is still
+6-7% above steady. At one core the growth all but stops after call 2 (+10,
++6). Execute-time allocation removes this growth as well. Separately, the
+bias cache misses on every prefill call at both core counts (about 45-240
+`miss (new)` per call). That is a steady-state cost, not a warm-up one, and
+is not investigated yet.
+
 **Next step.** Allocate scratch when the command buffer executes, and patch
 its addresses into the register program then. `relocate()` already does
 this for multicore replicas. Call 1 would then hold what steady state holds,

@@ -98,10 +98,16 @@ over the 3 rounds:
 | ResNet50 fp16, 3 | 65.2-76.1 | 65.7-70.2 + 44.2-45.2 | 43.8-44.4 | 40.0-40.4 | 40.1-40.3 |
 | QDQ BERT-base 128, 1 | 54.3-57.0 | 53.5-55.5 + 39.6-45.0 | 39.3-42.9 | 38.2-38.9 | 37.5-37.6 |
 | QDQ BERT-base 128, 3 | 52.1-53.3 | 51.9-53.3 + 39.7-45.8 | 39.2-39.7 | 38.1-38.9 | 37.5-37.7 |
-| Qwen3-0.6B prefill 128 | pending | | | | |
+| Qwen3-0.6B prefill 128, 1 | 838-854 | 1551-1605 (both calls) | 709-740 | 694-717 | 679-701 |
+| Qwen3-0.6B prefill 128, 3 | 1263-1288 | 1954-2012 (both calls) | 639-701 | 618-635 | 573-597 |
+
+The Qwen3 rows were measured 2026-12-01 under the same setup, with 16 calls
+per run ("steady" is the median of calls 6-16). They warm with
+`WarmUp::Inputs`, holding copies of the real inputs, because zeros crash
+prefill (see the rules above).
 
 Outputs are byte-identical with and without a warm-up, at both core counts:
-54 runs, 0 differences.
+54 runs of the three smaller models and 12 of Qwen3 prefill, 0 differences.
 
 Why two calls: a function's first call fills every cache, but the driver's
 scratch pool reaches its working size only on the second call. Scratch is
@@ -115,10 +121,17 @@ the inference is live at once. On ResNet50 that is 81 buffers on call 1 and
 call. ISSUES.md P16 has the details and the fix (allocate scratch when the
 command buffer executes), which would make one call enough.
 
-Qwen3 prefill shows the same effect, over too few runs for a table row so
-far: one warm-up (with input copies, since zeros crash it) leaves
-the first call 25-35 ms above its ~690 ms steady state at 1 core, and 50-70 ms
-above ~600 at 3 cores.
+Two calls are not enough for Qwen3 prefill at 3 cores. After `warm_up`,
+the first call is still 35-41 ms (6-7%) above that run's steady state.
+Prefill settles only after 4-6 calls. Its scratch pool keeps growing past
+call 2: 1073 buffers after two calls, then +174, +39, +33 and +14 on calls
+3-6. With three cores consuming the recorded work in parallel, the peak
+number of buffers live at once keeps creeping up. At 1 core the growth all
+but stops after call 2 (+10, +6), and the first call after `warm_up` is
+10-16 ms (1.4-2.3%) above steady, at the top of the steady calls' own
+spread. Calling `warm_up` again narrows the 3-core gap without closing it.
+In the cold runs, the call after four calls was still 4-25 ms above steady.
+P16's fix would size the pool on the first call at any core count.
 
 ## Building
 
