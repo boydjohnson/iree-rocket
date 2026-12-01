@@ -169,6 +169,10 @@ and [`rocket-runtime/rust`](rocket-runtime/rust) the Rust bindings.
   those statistics in f32, as ONNX Runtime does (ISSUES.md C14, closed). VGG
   int8 aborting under a repeated benchmark loop (ISSUES.md C11) was re-run on
   2026-11-29 and no longer reproduces.
+- **glibc 2.39 or newer on both sides.** The compiler (wheel and tarball,
+  x86_64) and the runtime (arm64) are built on Ubuntu 24.04 and need its
+  glibc: an Ubuntu 24.04 host and a Debian 13 board (2.41) work, older
+  distributions do not. CI fails any artifact that needs more.
 - **[`LIMITS.md`](LIMITS.md) records measurements, not capability.** A shape
   outside it is untested rather than unsupported; the register fields are
   almost always wider than the constants.

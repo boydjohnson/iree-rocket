@@ -181,7 +181,9 @@ release), and the `rocket-runtime-sys` / `rocket-runtime` crates
   instead of `<base>~git<stamp>` (and refuses one that does not match).
 - `github-release` collects the wheel and the two runtime `.deb`s with
   `SHA256SUMS`, runs `twine check --strict`, and (tag only) creates a
-  **draft** release. Its notes are written by hand before publishing.
+  **draft** release from `release-notes/vX.Y.Z.md`. The notes are written
+  ahead and reviewed by PR; `version` refuses a final tag whose notes file is
+  missing or still has a `TODO(release)` marker (a dry run only warns).
 - `crates` installs the release's runtime `.deb`s on an arm64 runner,
   regenerates the sys crate's checked-in bindings and diffs them, then runs
   `cargo publish --workspace --dry-run`, which verifies both crates against

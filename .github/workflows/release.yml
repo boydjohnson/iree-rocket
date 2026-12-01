@@ -121,6 +121,20 @@ jobs:
           grep -q "rocket-runtime-sys = { path = \"../rocket-runtime-sys\", version = \"=${version}\" }" \
             rocket-runtime/rust/rocket-runtime/Cargo.toml \
             || { echo "::error::rocket-runtime does not pin rocket-runtime-sys =${version}"; fail=1; }
+          # A final release's notes (release-notes/vX.Y.Z.md) must exist and be
+          # finished before hours of build; a dry run only warns.
+          if [ -z "${rc}" ]; then
+            notes="release-notes/v${version}.md"
+            level=error
+            [ "${publish}" = true ] || level=warning
+            if [ ! -f "${notes}" ]; then
+              echo "::${level}::no ${notes}"
+              [ "${level}" = warning ] || fail=1
+            elif grep -q "TODO(release)" "${notes}"; then
+              echo "::${level}::${notes} still has TODO(release) markers"
+              [ "${level}" = warning ] || fail=1
+            fi
+          fi
           [ "${fail}" = 0 ] || exit 1
           {
             echo "version=${version}"
@@ -200,17 +214,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cat > notes.md <<EOF
-          Draft: write the notes before publishing (issue #218): which kernel
-          the patches under kernel-patches/7.3/ apply to and what breaks
-          without them; the newest GLIBC_x.y the compiler and the runtime
-          need; the pinned IREE (3.14), the plan ABI, and that a .vmfb runs
-          only on the runtime from the same release.
-
-          - rocket-compiler ${VERSION}: \`pip install rocket-compiler==${VERSION}\`
-          - libiree-rocket-runtime314 and libiree-rocket-runtime-dev (arm64 .debs, below)
-          - rocket-runtime-sys and rocket-runtime ${VERSION} on crates.io
-          EOF
+          # The notes are written ahead, in release-notes/<tag>.md, and
+          # reviewed like any document. One still carrying a TODO(release)
+          # marker is not finished, and nothing is created from it.
+          notes="release-notes/${TAG}.md"
+          [ -f "${notes}" ] || { echo "::error::no ${notes}: write the release notes first"; exit 1; }
+          if grep -n "TODO(release)" "${notes}"; then
+            echo "::error::${notes} still has TODO(release) markers"
+            exit 1
+          fi
+          cp "${notes}" notes.md
           gh release create "${TAG}" release/* --draft \
             --title "iree-rocket ${VERSION}" --notes-file notes.md --verify-tag
 
