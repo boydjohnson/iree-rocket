@@ -19,10 +19,16 @@ name: Release
 # Not shipped, though debian/control builds them: the rocket-compiler .deb
 # and iree-rocket-tools (#218).
 #
-# A `vX.Y.Z` tag builds and publishes. workflow_dispatch with a version is a
-# dry run from any branch: it builds everything with that version, checks the
-# versions agree, runs `twine check` and `cargo publish --dry-run`, and
-# publishes nothing.
+# A `vX.Y.Z` tag builds and publishes. A `vX.Y.Z-rcN` tag is a release
+# candidate: the same build, with the files' own spellings of the candidate
+# (wheel X.Y.Zrc<N>, .debs X.Y.Z~rc<N>-1, which sorts before X.Y.Z-1),
+# attached to a published GitHub *pre-release*, and nothing sent to PyPI or
+# crates.io, which never let a version be reused. The checked-in files keep
+# saying X.Y.Z throughout: the candidates are built from them.
+#
+# workflow_dispatch with a version (X.Y.Z or X.Y.Z-rcN) is a dry run from any
+# branch: it builds everything with that version, checks the versions agree,
+# runs `twine check` and `cargo publish --dry-run`, and publishes nothing.
 #
 # One-time setup, outside this file:
 #   - PyPI: a (pending) trusted publisher for project `rocket-compiler`:
@@ -33,11 +39,11 @@ name: Release
 
 on:
   push:
-    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-rc[0-9]+"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to dry-run, e.g. 0.1.0 (publishes nothing)"
+        description: "Version to dry-run, e.g. 0.1.0 or 0.1.0-rc1 (publishes nothing)"
         required: true
         type: string
 
@@ -57,8 +63,20 @@ jobs:
   version:
     runs-on: ubuntu-24.04
     outputs:
+      # X.Y.Z: what the checked-in files say.
       version: ${{ steps.check.outputs.version }}
+      # N of a release candidate, or empty.
+      rc: ${{ steps.check.outputs.rc }}
+      # The tag: vX.Y.Z or vX.Y.Z-rcN.
+      tag: ${{ steps.check.outputs.tag }}
+      # The files' own spellings: X.Y.Z / X.Y.Zrc<N> (PEP 440) and
+      # X.Y.Z-1 / X.Y.Z~rc<N>-1 (Debian).
+      wheel-version: ${{ steps.check.outputs.wheel-version }}
+      deb-version: ${{ steps.check.outputs.deb-version }}
+      # A tag (not a dry run): create the GitHub release.
       publish: ${{ steps.check.outputs.publish }}
+      # A final tag: also PyPI and crates.io.
+      registries: ${{ steps.check.outputs.registries }}
     steps:
       - uses: actions/checkout@v4
       - name: Check the versions agree
@@ -70,14 +88,25 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${EVENT}" = "push" ]; then
-            version="${REF_NAME#v}"
+            requested="${REF_NAME#v}"
             publish=true
           else
-            version="${INPUT_VERSION}"
+            requested="${INPUT_VERSION}"
             publish=false
           fi
-          [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-            || { echo "::error::'${version}' is not X.Y.Z"; exit 1; }
+          [[ "${requested}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-rc([0-9]+))?$ ]] \
+            || { echo "::error::'${requested}' is not X.Y.Z or X.Y.Z-rcN"; exit 1; }
+          version="${BASH_REMATCH[1]}"
+          rc="${BASH_REMATCH[3]}"
+          if [ -n "${rc}" ]; then
+            wheel_version="${version}rc${rc}"
+            deb_version="${version}~rc${rc}-1"
+            registries=false
+          else
+            wheel_version="${version}"
+            deb_version="${version}-1"
+            registries="${publish}"
+          fi
           sudo apt-get install -y --no-install-recommends dpkg-dev >/dev/null
           compiler="$(sed -n 's/^version = "\(.*\)"$/\1/p' rocket-compiler/Cargo.toml | head -n1)"
           crates="$(sed -n 's/^version = "\(.*\)"$/\1/p' rocket-runtime/rust/Cargo.toml | head -n1)"
@@ -93,8 +122,15 @@ jobs:
             rocket-runtime/rust/rocket-runtime/Cargo.toml \
             || { echo "::error::rocket-runtime does not pin rocket-runtime-sys =${version}"; fail=1; }
           [ "${fail}" = 0 ] || exit 1
-          echo "version=${version}" >> "${GITHUB_OUTPUT}"
-          echo "publish=${publish}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "version=${version}"
+            echo "rc=${rc}"
+            echo "tag=v${requested}"
+            echo "wheel-version=${wheel_version}"
+            echo "deb-version=${deb_version}"
+            echo "publish=${publish}"
+            echo "registries=${registries}"
+          } | tee -a "${GITHUB_OUTPUT}"
 
   compiler-host:
     needs: version
@@ -102,6 +138,7 @@ jobs:
     with:
       target: compiler-host
       release-version: ${{ needs.version.outputs.version }}
+      release-candidate: ${{ needs.version.outputs.rc }}
       retention-days: 30
 
   runtime-deb:
@@ -112,6 +149,7 @@ jobs:
       runner: ubuntu-24.04-arm
       timeout-minutes: 60
       release-version: ${{ needs.version.outputs.version }}
+      release-candidate: ${{ needs.version.outputs.rc }}
       retention-days: 30
 
   # The files the release carries, checked, and the draft release itself.
@@ -122,6 +160,10 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      RC: ${{ needs.version.outputs.rc }}
+      TAG: ${{ needs.version.outputs.tag }}
+      WHEEL_VERSION: ${{ needs.version.outputs.wheel-version }}
+      DEB_VERSION: ${{ needs.version.outputs.deb-version }}
       PUBLISH: ${{ needs.version.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
@@ -138,14 +180,14 @@ jobs:
           set -euo pipefail
           ls dist debs
           # Exactly one wheel, at exactly this version.
-          [ "$(ls dist/*.whl | wc -l)" = 1 ] && ls dist/rocket_compiler-"${VERSION}"-*.whl >/dev/null \
-            || { echo "::error::expected one rocket_compiler-${VERSION} wheel"; exit 1; }
+          [ "$(ls dist/*.whl | wc -l)" = 1 ] && ls dist/rocket_compiler-"${WHEEL_VERSION}"-*.whl >/dev/null \
+            || { echo "::error::expected one rocket_compiler-${WHEEL_VERSION} wheel"; exit 1; }
           mkdir release
           cp dist/*.whl release/
           # The runtime library and its -dev package only (#218): not
           # iree-rocket-tools, not debug symbols.
           for pkg in libiree-rocket-runtime314 libiree-rocket-runtime-dev; do
-            deb="$(ls "debs/${pkg}_${VERSION}-1_arm64.deb")"
+            deb="$(ls "debs/${pkg}_${DEB_VERSION}_arm64.deb")"
             cp "${deb}" release/
           done
           (cd release && sha256sum * > SHA256SUMS)
@@ -153,7 +195,7 @@ jobs:
       - name: Check the wheel's metadata
         run: pipx run twine check --strict release/*.whl
       - name: Create the draft release
-        if: env.PUBLISH == 'true'
+        if: env.PUBLISH == 'true' && env.RC == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -169,19 +211,39 @@ jobs:
           - libiree-rocket-runtime314 and libiree-rocket-runtime-dev (arm64 .debs, below)
           - rocket-runtime-sys and rocket-runtime ${VERSION} on crates.io
           EOF
-          gh release create "v${VERSION}" release/* --draft \
+          gh release create "${TAG}" release/* --draft \
             --title "iree-rocket ${VERSION}" --notes-file notes.md --verify-tag
+
+      # Published at once, as a pre-release: a candidate is for testing on
+      # the board, and a GitHub release can be deleted, unlike a registry
+      # version.
+      - name: Create the pre-release
+        if: env.PUBLISH == 'true' && env.RC != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Release candidate ${RC} of iree-rocket ${VERSION}, for testing. Not on
+          PyPI or crates.io: install the wheel and the .debs below.
+
+          - \`pip install rocket_compiler-${WHEEL_VERSION}-*.whl\` (rocket-compiler ${WHEEL_VERSION})
+          - \`sudo apt install ./libiree-rocket-runtime314_${DEB_VERSION}_arm64.deb ./libiree-rocket-runtime-dev_${DEB_VERSION}_arm64.deb\`
+          - The crates are published with the final release only.
+          EOF
+          gh release create "${TAG}" release/* --prerelease \
+            --title "iree-rocket ${VERSION} rc${RC}" --notes-file notes.md --verify-tag
       - name: Upload the release files
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ needs.version.outputs.version }}
+          name: release-${{ needs.version.outputs.tag }}
           path: release
           compression-level: 0
           retention-days: 30
 
   pypi:
     needs: [version, github-release]
-    if: needs.version.outputs.publish == 'true'
+    if: needs.version.outputs.registries == 'true'
     runs-on: ubuntu-24.04
     environment:
       name: pypi
@@ -230,7 +292,7 @@ jobs:
 
   crates-publish:
     needs: [version, crates, github-release]
-    if: needs.version.outputs.publish == 'true'
+    if: needs.version.outputs.registries == 'true'
     runs-on: ubuntu-24.04-arm
     environment: crates-io
     steps:
