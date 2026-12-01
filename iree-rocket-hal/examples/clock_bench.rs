@@ -166,7 +166,12 @@ fn parse_options() -> Options {
                     "both" => vec![Workload::Conv, Workload::Fc],
                     "conv3" => vec![Workload::Conv3],
                     "conv3big" => vec![Workload::Conv3Big],
-                    "all" => vec![Workload::Conv, Workload::Fc, Workload::Conv3, Workload::Conv3Big],
+                    "all" => vec![
+                        Workload::Conv,
+                        Workload::Fc,
+                        Workload::Conv3,
+                        Workload::Conv3Big,
+                    ],
                     _ => usage(),
                 }
             }
