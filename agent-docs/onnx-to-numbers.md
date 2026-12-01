@@ -17,7 +17,7 @@ procedure are at the end.
 |---|---|
 | Host | Python with `onnx`, `onnxruntime`, `numpy` (a `uv venv` is enough), and IREE's own Python compiler package (`iree-base-compiler`), installed in that Python or behind an `iree-import-onnx` on `PATH` (`tools/import_onnx.py` runs its name-keeping importer with whichever Python has it). `gh` for the artifacts, `ssh`/`scp` to the board. |
 | Host | x86_64 Linux with glibc 2.39 or newer. The nightly's floor is the runner image's glibc; see `max-glibc` in the CI rundown. |
-| Board | RK3588, reachable over SSH, with `/dev/accel/accel0` present and the kernel module carrying the three patches in [`board-setup.md`](board-setup.md) -- on a stock module every pooling job is watchdog-killed and every timing is roughly double. Debian 13's glibc 2.41 is above the same floor. |
+| Board | RK3588, reachable over SSH, with `/dev/accel/accel0` present and the kernel module carrying the patches in [`board-setup.md`](board-setup.md) -- on a stock module every pooling job is watchdog-killed and every timing is roughly double. Debian 13's glibc 2.41 is above the same floor. |
 | Neither | A local IREE build. Nothing below runs `cmake`. |
 
 `tools/export_onnx.py` additionally needs `torch` and `torchvision` (and

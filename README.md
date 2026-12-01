@@ -18,7 +18,7 @@ Apache-2.0 with the LLVM exception, like IREE itself.
 Ten ONNX models compile, offload and run correctly on an RK3588, each
 measured against a CPU baseline built by the **same compiler pipeline** with
 offload disabled. Medians on four Cortex-A76 cores, NPU at 1 GHz (the
-[`dvfs-v2`](kernel-patches/7.3/dvfs-v2) kernel patches), measured on the
+[`kernel-patches/7.3/`](kernel-patches/7.3/README.md) DVFS patch set), measured on the
 v0.1.0 release candidate's own packages
 ([the release survey](agent-docs/release-survey-0.1.0.md), with the
 eight-core column, the method and the accuracy runs):
@@ -92,12 +92,12 @@ builds IREE. Full version, with the ONNX Runtime oracle and the baseline arm,
 in [`agent-docs/onnx-to-numbers.md`](agent-docs/onnx-to-numbers.md).
 
 > **First, the board.** Every result above was measured on the mainline
-> `rocket` module **plus out-of-tree patches**: PPU completion, NPU clock
-> control (the [`dvfs-v2`](kernel-patches/7.3/dvfs-v2) devfreq series, or the
-> older clock parameters), and reset-before-IOMMU-detach. On a stock module,
-> pooling jobs are killed by the watchdog at ~500 ms, timings roughly double,
-> and a job timeout can corrupt the submitting process. Both patch sets are in
-> [`kernel-patches/7.3/`](kernel-patches/7.3) with instructions;
+> `rocket` module **plus out-of-tree patches**: NPU devfreq (Igor Paunovic's
+> DVFS series, with a devicetree overlay), PPU completion, and
+> reset-before-IOMMU-detach. On a stock module, pooling jobs are killed by the
+> watchdog at ~500 ms, timings roughly double, and a job timeout can corrupt
+> the submitting process. The approved set is in
+> [`kernel-patches/7.3/`](kernel-patches/7.3/README.md) with instructions;
 > [`agent-docs/board-setup.md`](agent-docs/board-setup.md) says what each
 > does, what breaks without it, and how to check what your board has.
 
@@ -173,9 +173,10 @@ and [`rocket-runtime/rust`](rocket-runtime/rust) the Rust bindings.
 
 ## Known limitations
 
-- **The board needs a patched kernel module.** All three changes are in
-  [`kernel-patches/7.3/`](kernel-patches/7.3), with what each fixes and how to apply
-  it. None is upstream yet, so this remains the biggest obstacle to
+- **The board needs a patched kernel module.** The seven patches, the
+  devicetree overlay and the udev rule are in
+  [`kernel-patches/7.3/`](kernel-patches/7.3/README.md), with what each fixes and
+  how to apply it. None is upstream yet, so this remains the biggest obstacle to
   reproducing anything here.
 - **There is no code generator for this target.** The NPU runs only the
   dispatches the transform spec creates, so an operation reaches it only if a
@@ -208,18 +209,18 @@ external HAL driver registered through IREE's own
 `iree_register_external_hal_driver()`. IREE itself is a pinned commit of
 `iree-org/iree` as a submodule, with no patches applied by the build.
 
-The kernel side is mainline `accel/rocket` plus three patches that are not
-upstream, carried in [`kernel-patches/7.3/`](kernel-patches/7.3) -- two of them Greg
-Tomko's, from the external [`gregordinary/patches`](https://github.com/gregordinary/patches)
-series, rebased onto Armbian 7.3.5 and carried to 7.3.6. Getting all three upstream is the useful
-next step for anyone working on that driver. **Unconditional
-PPU completion**: upstream arms only the DPU interrupts, so a standalone
-PPU-flying pooling job never reaches the completion path and is retired by
-the watchdog instead. **NPU clock control**: the SoC boots the NPU pinned at
-200 MHz with no devfreq, and whether the right upstream shape is an OPP table
-and a governor rather than the module parameters used here is an open
-question. **Reset before IOMMU detach** on a job timeout, so in-flight DMA
-cannot land in pages userspace has already freed.
+The kernel side is mainline `accel/rocket` plus seven patches that are not
+upstream, carried in [`kernel-patches/7.3/`](kernel-patches/7.3/README.md) and
+rebased onto Armbian 7.3.6: Igor Paunovic's NPU DVFS series (v2, posted to
+linux-rockchip), this project's PPU change, and Greg Tomko's reset fix from
+the external [`gregordinary/patches`](https://github.com/gregordinary/patches)
+series. Getting them upstream is the useful next step for anyone working on
+that driver. **NPU devfreq**: the SoC boots the NPU pinned at 200 MHz with no
+devfreq; the DVFS series adds an OPP table, a governor and a cooling device.
+**Unconditional PPU completion**: upstream arms only the DPU interrupts, so a
+standalone PPU-flying pooling job never reaches the completion path and is
+retired by the watchdog instead. **Reset before IOMMU detach** on a job
+timeout, so in-flight DMA cannot land in pages userspace has already freed.
 
 What would help most from the hardware side is evidence for the
 configurations the admission policy currently refuses as *unmeasured* rather
@@ -241,7 +242,7 @@ extent of an actual measurement and the register encodings are wider.
 | [`pip`](pip) | The `rocket-compiler` wheel: a nightly compiler build plus the ONNX import tools, depending on `iree-base-compiler` (pinned to the same IREE release), `onnx` and `onnxruntime`. Built by `tools/build_wheel.py`. |
 | [`rocket-schema`](rocket-schema) | The FlatBuffers executable format shared by both sides. |
 | [`tools`](tools) | ONNX import/export, the board regression gates, the model survey, the precision probe. |
-| [`kernel-patches`](kernel-patches) | The out-of-tree `accel/rocket` patches the measured configuration runs, one directory per kernel series: [`7.3/`](kernel-patches/7.3) is the tracked one, at Armbian 7.3.6 (and 7.3.5, unchanged). GPL-2.0, unlike the rest of this repository, and two of the three come from [`gregordinary/patches`](https://github.com/gregordinary/patches). |
+| [`kernel-patches`](kernel-patches) | The out-of-tree `accel/rocket` patches the measured configuration runs, one directory per kernel series: [`7.3/`](kernel-patches/7.3/README.md) is the tracked one, at Armbian 7.3.6, with the NPU DVFS set approved for v0.1.0. GPL-2.0, unlike the rest of this repository. |
 | [`iree-build`](iree-build) | CMake configuration, and `iree-src`, IREE as a pinned submodule. |
 
 Each component's detailed role is in

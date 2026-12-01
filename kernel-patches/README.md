@@ -1,16 +1,22 @@
 # Kernel patches
 
 Every measured result in this repository runs mainline `accel/rocket` plus
-three out-of-tree patches: unconditional PPU completion, NPU clock control,
-and reset before IOMMU detach. None of them is upstream. On a stock module,
+out-of-tree patches: unconditional PPU completion, NPU clock control, and
+reset before IOMMU detach. None of them is upstream. On a stock module,
 every pooling job is killed by the watchdog, so most models fail outright.
 
 The patches live in one directory per kernel series. This project tracks
-one series at a time:
+one series at a time, and each holds one approved patch set:
 
-| Directory | Series | Kernel the board runs | Status |
-|---|---|---|---|
-| [`7.3/`](7.3/README.md) | 7.3 | Armbian `7.3.6-edge-rockchip64` | **Tracked.** The patches, what each fixes, how to apply and build them, and the recipe for a stable bump |
+| Directory | Series | Kernel the board runs | Approved set | Status |
+|---|---|---|---|---|
+| [`7.3/`](7.3/README.md) | 7.3 | Armbian `7.3.6-edge-rockchip64` | Igor Paunovic's NPU DVFS series (v2) plus this project's PPU and reset fixes: seven patches, a devicetree overlay, a udev rule. NPU at 1 GHz | **Tracked; approved for v0.1.0** |
+
+Until 2026-12-01, `7.3/` held an earlier three-patch set (PPU completion,
+the clock as a module parameter up to 600 MHz, reset before detach). Results
+dated before the 0.1.0 release survey were measured on it. Its files are at
+tag [`v0.1.0-rc2`](https://github.com/boydjohnson/iree-rocket/tree/v0.1.0-rc2/kernel-patches/7.3);
+[`7.3/README.md`](7.3/README.md) says what carried over.
 
 A stable bump within the tracked series (7.3.6 to 7.3.7) updates that
 directory's files in place, following its README's recipe. Moving to a new
@@ -23,8 +29,10 @@ this when bringing up a board.
 
 ## Licence
 
-Every file under this directory is **GPL-2.0**, as a derivative work of
-Linux. This repository's own Apache-2.0-with-LLVM-exception licence does not
-cover it. Two of the three patches are Greg Tomko's, from
-[`gregordinary/patches`](https://github.com/gregordinary/patches); each
-series' README records authorship file by file.
+The patches are **GPL-2.0**, as derivative works of Linux. This repository's
+own Apache-2.0-with-LLVM-exception licence does not cover this directory.
+Files with their own SPDX header (the devicetree overlay is
+`GPL-2.0+ OR MIT`) are under that. Each series' README records authorship
+file by file: in `7.3/`, Igor Paunovic's DVFS series, Greg Tomko's reset fix
+from [`gregordinary/patches`](https://github.com/gregordinary/patches), and
+this project's PPU change.
