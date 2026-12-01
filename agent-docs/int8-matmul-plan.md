@@ -367,8 +367,12 @@ Two kinds, from the int8 compile's placement report:
   **accumulator** form -- the one ConvNeXt's convs take, i8 into i32 with
   the dequantize and LayerNorm after it on the CPU -- fails at 5x5 and 7x7
   (most of the output never written) while 3x3 through the same probe is
-  exact. Not admitted. Two ways on: find the accumulator fault (the CNA
-  side is what changes with the kernel; the DPU program is the same), or
+  exact. Not admitted. Debugged on the board (the probe's doc has the
+  full sweep): at 7x7 every task writes only its first 16 output pixels
+  whenever the DPU output is wider than int8 -- int16, fp16, int32 and fp32
+  alike, values correct -- and no CBUF split, feature-grain count, output
+  geometry, bypass or settle time moves it. No setting tried gets an int32
+  accumulator out of int8 depthwise above 3x3. What remains is to
   give the depthwise output a calibrated Q so it takes the requantized
   form, at some accuracy cost to gate.
 

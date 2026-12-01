@@ -37,16 +37,47 @@
 //!     weights and CNA program as the exact requant case; at a fixed output
 //!     size the k3 and k7 accumulator DPU programs are identical, so the
 //!     fault is the accumulator output mode combined with the larger
-//!     kernel's CNA/CBUF configuration. Open, not a characterized limit:
-//!     this test is its reproducer.
+//!     kernel's CNA/CBUF configuration.
+//!
+//! **Narrowed 2026-12-01** with the debugging knobs below, one case per
+//! process, canary clean after every one:
+//!
+//!   * At 7x7 each task writes exactly its first **16 output pixels**, all
+//!     correct, and nothing after, at every width (out 5x5 to 56x56), channel
+//!     count (16 to 768) and CBUF split (1/11, 2/10, 6/6, 4/8). Out 4x4 (16
+//!     pixels) is exact. Two tasks write 2 x 16. At 5x5 the cut lands on
+//!     channel-surface boundaries instead (one of 12 surfaces at 13x13x768,
+//!     two of three at 34x34x192).
+//!   * The trigger is the DPU's **output width**, not its integer writer:
+//!     int16, fp16 and fp32 output (`DATA_FORMAT` out_precision 1, 2, 5) stop
+//!     at 16 pixels too, and fp32's first value is the exact 416.0. Only int8
+//!     output (the requant form) delivers the whole plane.
+//!   * Not moved by: `CONV_CON2` feature grains (0x80 corrupts, 0x100 to 0x340
+//!     no change), `DPU_SURFACE_ADD` (moves where the 4 KB lands, not how
+//!     much), `size_e` 3 or 7, `mc_surf_out`, `DATA_FORMAT` bits 5-7, the BS /
+//!     BS_OW / BRDMA bypasses (BS live with BRDMA still 16 pixels),
+//!     `CORE_MISC_CFG.qd_en`, a 100 ms settle before the readback, one submit
+//!     instead of five, or `journalctl -k` (no fault is raised).
+//!
+//! So int8 depthwise above 3x3 has only written its whole plane as int8;
+//! no setting tried here gets an int32 accumulator out of it (the vendor
+//! stack has no capture of one to diff against). ConvNeXt's convs would need the
+//! requantized form (a calibrated output scale) to offload.
+//!
+//! Debugging knobs: `ROCKET_DW_SHAPE=side,channels` (one custom shape),
+//! `ROCKET_DW_BANKS=data,weight` (force the CBUF split), `ROCKET_DW_POKE=
+//! 0xOFFSET=0xVALUE,...` (overwrite register writes), `ROCKET_DW_SETTLE_MS`,
+//! `ROCKET_DW_REPS`, `ROCKET_DW_VERBOSE` (print the plan's banks and tiles).
 
 use std::{fs::OpenOptions, mem, os::unix::io::AsRawFd, ptr, time::Instant};
 
 use iree_rocket_hal::rocket::{
+    builders::RegCmd,
     conv::{
         BsEntry, Buffers, ConvPlan, Multiplier, Precision, Quantization, Shape,
         pack_int8_bias_to_bs, write_bs_buffer,
     },
+    debug::decode,
     device::{Buffer, JobDesc, close_bo, fini_bo, prep_bo, submit_jobs},
     tensor_layout::pack_nhwc_to_nc1hwc2,
     weights::WeightPlan,
@@ -154,7 +185,24 @@ fn run_stage(form: Form, side: usize, channels: usize) -> Result<Outcome, String
     .and_then(|s| s.try_with_depthwise())
     .map_err(|e| format!("shape refused: {e}"))?;
     let kernels = [k, k];
-    let plan = ConvPlan::try_new(shape, kernels).map_err(|e| format!("planner refuses: {e}"))?;
+    // `ROCKET_DW_BANKS=data,weight` forces the CBUF split.
+    let banks = std::env::var("ROCKET_DW_BANKS").ok().and_then(|v| {
+        let (d, w) = v.split_once(',')?;
+        Some((d.parse().ok()?, w.parse().ok()?))
+    });
+    let plan = match banks {
+        Some((d, w)) => ConvPlan::with_cbuf_banks(shape, kernels, d, w),
+        None => ConvPlan::try_new(shape, kernels).map_err(|e| format!("planner refuses: {e}"))?,
+    };
+    if std::env::var_os("ROCKET_DW_VERBOSE").is_some() {
+        println!(
+            "    banks {}/{}, {} tile(s): {:?}",
+            plan.data_banks(),
+            plan.weight_banks(),
+            plan.tiles().len(),
+            plan.tiles()
+        );
+    }
     let out_side = side - k + 1;
     let in_pixels = side * side;
     let out_pixels = out_side * out_side;
@@ -242,13 +290,31 @@ fn run_stage(form: Form, side: usize, channels: usize) -> Result<Outcome, String
             bias: buf_b.dma_address,
             output: buf_out.dma_address,
         };
-        let programs = match &staged {
+        let mut programs = match &staged {
             None => plan.programs_with_buffers(buffers),
             Some(_) => {
                 plan.programs_with_staged_accumulator_output(buffers)
                     .programs
             }
         };
+        // `ROCKET_DW_POKE=0x1010=0x340,0x4050=0x36d` overwrites every write
+        // of those register offsets (a debugging knob; addresses are not
+        // relocated after it).
+        if let Ok(pokes) = std::env::var("ROCKET_DW_POKE") {
+            let parse = |v: &str| u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap();
+            for poke in pokes.split(',') {
+                let (offset, value) = poke.split_once('=').unwrap();
+                let (offset, value) = (parse(offset), parse(value));
+                for program in &mut programs {
+                    for command in program.iter_mut() {
+                        let (domain, at, _) = decode(command);
+                        if at == offset && domain != 0 {
+                            *command = RegCmd::new(domain, offset, value);
+                        }
+                    }
+                }
+            }
+        }
         let mut command_buffers = Vec::new();
         let mut in_handles = vec![buf_in.handle, buf_w.handle, buf_b.handle];
         for program in &programs {
@@ -267,7 +333,11 @@ fn run_stage(form: Form, side: usize, channels: usize) -> Result<Outcome, String
             .collect();
         let out_handles = [buf_out.handle];
         let mut best = f64::MAX;
-        for _ in 0..5 {
+        let reps: usize = std::env::var("ROCKET_DW_REPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        for _ in 0..reps {
             let jobs = [JobDesc {
                 tasks: &tasks,
                 in_handles: &in_handles,
@@ -278,6 +348,16 @@ fn run_stage(form: Form, side: usize, channels: usize) -> Result<Outcome, String
             prep_bo(fd, buf_out.handle, 5_000_000_000).ok();
             best = best.min(started.elapsed().as_secs_f64() * 1e3);
         }
+        // `ROCKET_DW_SETTLE_MS=50` waits before the readback, then syncs
+        // the output for the CPU again.
+        if let Some(ms) = std::env::var("ROCKET_DW_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            prep_bo(fd, buf_out.handle, 5_000_000_000).ok();
+        }
+        // `ROCKET_DW_REPS=1` submits once.
         let raw = std::slice::from_raw_parts(buf_out.host_ptr, buf_out.size).to_vec();
         for (buffer, _) in &command_buffers {
             close_bo(fd, buffer.handle).ok();
@@ -372,7 +452,16 @@ fn probe(form: Form, name: &str) {
     // `ROCKET_DW_STAGE=stage2` runs one stage: a failed int8 job can leave
     // the NPU poisoned for the next one (one shape per process).
     let only = std::env::var("ROCKET_DW_STAGE").ok();
-    for (label, side, channels) in STAGES {
+    // `ROCKET_DW_SHAPE=side,channels` runs one custom shape instead.
+    let custom: Vec<(&str, usize, usize)> = std::env::var("ROCKET_DW_SHAPE")
+        .ok()
+        .and_then(|v| {
+            let (s, c) = v.split_once(',')?;
+            Some(vec![("custom", s.parse().ok()?, c.parse().ok()?)])
+        })
+        .unwrap_or_default();
+    let stages: &[(&str, usize, usize)] = if custom.is_empty() { &STAGES } else { &custom };
+    for &(label, side, channels) in stages {
         if only.as_deref().is_some_and(|o| o != label) {
             continue;
         }
