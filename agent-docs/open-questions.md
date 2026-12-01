@@ -308,7 +308,13 @@ its hardware time, instead of as a process-wide setting? The current advice
 is "1 by default, 3 for ViT-shaped models". Since the 2026-11-30
 re-measure (ISSUES.md P11), N = 3 at `home` placement is level or faster on
 7 of 8 models and within noise on MobileNetV2 QDQ, so the question is now
-whether `auto` should be the default, not which models need 1. [MULTICORE §12, qdq-bert-profile.md]
+whether `auto` should be the default, not which models need 1. **Answered
+2026-11-30 (ISSUES.md P1, MULTICORE §13): `auto` is the default.** A
+per-model choice turned out to be unnecessary, because a sibling costs
+nothing measurable until a dispatch fans out to it. MobileNetV2 QDQ's
+apparent loss was the home worker being pinned to one core, now unpinned
+under `home`. What is left is memory on the models that fan out, capped by
+`ROCKET_WEIGHT_CACHE_MB`. [MULTICORE §12-13, qdq-bert-profile.md]
 
 3.2.3 Who owns a packed tensor when there are N contexts? Fan-out and
 compile-time packed IREE buffers are in tension, and the second form of

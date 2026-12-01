@@ -61,7 +61,9 @@
 //! ROCKET_WEIGHT_CACHE=0        disable; pack every dispatch, as before
 //! ROCKET_WEIGHT_CACHE=verify   pack anyway on a hit and compare, loudly
 //! ROCKET_WEIGHT_CACHE_MB=N     cache byte budget, default 256 MiB plus
-//!                              512 MiB per sibling context
+//!                              512 MiB per sibling context; with siblings
+//!                              also the cap on their coefficient windows
+//!                              ([`resident_or_room`])
 //! ```
 
 use std::{
@@ -302,6 +304,8 @@ struct Cache {
     sources: HashSet<usize>,
     bias: BiasStats,
     bytes: usize,
+    /// Admitted but not yet published ([`Reservations`]).
+    reserved: Reservations,
     /// High-water mark. `bytes` is near zero by the time the report runs --
     /// every entry is keyed on an IREE buffer, and those are destroyed (and
     /// so forgotten) before the device is -- so the live figure says nothing
@@ -436,27 +440,37 @@ pub fn lookup_other_context(key: &Key, generation: u64) -> Option<Arc<SharedBuff
 }
 
 /// Whether every `(key, bytes)` is either resident at `generation` or could
-/// be published alongside the others without passing the budget.
+/// be published alongside the others without passing the budget; when it
+/// can, the missing ones are reserved until [`publish`] makes them resident.
 ///
 /// A sibling's window of a fanned-out matmul that the budget refuses is
 /// copied every dispatch instead, which costs more than the fan-out saves,
 /// so the driver's optional channel splits ask first (P11).
+///
+/// The reservation is what makes the budget a cap rather than a race. A
+/// window is published only after its dispatch runs, so without it every
+/// split recorded before the first execute was checked against the same
+/// free room. Measured on Qwen3-0.6B decode at three contexts with
+/// `ROCKET_WEIGHT_CACHE_MB=512` (ISSUES.md P1, 2026-11-30): all of them were
+/// admitted, 39 windows were then refused at publish and re-copied on every
+/// call, and five calls averaged 361 ms against 185 at a budget that fit.
 pub fn resident_or_room(keys: &[(Key, usize)], generation: u64) -> bool {
     if !enabled() {
         return false;
     }
-    let cache = lock();
-    let missing: usize = keys
-        .iter()
-        .filter(|(key, _)| {
-            !cache
-                .entries
+    let mut cache = lock();
+    let cache = &mut *cache;
+    let entries = &cache.entries;
+    cache.reserved.admit(
+        keys,
+        |key| {
+            entries
                 .get(key)
                 .is_some_and(|entry| entry.generation == generation)
-        })
-        .map(|&(_, bytes)| bytes)
-        .sum();
-    cache.bytes.saturating_add(missing) <= budget_bytes()
+        },
+        cache.bytes,
+        budget_bytes(),
+    )
 }
 
 /// Records a dispatch whose own command buffer already has a recorded write
@@ -479,7 +493,15 @@ pub fn publish(key: Key, generation: u64, buffer: Arc<SharedBuffer>, bytes: usiz
     if let Some(previous) = previous {
         cache.bytes = cache.bytes.saturating_sub(previous.bytes);
     }
-    if cache.bytes.saturating_add(bytes) > budget_bytes() {
+    // This key's own reservation, if [`resident_or_room`] made one, becomes
+    // resident bytes; everyone else's stays promised.
+    cache.reserved.release(&key);
+    if cache
+        .bytes
+        .saturating_add(cache.reserved.bytes)
+        .saturating_add(bytes)
+        > budget_bytes()
+    {
         cache.refused_budget += 1;
         return;
     }
@@ -560,7 +582,13 @@ pub fn publish_bias(
     let mut cache = lock();
     let replaced = cache.bias_entries.remove(&key);
     cache.bytes = cache.bytes.saturating_sub(replaced);
-    if cache.bytes.saturating_add(bytes) > budget_bytes() {
+    // Room reserved for sibling windows is not the bias block's to take.
+    if cache
+        .bytes
+        .saturating_add(cache.reserved.bytes)
+        .saturating_add(bytes)
+        > budget_bytes()
+    {
         cache.refused_budget += 1;
         return;
     }
@@ -585,6 +613,7 @@ pub fn forget(buffer: *mut iree_hal_buffer_t) {
     }
     let address = buffer as usize;
     let mut cache = lock();
+    cache.reserved.forget(address);
     if !cache.sources.remove(&address) {
         return;
     }
@@ -614,6 +643,84 @@ pub fn clear() {
     cache.bias_entries = BiasMap::default();
     cache.sources.clear();
     cache.bytes = 0;
+    cache.reserved = Reservations::default();
+}
+
+/// Bytes [`resident_or_room`] admitted for sibling windows that nobody has
+/// published yet. They count against the budget like resident bytes, so a
+/// command buffer recording several splits cannot spend the same free room
+/// twice. A reservation ends when its key is published (it becomes resident
+/// bytes) or its source buffer is destroyed ([`forget`]). One whose dispatch
+/// never runs stays until then: it can only make the budget stricter.
+#[derive(Default)]
+struct Reservations {
+    keys: HashMap<Key, usize>,
+    bytes: usize,
+}
+
+impl Reservations {
+    /// Whether every `(key, bytes)` that is neither resident nor already
+    /// reserved fits beside `resident_bytes` and the existing reservations
+    /// within `budget`; if so, reserves them.
+    fn admit(
+        &mut self,
+        keys: &[(Key, usize)],
+        resident: impl Fn(&Key) -> bool,
+        resident_bytes: usize,
+        budget: usize,
+    ) -> bool {
+        let mut missing: Vec<(Key, usize)> = Vec::new();
+        for &(key, bytes) in keys {
+            if !resident(&key)
+                && !self.keys.contains_key(&key)
+                && !missing.iter().any(|(other, _)| *other == key)
+            {
+                missing.push((key, bytes));
+            }
+        }
+        if missing.is_empty() {
+            return true;
+        }
+        let wanted: usize = missing.iter().map(|&(_, bytes)| bytes).sum();
+        if resident_bytes
+            .saturating_add(self.bytes)
+            .saturating_add(wanted)
+            > budget
+        {
+            return false;
+        }
+        for (key, bytes) in missing {
+            self.keys.insert(key, bytes);
+            self.bytes += bytes;
+        }
+        true
+    }
+
+    /// Ends `key`'s reservation, if it has one.
+    fn release(&mut self, key: &Key) {
+        if let Some(bytes) = self.keys.remove(key) {
+            self.bytes -= bytes;
+        }
+    }
+
+    /// Ends every reservation of a window of `address`'s packing.
+    fn forget(&mut self, address: usize) {
+        // Every IREE buffer destroy lands here; nearly always nothing is
+        // reserved.
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut freed = 0;
+        self.keys.retain(|key, bytes| {
+            if key.buffer == address {
+                freed += *bytes;
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes -= freed;
+    }
 }
 
 /// Hits, misses, refusals and peak resident bytes, for the `ROCKET_PROFILE`
@@ -816,6 +923,72 @@ mod tests {
         map.insert(bias_key(bias, Some(scales)), (0, 0), 1, 100);
         assert_eq!(map.forget(bias), 100);
         assert_eq!(map.forget(bias), 0);
+    }
+
+    fn window(buffer: usize, context: usize, start: u64) -> Key {
+        Key {
+            buffer,
+            offset: 0,
+            length: 1 << 30,
+            geometry: geometry(),
+            context,
+            window: Some((start, 300)),
+        }
+    }
+
+    // ISSUES.md P1, 2026-11-30: splits recorded before any window is
+    // published must not all be admitted against the same free room.
+    #[test]
+    fn admitted_windows_hold_their_room_until_published() {
+        let mut reserved = Reservations::default();
+        let nothing_resident = |_: &Key| false;
+        let first = [(window(0x1000, 1, 0), 300), (window(0x1000, 2, 300), 300)];
+        let second = [(window(0x2000, 1, 0), 300), (window(0x2000, 2, 300), 300)];
+        assert!(reserved.admit(&first, nothing_resident, 0, 1000));
+        assert_eq!(reserved.bytes, 600);
+        // Before the change this asked only 0 + 600 <= 1000 and said yes.
+        assert!(!reserved.admit(&second, nothing_resident, 0, 1000));
+        assert_eq!(reserved.bytes, 600);
+        // The same split recorded again (the next command buffer) is
+        // already reserved, so it costs nothing more.
+        assert!(reserved.admit(&first, nothing_resident, 0, 1000));
+        assert_eq!(reserved.bytes, 600);
+        // Publishing turns a reservation into resident bytes.
+        reserved.release(&first[0].0);
+        reserved.release(&first[1].0);
+        assert_eq!(reserved.bytes, 0);
+        let first_resident = |key: &Key| key.buffer == 0x1000;
+        assert!(reserved.admit(&first, first_resident, 600, 1000));
+        assert!(!reserved.admit(&second, first_resident, 600, 1000));
+    }
+
+    // A plan whose windows are already resident or reserved is admitted even
+    // if something unreserved has since pushed the cache past its budget:
+    // asking again must not take its fan-out away.
+    #[test]
+    fn nothing_missing_is_always_admitted() {
+        let mut reserved = Reservations::default();
+        let first = [(window(0x1000, 1, 0), 300)];
+        assert!(reserved.admit(&first, |_| false, 0, 300));
+        assert!(reserved.admit(&first, |_| false, 900, 300));
+        assert!(reserved.admit(&first, |_| true, 900, 300));
+    }
+
+    #[test]
+    fn a_destroyed_source_releases_its_reservations() {
+        let mut reserved = Reservations::default();
+        let nothing_resident = |_: &Key| false;
+        let a = [(window(0x1000, 1, 0), 300)];
+        let b = [(window(0x2000, 1, 0), 300)];
+        let c = [(window(0x3000, 1, 0), 300)];
+        assert!(reserved.admit(&a, nothing_resident, 0, 600));
+        assert!(reserved.admit(&b, nothing_resident, 0, 600));
+        assert!(!reserved.admit(&c, nothing_resident, 0, 600));
+        reserved.forget(0x1000);
+        assert_eq!(reserved.bytes, 300);
+        reserved.forget(0x1000);
+        assert_eq!(reserved.bytes, 300);
+        assert!(reserved.admit(&c, nothing_resident, 0, 600));
     }
 
     #[test]

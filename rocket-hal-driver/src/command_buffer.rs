@@ -1300,7 +1300,29 @@ fn split_for_fanout(
     if contexts.is_empty() {
         return None;
     }
-    let (windows, ends) = slice_windows(split.conv_plan(), contexts.len(), totals);
+    sibling_windows_fit(contexts, split.conv_plan(), weights, totals).then_some(split_plan)
+}
+
+/// Whether every sibling's coefficient window of `plan`'s slices, spread over
+/// `contexts` ([`slice_windows`]), is resident or fits the weight cache's
+/// budget, reserving the room if so (`weight_cache::resident_or_room`).
+///
+/// Asked for every channel-split plan that fans out: one the fan-out policy
+/// split ([`split_for_fanout`]), and one already split past one job's
+/// channels (an LLM head). A window the budget cannot hold would be
+/// allocated, copied and refused again every dispatch, which costs more
+/// than the fan-out saves, so such a plan keeps its slices at home. Before
+/// this was asked of the head too, Qwen3-0.6B decode at three contexts and
+/// `ROCKET_WEIGHT_CACHE_MB=512` re-copied the head's ~200 MB of sibling
+/// windows every call: 281-283 ms against 148 at one context (ISSUES.md
+/// P1, 2026-11-30).
+fn sibling_windows_fit(
+    contexts: &[Arc<crate::pool::NpuContext>],
+    plan: &ConvPlan,
+    weights: SliceWeights,
+    totals: ChannelSliceOffsets,
+) -> bool {
+    let (windows, ends) = slice_windows(plan, contexts.len(), totals);
     let keys: Vec<(weight_cache::Key, usize)> = contexts
         .iter()
         .enumerate()
@@ -1308,7 +1330,7 @@ fn split_for_fanout(
             window_key(weights.key, context.id, windows[index + 1], ends[index + 1])
         })
         .collect();
-    weight_cache::resident_or_room(&keys, weights.generation).then_some(split_plan)
+    weight_cache::resident_or_room(&keys, weights.generation)
 }
 
 /// Bytes allocated past a sibling's window. The jobs read exactly their own
@@ -4967,8 +4989,17 @@ unsafe fn dispatch_impl(
                     // copied every dispatch, so the split stays home then.
                     let slices = plan.conv_plan().channel_slices();
                     let contexts = match slice_weights {
-                        Some(_) if slice_fanout_enabled() && weight_cache::enabled() => {
-                            cb.fanout_contexts(slices.len())
+                        Some(weights) if slice_fanout_enabled() && weight_cache::enabled() => {
+                            let contexts = cb.fanout_contexts(slices.len());
+                            // A policy split asked (and reserved) already;
+                            // asking again costs it nothing.
+                            if contexts.is_empty()
+                                || sibling_windows_fit(contexts, plan.conv_plan(), weights, totals)
+                            {
+                                contexts
+                            } else {
+                                &[]
+                            }
                         }
                         _ => &[],
                     };
