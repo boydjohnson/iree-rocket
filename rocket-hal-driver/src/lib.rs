@@ -41,6 +41,7 @@ pub mod buffer;
 pub mod buffer_cache;
 pub mod command_buffer;
 pub mod cpu_affinity;
+pub mod deferred_scratch;
 pub mod device;
 pub mod driver;
 pub mod event;

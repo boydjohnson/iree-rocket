@@ -565,7 +565,15 @@ pub fn report() {
     }
     let (reused, allocated) = crate::scratch_pool::stats();
     if reused + allocated > 0 {
-        eprintln!("  scratch pool: {reused} reused, {allocated} allocated");
+        let (peak_in_use, peak_held, held) = crate::scratch_pool::memory();
+        let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "  scratch pool: {reused} reused, {allocated} allocated; peak {:.1} MiB in use, \
+             {:.1} MiB held (peak {:.1})",
+            mib(peak_in_use),
+            mib(held),
+            mib(peak_held),
+        );
     }
     let (reused, allocated) = crate::buffer_cache::stats();
     if reused + allocated > 0 {

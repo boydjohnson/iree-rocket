@@ -172,6 +172,10 @@ impl Buffer {
                     return Err(BoError::Map { size, errno });
                 }
             };
+            note_high_water(
+                create_params.dma_address.saturating_add(size as u64),
+                create_params.handle,
+            );
             Ok(Buffer {
                 handle: create_params.handle,
                 dma_address: create_params.dma_address as u32,
@@ -180,6 +184,28 @@ impl Buffer {
             })
         }
     }
+}
+
+static IOVA_HIGH_WATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HANDLE_HIGH_WATER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn note_high_water(iova_end: u64, handle: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    IOVA_HIGH_WATER.fetch_max(iova_end, Relaxed);
+    HANDLE_HIGH_WATER.fetch_max(handle, Relaxed);
+}
+
+/// The highest IOVA end and GEM handle any [`Buffer`] this process created
+/// has had, on any file. A driver that gives a buffer it has not allocated
+/// yet a stand-in address and handle above every real one (the HAL's
+/// execute-time scratch, ISSUES.md P16) checks these to know that no real
+/// buffer has reached its stand-in range.
+pub fn bo_high_water() -> (u64, u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        IOVA_HIGH_WATER.load(Relaxed),
+        HANDLE_HIGH_WATER.load(Relaxed),
+    )
 }
 
 /// Owns a [`Buffer`]'s CPU mapping and GEM handle.

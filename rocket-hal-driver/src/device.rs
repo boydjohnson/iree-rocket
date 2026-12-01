@@ -2345,6 +2345,9 @@ unsafe extern "C" fn queue_execute(
                 );
                 crate::profile::mark_outside_end();
                 if !command_buffer.is_null() {
+                    // An execution that stopped early still holds the
+                    // scratch of the dispatch it stopped at (ISSUES.md P16).
+                    crate::command_buffer::release_scratch(command_buffer);
                     crate::bindings::iree_hal_command_buffer_release(command_buffer);
                 }
                 result

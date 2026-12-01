@@ -10,7 +10,7 @@ Contents, in file order:
 
 - **P8**, the per-dispatch cost law. Closed as a verdict, 2026-11-25; the
   mechanism stands.
-- **Closed, narratives kept**: P2, P7, C15, P10, P12, P15, P13, P11, P14, P1, whose full text
+- **Closed, narratives kept**: P2, P7, C15, P10, P12, P15, P13, P11, P14, P1, P16, whose full text
   other files cite.
 - **Resolved**: everything else, newest first.
 - **Suggested order, as of 2026-11-27**: the old priority list, kept for its
@@ -2979,6 +2979,180 @@ Artifacts: board `~/p1-default/` (`cts.sh`, `cost.sh`/`cost2.sh`,
 `rt/main` is main `e51298f`, `rt/new` the default with the home worker
 pinned, `rt/new2` and `rt/new3` the unpinned worker without and with the
 head's budget check).
+
+---
+
+## P16 (S3) — CLOSED 2026-12-01 (scratch taken when the command buffer executes: allocations stop after call 1 on four models at 1 and 3 cores, `warm_up` makes one call, steady-state scratch about one dispatch's; byte-identical to main): the scratch pool reaches its working size only on a function's second call
+
+Measured 2026-11-30 on orangepi (NPU 1 GHz, cpus 4-7) while adding
+`Function::warm_up` to the Rust binding [measured]. The first call of a
+function fills the weight, bias and plan caches and IREE's buffer pools, and
+none of them misses again. But the call after it is still slow: ResNet50
+fp16's call 2 takes 44-47 ms against a steady 40, MobileNetV2's is
+0.5-1 ms over, and Qwen3 prefill's 25-35 ms (1 core) or 50-70 ms (3 cores).
+`ROCKET_PROFILE` at 1, 2 and 3 calls shows that only the scratch pool is
+still growing: ResNet50 allocates 81 scratch buffers on call 1, 11 more on
+call 2, and none after.
+
+A trace of every scratch acquire and release (`#[track_caller]` sites, with
+call markers) rules out a leak or a key that changes [verified]:
+
+- Every site requests the same sizes, the same number of times, on every
+  call (for ResNet50, 23 buffers of 512 KiB and 132 regcmd pages per call).
+- Every buffer is back on the free list at the end of every call.
+- What differs is how many are live at once. 512 KiB buffers peak at 15 on
+  call 1 and at 23 from call 2 on. In call 1 acquires and releases
+  interleave (`++++++++------+++++--...`). From call 2 on, all 23 are
+  acquired before the first is released.
+
+The cause is where scratch is allocated. `command_buffer.rs` allocates the
+input-pack and output scratch while IREE records a command buffer (sites
+3725 and 4015), and bakes their DMA addresses into the register program.
+They go back to the pool when the NPU worker has executed the command buffer
+and IREE has released it. On call 1, recording is slow (every dispatch is
+planned for the first time, about 28 ms of `record`), so the worker keeps
+up. From call 2 on, recording is nearly free, IREE records the whole
+inference while the NPU runs its first dispatch, and the scratch for every
+dispatch is live at once. A pool sized by call 1 is short by that difference.
+
+So `warm_up` makes two calls (`WARM_UP_CALLS`), which measures at steady
+state on MobileNetV2, ResNet50 and QDQ BERT at 1 and 3 cores
+(`rocket-runtime/rust/README.md`). Decided 2026-12-01: `warm_up` keeps two
+calls until the fix below lands; then `WARM_UP_CALLS` becomes 1.
+
+Qwen3 prefill at `ROCKET_NPU_CORES=3` (measured 2026-12-01) is worse: its
+scratch pool keeps growing for six calls. With `ROCKET_PROFILE`, it has 1073
+buffers allocated after two calls, then +174, +39, +33 and +14 on calls 3-6.
+With three cores consuming the recorded work in parallel, the peak number of
+live buffers keeps creeping up, so after `warm_up` the first call is still
+6-7% above steady. At one core the growth all but stops after call 2 (+10,
++6). Execute-time allocation removes this growth as well. Separately, the
+bias cache misses on every prefill call at both core counts (about 45-240
+`miss (new)` per call). That is a steady-state cost, not a warm-up one. The
+cause was the spec's zero bias for bias-less matmuls, a `linalg.fill` that
+ran into a fresh transient on every inference. It is now a module constant
+(`@rocket_zero_bias_f16`, imported with `transform.rocket.import_global`):
+prefill's bias packs fell from about 115 to 0 per call after the first, and
+its steady state from 687-696 to 685-686 ms at one core.
+
+**Next step.** Allocate scratch when the command buffer executes, and patch
+its addresses into the register program then. `relocate()` already does
+this for multicore replicas. Call 1 would then hold what steady state holds,
+one call would warm, and steady-state scratch memory would fall from a whole
+inference's worth to one dispatch's. It touches every dispatch kind that
+allocates at record time (conv input pack and output, pooling, element-wise,
+matmul), the pack and compaction descriptors, the job's BO handle lists and
+the replicas, so it needs the HAL CTS and the e2e gates at N = 1 and N = 3.
+A pool pre-sized at an "end of inference" was considered and rejected: the
+driver cannot see that boundary, and its queue drains mid-call on call 1.
+
+**Fixed 2026-12-01** (`rocket-hal-driver/src/deferred_scratch.rs`). Recording
+takes no scratch. Inside `dispatch`, every request for driver-private scratch
+(packed input, output cube, staged binding, verify probe, residual and sum
+cubes, every sibling's replica) gets a *slot* in the command buffer's table,
+standing in for a buffer with placeholder values no real buffer can have:
+
+- a DMA address in the top 1 GiB of the 32-bit IOVA window (`drm_mm` places
+  bottom-up);
+- a GEM handle from `0x40000000` (the kernel hands out the lowest free one);
+- a host pointer into a `PROT_NONE` reservation, so anything that touched a
+  slot's bytes before execution would fault rather than corrupt memory.
+
+`Buffer::try_new` now keeps a high-water mark of every IOVA end and handle it
+has created; while it stays below both ranges a placeholder cannot be a real
+value. If it ever reaches them, recording stops deferring and takes real
+buffers as before, and a dispatch recorded across that moment fails INTERNAL
+rather than guess.
+
+The register program is the only place a DMA address goes, and only through
+nine operand address registers (CNA feature and coefficients, DPU and PPU
+destinations, the four DPU RDMA bases, PPU RDMA source), matched by register
+offset. After `dispatch_impl` records an op, its programs are scanned once:
+each address register holding a placeholder becomes a patch (task, word, slot,
+offset into the slot), and every slot of an *earlier* op that this one names,
+through a patch, a job handle or a replica's source pointer (a cube read in
+place, `chainable_cube`), has its life extended to this op. When
+`apply_ops_until_dispatch` reaches the op it gives the op's own slots pooled
+buffers, rewrites the patched words with real addresses (idempotent, so a
+reusable command buffer re-executes correctly), and resolves the placeholder
+handles and pointers in the packing, staging, replica, sync and compaction
+descriptors as it uses them. On its next call, when every earlier op has
+completed, it gives back every slot no later op names. `queue_execute` gives
+back the rest whatever way the execution ends. `ROCKET_DEFERRED_SCRATCH=0`
+restores record-time allocation in the same binary, and `ROCKET_PROFILE` now
+reports peak scratch in use and held.
+
+The one cost moved onto the worker is a pool pop and a push per buffer; a
+fresh `CREATE_BO` happens only on a function's first call, as before.
+
+**Measured 2026-12-01** on orangepi (NPU 1 GHz, cpus 4-7, `examples/run.rs`;
+models MobileNetV2 fp16, ResNet50 fp16 224, QDQ BERT-base 128 with lever 2b,
+Qwen3-0.6B prefill 128; ResNet50 and Qwen3 are the zero-bias builds of #235). Main is
+`9770bff`; "off" is this change with `ROCKET_DEFERRED_SCRATCH=0`.
+
+Fresh scratch allocations after 1 / 2 / 6 calls (`ROCKET_PROFILE`, one
+process per count; "off" matched main within a few buffers everywhere):
+
+| Model | cores | main | this change |
+|---|---|---|---|
+| MobileNetV2 fp16 | 1 | 70 / 76 / 76 | 35 / 35 / 35 |
+| MobileNetV2 fp16 | 3 | 78 / 84 / 84 | 43 / 43 / 43 |
+| ResNet50 fp16 | 1 | 83 / 91 / 91 | 25 / 25 / 25 |
+| ResNet50 fp16 | 3 | 89 / 97 / 97 | 31 / 31 / 31 |
+| QDQ BERT | 1 | 72 / 105 / 119 | 6 / 6 / 6 |
+| QDQ BERT | 3 | 70 / 106 / 122 | 6 / 6 / 6 |
+| Qwen3 prefill | 1 | 385 / 437 / 458 | 81 / 81 / 81 |
+| Qwen3 prefill | 3 | 667 / 922 / 1178 | 91 / 91 / 91 |
+
+QDQ BERT, like Qwen3 at 3 cores, was still allocating on call 6 before. Scratch
+memory after 6 calls, as peak bytes handed out at once / peak bytes of GEM
+objects the pool kept alive (regcmd buffers included), "off" against this
+change: MobileNetV2 17.3 / 17.3 -> 3.3 / 7.9 MiB, ResNet50 43.7 / 43.7 ->
+2.8 / 4.7, BERT 18.5 / 18.9 -> 0.6 / 0.8, Qwen3 prefill 187.8 / 188.8 ->
+38.5 / 40.0 at 1 core and 495.8 / 496.5 -> 64.0 / 68.5 at 3. What is left is
+the largest dispatch's operands, plus Qwen3's output cubes waiting for their
+chained readers.
+
+Correctness, all at `ROCKET_NPU_CORES` 1 and 3:
+
+- HAL CTS (buffer 20, command_buffer 37, core 28, queue 41, conv schema 10,
+  queue x50): 0 failures.
+- The conv, pooling and matmul e2e gates: the raw oracles pass, and the
+  compiled halves pass with main's and this change's `iree-run-module`. Every
+  kept NPU output (95, 27 and 54 `.npy` files) is byte-identical between the
+  two at both core counts.
+- Model outputs: the 72 `ROCKET_PROFILE` runs above (four models, three call
+  counts, main / this change / off, two core counts) give one output digest
+  per model, all 57 Qwen3 results included.
+
+Latency, 3 interleaved rounds of main and this change, 20 calls a run (16 for
+Qwen3), ms, ranges over rounds; "after 1" is the first real call after one
+`warm_up` call, "steady" the runs' medians over the later calls:
+
+| Model, cores | cold first call, main / this | after 1, main / this | steady, main / this |
+|---|---|---|---|
+| MobileNetV2, 1 | 20.0-39.5 / 16.4-17.1 | 8.6-9.5 / 8.1-8.6 | 8.1-8.7 / 8.0-8.6 |
+| MobileNetV2, 3 | 20.0-22.7 / 17.8-19.4 | 9.9-10.1 / 8.0-9.1 | 7.9-8.6 / 7.9-8.4 |
+| ResNet50, 1 | 63.5-64.5 / 53.6-55.6 | 43.6-48.8 / 40.7-43.6 | 40.2-42.3 / 39.2-40.2 |
+| ResNet50, 3 | 65.8-68.0 / 56.4-59.0 | 43.1-45.4 / 40.6-43.5 | 40.0-40.7 / 39.7-41.4 |
+| QDQ BERT, 1 | 49.2-53.6 / 46.5-50.2 | 39.8-40.2 / 37.7-39.6 | 37.4-37.7 / 37.1-37.6 |
+| QDQ BERT, 3 | 52.4-58.5 / 49.1-49.9 | 39.8-42.9 / 37.9-38.0 | 37.3-37.8 / 37.3-37.8 |
+| Qwen3 prefill, 1 | 833-930 / 801-1092 | 708-719 / 672-687 | 677-690 / 679-694 |
+| Qwen3 prefill, 3 | 1261-1900 / 1182-1192 | 650-664 / 586-604 | 570-587 / 567-575 |
+
+Steady state is level (medians within 0.6 ms on the three smaller models,
+682.0 vs 684.3 and 573.5 vs 569.2 on Qwen3). The cold first call is faster
+everywhere, by 3-10 ms on the CNNs. Qwen3's 1092 is one run, the first after
+the e2e gates; its other rounds were 801 and 810. `WARM_UP_CALLS` is 1 and
+`rocket-runtime/rust/README.md` has the table re-measured that way.
+
+One call still leaves QDQ BERT up to 2 ms and Qwen3 prefill at 3 cores 19-29
+ms above steady. That is not scratch: IREE's transient-buffer cache keeps
+allocating after call 1 on those two models. ISSUES.md P17.
+
+Board artifacts: `orangepi:~/p16-2026-12-01/` (`cts.sh`, `ab.sh`, `prof.sh`,
+`time.sh`, their logs and outputs; `rt/` and `lib/` hold main's and this
+change's `iree-run-module` and runtime library).
 
 ---
 
