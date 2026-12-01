@@ -132,8 +132,9 @@ struct RocketAnnotateOriginalPlacementPass
       ++taggedCount;
     });
     if (taggedCount > 0) {
-      root->emitRemark() << "rocket-annotate-original-placement: tagged "
-                         << taggedCount << " conv-family op(s)";
+      mlir::emitRemark(root->getLoc())
+          << "rocket-annotate-original-placement: tagged " << taggedCount
+          << " conv-family op(s)";
     }
   }
 };

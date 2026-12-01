@@ -102,14 +102,13 @@ struct RocketAnnotateFinalPlacementPass
       }
     }
 
-    module.emitRemark() << "rocket-annotate-final-placement: "
-                        << rocketVariantCount << " variant(s) -> rocket, "
-                        << cpuVariantCount << " variant(s) -> cpu"
-                        << (mixedExecutableCount > 0
-                                ? (", " + Twine(mixedExecutableCount) +
-                                  " executable(s) with mixed variants")
-                                      .str()
-                                : std::string());
+    mlir::emitRemark(module.getLoc())
+        << "rocket-annotate-final-placement: " << rocketVariantCount
+        << " variant(s) -> rocket, " << cpuVariantCount << " variant(s) -> cpu"
+        << (mixedExecutableCount > 0 ? (", " + Twine(mixedExecutableCount) +
+                                        " executable(s) with mixed variants")
+                                           .str()
+                                     : std::string());
   }
 };
 

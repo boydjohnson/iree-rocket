@@ -149,9 +149,9 @@ struct RocketPinUnclaimedDispatchesPass
     // Quiet on the common case (every dispatch already placed), loud enough
     // to notice when a model does hit the pattern this pass exists for.
     if (pinnedCount > 0) {
-      module.emitRemark() << "rocket-pin-unclaimed-dispatches: pinned "
-                          << pinnedCount << " dispatch(es) to "
-                          << defaultAffinityAttr;
+      mlir::emitRemark(module.getLoc())
+          << "rocket-pin-unclaimed-dispatches: pinned " << pinnedCount
+          << " dispatch(es) to " << defaultAffinityAttr;
     }
   }
 };
