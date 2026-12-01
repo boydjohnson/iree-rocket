@@ -3220,8 +3220,15 @@ holds the program-order working set. For BERT that is 6 transients of about
 Correctness: the HAL CTS (buffer 20, command_buffer 37, core 28, queue 41,
 conv schema 10, queue x50) has 0 failures at `ROCKET_NPU_CORES` 1 and 3.
 All 96 profile runs (four models; main, base, this change and off; 1, 2 and
-6 calls; 1 and 3 cores) give one output digest per model. The conv, pooling
-and matmul e2e gates were not run.
+6 calls; 1 and 3 cores) give one output digest per model.
+
+The conv, pooling and matmul e2e gates were run after the merge, on
+2026-12-01, with main's `iree-run-module` (`13c6168`, #247) and base's (#244),
+at `ROCKET_NPU_CORES` 1 and 3. Only the compiled halves were run; the raw
+oracles test `iree-rocket-hal`, which this change does not touch, and they
+passed for P16. Every compiled case passed in all 12 runs. Every kept `.npy`
+(234 conv, 56 pooling and 69 matmul files, inputs and NPU outputs) is
+byte-identical between the two runtimes at both core counts.
 
 **Latency, measured 2026-12-01** on orangepi, with the same setup as the
 counts. Each run is one `examples/run.rs` process; the base and this-change
