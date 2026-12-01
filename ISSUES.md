@@ -457,8 +457,12 @@ live buffers keeps creeping up, so after `warm_up` the first call is still
 6-7% above steady. At one core the growth all but stops after call 2 (+10,
 +6). Execute-time allocation removes this growth as well. Separately, the
 bias cache misses on every prefill call at both core counts (about 45-240
-`miss (new)` per call). That is a steady-state cost, not a warm-up one, and
-is not investigated yet.
+`miss (new)` per call). That is a steady-state cost, not a warm-up one. The
+cause was the spec's zero bias for bias-less matmuls, a `linalg.fill` that
+ran into a fresh transient on every inference. It is now a module constant
+(`@rocket_zero_bias_f16`, imported with `transform.rocket.import_global`):
+prefill's bias packs fell from about 115 to 0 per call after the first, and
+its steady state from 687-696 to 685-686 ms at one core.
 
 **Next step.** Allocate scratch when the command buffer executes, and patch
 its addresses into the register program then. `relocate()` already does

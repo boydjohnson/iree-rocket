@@ -12,6 +12,9 @@
 // class inside the measured envelope (`rocket_admit_conv`, the ceilings
 // that used to be `transform.iree.match.dim_bounds` lines here). See
 // COMPILER_ROADMAP.md section 2 and rocket-core's `admission` module.
+//
+// Also `transform.rocket.import_global`, the spec's import for a symbol with
+// no regions (a `util.global`), which `transform.util.import_symbol` refuses.
 
 #include "RocketTransformExtension.h"
 
@@ -214,6 +217,61 @@ void rocket_transform::MatchElementwiseOp::getEffects(
     SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   transform::onlyReadsHandle(getOperandHandleMutable(), effects);
   transform::onlyReadsPayload(effects);
+}
+
+DiagnosedSilenceableFailure rocket_transform::ImportGlobalOp::apply(
+    transform::TransformRewriter &rewriter,
+    transform::TransformResults &transformResults,
+    transform::TransformState &state) {
+  Operation *symbolOp = SymbolTable::lookupNearestSymbolFrom(*this, getSymbol());
+  if (!symbolOp) {
+    return emitDefiniteFailure() << "could not find symbol " << getSymbol();
+  }
+  if (symbolOp->getNumRegions() != 0) {
+    return emitDefiniteFailure()
+           << "symbol " << getSymbol()
+           << " has regions; import it with transform.util.import_symbol";
+  }
+  StringRef name = getSymbol().getLeafReference();
+  SmallVector<Operation *> results;
+  for (Operation *payloadOp : state.getPayloadOps(getSymbolTable())) {
+    if (!payloadOp->hasTrait<OpTrait::SymbolTable>()) {
+      return emitDefiniteFailure()
+             << "target " << payloadOp->getName() << " is not a symbol table";
+    }
+    SymbolTable symbolTable(payloadOp);
+    if (Operation *existing = symbolTable.lookup(name)) {
+      // Same op, same attributes and properties (which hold the global's
+      // type, initial value and inlining policy): the spec's earlier import.
+      if (existing->getName() != symbolOp->getName() ||
+          existing->getAttrDictionary() != symbolOp->getAttrDictionary() ||
+          existing->getPropertiesAsAttribute() !=
+              symbolOp->getPropertiesAsAttribute()) {
+        return emitDefiniteFailure()
+               << "the payload already defines a different " << name;
+      }
+      results.push_back(existing);
+      continue;
+    }
+    rewriter.setInsertionPointToStart(&payloadOp->getRegion(0).front());
+    results.push_back(rewriter.clone(*symbolOp));
+  }
+  transformResults.set(cast<OpResult>(getClonedSymbol()), results);
+  return DiagnosedSilenceableFailure::success();
+}
+
+void rocket_transform::ImportGlobalOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  transform::onlyReadsHandle(getSymbolTableMutable(), effects);
+  transform::producesHandle(getOperation()->getOpResults(), effects);
+  transform::modifiesPayload(effects);
+}
+
+LogicalResult rocket_transform::ImportGlobalOp::verify() {
+  if (!SymbolTable::lookupNearestSymbolFrom(*this, getSymbol())) {
+    return emitOpError() << "imports the undefined symbol " << getSymbol();
+  }
+  return success();
 }
 
 } // namespace mlir::iree_compiler::IREE::HAL

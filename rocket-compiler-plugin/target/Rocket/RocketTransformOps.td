@@ -190,4 +190,39 @@ def Rocket_MatchElementwiseOp : Op<Transform_Dialect, "rocket.match.elementwise"
   let cppNamespace = "mlir::iree_compiler::IREE::HAL::rocket_transform";
 }
 
+def Rocket_ImportGlobalOp : Op<Transform_Dialect, "rocket.import_global",
+    [DeclareOpInterfaceMethods<TransformOpInterface>,
+     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = [{Clones a region-free symbol, such as a `util.global`, from
+                  the spec into each payload symbol table that lacks it.}];
+  let description = [{
+    `transform.util.import_symbol` is how the spec brings its `util.func`
+    lowerings and their executables into the model, but it clones only ops
+    that are isolated from above, and a `util.global` is not one. This is the
+    same import for an op with no regions, which has no values to escape: the
+    globals a spec function loads, such as the shared zero bias of the
+    bias-less matmul and convolutions.
+
+    It always behaves like `import_symbol ... if undefined`: a payload symbol
+    of that name is kept and returned, provided it is the same kind of op with
+    the same attributes. Anything else under that name is a definite failure,
+    because the spec's loads would silently bind to it.
+
+    #### Return modes
+
+    Produces a definite failure if the symbol is missing from the spec, has
+    regions, or clashes with a different payload op of the same name.
+  }];
+
+  let arguments = (ins TransformHandleTypeInterface:$symbol_table,
+                       SymbolRefAttr:$symbol);
+  let results = (outs TransformHandleTypeInterface:$cloned_symbol);
+  let assemblyFormat = [{
+    $symbol `into` $symbol_table attr-dict `:` functional-type(operands, results)
+  }];
+  let hasVerifier = 1;
+
+  let cppNamespace = "mlir::iree_compiler::IREE::HAL::rocket_transform";
+}
+
 #endif // ROCKET_COMPILER_PLUGIN_TARGET_ROCKET_ROCKETTRANSFORMOPS

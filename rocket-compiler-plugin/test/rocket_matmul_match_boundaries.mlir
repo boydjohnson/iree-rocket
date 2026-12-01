@@ -28,10 +28,17 @@
 // *order* distinguishes the two cases -- truncf before the dispatch, on the
 // dispatch's f16 tensor operands, is what says the demotion happened before
 // the match rather than after it.
+//
+// The zero bias is a slice of one module-level constant, sized to the
+// matmul N ceiling, rather than a fill rebuilt on every inference.
+// CHECK: util.global private @rocket_zero_bias_f16 <inlining_policy = #util.inline.never> = dense<0.000000e+00> : tensor<262144xf16>
 // CHECK-LABEL: util.func public @classifier_matches
 // CHECK-NOT: linalg.matmul
 // CHECK: arith.truncf
 // CHECK: arith.truncf
+// CHECK: util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+// CHECK: tensor.extract_slice %{{.+}}[0] [1001] [1] : tensor<262144xf16> to tensor<1001xf16>
+// CHECK-NOT: linalg.fill
 // CHECK: flow.dispatch @rocket_matmul_executable
 // CHECK-SAME: tensor<?x?xf16>{{.*}}tensor<?x?xf16>
 util.func public @classifier_matches(
