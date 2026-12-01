@@ -66,6 +66,7 @@ ONNX Runtime run on the same inputs; the board ran the candidate's runtime.
 |---|---|---|---|---|---|---|---|
 | ResNet50 | per-channel, `--quantize-residual-skip --quantize-classifier` | ImageNet, 10000 | 81.27 / 95.63 | 80.86 / 95.40 | -0.41 ± 0.34 | 15.0 ms | 39.6 ms |
 | MobileNetV2 | per-channel, `--quantize-classifier` | ImageNet, 10000 | 72.03 / 90.72 | 71.79 / 90.66 | -0.24 ± 0.32 | 7.6 ms | 8.1 ms |
+| MobileNetV1 (rc2, below) | per-channel, `--quantize-classifier` | ImageNet, 10000 | 75.29 / 92.69 | 72.08 / 90.73 | -3.21 ± 0.56 | 4.1 ms | 6.5 ms |
 | VGG19 | defaults | ImageNet, 2000 | 72.15 / 90.70 | 72.05 / 90.60 | -0.10 | 59.4 ms | |
 | ViT-B/16 | defaults (MatMul and Gemm quantized) | ImageNet, 2000 | 80.80 / 95.45 | 80.45 / 95.20 | -0.35 | 72.1 ms | 166 ms |
 | ConvNeXt-tiny | defaults (Gemm quantized) | ImageNet, 2000 | 82.30 / 95.95 | 81.60 / 95.85 | -0.70 | 54.3 ms | 78.8 ms |
@@ -74,8 +75,9 @@ ONNX Runtime run on the same inputs; the board ran the candidate's runtime.
 Top-1 / top-5 in percent; ± is the paired 95% interval
 (`tools/accuracy_gate/accuracy_gate.py score`). Sampling noise on the
 2000-image sets is about ±0.9 points. For comparison, onnxruntime's own
-per-channel int8 of the same models scores -0.69 (ResNet50) and -0.23
-(MobileNetV2) on the same 10000 images, and 91.63% on SST-2.
+per-channel int8 of the same models scores -0.69 (ResNet50), -0.23
+(MobileNetV2) and -3.25 (MobileNetV1) on the same 10000 images, and 91.63%
+on SST-2.
 
 The ImageNet sets: ResNet50 and MobileNetV2 use the gate's 10000 images
 (`survey/accuracy-gate`, IMAGENET1K_V2 transform); VGG19, ViT-B/16 and
@@ -98,3 +100,54 @@ way to reproduce an int8 module exactly.
 Artifacts: `survey/2026-12-01-v0.1.0-rc1/` of the main checkout (gitignored):
 `survey_all.sh`, per-model logs and `result.json`, `acc-gate/` and `int8/`
 (build and board scripts, logs, logits).
+
+## MobileNetV1 (added with rc2)
+
+Added after rc1 because it is the model Mesa's Teflon publishes RK3588
+numbers for. Built by the `rocket-compiler` 0.1.0rc2 wheel and run on the
+rc2 `.deb`s (`0.1.0~rc2-1`), same board setup as above; tag `v0.1.0-rc2`
+differs from rc1 by P16 (#244), the remark fix (#245) and this survey's
+release notes (#246).
+
+- **Model:** torchvision has no MobileNetV1, so this is timm's
+  `mobilenetv1_100.ra4_e3600_r224_in1k` (`tools/export_onnx.py
+  mobilenet_v1`), the same 1.0 / 224 architecture. Its eval transform is
+  timm's (bicubic resize to 256, mean = std = 0.5), so the work dir was
+  prepared with `accuracy_gate.py prepare --weights
+  timm:mobilenetv1_100.ra4_e3600_r224_in1k`: the gate's 10000 eval and 500
+  calibration images, in that transform.
+- **The loss is the weights', not the lowering's.** All three int8 runs
+  of the same images land within 0.1 point of each other:
+
+  | arm | top-1 / top-5 | Δ top-1 vs f32 |
+  |---|---|---|
+  | f32, onnxruntime | 75.29 / 92.69 | |
+  | our recipe (`quantize_onnx_int8.py --per-channel`), onnxruntime | 72.01 / 90.71 | -3.28 ± 0.56 |
+  | onnxruntime `quantize_static`, per channel | 72.04 / 90.65 | -3.25 ± 0.56 |
+  | `compile --data-type int8`, NPU | 72.07 / 90.77 | -3.22 ± 0.56 |
+  | the same with `--quantize-classifier`, NPU | 72.08 / 90.73 | -3.21 ± 0.56 |
+
+  The NPU agrees with our recipe in onnxruntime on 98.55% of top-1
+  predictions (paired +0.06 ± 0.17). These weights simply lose about 3
+  points to min/max post-training calibration.
+- **Timing** (the int8 method above, median of three rounds, 4xA76):
+  int8 with `--quantize-classifier` 4.10 ms, int8 defaults 4.50 ms, fp16
+  export 6.47 ms, the fp16 export `--no-offload` 59.6 ms (9.2x).
+- **Against Teflon.** Mesa's `docs/teflon.rst` lists MobileNet V1 UINT8 at
+  ~18 ms on the RK3588 (PINE64 QuartzPro64, the Rocket Gallium driver);
+  its ~6.6 and ~7.9 ms entries are etnaviv on the A311D and i.MX8M Plus.
+  The clock and timing method behind the 18 ms are not stated. With this
+  board's NPU pinned to 200 MHz (`npu-freq 200000000`, the old mainline
+  boot rate), the int8 module (classifier at fp16) ran 11.0 ms and the f32
+  import at its default fp16 17.3 ms; at 1 GHz the same two modules ran 4.3
+  and 5.9 ms in the same session.
+  Not like for like: Teflon runs TensorFlow's quantization-aware-trained
+  `mobilenet_v1_1.0_224_quant.tflite` (uint8, one scale per tensor),
+  where this is timm's weights quantized per channel after training. That
+  `.tflite`, converted with tf2onnx, compiles here but every convolution
+  runs at fp16: its uint8 weights carry a nonzero zero point, which the
+  int8 path does not take.
+
+Artifacts: `survey/2026-12-01-mnv1/` of the main checkout (gitignored):
+`build.sh`, `board_run.sh`, `score.py`, the work dir `acc/`, the
+onnxruntime references in `ref/`, board logs and logits in `board/`.
