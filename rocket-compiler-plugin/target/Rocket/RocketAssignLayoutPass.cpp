@@ -634,10 +634,11 @@ struct RocketAssignLayoutPass
       function->setAttr(kLayoutDecisionsAttrName, builder.getArrayAttr(records));
     }
     if (!sites.empty()) {
-      module.emitRemark() << "rocket-assign-layout: " << declared << " dispatch(es) declared, "
-                          << packedEdges << " NPU->NPU edge(s) packed, " << denseNpuEdges
-                          << " left dense, " << elidable
-                          << " dispatch(es) read only through their cube";
+      mlir::emitRemark(module.getLoc())
+          << "rocket-assign-layout: " << declared << " dispatch(es) declared, "
+          << packedEdges << " NPU->NPU edge(s) packed, " << denseNpuEdges
+          << " left dense, " << elidable
+          << " dispatch(es) read only through their cube";
     }
   }
 };
