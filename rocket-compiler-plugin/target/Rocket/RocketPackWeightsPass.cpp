@@ -499,12 +499,12 @@ struct RocketPackWeightsPass
       }
     }
     if (packed > 0 || nonConstant > 0 || refused > 0) {
-      module.emitRemark() << "rocket-pack-weights: " << packed
-                          << " dispatch(es) packed (" << denseBytes << " -> "
-                          << packedBytes << " bytes, " << grouped
-                          << " grouped), " << nonConstant
-                          << " with non-constant weights or dimensions, "
-                          << refused << " refused by the packer";
+      mlir::emitRemark(module.getLoc())
+          << "rocket-pack-weights: " << packed << " dispatch(es) packed ("
+          << denseBytes << " -> " << packedBytes << " bytes, " << grouped
+          << " grouped), " << nonConstant
+          << " with non-constant weights or dimensions, " << refused
+          << " refused by the packer";
     }
   }
 };
