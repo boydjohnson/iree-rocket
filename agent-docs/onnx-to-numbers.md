@@ -414,7 +414,10 @@ logits' spread: int8 moves logits by tenths, not thousandths.
   the one in this Python's `onnxruntime` wheel.
 - **Transformers.** `--quantize-matmul` (on `calibrate` and `compile`)
   quantizes MatMul and Gemm the way onnxruntime's `quantize_static` does for
-  a transformer, and a model with several inputs takes one `.npz` per sample
+  a transformer. `compile --data-type int8` turns it on by itself for any
+  model with a MatMul or more than one Gemm (ViT, BERT, ConvNeXt; not a CNN
+  whose one Gemm is its classifier); `--no-quantize-matmul` keeps them
+  float. A model with several inputs takes one `.npz` per sample
   (`numpy.savez`, one array per input, by name). For BERT, from sentences:
 
   ```sh

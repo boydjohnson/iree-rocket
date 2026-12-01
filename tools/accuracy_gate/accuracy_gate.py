@@ -191,7 +191,9 @@ def stage_prepare(args: argparse.Namespace) -> None:
         print(f"{work}/manifest.json present, skipping prepare")
         return
 
-    weights_list = {MODELS[m]["weights"] for m in MODELS}
+    # --weights prepares a work dir for one other model's own transform (the
+    # same calibration and evaluation images; int8-matmul-plan.md Phase 3).
+    weights_list = {args.weights} if args.weights else {MODELS[m]["weights"] for m in MODELS}
     transforms = {w: describe(torchvision_transform(w)) for w in weights_list}
     if len(set(transforms.values())) != 1:
         # Every model shares eval.f32; a model with its own transform would
@@ -679,6 +681,10 @@ def main() -> None:
     # prepare
     parser.add_argument("--eval-count", type=int, default=10000)
     parser.add_argument("--calib-count", type=int, default=500)
+    parser.add_argument("--weights", metavar="ENUM.MEMBER",
+                        help="prepare: preprocess with these torchvision weights' transform "
+                        "instead of the gate's models' (e.g. ViT_B_16_Weights.DEFAULT), "
+                        "into a work dir of its own")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     # ort
     parser.add_argument("--threads", type=int, default=os.cpu_count() or 4)
