@@ -24,6 +24,9 @@
 //! input buffers (allocated outside the timer), the way a caller that builds
 //! its inputs per request sees it; without it, every call reuses one set.
 //! `--print-times` prints every timed call's milliseconds.
+//! `RUN_CALL_MARKERS=1` prints `=== call N begin` / `end` lines around each
+//! timed call (and one before the warm-up) on stderr, to split a driver
+//! trace such as `ROCKET_BUFFER_TRACE=1` by call.
 
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 
@@ -149,6 +152,9 @@ fn run() -> Result<(), String> {
             WarmUpFrom::Inputs => WarmUp::Inputs(&copy_refs),
             WarmUpFrom::SameInputs => WarmUp::Inputs(&input_refs),
         };
+        if std::env::var("RUN_CALL_MARKERS").is_ok_and(|v| v == "1") {
+            eprintln!("=== warm-up begin");
+        }
         let start = Instant::now();
         function.warm_up(how).map_err(|e| e.to_string())?;
         eprintln!(
@@ -158,7 +164,11 @@ fn run() -> Result<(), String> {
     }
     let mut outputs = Vec::new();
     let mut times = Vec::with_capacity(iterations);
-    for _ in 0..iterations.max(1) {
+    let markers = std::env::var("RUN_CALL_MARKERS").is_ok_and(|v| v == "1");
+    for call in 0..iterations.max(1) {
+        if markers {
+            eprintln!("=== call {call} begin");
+        }
         let fresh = if fresh_inputs { load()? } else { Vec::new() };
         let fresh_refs: Vec<&BufferView> = fresh.iter().collect();
         let call_inputs = if fresh_inputs {
@@ -171,6 +181,9 @@ fn run() -> Result<(), String> {
         times.push(start.elapsed().as_secs_f64() * 1e3);
         if outputs.is_empty() {
             outputs = result;
+        }
+        if markers {
+            eprintln!("=== call {call} end");
         }
     }
 

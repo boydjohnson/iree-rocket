@@ -54,7 +54,7 @@ severity alone. "Next step" is the first thing to do, not the whole fix.
 | 2 | [P4](#p4-s3--the-cbuf-reuse-bits-work-and-buy-nothing-as-tiled-today-the-cost-they-were-meant-to-cut-is-streamed-weights-re-fetched-once-per-output-row) | S3 | Grouped-Cout tiling: ~8% on Wide ResNet50 only | Only if a model with 7+ row tiles at 3x3 `Cin` 512+ matters |
 | 3 | [D1](#d1-s4--the-fc-lowering-here-and-in-the-notes-use-opposite-geometries-and-this-one-may-be-better), [D2](#d2-s4--the-int8-cbuf-bank-slack-was-found-twice-from-two-directions) | S4 | Two geometries and two bank-slack rules to reconcile | Paper exercises; D1 is 12 ViT sites |
 | 4 | [C7](#c7-s2--several-instruments-the-memories-describe-as-shipped-do-not-exist), [C6](#c6-s4--dpu_bs_ow_op-ships-as-zero-including-depthwise-where-mesa-sets-0x80) | S2, S4 | Lost diagnostics; a recorded register divergence | Bookkeeping: amend the memories (C7); C6 says nothing waits on it |
-| 5 | [P17](#p17-s3--irees-transient-buffer-cache-keeps-growing-after-a-functions-first-call-on-qdq-bert-and-qwen3-prefill) | S3 | After one `warm_up` call, QDQ BERT's and Qwen3 prefill's first call is still 2 ms / 3-5% slow: IREE's transient-buffer cache keeps allocating | Trace `queue_alloca`/`queue_dealloca` across calls 1-3 on BERT |
+| 5 | [P17](#p17-s3--irees-transient-buffer-cache-kept-growing-after-a-functions-first-call-on-qdq-bert-and-qwen3-prefill-fixed-latency-still-to-measure) | S3 | The transient-buffer cache kept allocating after call 1 (BERT, Qwen3 prefill). Fixed: deallocas give memory back in program order behind a frontier, and the counts are flat from call 1 on four models | Re-run the paused latency rounds, then close |
 | 6 | [C19](#c19-s4--qwen3-prefill-segfaults-on-an-all-zero-attention_mask) | S4 | Qwen3 prefill segfaults on an all-zero `attention_mask`, CPU-only build too | Find the out-of-bounds read; decide whether the import should clamp or reject |
 
 **What the ranking assumes.** The offload now beats a fair `--no-offload` arm
@@ -413,33 +413,82 @@ so they must disagree somewhere.
 
 ---
 
-## P17 (S3) — IREE's transient-buffer cache keeps growing after a function's first call on QDQ BERT and Qwen3 prefill
+## P17 (S3) — IREE's transient-buffer cache kept growing after a function's first call on QDQ BERT and Qwen3 prefill: fixed, latency still to measure
 
 Found 2026-12-01 while closing P16 [measured]. With scratch taken at execute
 time, `warm_up`'s single call sizes the scratch pool for every later call on
-all four measured models. It does not quite reach steady state on two of
-them: after one call, QDQ BERT-base 128's first real call is up to 2 ms above
-steady, and Qwen3-0.6B prefill's at `ROCKET_NPU_CORES=3` 19-29 ms (3-5%).
-MobileNetV2 and ResNet50 fp16 are at steady state after one call.
+all four measured models. It did not quite reach steady state on two of
+them: after one call, QDQ BERT-base 128's first real call was up to 2 ms
+above steady, and Qwen3-0.6B prefill's at `ROCKET_NPU_CORES=3` 19-29 ms
+(3-5%). What still grew was the `buffer cache` (`buffer_cache.rs`, P9), the
+driver's free list of GEM objects behind IREE's `queue_alloca` transients.
 
-`ROCKET_PROFILE` after 1, 2 and 6 calls shows what still grows: the
-`buffer cache`, the driver's free list of GEM objects behind IREE's own
-`queue_alloca` transients (`rocket-hal-driver/src/buffer_cache.rs`, P9). Its
-fresh allocations go 37 -> 47 -> 49 on BERT at 1 and 3 cores, 216 -> 225 ->
-227 on prefill at 1 core and 165 -> 213 -> 224 at 3, and stay at 11
-(MobileNetV2) and 32 (ResNet50). Every other cache stops missing after call 1
-(weights, bias, plan memo, scratch).
+**Cause [verified].** A trace of every take, give, alloca, dealloca and
+destroy, split by call (`ROCKET_BUFFER_TRACE=1 RUN_CALL_MARKERS=1`, read
+with `tools/buffer_trace.py`), shows QDQ BERT making the same 49
+`queue_alloca`s every call, all of three sizes (96, 288 and 384 KiB). No size
+appears only after call 1. What changes is how many are out at once:
 
-The cache keys on exact page-rounded size, so a call needs a second object of
-a size whenever two of its transients of that size are live at once. How many
-are depends on when IREE issues each `queue_dealloca` relative to the next
-`queue_alloca`, which, like P16's record-ahead, can differ between call 1 and
-later calls [hypothesis]. Board logs: `orangepi:~/p16-2026-12-01/log/*.prof.*`.
+- Counted as freed when the program issues each `queue_dealloca` (program
+  order), the peak is 6 (4 / 1 / 1) on every call.
+- Counted as freed when the GEM object actually came back, it was 35 on
+  call 1, 42 on call 2 and 48 on call 3 (25 / 11 / 12).
 
-**Next step.** Trace `queue_alloca`/`queue_dealloca` sizes and live counts
-across calls 1-3 on BERT (the smaller of the two), as P16's trace did for
-scratch, and see whether the extra objects are a peak-live difference or a
-size that only appears after call 1.
+Every fresh allocation after call 1 was for a size that already had 8-24
+objects out, all of them waiting on a dealloca that had been issued but not
+yet run. `queue_alloca` took memory as soon as it was issued, while
+`queue_dealloca` gave it back only when its waits were reached. So the set
+was everything the host had issued minus everything the device had finished,
+and it grew with how far the host ran ahead. That distance is shortest on
+call 1, when every dispatch is planned. It is P16's record-ahead again, one
+layer up. This confirms the hypothesis filed here, a peak-live difference.
+
+**Fix [verified].** `queue_dealloca` gives its GEM object back to the cache
+when it is *issued*, together with its wait list as a frontier
+(`buffer::give_back_ordered`). Only `queue_alloca` may take an entry whose
+frontier is still pending (`allocator::allocate_behind_frontier`), and it
+adds the frontier to its own waits. Its signal, which everything using the
+new buffer waits on, therefore comes after the old buffer's last use. This is
+IREE's own death-frontier contract for pools. Synchronous `allocate_buffer`
+and `trim` only ever see entries that are free now, and an entry whose
+frontier failed is never handed out. `ROCKET_BUFFER_ORDERED=0` restores
+give-back at destroy in the same binary.
+
+**Measured 2026-12-01** on orangepi (NPU 1 GHz, cpus 4-7, `examples/run.rs`,
+the P16 models). Fresh buffer-cache allocations after 1 / 2 / 6 calls, one
+`ROCKET_PROFILE` process per count. "Base" is P16 (`d8163b1`, merged to main as #244, driver unchanged); "off"
+is this change with `ROCKET_BUFFER_ORDERED=0`, which matched base:
+
+| Model | cores | main `9770bff` | base | this change |
+|---|---|---|---|---|
+| QDQ BERT | 1 | 31 / 42 / 49 | 37 / 47 / 49 | 9 / 9 / 9 |
+| QDQ BERT | 3 | 33 / 45 / 49 | 38 / 45 / 50 | 9 / 9 / 9 |
+| Qwen3 prefill | 1 | 199 / 219 / 229 | 216 / 226 / 229 | 68 / 68 / 68 |
+| Qwen3 prefill | 3 | 148 / 186 / 221 | 165 / 213 / 226 | 68 / 68 / 68 |
+| MobileNetV2 fp16 | 1, 3 | 11 / 11 / 11 | 11 / 11 / 11 | 10 / 10 / 10 |
+| ResNet50 fp16 | 1, 3 | 32 / 32 / 32 | 32 / 32 / 32 | 20 / 20 / 20 |
+
+The counts are flat from call 1 on every model, and lower: the cache now
+holds the program-order working set. For BERT that is 6 transients of about
+1.0 MiB, where it used to hold up to 48 (about 9.9 MiB).
+
+Correctness: the HAL CTS (buffer 20, command_buffer 37, core 28, queue 41,
+conv schema 10, queue x50) has 0 failures at `ROCKET_NPU_CORES` 1 and 3.
+All 96 profile runs (four models; main, base, this change and off; 1, 2 and
+6 calls; 1 and 3 cores) give one output digest per model. The conv, pooling
+and matmul e2e gates were not run.
+
+**Next step.** Latency was paused for a sibling session's survey: the
+interleaved base / this change rounds, cold and after one `warm_up`, at 1
+and 3 cores. Only BERT's rounds ran, and one of its cold runs was disturbed
+mid-run by outside load, so all four models need rerunning. In BERT's clean
+runs, the first call after `warm_up` was 0.4-0.8 ms below its run's median
+at 1 core (base: -0.4 to +1.6) and -0.4 to +0.5 at 3 cores (base: +1.3 to
++1.8). Steady medians were level (38.0 vs 38.1 and 37.4 vs 37.6 ms, medians
+of the runs). Then close this entry, update `rocket-runtime/rust/README.md`'s
+warm-up table, and drop the P17 caveat from `Function::warm_up`'s docs. Board
+scripts: `orangepi:~/p17-2026-12-01/` (`ab.sh` with arms main / base / new /
+off, `prof.sh`, `time.sh`, `cts.sh`).
 
 ## C19 (S4) — Qwen3 prefill segfaults on an all-zero `attention_mask`
 

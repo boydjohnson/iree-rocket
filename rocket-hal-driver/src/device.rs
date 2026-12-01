@@ -527,6 +527,47 @@ impl OwnedSemaphoreList {
     }
 }
 
+/// What a `queue_dealloca` waits on before its buffer's memory is free: its
+/// wait list (`buffer_cache.rs`). A `queue_alloca` handed that memory
+/// earlier waits on it too.
+pub(crate) type Frontier = OwnedSemaphoreList;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FrontierState {
+    Reached,
+    Pending,
+    /// A semaphore failed: the waiting dealloca never runs.
+    Failed,
+}
+
+impl OwnedSemaphoreList {
+    /// Whether every semaphore has reached its value.
+    pub(crate) fn state(&self) -> FrontierState {
+        let mut state = FrontierState::Reached;
+        for (&semaphore, &value) in self.semaphores.iter().zip(&self.payload_values) {
+            let mut current = 0u64;
+            let st = unsafe { crate::bindings::iree_hal_semaphore_query(semaphore, &mut current) };
+            if !st.is_null() {
+                unsafe { crate::bindings::iree_status_ignore(st) };
+                return FrontierState::Failed;
+            }
+            if current & crate::bindings::IREE_HAL_SEMAPHORE_FAILURE_VALUE_STATUS_BIT as u64 != 0 {
+                return FrontierState::Failed;
+            }
+            if current < value {
+                state = FrontierState::Pending;
+            }
+        }
+        state
+    }
+
+    /// Adds `other`'s semaphores to this list, taking over its references.
+    pub(crate) fn absorb(&mut self, mut other: OwnedSemaphoreList) {
+        self.semaphores.append(&mut other.semaphores);
+        self.payload_values.append(&mut other.payload_values);
+    }
+}
+
 impl Drop for OwnedSemaphoreList {
     fn drop(&mut self) {
         for &sem in &self.semaphores {
@@ -1056,22 +1097,41 @@ unsafe extern "C" fn queue_alloca(
     // immediately, before it ever signals the wait), matching real IREE
     // queue-submission semantics where the call enqueues and returns
     // without blocking on its own wait list. Only the signal is deferred.
-    let st = unsafe {
-        crate::bindings::iree_hal_allocator_allocate_buffer(
-            d.device_allocator,
-            params,
-            allocation_size,
-            out_buffer,
-        )
+    //
+    // The allocation may be one a `queue_dealloca` has given back whose
+    // work has not run yet (`buffer_cache.rs`): then it is ours once that
+    // dealloca's frontier is reached, so the signal waits for it as well.
+    // Everything that uses the buffer waits on the signal.
+    let (st, frontier) = unsafe {
+        crate::allocator::allocate_behind_frontier(|| {
+            crate::bindings::iree_hal_allocator_allocate_buffer(
+                d.device_allocator,
+                params,
+                allocation_size,
+                out_buffer,
+            )
+        })
     };
     if !st.is_null() {
         return st;
     }
-    unsafe {
-        run_after_wait(wait_semaphore_list, signal_semaphore_list, |_sig| {
-            status::ok()
-        })
+    if crate::buffer_cache::trace_on() {
+        crate::buffer_cache::trace(format_args!(
+            "alloca ptr={:p} size={allocation_size} h={}",
+            unsafe { *out_buffer },
+            unsafe { crate::buffer::trace_handle(*out_buffer) }
+        ));
     }
+    let Some(frontier) = frontier else {
+        return unsafe {
+            run_after_wait(wait_semaphore_list, signal_semaphore_list, |_sig| {
+                status::ok()
+            })
+        };
+    };
+    let mut waits = unsafe { OwnedSemaphoreList::new(wait_semaphore_list) };
+    waits.absorb(frontier);
+    unsafe { run_after_wait(waits.as_list(), signal_semaphore_list, |_sig| status::ok()) }
 }
 
 #[allow(unused_variables)]
@@ -1084,10 +1144,24 @@ unsafe extern "C" fn queue_dealloca(
     flags: iree_hal_dealloca_flags_t,
 ) -> iree_status_t {
     unsafe { crate::bindings::iree_hal_buffer_retain(buffer) };
+    if crate::buffer_cache::trace_on() {
+        crate::buffer_cache::trace(format_args!("dealloca-issue ptr={buffer:p}"));
+    }
+    // The memory goes back to the cache now, in the order the program frees
+    // it, not when the waits below are reached: a `queue_alloca` issued
+    // after this one may take it, and waits for these waits itself. Freed
+    // when they are reached instead, a call's transients are given back as
+    // fast as the device runs and taken as fast as the host issues, and the
+    // further the host runs ahead the more allocations of one size are out
+    // at once (ISSUES.md P17).
+    unsafe { crate::buffer::give_back_ordered(buffer, wait_semaphore_list) };
     let buffer = AssertSend(buffer);
     unsafe {
         run_after_wait(wait_semaphore_list, signal_semaphore_list, move |_sig| {
             let buffer = buffer.into_inner();
+            if crate::buffer_cache::trace_on() {
+                crate::buffer_cache::trace(format_args!("dealloca-run ptr={buffer:p}"));
+            }
             // Logical only -- see RocketBuffer::deallocated's doc comment.
             // The caller retains its own reference and is still
             // responsible for eventually releasing `buffer`; this only
