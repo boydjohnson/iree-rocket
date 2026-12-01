@@ -46,12 +46,14 @@ pub fn plugin_flags(args: &QuantizeArgs) -> Result<Vec<String>, String> {
     let Some(ranges) = &args.quantize_ranges else {
         if args.quantize_residual_skip
             || args.quantize_classifier
+            || args.quantize_matmul
             || args.quantize_per_tensor
             || !args.quantize_exclude.is_empty()
         {
             return Err(
-                "--quantize-residual-skip, --quantize-classifier, --quantize-per-tensor \
-                        and --quantize-exclude choose what --quantize-ranges quantizes; they \
+                "--quantize-residual-skip, --quantize-classifier, --quantize-matmul, \
+                        --quantize-per-tensor and --quantize-exclude choose what --quantize-ranges \
+                        quantizes; they \
                         do nothing without it"
                     .to_string(),
             );
@@ -68,6 +70,9 @@ pub fn plugin_flags(args: &QuantizeArgs) -> Result<Vec<String>, String> {
     }
     if args.quantize_per_tensor {
         flags.push("--iree-rocket-quantize-per-tensor".to_string());
+    }
+    if args.quantize_matmul {
+        flags.push("--iree-rocket-quantize-matmul".to_string());
     }
     for node in &args.quantize_exclude {
         flags.push(format!("--iree-rocket-quantize-exclude={node}"));
@@ -142,6 +147,7 @@ pub fn validate(args: &QuantizeArgs) -> Result<(), String> {
         && args.quantize_ranges.is_none()
         && (args.quantize_residual_skip
             || args.quantize_classifier
+            || args.quantize_matmul
             || args.quantize_per_tensor
             || !args.quantize_exclude.is_empty())
     {
@@ -292,6 +298,7 @@ impl PendingCalibration {
             variants: vec![TapOptions {
                 classifier: args.quantize_classifier,
                 residual_skip: args.quantize_residual_skip,
+                matmul: args.quantize_matmul,
                 exclude: args.quantize_exclude.clone(),
             }],
             place: common.place.clone(),
@@ -353,8 +360,9 @@ fn check_taps(taps: usize) -> Result<(), Box<dyn Error>> {
         return Err(
             "--data-type int8: calibration found nothing to quantize in this \
                     model. It quantizes Conv, max pooling, residual Add and a classifier \
-                    Gemm, and no MatMul, so a transformer has no taps; a model quantized \
-                    elsewhere (QDQ) compiles at int8 without --data-type"
+                    Gemm, and MatMul and Gemm only with --quantize-matmul (a transformer: \
+                    agent-docs/int8-matmul-plan.md); a model quantized elsewhere (QDQ) \
+                    compiles at int8 without --data-type"
                 .into(),
         );
     }

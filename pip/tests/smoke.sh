@@ -11,10 +11,13 @@
 #    rocket-import-onnx with the pinned iree-base-compiler, compiled with
 #    --strict-offload. That proves the importer's MLIR parses in the bundled
 #    compiler and the convolution still reaches the NPU.
-# 3. The int8 path on the same model: rocket-quantize-prepare, the import,
-#    `rocket-compiler calibrate` with the wheel's own onnxruntime (no
-#    --onnxruntime-lib: the launcher finds it), and compile --quantize-ranges
-#    --strict-offload.
+# 3. The int8 path on the same model, in one command: rocket-quantize-prepare
+#    writes synthetic calibration inputs, rocket-import-onnx --for-int8
+#    imports the model, and `compile --data-type int8 --calibration-file
+#    --strict-offload` calibrates with the wheel's own onnxruntime (no
+#    --onnxruntime-lib: the launcher finds it) and quantizes the conv. It must
+#    warn that the inputs were synthetic, a second compile must reuse its
+#    ranges file, and `rocket-compiler calibrate` must write the same file.
 #
 # SMOKE_PYTHON picks the interpreter (default 3.12); uv fetches one it
 # does not have.
@@ -88,18 +91,27 @@ logged tiny.log rocket-compiler compile --input out/tiny.mlir --output tiny.vmfb
   --llvmcpu-target-triple aarch64-linux-gnu --strict-offload
 test -s tiny.vmfb
 
-echo "== int8: prepare, calibrate, compile --quantize-ranges"
+echo "== int8: compile --data-type int8 --calibration-file"
 logged prepare.log rocket-quantize-prepare --input tiny.onnx --output q/tiny.prepared.onnx \
   --synthetic-calibration 8 --calibration-out q/calib
-logged qimport.log rocket-import-onnx q/tiny.prepared.onnx --out-dir q --skip-oracle
-logged calibrate.log rocket-compiler calibrate --input q/tiny.prepared.mlir \
-  --onnx q/tiny.prepared.onnx --calibration-inputs q/calib --output q/tiny.ranges.json
-grep -q '"intra_op_threads": 1' q/tiny.ranges.json \
-  || { echo "smoke: calibrate wrote no ranges file" >&2; exit 1; }
-logged int8.log rocket-compiler compile --input q/tiny.prepared.mlir \
-  --quantize-ranges q/tiny.ranges.json --output q/tiny.int8.vmfb \
+logged qimport.log rocket-import-onnx tiny.onnx --out-dir q --for-int8 --skip-oracle
+logged int8.log rocket-compiler compile --input q/tiny.mlir --output q/tiny.int8.vmfb \
+  --data-type int8 --calibration-file q/calib \
   --llvmcpu-target-triple aarch64-linux-gnu --strict-offload
 grep -q 'rocket-quantize: .* 1 convolution(s) quantized' int8.log \
   || { cat int8.log; echo "smoke: the conv was not quantized" >&2; exit 1; }
+grep -q 'WARNING: the int8 ranges were calibrated on random inputs' int8.log \
+  || { cat int8.log; echo "smoke: no warning for synthetic calibration" >&2; exit 1; }
+grep -q '"calibration_source": "synthetic"' q/tiny.int8.ranges.json \
+  || { echo "smoke: compile wrote no ranges file next to the module" >&2; exit 1; }
 test -s q/tiny.int8.vmfb
+logged again.log rocket-compiler compile --input q/tiny.mlir --output q/tiny.int8.vmfb \
+  --data-type int8 --calibration-file q/calib \
+  --llvmcpu-target-triple aarch64-linux-gnu --strict-offload
+grep -q '^reusing ' again.log \
+  || { cat again.log; echo "smoke: the second compile did not reuse its ranges" >&2; exit 1; }
+logged calibrate.log rocket-compiler calibrate --input q/tiny.mlir \
+  --onnx q/tiny.pinned.onnx --calibration-inputs q/calib --output q/cli.ranges.json
+cmp q/cli.ranges.json q/tiny.int8.ranges.json \
+  || { echo "smoke: calibrate and compile wrote different ranges" >&2; exit 1; }
 echo "smoke: ok"

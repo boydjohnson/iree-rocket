@@ -37,7 +37,7 @@ version.
 | [`rocket-compiler`](../rocket-compiler) | Rust driver over `libIREECompiler.so`. Applies the Rocket transform spec and the device flags it expects, and can audit why each convolution and matmul is where it is. |
 | [`rocket-runtime`](../rocket-runtime) | The runtime as one library, `libiree_rocket_runtime.so`/`.a`, with `rocket_runtime_session_create()` setting up the NPU + CPU device group every rocket-compiler module needs; built in `iree-build/host-aarch64`. [`rocket-runtime/rust`](../rocket-runtime/rust) holds the Rust bindings (`rocket-runtime-sys`, `rocket-runtime`) as a separate Cargo workspace. |
 | [`debian`](../debian) | Packaging for one source, four binaries: `rocket-compiler`, `libiree-rocket-runtime314`, `libiree-rocket-runtime-dev`, `iree-rocket-tools`. |
-| [`kernel-patches`](../kernel-patches) | The three out-of-tree `accel/rocket` changes every measurement assumes (PPU IRQ status checks, NPU clock, reset before IOMMU detach) and how to rebuild the module. |
+| [`kernel-patches`](../kernel-patches) | The three out-of-tree `accel/rocket` changes every measurement assumes (PPU IRQ status checks, NPU clock, reset before IOMMU detach) and how to rebuild the module, one directory per kernel series; [`7.3/`](../kernel-patches/7.3) is the tracked one. |
 | [`tools`](../tools) | Python harnesses: ONNX import/export, the board regression gates, the whole-model survey, the precision-transition probe. |
 | `iree-build/iree-src` | `iree-org/iree` as a pinned git submodule. |
 | `iree-build` | CMake configuration used to build IREE with the Rocket driver/plugin. |
@@ -211,6 +211,20 @@ it on the CPU), any accepted candidate with no Rocket dispatch to account for it
 any CPU dispatch whose export name says it is running a convolution or a
 matmul. It cannot see an operation IREE fused into a larger element-wise
 dispatch, so a pass means "nothing observably left on the CPU", not a proof.
+
+For a quantized model the audit also says which candidates the model asked
+to run at int8 and which do not (`Precision: N candidate(s) asked for int8;
+M run at int8, K do not`, then one line per downgrade, and a line under each
+downgraded candidate). A candidate asks for int8 when it is an integer ONNX
+op (`QLinearConv`, `ConvInteger`, ...), when its activation is a
+`DequantizeLinear` result (a QDQ model, or a QOperator one the importer
+rewrote), or when `--quantize-ranges` quantized it; it runs at int8 when the
+planner's rung is an int8 one. A QDQ or integer op is matched by ONNX node
+name, or by file position in an import that kept none; our quantizer's
+requests need names. `--report-json` gives each candidate a
+`requested_precision` (`int8` or empty). `--strict-precision`, on either
+command, fails instead of building any downgrade. It is a report, not a
+fix: without the flag the module is byte-for-byte what it was.
 
 ### `--batch-matmul`: attention on the NPU, off by default
 

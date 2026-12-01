@@ -628,7 +628,7 @@ and the 1.17x above is **pre-P2**.
 survey's torchvision ViT-B/16 fp16 export (`tools/model_survey.py --arm npu
 --arm cpu --arm npu-ew`), not the September HuggingFace f32 import, so the
 absolute times are not comparable with the table above; the ratio is the
-point. orangepi on Armbian 7.3.6 with the three `kernel-patches/`, NPU at
+point. orangepi on Armbian 7.3.6 with the three `kernel-patches/7.3/`, NPU at
 600 MHz, governor `performance`, NPU IRQs on cpu6, medians of 7 with the
 first discarded, 0 NPU timeouts. (A run earlier the same day at 1442ae0, before
 #116 changed the int8 QDQ fusion, gave 187/171 and 363/348 ms: the same

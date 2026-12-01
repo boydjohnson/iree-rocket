@@ -313,7 +313,7 @@ planck already runs an out-of-tree `rocket.ko`. (When this was written it
 was `/lib/modules/7.1.0-edge-rockchip64/updates/rocket.ko`, built from
 `../linux/drivers/accel/rocket` plus the PPU_DONE patch; that kernel is
 gone. The board now runs Armbian `7.3.6-edge-rockchip64` with the three
-patches vendored in [`kernel-patches/`](../kernel-patches/README.md).) If a
+patches vendored in [`kernel-patches/7.3/`](../kernel-patches/7.3/README.md).) If a
 local uAPI extension is acceptable, the per-file memory constraint
 disappears:
 

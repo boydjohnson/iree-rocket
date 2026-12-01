@@ -68,7 +68,7 @@ Not packaged here, on purpose
     Users who run models on the NPU need to be in the render group.
 
   - The kernel side. The measured results need three patches to the rocket
-    module (kernel-patches/), and the 600 MHz NPU clock is a module option
+    module (kernel-patches/7.3/), and the 600 MHz NPU clock is a module option
     (options rocket rocket_npu_clk_hz=600000000) that only exists with patch
     081. Both belong in the kernel build (for Armbian, its kernel patch
     series), not in a userspace package. Stock modules still work, but

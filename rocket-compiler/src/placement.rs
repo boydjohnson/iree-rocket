@@ -299,6 +299,9 @@ pub struct Node {
     pub result_types: Vec<String>,
     /// Each result's ONNX tensor name, when the import recorded them.
     pub outputs: Vec<String>,
+    /// The op's file position, `path:line:col`, as a decision record prints
+    /// a location that has no ONNX node name; empty when it has none.
+    pub position: String,
 }
 
 /// Bytes in a `!torch.vtensor<[d0,d1,...],dtype>`; `None` for a symbolic
@@ -845,6 +848,7 @@ fn read_graph_under(
                     result_types.push(print_type(api, ty));
                 }
             }
+            let position = location_position(api, unsafe { (api.mlirOperationGetLocation)(op) });
             self.node_of.insert(op, self.graph.nodes.len());
             self.graph.nodes.push(Node {
                 name: names.into_iter().next().unwrap_or_default(),
@@ -852,6 +856,7 @@ fn read_graph_under(
                 operands,
                 result_types,
                 outputs: Vec::new(),
+                position,
             });
         }
     }
@@ -941,6 +946,39 @@ fn read_node_outputs(api: &MlirApi, module: MlirOperation) -> BTreeMap<String, V
 
 /// The first name a location carries: a `NameLoc`'s name, a fused
 /// location's first named member, a call site's callee.
+/// The first `path:line:col` in `loc`, or empty.
+fn location_position(api: &MlirApi, loc: MlirLocation) -> String {
+    unsafe {
+        if (api.mlirLocationIsAFileLineColRange)(loc) {
+            let file = (api.mlirIdentifierStr)((api.mlirLocationFileLineColRangeGetFilename)(loc))
+                .to_owned_string();
+            return format!(
+                "{file}:{}:{}",
+                (api.mlirLocationFileLineColRangeGetStartLine)(loc),
+                (api.mlirLocationFileLineColRangeGetStartColumn)(loc)
+            );
+        }
+        if (api.mlirLocationIsAName)(loc) {
+            return location_position(api, (api.mlirLocationNameGetChildLoc)(loc));
+        }
+        if (api.mlirLocationIsAFused)(loc) {
+            let count = (api.mlirLocationFusedGetNumLocations)(loc) as usize;
+            let mut members = vec![MlirLocation::null(); count];
+            (api.mlirLocationFusedGetLocations)(loc, members.as_mut_ptr());
+            for member in members {
+                let found = location_position(api, member);
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+        }
+        if (api.mlirLocationIsACallSite)(loc) {
+            return location_position(api, (api.mlirLocationCallSiteGetCallee)(loc));
+        }
+    }
+    String::new()
+}
+
 fn location_names(api: &MlirApi, loc: MlirLocation, out: &mut Vec<String>) {
     unsafe {
         if (api.mlirLocationIsAName)(loc) {
@@ -975,6 +1013,7 @@ mod tests {
             operands,
             result_types: vec!["!torch.vtensor<[1,8,4,4],f16>".to_string()],
             outputs: vec![format!("{name}_output_0")],
+            position: String::new(),
         };
         let nodes = vec![
             node("/a/Conv", "Conv", vec![Source::Input(0)]),

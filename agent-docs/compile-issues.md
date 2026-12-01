@@ -1,9 +1,10 @@
 # One-command int8 compile: the work (2026-11-30)
 
-Status: **issues 1-8 done** (`import_onnx.py --for-int8`,
+Status: **done** except issue 9 (images in the compiler), which stays
+deferred: issues 1-8 and 10 landed 2026-11-30 (`import_onnx.py --for-int8`,
 `rocket.source_onnx`, calibration as a library call, `compile --data-type
 int8 --calibration-file`, ranges reuse, calibration provenance, errors that
-say what to do); issues 9 and 10 remain. This document lists the work needed
+say what to do, the CI gate and the wheel's smoke test). This document lists the work needed
 to make int8 a flag on `compile` instead of a five-command recipe. It
 implements Tier 1 of [onnx-quantization-dx.md](onnx-quantization-dx.md).
 
@@ -323,6 +324,40 @@ that needs it.
   ([rocket-compiler wheel](../pip)) switches to the new command.
 - **Unit tests:** flag validation (issue 4), cache hit and miss (issue 6),
   stale-hash refusal (issue 2), file ordering (issue 5).
+
+**Done (2026-11-30).**
+
+- **CI gate.** `tools/check_int8_one_command.sh` runs in the `same model,
+  same bytes` job on a committed fixture, `tools/fixtures/determinism/int8/`
+  (tiny_cnn through `import_onnx.py --for-int8`: the `.mlir` and the
+  `pinned.onnx` its `rocket.source_onnx` names), with no options and with
+  `--quantize-classifier`. It fails unless the one-command ranges file and
+  module equal `calibrate` + `compile --quantize-ranges`'s byte for byte, at
+  least one conv is quantized, and a second compile reuses the ranges. A
+  wrapper that appended one byte to the one-command module made it fail
+  (`FAIL: the modules differ`). mnv2 and R50 are gated by hand rather than
+  in CI, since CI exports no real model: byte-identical in #212's check.
+- **Board** (orangepi, 2026-11-30, the P14 runtime): the one-command int8
+  NPU module and a `--no-offload --quantize-ranges` arm from its ranges
+  file, on the import's sample input. Argmax agrees across NPU, CPU and f32
+  ORT on both. NPU and CPU are not bit-exact: mnv2 differs by at most 1
+  output quantization step (240 of 1000 logits), R50 by at most 4 (465
+  equal, 420 one step). That is the int8 path's existing rounding (the NPU
+  rounds ties away from zero; the CPU arm's QDQ lowering rounds in float),
+  not this work: the modules are byte-identical to the five-command
+  recipe's.
+- **Docs.** Step 9 of onnx-to-numbers.md, the README and
+  `quantize_prepare.py`'s docstring landed with issues 4-5; `ci.md`
+  describes the new step.
+- **Wheel.** `pip/tests/smoke.sh`'s int8 stage is now
+  `rocket-quantize-prepare --synthetic-calibration` + `rocket-import-onnx
+  --for-int8` + one `compile --data-type int8 --calibration-file
+  --strict-offload`. It checks that the conv is quantized, that the
+  synthetic warning prints, that the ranges file is written, that a second
+  compile reuses it, and that `calibrate` writes the same file. Its
+  commands were run by hand with the repo's scripts; the wheel itself is
+  built from a nightly, so the packaged run waits for one.
+- **Unit tests** landed with each issue (149 at the end).
 
 ## Order
 

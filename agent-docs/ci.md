@@ -55,6 +55,18 @@ nightly's job.
   `transform.rocket.match.npu_section` (PR #149), and every nightly since
   2026-11-29 does. `--cpu` likewise needs `rocket.no_npu` (PR #151), and the
   driver refuses an older library.
+  The step `int8 in one command builds calibrate + compile's bytes` runs
+  `tools/check_int8_one_command.sh` on `tools/fixtures/determinism/int8/`
+  (tiny_cnn imported with `import_onnx.py --for-int8`; `make_tiny_cnn.py
+  --int8` regenerates it), with no options and with `--quantize-classifier`.
+  It writes 4 seeded calibration inputs, then fails unless `compile
+  --data-type int8 --calibration-file` writes the same ranges file and
+  `.vmfb`, byte for byte, as `calibrate` then `compile --quantize-ranges`,
+  quantizes at least one conv, reuses its ranges on a second compile
+  (agent-docs/compile-issues.md, issue 10), and `audit --strict-precision`
+  reports every candidate the quantizer asked for at int8 as running at int8. onnxruntime comes from pip, in a
+  venv. It needs the nightly's plugin to have `rocket-quantize-taps` (PR
+  #176).
   This workflow builds no IREE, so the job downloads `iree-compile-x86_64`
   from the latest successful nightly on `main` (`gh run download`, hence
   `permissions: actions: read`) and copies this commit's debug

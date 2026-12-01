@@ -257,6 +257,15 @@ pub struct CommonArgs {
     #[arg(long)]
     pub strict_offload: bool,
 
+    /// Fail unless every convolution and matmul candidate the model asks to
+    /// run at int8 is planned at an int8 rung. The model asks where a QDQ
+    /// graph feeds the candidate a `DequantizeLinear` (a model quantized
+    /// elsewhere, QOperator included), and wherever `--quantize-ranges`
+    /// quantized it. Without the flag, the audit lists each such downgrade
+    /// (`Precision: ...`) and the build goes on at fp16 or f32.
+    #[arg(long)]
+    pub strict_precision: bool,
+
     /// Fail the compile unless every ONNX node runs on its first-choice
     /// device: the one its `--place` rule names, or, for a node no rule
     /// places, the NPU when the NPU is in the device set. The default policy
@@ -397,6 +406,16 @@ pub struct QuantizeArgs {
     #[arg(long)]
     pub quantize_per_tensor: bool,
 
+    /// With `--quantize-ranges` or `--calibration-file`: also quantize MatMul
+    /// and Gemm the way ONNX Runtime's `quantize_static` does for a
+    /// transformer (QDQ, int8 activations and weights, per-channel weights,
+    /// op types MatMul and Gemm): an int8 Q/DQ pair on every activation input
+    /// and output, a constant weight per channel, a Gemm bias int32
+    /// (agent-docs/int8-matmul-plan.md). Convolutions keep uint8. Changes the
+    /// tap list, so `calibrate` takes it too.
+    #[arg(long)]
+    pub quantize_matmul: bool,
+
     /// With `--quantize-ranges`: leave this node float. `Op:ordinal` (`Conv:0`
     /// is the first Conv in the model) or the ONNX node name a
     /// `tools/import_onnx.py` import keeps. Repeatable.
@@ -414,9 +433,11 @@ pub struct QuantizeArgs {
 
     /// With `--data-type int8`: calibrate here instead of with `rocket-compiler
     /// calibrate`. Each FILE is a `.npy` holding one input of the model's
-    /// input shape or a stack of them along a leading batch dimension, or a
-    /// directory of them read in name order; files are read in the order
-    /// given. onnxruntime runs the ONNX model the import was made from
+    /// input shape or a stack of them along a leading batch dimension, an
+    /// `.npz` (`numpy.savez`) holding one such array per model input by name
+    /// (required for a model with several inputs, a transformer's
+    /// `input_ids` and `attention_mask`), or a directory of them read in name
+    /// order; files are read in the order given. onnxruntime runs the ONNX model the import was made from
     /// (`rocket.source_onnx`, which `tools/import_onnx.py` records, or
     /// `--onnx`), with the same `--quantize-*` and `--place` options as this
     /// compile, so the two cannot disagree. Loads onnxruntime; nothing else in
@@ -486,10 +507,12 @@ pub struct CalibrateArgs {
     #[arg(long)]
     pub onnx: PathBuf,
 
-    /// A directory of `.npy` files, read in name order. Each holds one input
-    /// of the model's input shape, or a stack of them along a leading batch
-    /// dimension when the model's batch is 1. The data type must be the
-    /// input's.
+    /// A directory of `.npy` or `.npz` files, read in name order. An `.npy`
+    /// holds one input of a single-input model's input shape, or a stack of
+    /// them along a leading batch dimension when the model's batch is 1; an
+    /// `.npz` (`numpy.savez`, not `savez_compressed`) holds one such array
+    /// per model input, by name, and arrays no input names are ignored. The
+    /// data types must be the inputs'.
     #[arg(long, value_name = "DIR")]
     pub calibration_inputs: PathBuf,
 
@@ -505,6 +528,10 @@ pub struct CalibrateArgs {
     /// Calibrate for `compile --quantize-classifier`.
     #[arg(long)]
     pub quantize_classifier: bool,
+
+    /// Calibrate for `compile --quantize-matmul`.
+    #[arg(long)]
+    pub quantize_matmul: bool,
 
     /// Calibrate for `compile --quantize-exclude=NODE`. Repeatable.
     #[arg(long, value_name = "NODE")]
