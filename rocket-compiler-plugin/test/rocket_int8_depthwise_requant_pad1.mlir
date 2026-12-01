@@ -198,3 +198,67 @@ util.func public @depthwise_pad1_other_fill_declines(%x: tensor<1x144x56x56xi8>,
   } -> tensor<1x144x56x56xi8>
   util.return %q : tensor<1x144x56x56xi8>
 }
+
+// ConvNeXt's depthwise: 7x7 stride 1 with pad 3, filled with the input's own
+// zero point (-2 here), which is a different value at every layer because
+// ConvNeXt's depthwise inputs are the residual stream, not a ReLU output. The
+// pad-3 target takes that fill as a runtime `input_zero_point`: the fold pass
+// marks the pad at any int8 fill and keeps the fill an outer constant, and the
+// action hands the dispatch the unpadded source and the fill.
+// CHECK-LABEL: util.func public @depthwise_7x7_pad3_zero_point
+// CHECK-NOT: tensor.pad
+// CHECK: flow.dispatch @rocket_dynamic_depthwise_int8_requant_pad3_executable::
+// The fill is the input zero point push constant, between the output scale
+// and the output zero point.
+// CHECK-SAME: %c7_i32, %c7_i32, %{{[a-z0-9_]+}}, %c-2_i32, %c-128_i32, %c0_i32,
+// The dispatch reads the 56x56 source, not a 62x62 copy.
+// CHECK-SAME: tensor<1x?x?x?xi8>{%c56, %c56, %c96}
+// CHECK-NOT: tensor.pad
+// CHECK: util.return
+
+util.func public @depthwise_7x7_pad3_zero_point(%x: tensor<1x96x56x56xi8>, %bias: tensor<96xi32>) -> tensor<1x96x56x56xi8> {
+  %fill = arith.constant -2 : i8
+  %x_zp = arith.constant -2 : i32
+  %w_zp = arith.constant 0 : i32
+  %weights = arith.constant dense<3> : tensor<96x7x7xi8>
+  %acc_scale = arith.constant 2.000000e-04 : f32
+  %out_scale = arith.constant 3.125000e-02 : f32
+  %zero = arith.constant 0.000000e+00 : f32
+  %max = arith.constant 2.550000e+02 : f32
+  %padded = tensor.pad %x low[0, 0, 3, 3] high[0, 0, 3, 3] {
+  ^bb0(%a: index, %b: index, %c: index, %d: index):
+    tensor.yield %fill : i8
+  } : tensor<1x96x56x56xi8> to tensor<1x96x62x62xi8>
+  %nhwc_empty = tensor.empty() : tensor<1x62x62x96xi8>
+  %nhwc = linalg.transpose ins(%padded : tensor<1x96x62x62xi8>) outs(%nhwc_empty : tensor<1x62x62x96xi8>) permutation = [0, 2, 3, 1]
+  %hwc_empty = tensor.empty() : tensor<7x7x96xi8>
+  %hwc = linalg.transpose ins(%weights : tensor<96x7x7xi8>) outs(%hwc_empty : tensor<7x7x96xi8>) permutation = [1, 2, 0]
+  %acc_empty = tensor.empty() : tensor<1x56x56x96xi32>
+  %acc_init = linalg.broadcast ins(%bias : tensor<96xi32>) outs(%acc_empty : tensor<1x56x56x96xi32>) dimensions = [0, 1, 2]
+  %acc = linalg.depthwise_conv_2d_nhwc_hwc_q {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>}
+      ins(%nhwc, %hwc, %x_zp, %w_zp : tensor<1x62x62x96xi8>, tensor<7x7x96xi8>, i32, i32)
+      outs(%acc_init : tensor<1x56x56x96xi32>) -> tensor<1x56x56x96xi32>
+  %nchw_empty = tensor.empty() : tensor<1x96x56x56xi32>
+  %nchw = linalg.transpose ins(%acc : tensor<1x56x56x96xi32>) outs(%nchw_empty : tensor<1x96x56x56xi32>) permutation = [0, 3, 1, 2]
+  %real_empty = tensor.empty() : tensor<1x96x56x56xf32>
+  %real = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel", "parallel", "parallel"]}
+      ins(%nchw : tensor<1x96x56x56xi32>) outs(%real_empty : tensor<1x96x56x56xf32>) {
+  ^bb0(%in: i32, %o: f32):
+    %f = arith.sitofp %in : i32 to f32
+    %s = arith.mulf %f, %acc_scale : f32
+    linalg.yield %s : f32
+  } -> tensor<1x96x56x56xf32>
+  %q_empty = tensor.empty() : tensor<1x96x56x56xi8>
+  %q = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel", "parallel", "parallel"]}
+      ins(%real : tensor<1x96x56x56xf32>) outs(%q_empty : tensor<1x96x56x56xi8>) {
+  ^bb0(%in: f32, %o: i8):
+    %d = arith.divf %in, %out_scale : f32
+    %r = math.roundeven %d : f32
+    %z = arith.addf %r, %zero : f32
+    %lo = arith.maximumf %z, %zero : f32
+    %hi = arith.minimumf %lo, %max : f32
+    %n = arith.fptoui %hi : f32 to i8
+    linalg.yield %n : i8
+  } -> tensor<1x96x56x56xi8>
+  util.return %q : tensor<1x96x56x56xi8>
+}

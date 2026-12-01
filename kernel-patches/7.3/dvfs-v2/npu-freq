@@ -1,0 +1,101 @@
+#!/usr/bin/python3 -I
+"""npu-freq: pin or release the RK3588 NPU devfreq rate, and read the CRU witness.
+
+  npu-freq                 show devfreq state + CRU selector
+  npu-freq <hz>            pin: min_freq = max_freq = <hz> (must be an OPP)
+  npu-freq auto            release: min = lowest OPP, max = highest OPP
+  npu-freq cru             CRU only
+  npu-freq bench-setup     CPU governors -> performance, NPU IRQs -> cpu6
+                           (what a reboot undoes; see agent-docs/board-setup.md)
+
+CRU witness (TF-A rk3588_clk.c clk_npu_set_rate, CRU base 0xfd7c0000):
+CLKSEL_CON74 bit 0 = 1 -> clk_npu on the PVTPLL (300-1000 MHz OPPs),
+0 -> on GPLL, divided by CLKSEL_CON73 (the 200 MHz boot rate).
+devfreq cur_freq is only the driver's last request; a rate the firmware
+refuses is not reported back, so this register is what says what happened.
+Only the CRU is read: never the NPU GRF, which sits inside the power islands.
+"""
+import mmap
+import os
+import sys
+
+DEV = "/sys/class/devfreq/fdab0000.npu"
+CRU_BASE = 0xFD7C0000
+CLKSEL = lambda n: 0x300 + 4 * n
+
+
+def rd(name):
+    with open(os.path.join(DEV, name)) as f:
+        return f.read().strip()
+
+
+def wr(name, val):
+    with open(os.path.join(DEV, name), "w") as f:
+        f.write(str(val))
+
+
+def cru():
+    fd = os.open("/dev/mem", os.O_RDONLY | os.O_SYNC)
+    try:
+        m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ, offset=CRU_BASE)
+        get = lambda off: int.from_bytes(m[off:off + 4], "little")
+        c73, c74 = get(CLKSEL(73)), get(CLKSEL(74))
+        m.close()
+    finally:
+        os.close(fd)
+    src = "PVTPLL" if c74 & 1 else "GPLL"
+    return f"CLKSEL_CON73=0x{c73:08x} CLKSEL_CON74=0x{c74:08x} -> clk_npu on {src}"
+
+
+def show():
+    for k in ("governor", "cur_freq", "min_freq", "max_freq"):
+        print(f"{k}: {rd(k)}")
+    print(cru())
+
+
+def bench_setup():
+    import glob
+    for p in sorted(glob.glob("/sys/devices/system/cpu/cpufreq/policy*/scaling_governor")):
+        with open(p, "w") as f:
+            f.write("performance")
+        print(p, "-> performance")
+    with open("/proc/interrupts") as f:
+        for line in f:
+            if ".npu" in line:
+                irq = line.split(":", 1)[0].strip()
+                with open(f"/proc/irq/{irq}/smp_affinity_list", "w") as g:
+                    g.write("6")
+                print(f"irq {irq} ({line.split()[-1]}) -> cpu6")
+
+
+def main(argv):
+    opps = sorted(int(x) for x in rd("available_frequencies").split())
+    if len(argv) == 1:
+        return show()
+    arg = argv[1]
+    if arg == "cru":
+        return print(cru())
+    if arg == "bench-setup":
+        return bench_setup()
+    if arg == "auto":
+        lo, hi = opps[0], opps[-1]
+    else:
+        try:
+            hz = int(arg)
+        except ValueError:
+            sys.exit(__doc__)
+        if hz not in opps:
+            sys.exit(f"{hz} is not an OPP: {opps}")
+        lo = hi = hz
+    # Order the writes so min never exceeds max in between.
+    if lo > int(rd("max_freq")):
+        wr("max_freq", hi)
+        wr("min_freq", lo)
+    else:
+        wr("min_freq", lo)
+        wr("max_freq", hi)
+    show()
+
+
+if __name__ == "__main__":
+    main(sys.argv)

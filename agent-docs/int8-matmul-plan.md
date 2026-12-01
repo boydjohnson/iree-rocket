@@ -367,10 +367,48 @@ Two kinds, from the int8 compile's placement report:
   **accumulator** form -- the one ConvNeXt's convs take, i8 into i32 with
   the dequantize and LayerNorm after it on the CPU -- fails at 5x5 and 7x7
   (most of the output never written) while 3x3 through the same probe is
-  exact. Not admitted. Two ways on: find the accumulator fault (the CNA
-  side is what changes with the kernel; the DPU program is the same), or
-  give the depthwise output a calibrated Q so it takes the requantized
-  form, at some accuracy cost to gate.
+  exact. Not admitted. Debugged on the board (the probe's doc has the
+  full sweep): at 7x7 every task writes only its first 16 output pixels
+  whenever the DPU output is wider than int8 -- int16, fp16, int32 and fp32
+  alike, values correct -- and no CBUF split, feature-grain count, output
+  geometry, bypass or settle time moves it. No setting tried gets an int32
+  accumulator out of int8 depthwise above 3x3. The quantizer already
+  gives every conv a calibrated output Q (a requant epilogue follows the
+  i32 conv), so the requantized form only needed claiming: a 7x7 twin of
+  the 3x3 requant depthwise matcher and an `Int8Requant` 7x7 stride-1
+  admission entry to 768 channels. All 18 now run on the NPU (CPU
+  candidates 18 -> 0). Board, 1 GHz, 2000 images, three interleaved
+  rounds:
+
+  | arm | patchify only | + 7x7 depthwise | top-1 / top-5 |
+  |---|---|---|---|
+  | int8 | 71.5-73.6 ms | 74.3-75.1 ms | 82.15 / 95.95 -> 82.50 / 95.80 |
+  | int8 + matmul | 56.3-59.5 ms | 57.5-58.5 ms | 82.10 / 95.80 -> 81.65 / 95.80 |
+
+  Accurate, but no faster: the pad 3 (filled with the input zero point)
+  that fused into the CPU conv is now a CPU dispatch of its own in front
+  of each NPU one.
+
+  **Pad-3 fold.** `rocket-fold-conv-pad` now marks a 7x7 stride-1 NHWC
+  depthwise at pad 3 at *any* int8 fill, and a new pad-3 target takes the
+  fill as a runtime `input_zero_point` push constant (every ConvNeXt layer
+  has its own; the pad1 targets bake -128). A DAG template can pin a pad
+  region's constant but not bind it, so the matcher leaves the pad out of
+  its template and the action reads the source and the fill off the pad.
+  The CNA pad is exact on the board at fills -2, 37, -128 and 0
+  (`depthwise_7x7_int8_probe_hw`, `ROCKET_DW_PAD=3`), and ConvNeXt's logits
+  are bit-identical with and without the fold. CPU dispatch sites 130 ->
+  115.
+
+  | arm | depthwise on CPU | NPU, CPU pad | NPU + pad fold |
+  |---|---|---|---|
+  | int8 | 72.6-73.8 ms | 74.5-74.6 ms | 72.7-73.4 ms |
+  | int8 + matmul | 55.9-56.0 ms | 57.5-58.3 ms | 54.8-56.1 ms |
+
+  So the 18 depthwise convs break even on the NPU: on four A76 cores the
+  CPU's 7x7 depthwise was already about as cheap as an NPU dispatch plus
+  its layout traffic. What is left between them is the CPU LayerNorm each
+  feeds, which keeps every depthwise edge from chaining NPU-to-NPU.
 
 Board, NPU 1 GHz, real calibration, 2000 ImageNet images, medians of three
 interleaved rounds:
