@@ -220,21 +220,42 @@ the f32 BERT import.
 
 ### Phase 2 results (2026-11-30)
 
-**Board** (orangepi, NPU at **1 GHz** through the new devfreq driver,
-governor `performance`, CPU governor `performance`, NPU IRQs on cpu6; the P14
-lever-6 runtime). BERT-base at 128, `iree-benchmark-module`, three
+**Board, nightly compiler and runtime** (2026-12-01: run 46549009126 at
+`9f82e7a`, which includes #215; its `rocket-compiler` and the board's
+`libiree-rocket-runtime314` `.deb` from the same run). orangepi, NPU at
+**1 GHz** (devfreq, governor `performance`), CPU governor `performance`,
+NPU IRQs on cpu6. BERT-base at 128, `iree-rocket-benchmark-module`, three
 interleaved rounds of 6 repetitions, medians:
 
 | arm | ms |
 |---|---|
-| one command (`--data-type int8 --quantize-matmul --calibration-file`) | 51.2-51.5 |
-| ORT's `bert_qdq_128.onnx`, same compiler | 50.8-51.3 |
-| f32 import (fp16 on the NPU) | 96.2-96.4 |
+| one command (`--data-type int8 --quantize-matmul --calibration-file`) | 51.7-52.0 |
+| ORT's `bert_qdq_128.onnx`, same compiler | 51.0-51.4 |
+| f32 import (fp16 on the NPU) | 95.2-96.1 |
+| `bq_static.mlir` (#215's own QDQ BERT import), same compiler | **37.9-38.4** |
 
-The one-command module's output is bit-identical to ORT's build's on this
-kernel too. These 51 ms are not comparable with the 48.0 ms of #211: that
-was 600 MHz with a newer runtime (the board's runtime here predates #205 to
-#217), so what 1 GHz buys is not measured here.
+The one-command module's output is bit-identical to ORT's build's on all
+three token sets (the P14 lever-6 runtime, a day older, gave the same
+51 ms).
+
+**The registry export misses the BERT levers.** `tools/export_onnx.py
+bert_base` constant-folds with onnxruntime, whose `MatMulAddFusion` turns
+FFN up and FFN down into `Reshape -> Gemm (bias inside) -> Reshape`: 24 of
+the 96 projections. #215's `FoldGeluEpilogue` matches `MatMul -> Add(bias)
+-> GELU`, so on this export FFN up's GELU stays on the CPU (no
+`rocket_dynamic_int8_requant_gelu_executable` in the module) and FFN up and
+FFN down are not chained on the NPU. `bq_static.mlir` comes from a
+different export (MatMul + Add throughout, a symbolic sequence length
+pinned), which is what every P14 lever was measured on: there the same
+nightly builds the GELU executable and runs in 38 ms. The ~14 ms gap is
+more than lever 2b's 8 ms, so other folds likely key on the MatMul + Add
+form too. Either the export should stop fusing (no `MatMulAddFusion`) or
+the folds should read the Gemm form; the second also covers ORT-optimized
+models from elsewhere. Open.
+
+1 GHz against 600 MHz on `bq_static`: 38 ms against #215's 40.0 ms. BERT at
+128 is mostly CPU time and driver host time
+(agent-docs/qdq-bert-profile.md), so the clock moves it little.
 
 **Accuracy: SST-2.** `tools/accuracy_gate/sst2_gate.py` scores
 `textattack/bert-base-uncased-SST-2` (`tools/export_onnx.py
