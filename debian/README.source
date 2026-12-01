@@ -67,11 +67,11 @@ Not packaged here, on purpose
     render, mode 0660 (50-udev-default.rules), so no udev rule is shipped.
     Users who run models on the NPU need to be in the render group.
 
-  - The kernel side. The measured results need three patches to the rocket
-    module (kernel-patches/7.3/), and the 600 MHz NPU clock is a module option
-    (options rocket rocket_npu_clk_hz=600000000) that only exists with patch
-    081. Both belong in the kernel build (for Armbian, its kernel patch
-    series), not in a userspace package. Stock modules still work, but
+  - The kernel side. The measured results need seven patches to the rocket
+    module, a devicetree overlay with the NPU's operating points and a udev
+    rule that sets the devfreq governor (kernel-patches/7.3/). All of it
+    belongs in the kernel build and the board image (for Armbian, its kernel
+    patch series and user overlays), not in a userspace package. Stock modules still work, but
     pooling jobs are killed by the watchdog: see agent-docs/board-setup.md.
 
 The orig tarball

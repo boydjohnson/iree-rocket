@@ -1,4 +1,194 @@
-# RK3588 NPU DVFS (Igor Paunovic's v2 series), rebased onto Armbian 7.3.6
+# Kernel patches, 7.3 series — Armbian `7.3.6-edge-rockchip64`
+
+This directory is the 7.3 series this project tracks; see
+[`../README.md`](../README.md) for the layout. It holds the **patch set
+approved for v0.1.0**: Igor Paunovic's RK3588 NPU DVFS series (v2), rebased
+onto Armbian 7.3.6, plus this project's two fixes. The release was measured
+on it, with the NPU at 1 GHz.
+
+The board needs all of it: seven patches to the `rocket` module, a
+devicetree overlay with the NPU's operating points, and a udev rule that
+sets the devfreq governor. None of the patches is upstream. On a stock
+module the stack does not merely run slower: every pooling job is killed by
+the watchdog, so most models fail outright. If you are bringing up a board,
+read [`agent-docs/board-setup.md`](../../agent-docs/board-setup.md)
+alongside this.
+
+> ### Until 2026-12-01 this directory held a three-patch set
+>
+> `0001` (PPU completion), `081` (the NPU clock as a module parameter, up to
+> 600 MHz) and `088` (reset before IOMMU detach). Every result in this
+> repository dated before the 0.1.0 release survey was measured on it. Two of
+> the three are here unchanged: `0006` is the old `0001` and `0007` is the
+> old `088`, hand-merged with one devfreq call. `081` is replaced by devfreq
+> (`0003`-`0005` and the overlay); **do not stack the two**, because both
+> drive `clk_npu`, and devfreq requires that nothing sets the rate behind
+> the OPP core's back. The old files are at tag
+> [`v0.1.0-rc2`](https://github.com/boydjohnson/iree-rocket/tree/v0.1.0-rc2/kernel-patches/7.3).
+
+## What is here
+
+| File | What it is | Without it |
+|---|---|---|
+| `0001`-`0005` | Igor Paunovic's DVFS series: stable core numbering, clock-rate restore, devfreq, and a devfreq cooling device | The NPU stays at its 200 MHz boot rate. Outputs are bit-identical at every clock; ResNet50 fp16 runs about 2x slower |
+| `0006-…PPU-status-checks…` | Unconditional PPU completion (this project) | Armbian's module arms only the DPU interrupts, so **every pooling job is watchdog-killed at ~500 ms**. A single-tile pool still returns the right answer; a tiled one does not, because only its first task runs before the kill |
+| `0007-…reset-the-NPU-before-detaching…` | Reset before IOMMU detach (Greg Tomko) | A job timeout detaches the IOMMU group while the core is still mid-DMA, the `rk_iommu` stall handshake times out, and in-flight DMA can land in pages the kernel has already reused -- observed as page-table corruption in the submitting process after a burst of timeouts |
+| [`rocket-npu-dvfs.dts`](rocket-npu-dvfs.dts) | The OPP table (200 MHz to 1 GHz, nine OPPs, voltage coupled) and NPU passive cooling, as an Armbian user overlay | The driver registers no devfreq and the NPU stays at 200 MHz |
+| [`70-rocket-npu-devfreq.rules`](70-rocket-npu-devfreq.rules) | udev rule: the `performance` governor at boot | The driver's default `simple_ondemand` samples every 50 ms, too slowly for 10-50 ms inferences |
+| [`npu-freq`](npu-freq) | Root helper: pin or release the OPP, set the governor, read the CRU witness, `bench-setup` | The udev rule calls it; nothing else needs it |
+| [`opp-sweep.sh`](opp-sweep.sh), [`thermal-soak.sh`](thermal-soak.sh) | The measurement scripts behind the tables below | -- |
+
+### Where each patch comes from
+
+Source: `[PATCH v2 00/11] accel/rocket: DVFS for the RK3588 NPU`,
+Igor Paunovic, 2026-09-22, Message-ID
+`<20260922080114.44662-1-royalnet026@gmail.com>`
+([LWN](https://lwn.net/Articles/1096057/)). It is the latest version on
+linux-rockchip as of 2026-11-30. It is written against drm-misc-next `8ef59ee79407`
+and applies there cleanly. lore.kernel.org and patchwork.freedesktop.org
+sit behind an anti-bot wall. The messages came from the list's monthly mbox,
+`lists.infradead.org/pipermail/linux-rockchip/2026-September.txt.gz`, and
+the base files came from `raw.githubusercontent.com/torvalds/linux/8ef59ee7…`.
+
+| File | Upstream patch | Notes |
+|---|---|---|
+| — | v2 01/11 search every core slot when a core is removed | already in Armbian 7.3.6 |
+| `0001-…number-the-cores…` | v2 02/11 | conflict with RK3576 `soc` match data: kept both |
+| `0002-…keep-core-slots-stable…` | v2 04/11 | 3-way merge, clean |
+| — | v2 03/11 search every core slot when looking up a scheduler | already in Armbian 7.3.6 |
+| — | v2 05/11 request the core clocks by name | equivalent already in Armbian (RK3576 series 01, with CBUF clocks) |
+| — | v2 06/11 dt-bindings | not needed for a module build |
+| `rocket-npu-dvfs.dts` | v2 07/11 + 11/11 | the OPP table and NPU passive cooling, as an Armbian user overlay |
+| `0003-…restore-the-NPU-clock-boot-rate…` | v2 08/11 | clean |
+| `0004-…add-devfreq-support` | v2 09/11 | `record_idle` moved under `job_lock` inside Armbian's `rocket_job_next_locked` IRQ path |
+| `0005-…register-a-devfreq-cooling-device` | v2 10/11 | clean |
+| `0006-…PPU-status-checks…` | this project's PPU change (the old `0001`) | unchanged |
+| `0007-…reset-the-NPU-before-detaching…` | Greg Tomko's `088` | hand-merged: the reset path now also calls `rocket_devfreq_record_idle` |
+
+**`0006`, PPU completion.** Two hunks, five lines: `rocket_job_hw_submit`
+unmasks and clears `PPU_0`/`PPU_1` alongside `DPU_0`/`DPU_1`, and
+`rocket_job_irq_handler` accepts those bits in its raw-status check instead
+of returning `IRQ_NONE`. It is unconditional -- every job arms both blocks --
+which is what this stack needs, because a standalone PPU-flying pooling job
+(`PPU_RDMA -> PPU`, bypassing CNA/CORE/DPU entirely; see `iree-rocket-hal`'s
+`build_pooling_regcmd`) raises only the PPU's own completion interrupt. It
+was written against `drm-misc-next` and rebased onto Armbian, whose RK3576
+series puts a `task_con_16bit` branch right after the submit hunk.
+
+**Do not substitute `093`.** [`gregordinary/patches`](https://github.com/gregordinary/patches)
+also carries `093-rocket-drv-ppu-completion.patch`. That is the
+**flag-gated** variant: it retires a job on the PPU only when userspace sets
+`DRM_ROCKET_JOB_PPU_DONE`, and this stack never sets that flag. Taking `093`
+in place of `0006` leaves pooling exactly as broken as stock.
+
+**`0007`, reset before detach.** Moves `iommu_detach_group` to *after*
+`rocket_core_reset` and under `job_lock`, so a wedged core is reset before its
+IOMMU is touched, and the detach that follows forces a clean re-attach of the
+page-table base the reset wiped. The userspace half of the same defect -- a
+dense feature DMA reading past the end of its input -- is already fixed in
+`rocket-core` (`ConvPlan::dense_input_read_bytes`); this is the kernel half
+that keeps a timeout from corrupting memory.
+
+## Applying and building
+
+Against a stock Armbian `7.3.6-edge-rockchip64` kernel source tree, apply
+all seven with plain `git apply` from the kernel root, or `git apply -p4`
+inside `drivers/accel/rocket/`:
+
+```sh
+for p in /path/to/kernel-patches/7.3/0*.patch; do
+  git apply --check "$p" && git apply "$p" || { echo "FAILED: $p"; break; }
+done
+```
+
+Building out of tree, as the board does, means copying `drivers/accel/rocket/`
+from a source tree **of the running kernel's version** into a directory of its
+own, applying the patches there with `git apply -p4`, and building against
+that kernel's headers from Armbian's `linux-headers-edge-rockchip64` package:
+
+```sh
+make -C /lib/modules/$(uname -r)/build M=$PWD W=1 modules
+```
+
+The build is clean with `W=1`. The module has 61 FUNC symbols and no module
+parameters. Armbian's `7.3.6-edge-rockchip64` config already has
+`PM_DEVFREQ=y`, `DEVFREQ_GOV_SIMPLE_ONDEMAND=y`, `DEVFREQ_THERMAL=y` and
+`PM_OPP=y`. The `userspace` and `performance` governors are modules (`=m`).
+
+## The devicetree overlay
+
+Without an `operating-points-v2` table the driver registers no devfreq and
+the NPU stays at the 200 MHz boot rate.
+
+```sh
+dtc -@ -I dts -O dtb -o rocket-npu-dvfs.dtbo rocket-npu-dvfs.dts
+sudo mkdir -p /boot/overlay-user && sudo cp rocket-npu-dvfs.dtbo /boot/overlay-user/
+# armbianEnv.txt: user_overlays=rocket-npu-dvfs
+```
+
+`fdtoverlay` onto `rk3588-orangepi-5-max.dtb` was checked: the table is on all three cores,
+`#cooling-cells` is on `rknn_core_0` and `map0` points at it. On this board,
+`npu-supply` and `sram-supply` are the same regulator (`vdd_npu_s0`).
+
+## Installing
+
+If the board ran the old three-patch module, first remove `rocket_npu_clk_hz`
+from `/etc/modprobe.d/` (the board had it in `rocket-clk.conf`); this module
+has no such parameter. Then:
+
+```sh
+sudo install -m 644 rocket.ko /lib/modules/$(uname -r)/updates/rocket.ko
+sudo depmod -a
+sudo install -m 0755 npu-freq /usr/local/sbin/npu-freq
+sudo install -m 0644 70-rocket-npu-devfreq.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+sudo reboot
+```
+
+`updates/` only wins over `kernel/drivers/` after `depmod -a`, so a `.ko`
+dropped there without it is inert. The initramfs does not carry `rocket.ko`,
+so nothing needs regenerating.
+
+**Reboot rather than `modprobe -r rocket`.** Unloading `rocket` also unloads
+`drm_shmem_helper`, and on a kernel already tainted by NPU-timeout IOMMU
+warnings -- exactly the state a stock module leaves behind -- reloading that
+helper has failed BTF validation (`BTF: -22`), after which `rocket` would not
+load at all. A reboot is the reliable reload.
+
+### The governor: `performance`, set at boot
+
+The driver registers the device with `simple_ondemand`, and there is no module
+parameter to change that. [`70-rocket-npu-devfreq.rules`](70-rocket-npu-devfreq.rules)
+switches the device to `performance` on every `add` uevent: at boot, and again
+whenever `rocket.ko` is reloaded. It does this through `npu-freq governor performance`. That
+command waits until the device's governor reads back before writing, because the
+uevent fires before `devfreq_add_device()` has started the default governor.
+The kernel loads `governor_performance` (`=m`) on its own.
+
+`performance` holds max_freq, which is 1 GHz requested and about 850 MHz delivered,
+and keeps all three cores runtime-active, so they are never power-gated. To
+switch back for a session, run `sudo npu-freq governor simple_ondemand`. To
+switch back for good, delete the rule. `simple_ondemand` samples every 50 ms;
+our inferences are 10-50 ms bursts, so pin with `sudo npu-freq <hz>` for
+benchmarks if you use it.
+
+Verified on the board on 2026-12-01 by a reboot. Without any manual step since
+boot, the governor read `performance` and `governor_performance` was
+auto-loaded. Devfreq logged one transition (200 MHz to 1 GHz), and the CRU
+showed clk_npu on the PVTPLL.
+
+## Checking the module
+
+```sh
+sudo npu-freq        # devfreq state (governor, cur/min/max_freq) and the CRU selector
+cat /sys/class/devfreq/fdab0000.npu/available_frequencies   # nine OPPs
+```
+
+Expect the governor `performance` and the CRU selector on the PVTPLL.
+**Trust the CRU, not `cur_freq`:** a rate the firmware refuses is silent, and
+`clk_set_rate` still reports success (see *Untested here*).
+
+### The module on the board
 
 **Status (2026-11-30): installed on the board (`updates/rocket.ko` sha256
 `e4b8f4d0…`, overlay via `user_overlays=rocket-npu-dvfs`).**
@@ -9,13 +199,15 @@
   outputs from the old 600 MHz module.
 - The governor can boost to 1 GHz without hanging the board.
 
-Tools: [`npu-freq`](npu-freq) is a root helper, installed on the board as
-`/usr/local/sbin/npu-freq` with a NOPASSWD sudoers line. It pins or releases
-the OPP, reads the CRU witness, and `bench-setup` restores the CPU governor and
-IRQ placement after a reboot. [`opp-sweep.sh`](opp-sweep.sh) is the pinned
-sweep behind the first table below; `VIA200=1` resets to 200 MHz before each step.
+A rebuild's sha256 never matches the installed module's, even when the code
+is the same: the build directory's path is baked into the debug info, and
+the build-id is a hash over all of it. Compare code, not files: `readelf -sW`
+FUNC sizes, or every non-`.debug*` section with
+`objcopy -O binary --only-section=<s>`.
 
-### Measured 2026-11-30
+## Measurements
+
+### OPPs, 2026-11-30
 
 Setup: CPUs on `performance`, NPU IRQs on cpu6, `--task_topology_cpu_ids=4,5,6,7`,
 fp16.
@@ -24,15 +216,15 @@ fp16.
 rate from 300 to 1000 MHz moved `CLKSEL_CON74` to the PVTPLL. Timing fell
 monotonically, and every output was byte-identical to the 11-25 reference.
 
-Loop method (`--benchmark_min_time=3s`, `survey-2026-11-25-iree-3.14` vmfbs):
+Loop method (`--benchmark_min_time=3s`, `survey-2026-11-25-iree-3.14` vmfbs;
+[`opp-sweep.sh`](opp-sweep.sh), `VIA200=1` resets to 200 MHz before each step):
 
 | MHz | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900 | 1000 |
 |---|---|---|---|---|---|---|---|---|---|
 | ResNet50 ms | 104 | 75.2 | 66.5 | 59.6 | 55.8 | 53.8 | 51.6 | 50.8 | 50.3 |
 | MobileNetV2 ms | 22.1 | 15.5 | 13.2 | 11.6 | 10.4 | 10.1 | 9.48 | 9.22 | 8.97 |
 
-Above 600 MHz the returns diminish: host time dominates, as
-[npu-clock-lever-600mhz] found at 600.
+Above 600 MHz the returns diminish: host time dominates.
 
 Survey method (`model_survey.py`: `--benchmark_min_time=1x`, warm-up
 dropped, median of 21) on the `survey-2026-11-27-main` vmfbs, against that
@@ -51,43 +243,7 @@ a ring oscillator. (b) A fixed cost per job. The job path's only additions
 are spinlock-guarded busy/idle stamps. To tell them apart, test an overlay
 that runs every OPP at 850 mV; failing that, run old against new module.
 
-`simple_ondemand` has not been measured under the survey method. Note that
-the `performance` devfreq governor parks the NPU at max_freq, which also
-holds all three cores runtime-active (no power gating) for as long as it is set.
-
-Source: `[PATCH v2 00/11] accel/rocket: DVFS for the RK3588 NPU`,
-Igor Paunovic, 2026-09-22, Message-ID
-`<20260922080114.44662-1-royalnet026@gmail.com>`
-([LWN](https://lwn.net/Articles/1096057/)). It is the latest version on
-linux-rockchip as of 2026-11-30. It is written against drm-misc-next `8ef59ee79407`
-and applies there cleanly. lore.kernel.org and patchwork.freedesktop.org
-sit behind an anti-bot wall. The messages came from the list's monthly mbox,
-`lists.infradead.org/pipermail/linux-rockchip/2026-September.txt.gz`, and
-the base files came from `raw.githubusercontent.com/torvalds/linux/8ef59ee7…`.
-
-This directory **replaces `081`**, the module-parameter clock lever, with
-devfreq. Do not stack the two: both drive `clk_npu`, and devfreq requires
-that nothing sets the rate behind the OPP core's back.
-
-| File | Upstream patch | Notes |
-|---|---|---|
-| — | v2 01/11 search every core slot when a core is removed | already in Armbian 7.3.6 |
-| `0001-…number-the-cores…` | v2 02/11 | conflict with RK3576 `soc` match data: kept both |
-| `0002-…keep-core-slots-stable…` | v2 04/11 | 3-way merge, clean |
-| — | v2 03/11 search every core slot when looking up a scheduler | already in Armbian 7.3.6 |
-| — | v2 05/11 request the core clocks by name | equivalent already in Armbian (RK3576 series 01, with CBUF clocks) |
-| — | v2 06/11 dt-bindings | not needed for a module build |
-| `rocket-npu-dvfs.dts` | v2 07/11 + 11/11 | the OPP table and NPU passive cooling, as an Armbian user overlay |
-| `0003-…restore-the-NPU-clock-boot-rate…` | v2 08/11 | clean |
-| `0004-…add-devfreq-support` | v2 09/11 | `record_idle` moved under `job_lock` inside Armbian's `rocket_job_next_locked` IRQ path |
-| `0005-…register-a-devfreq-cooling-device` | v2 10/11 | clean |
-| `0006-…PPU-status-checks…` | this project's `../0001` | unchanged |
-| `0007-…reset-the-NPU-before-detaching…` | this project's `../088` | hand-merged: the reset path now also calls `rocket_devfreq_record_idle` |
-
-Apply all seven to a stock Armbian 7.3.6 `drivers/accel/rocket/` with plain
-`git apply` (from the kernel root) or `git apply -p4` (inside the driver dir).
-
-### Gates 2026-12-01
+### Gates, 2026-12-01
 
 **HAL hardware gate: pass.** `cargo nextest run -p iree-rocket-hal --release
 --run-ignored all` was built natively on the board from 512fe2f. It ran
@@ -127,8 +283,10 @@ the old module at 600 MHz:
 shared the board, and the CPU-heavy f32/ViT models swing with it. These are
 not module regressions; re-time them on an idle board. A first pass that overlapped
 another session's NPU benchmarks ran 10-65% slow everywhere and was discarded.
+The 0.1.0 release survey ([`agent-docs/release-survey-0.1.0.md`](../../agent-docs/release-survey-0.1.0.md))
+re-timed everything on an idle board with this module.
 
-### Thermal soak 2026-12-01: pass
+### Thermal soak, 2026-12-01: pass
 
 Setup: the boot default (`performance`, 1 GHz requested), CPUs on
 `performance`, NPU IRQs on cpu6, and an idle board. The load was
@@ -150,74 +308,83 @@ wide_resnet50_2 fp16 on the NPU, `--task_topology_cpu_ids=4,5,6,7`, run as
 The board's own cooling holds 1 GHz indefinitely at this ambient
 temperature, so the devfreq cooling map is a safety net and never engages. The
 soak did not cover a hot enclosure or a CPU-heavy load running beside it
-([board-thermal-cpu-arms]: long `--no-offload` runs reach 80-82 °C).
-
-## Build (on the board)
-
-```sh
-make -C /lib/modules/$(uname -r)/build M=$PWD W=1 modules
-```
-
-The build is clean with `W=1`. The module has 61 FUNC symbols and no module parameters.
-Armbian's `7.3.6-edge-rockchip64` config already has `PM_DEVFREQ=y`,
-`DEVFREQ_GOV_SIMPLE_ONDEMAND=y`, `DEVFREQ_THERMAL=y` and `PM_OPP=y`. The
-`userspace` and `performance` governors are modules (`=m`).
-
-## The devicetree half
-
-Without an `operating-points-v2` table the driver registers no devfreq and
-the NPU stays at the 200 MHz boot rate. With `081` gone, that is slower than
-the current board. Overlay:
-
-```sh
-dtc -@ -I dts -O dtb -o rocket-npu-dvfs.dtbo rocket-npu-dvfs.dts
-sudo mkdir -p /boot/overlay-user && sudo cp rocket-npu-dvfs.dtbo /boot/overlay-user/
-# armbianEnv.txt: user_overlays=rocket-npu-dvfs
-```
-
-`fdtoverlay` onto `rk3588-orangepi-5-max.dtb` was checked: the table is on all three cores,
-`#cooling-cells` is on `rknn_core_0` and `map0` points at it. On this board,
-`npu-supply` and `sram-supply` are the same regulator (`vdd_npu_s0`).
-
-## Install
-
-Remove `rocket_npu_clk_hz` from `/etc/modprobe.d/rocket-clk.conf`; the new module has no
-such parameter. Then follow `../README.md`: `updates/rocket.ko`, `depmod -a`,
-reboot.
-
-### Default governor: `performance`, set at boot
-
-The driver registers the device with `simple_ondemand`, and there is no module
-parameter to change that. [`70-rocket-npu-devfreq.rules`](70-rocket-npu-devfreq.rules)
-switches the device to `performance` on every `add` uevent: at boot, and again
-whenever `rocket.ko` is reloaded. It does this through `npu-freq governor performance`. That
-command waits until the device's governor reads back before writing, because the
-uevent fires before `devfreq_add_device()` has started the default governor.
-The kernel loads `governor_performance` (`=m`) on its own.
-
-```sh
-sudo install -m 0755 npu-freq /usr/local/sbin/npu-freq
-sudo install -m 0644 70-rocket-npu-devfreq.rules /etc/udev/rules.d/
-sudo udevadm control --reload
-```
-
-`performance` holds max_freq, which is 1 GHz requested and about 850 MHz delivered,
-and keeps all three cores runtime-active, so they are never power-gated. To
-switch back for a session, run `sudo npu-freq governor simple_ondemand`. To
-switch back for good, delete the rule.
-
-Verified on the board on 2026-12-01 by a reboot. Without any manual step since
-boot, the governor read `performance` and `governor_performance` was
-auto-loaded. Devfreq logged one transition (200 MHz to 1 GHz), and the CRU
-showed clk_npu on the PVTPLL.
+(long `--no-offload` CPU runs on this board reach 80-82 °C).
 
 ## Untested here
 
 - **The BL31 differs from the author's.** The author ran upstream TF-A v2.12 with
   `d2d6928641ba`, while this board boots Armbian's u-boot with Rockchip's BL31.
-  `081` proved that this BL31 takes 600 MHz on the SCMI clock. Nothing has
-  shown whether it takes 700-1000 MHz. A refused rate is **silent**: `clk_set_rate`
-  reports success. Check the CRU, not `cur_freq`. 900 MHz hard-locked
-  this board once, when the voltage was not coupled to the frequency. The OPP table now couples them.
-- `simple_ondemand` samples every 50 ms. Our inferences are 10-50 ms bursts, so
-  pin with `min_freq` for benchmarks.
+  `081` proved that this BL31 takes 600 MHz on the SCMI clock. Above that,
+  the OPP sweep shows the CRU on the PVTPLL and timing falling at every
+  step, but the delivered rate is not read back. A refused rate is
+  **silent**: `clk_set_rate` reports success. Check the CRU, not
+  `cur_freq`. 900 MHz hard-locked this board once, when the voltage was not
+  coupled to the frequency. The OPP table now couples them.
+- Only Armbian 7.3.6 was checked. The old three-patch set also applied to
+  7.3.5; this set has not been tried there.
+- `simple_ondemand` has not been measured under the survey method.
+
+## When Armbian bumps the kernel
+
+Each new Armbian kernel package installs a fresh `/lib/modules/<version>/`
+with **no `updates/`**, so the board silently boots the stock module again.
+The symptom is unmistakable: pooling dispatches take ~500 ms and the HAL
+refuses them at its hung-job floor, so MobileNetV2 fails while a model
+without NPU pooling (ViT-B/16) still runs. That is how 7.3.6 was found on
+2026-11-27.
+
+1. **Diff the stable tags for the driver.** Fetch each file under
+   `drivers/accel/rocket/` at both tags from
+   `https://raw.githubusercontent.com/gregkh/linux/<tag>/drivers/accel/rocket/<file>`
+   and diff them. git.kernel.org's anti-bot wall blocks scripted fetches, so
+   use the GitHub mirror. Check Armbian's
+   `patch/kernel/archive/rockchip64-<series>/rk3576-npu-*.patch` too: Armbian's
+   module is upstream *plus* that series, not pristine upstream.
+2. **Build an unpatched base** -- the previous unpatched driver tree plus
+   that stable delta -- against the new kernel's headers.
+3. **Confirm the base is stock.** The unpatched rebuild must match the
+   `rocket.ko` Armbian ships for the new kernel, function for function:
+   `readelf -sW` on both, compare every `FUNC` symbol's size. For 7.3.6 all
+   48 matched. A mismatch means the base is wrong; do not patch on top of it.
+4. **Apply the seven patches** with the loop above. If a patch stops
+   applying, rebase it and add a bracketed note recording the new kernel. A
+   stable bump within 7.3 updates the files here in place; a new series
+   (7.4) gets its own directory, as [`../README.md`](../README.md) describes.
+5. **Build the patched module.** When checking it against an earlier build,
+   compare sections or FUNC sizes, not sha256 (see above).
+6. **Install to `updates/`, `depmod -a`, reboot** -- as above, never
+   `modprobe -r`. The overlay and the udev rule survive a kernel bump.
+7. **Check it took**, above, then run a pooling model end to end on the NPU.
+
+What changed from 7.3.5 to 7.3.6, as a worked example: upstream stable made
+exactly two changes to `drivers/accel/rocket`, and Armbian's RK3576 series
+did not change. `rocket_gem.c` adds `#include <drm/drm_timeout.h>`, because
+`drm_timeout_abs_to_jiffies` moved out of `drm_utils.h` (which is why a
+7.3.5 driver directory no longer compiles against 7.3.6 headers), and
+`rocket_job.c` drops `drm_sched_fini(&core->sched);` from
+`rocket_job_init`'s `err_sched` error path.
+
+## Provenance, licence and upstream status
+
+The patches are **GPL-2.0**, as derivative works of Linux, and this
+repository's own Apache-2.0-with-LLVM-exception licence does not cover this
+directory. The overlay carries its own SPDX header, `GPL-2.0+ OR MIT`.
+
+Authorship as the files themselves declare it, which `git mailinfo` will
+confirm:
+
+| File | Author | Where it comes from |
+|---|---|---|
+| `0001`-`0005`, `rocket-npu-dvfs.dts` | **Igor Paunovic** | The v2 DVFS series on linux-rockchip (above), rebased onto Armbian 7.3.6 |
+| `0006` | this project's author | Patch 1 of a local series on top of `drm-misc-next`, rebased onto Armbian |
+| `0007` | **Greg Tomko** | [`gregordinary/patches`](https://github.com/gregordinary/patches), `rocket/088-rocket-drv-reset-before-iommu-detach.patch` (2026-07-31), rebased onto Armbian and hand-merged with the DVFS series |
+
+Each rebased file carries its author's original `From:`, `Date:`,
+`Subject:`, commit message and `Signed-off-by:`, with the rebase recorded as
+a bracketed note above the diff, so `git am` credits the right author.
+
+**None of the seven is upstream.** The DVFS series is posted to
+linux-rockchip (v2, 2026-09-22) and not merged; `0006` exists only on local branches of a `drm-misc-next` checkout;
+`0007` is out of tree. Getting the PPU change upstream, and the DVFS series
+merged, is the most useful thing anyone working on this driver could do for
+this project.
