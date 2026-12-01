@@ -10,7 +10,7 @@ Contents, in file order:
 
 - **P8**, the per-dispatch cost law. Closed as a verdict, 2026-11-25; the
   mechanism stands.
-- **Closed, narratives kept**: P2, P7, C15, P10, P12, P15, P13, P11, P14, whose full text
+- **Closed, narratives kept**: P2, P7, C15, P10, P12, P15, P13, P11, P14, P1, whose full text
   other files cite.
 - **Resolved**: everything else, newest first.
 - **Suggested order, as of 2026-11-27**: the old priority list, kept for its
@@ -656,8 +656,9 @@ subheadings and relative links; P13 moved 2026-11-30, verbatim apart from
 its header, its closing paragraph and relative links; P11 moved 2026-11-30,
 verbatim apart from its header and relative links; P14 moved 2026-11-30,
 with its header, opening paragraph and lever-2b row updated, a "Lever 2b,
-done" paragraph added, and relative links. Read each one's header for its
-outcome.
+done" paragraph added, and relative links; P1 moved 2026-11-30, verbatim
+apart from its header, one relative reference and a "Done 2026-11-30"
+section added. Read each one's header for its outcome.
 
 ---
 
@@ -2493,7 +2494,7 @@ rounds of five; the vmfbs are #196's. "N = 3" means
   than with the head on the CPU. The head's NPU time per step went from
   28.3 ms on one core to 9.9 ms over three, which is 311 MB at about
   31 GB/s aggregate (`ROCKET_PROFILE`). That is the 3.0x of
-  [P1](../ISSUES.md#p1-s3--one-fd-is-one-scheduler-entity-is-one-core), so three cores
+  P1 (below), so three cores
   did not saturate DRAM. The first call pays the windows once: about 55 ms
   to copy them and 98 ms to allocate them.
 - **Prefill** gains 27-41 ms, and SmolLM2 26 ms. BLIP's 16 x 30524 head is
@@ -2654,7 +2655,7 @@ The decisions:
   The HAL CTS and the conv and pooling e2e gates run at the default and have
   not been run at N = 3 since the split policy. A model that gains sets
   `ROCKET_NPU_CORES=3` (or `auto`) and needs nothing else now. Choosing N
-  without a knob is [P1](../ISSUES.md#p1-s3--one-fd-is-one-scheduler-entity-is-one-core)'s
+  without a knob is P1's (below; answered: `auto` is the default)
   and open-questions 3.2.2's question, not this entry's.
 - **M** needs nothing until a model with compute-heavy matmuls past 4096 rows
   is surveyed (see "Answered 2026-11-29" above).
@@ -2832,6 +2833,152 @@ under the `home` placement that is the default since 2026-11-30 (P11);
 is on; int8 attention on the NPU loses; and projections on the CPU's int8
 ukernel lose for every family (+2.2 to +6.7 ms per family). The A76 has no
 i8mm.
+
+---
+
+## P1 (S3) — CLOSED 2026-11-30 (`auto`, one context per NPU core, is the default core count: CTS and e2e gates byte-identical at 1 and 3, every model level or faster, siblings cost memory only where work fans out; M3 not built): one fd is one scheduler entity is one core
+
+`rocket-hal-driver` opens `/dev/accel/accel0` exactly once
+(`DEVICE_PATH` in `device.rs`'s `create`; since M2 below, context 0 is that
+fd and contexts 1..N are fresh opens) [verified], and `iree-rocket-hal`'s `submit_jobs` documents
+the intent as:
+
+> N *jobs* are independent work items the kernel scheduler can place on
+> different cores -- that is the only lever userspace has
+
+`perf/iova-and-multicore.md` §"Multicore: N fds for N cores, not a core-mask"
+[notes] says that specific thing does not work, and says it was measured as the
+first attempt:
+
+> The driver creates **one `drm_sched` per core** but **one scheduling *entity*
+> per fd**, and a DRM entity pins to one core while it has queued work. ... So
+> **one fd with many jobs serializes onto a single core.** A first probe that
+> submitted N jobs in one submit on one fd scaled 1.00 / 1.99 / 3.07x: it did
+> *not* spread across cores (that 3.07 was an artifact of job batching, not
+> multicore).
+>
+> **Driving N threads, each with its own fd/entity**, makes the kernel dispatch
+> across all 3 cores: measured **39.5 -> 84.3 -> 116.1 -> 120.9 jobs/s** at
+> 1/2/3/4 threads.
+
+So the doc comment on `submit_jobs` is wrong about the mechanism, and the
+`submit_jobs` entry point cannot deliver multicore however it is called. The
+lever is N file descriptors, one per worker thread.
+
+The notes add two constraints worth designing against: multicore only helps a
+**multi-tile** conv (a single-CBUF-pass conv is one job on one core), and it is
+**mutually exclusive with P2** — a cube must be one contiguous BO on one fd, so
+a cube-chained sequence is inherently single-fd. Pick per shape.
+
+Also worth knowing while you are there: each fd carries its own independent 4 GB
+IOVA window, so N fds also multiply addressable device memory.
+
+**Progress 2026-09-07** (`rocket-hal-driver/MULTICORE.md` §9-§11). The
+hardware term is measured: N opens scale 1 / 2.0 / 3.0x on three cores for
+both a conv and a matmul, and the fc host phases pipeline to 4.0x. The driver
+now has the N-context worker pool (`ROCKET_NPU_CORES`), placement per command
+buffer, the copy hop for the four direct-binding sites, a per-context weight
+cache and a device-global time-based depthwise dwell -- bit-exact at any N,
+gated on four models and the three e2e gates. It buys nothing yet: IREE
+orders command buffers on one device timeline and the two-device
+partitioning gives this device one dispatch per command buffer, so `overlap`
+is 0.0 % on ViT at N=3. Dispatch-level placement is therefore not the lever
+on these programs; the notes' "multicore only helps a multi-tile conv" above
+is exactly right, and the remaining work was M2, splitting one dispatch's
+CBUF tiles across contexts.
+
+**M2 landed the same day** (`MULTICORE.md` §12, 2026-09-07): a multi-tile
+conv or matmul fans its tiles out over sibling contexts (`ROCKET_FANOUT`, on
+whenever N > 1), bit-exact, with ViT 1.22x faster at four CPU cores and 1.34x
+at eight at `ROCKET_NPU_CORES=3`. The default stays N=1, because
+MobileNetV2's sub-millisecond dispatches gain only noise. (This M2 is
+`MULTICORE.md`'s, not this file's 200 MHz-clock M2; see the naming hazard
+under "Suggested order" in the archive.) The `submit_jobs` doc comment that said jobs spread
+across cores was corrected 2026-11-27: it now says jobs on one fd serialize
+and the lever is N fds. What is still open under P1 is kernel-side placement
+(M3, `MULTICORE.md` §7).
+
+**2026-11-30 (P11, above):** command buffers now stay on context 0
+by default (`ROCKET_PLACEMENT=home`), and only fanned-out work runs on the
+siblings; `ROCKET_PLACEMENT=round-robin` restores M1. Under round robin a
+sibling re-staged each dispatch's compiled weights every dispatch, which is
+what made N = 3 lose (QDQ BERT +9 ms, Qwen3 decode 690 ms). At home N = 3
+is level on BERT (53.5 vs 53.4 ms) and 1.13x on ViT, and the default core
+count stays 1 (the reasons are in P11's entry).
+
+**Done 2026-11-30: `auto` is the default core count.** The three things
+this entry's ranked row asked for were measured on orangepi, first on the
+600 MHz module and then on a devfreq `rocket.ko` that replaced it
+mid-task (`~/rocket-ko/armbian-ppu-088-dvfs-7.3.6`, NPU devfreq governor
+`performance`, `cur_freq` 1000 MHz). `MULTICORE.md` §13 has the
+1000 MHz tables; this is the record of both passes.
+
+- **Gates.** The HAL CTS passes at `ROCKET_NPU_CORES=1`, `3` and the new
+  default on both modules (buffer 20, command_buffer 37, core 28,
+  conv_schema_harness 10, queue 41, queue x50 with 0 failures; the
+  baseline's skips). The conv, pooling and matmul e2e gates
+  (`--skip-raw`; the raw half never goes through the pool) pass at 1 and 3
+  at 600 MHz, and at 1 and the default at 1000 MHz. Every Rocket output
+  file is byte-identical between the arms (234, 56 and 69 files), which is
+  atol = rtol = 0 across N for every case, the realistic-magnitude ones
+  included. At N = 3, 17 conv cases and all 17 matmul cases put work on a
+  sibling; pooling never fans out. The compile half used the
+  frosty-murdock relinked compiler (main at #213 plus #217) and its spec;
+  both arms ran the same `.vmfb`s, apart from embedded temp paths.
+- **Costs** (`~/p1-default/memrun.py`; device memory is the rise of
+  `/proc/meminfo` `Shmem`, since GEM pages are not mapped into the process
+  and peak RSS does not move). The four models with no fan-out
+  (MobileNetV2 fp16 and QDQ, QDQ BERT, ResNet50 fp16) pay at most 3 MiB
+  and 3 ms. The four with fan-out pay device memory and first-call fill,
+  about the same at both clocks: ViT +233 MiB and +57 ms, BLIP +730 and
+  +227, Qwen3 decode +754 and +409, prefill +1037 and +417 (one prefill
+  cold call took 2.6 s). The extra `open()`s cost 7 us.
+- **Steady state.** At 600 MHz, N = 1 against the default with the home
+  worker still pinned: MobileNetV2 fp16 9.21 -> 8.81 ms, BERT 39.8 -> 39.8,
+  ResNet50 42.8 -> 42.5, ViT 188 -> 163, decode 147 -> 85.9, prefill 709
+  -> 661, BLIP 740 -> 701. At 1000 MHz, with the final code: MobileNetV2
+  fp16 1.05x, BERT and ResNet50 level, ViT 1.12x, decode 1.72-1.80x,
+  prefill 1.11-1.16x, BLIP 1.03-1.05x.
+- **MobileNetV2 QDQ's loss was CPU pinning**, not multicore. At N > 1
+  `pin_worker` put worker 0 on cpu4, which IREE's
+  `--task_topology_cpu_ids=4,5,6,7` also uses, and under `home` worker 0
+  runs every unit. Pinned, the default averaged 8.70-9.29 ms against
+  8.09-8.27 at N = 1; with every worker floating it was 8.06-8.14. Now the
+  workers that run units under the placement (`Placement::busy_workers`,
+  1 under `Home`) float like a lone worker: 8.12 against 8.27 over 20
+  rounds at 1000 MHz, 15 of 20 runs in the low mode against 14.
+- **`ROCKET_WEIGHT_CACHE_MB` was not a cap.** Windows publish only after
+  their dispatch runs, so every split recorded before the first execute
+  passed `resident_or_room` against the same free room, and the overflow
+  was refused at publish and re-copied every call. An LLM head, already
+  split past one job's channels, never asked at all. Decode at a 512 MiB
+  budget took 281-283 ms against 148 at N = 1, on main as well. Fixed: an
+  admitted window reserves its room until published, bias blocks count
+  reservations, and both split paths ask through
+  `command_buffer::sibling_windows_fit`. At 768 / 512 / 256 MiB decode is
+  93 / 106 / 132 ms with 0 refusals, and device memory falls with the
+  budget. Outputs are byte-identical at every budget.
+
+The decision is option 3 in its simplest form: `ROCKET_NPU_CORES` unset is
+`auto` (`pool::parse_contexts`), and `1` restores the old default. No
+per-module policy is needed, because a module with nothing to fan out
+already pays nothing; memory is capped by `ROCKET_WEIGHT_CACHE_MB`. A
+single-shot LLM run pays more on its first call than three contexts save
+on it (409 ms against 66 per decode step). Serving and generation loops
+do not.
+
+Left under P1: nothing but M3 (`MULTICORE.md` §7), which now has a
+measured reason (the sibling memory and the first-call fill above) and
+stays optional because it forks the uAPI. Noticed on the way, not
+pursued: at a devfreq-reported 1000 MHz the N = 1 times are only 1-5%
+faster than at 600 MHz and NPU waits fell 2-10%, against ResNet50's 2.3x
+from 200 -> 600 MHz.
+
+Artifacts: board `~/p1-default/` (`cts.sh`, `cost.sh`/`cost2.sh`,
+`ab.sh`, `gate.sh`, `run1000.sh`/`run1000b.sh` and their `k1000*` logs;
+`rt/main` is main `e51298f`, `rt/new` the default with the home worker
+pinned, `rt/new2` and `rt/new3` the unpinned worker without and with the
+head's budget check).
 
 ---
 
