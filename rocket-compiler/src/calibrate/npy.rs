@@ -185,6 +185,123 @@ fn dict_value<'h>(header: &'h str, key: &str) -> Result<&'h str, String> {
     Ok(rest[..end].trim())
 }
 
+/// The arrays of an `.npz` (`numpy.savez`): a zip of `.npy` files, one
+/// per array, named `<name>.npy`. Stored entries only: `numpy.savez` writes
+/// them; `numpy.savez_compressed` deflates and is refused with that hint.
+/// Sizes and offsets come from the central directory, since numpy's local
+/// headers carry zip64 placeholders; zip64 there is read too.
+pub fn parse_npz(bytes: &[u8]) -> Result<Vec<(String, Array)>, String> {
+    let u16_at = |at: usize| -> Result<u64, String> {
+        bytes
+            .get(at..at + 2)
+            .map(|b| u64::from(u16::from_le_bytes([b[0], b[1]])))
+            .ok_or_else(|| "truncated .npz".to_string())
+    };
+    let u32_at = |at: usize| -> Result<u64, String> {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u64::from(u32::from_le_bytes(b.try_into().unwrap())))
+            .ok_or_else(|| "truncated .npz".to_string())
+    };
+    let u64_at = |at: usize| -> Result<u64, String> {
+        bytes
+            .get(at..at + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .ok_or_else(|| "truncated .npz".to_string())
+    };
+    // The end of central directory record: the last PK\x05\x06 within the
+    // trailing 64 KiB comment window.
+    const EOCD: &[u8] = b"PK\x05\x06";
+    let floor = bytes.len().saturating_sub(22 + 65535);
+    let eocd = (floor..=bytes.len().saturating_sub(22))
+        .rev()
+        .find(|&i| bytes[i..].starts_with(EOCD))
+        .ok_or("not an .npz (no zip end-of-central-directory record)")?;
+    let mut count = u16_at(eocd + 10)?;
+    let mut offset = u32_at(eocd + 16)?;
+    if (count == 0xffff || offset == 0xffff_ffff) && eocd >= 20 {
+        // Zip64: the locator just before names the zip64 end record.
+        let locator = eocd - 20;
+        if bytes[locator..].starts_with(b"PK\x06\x07") {
+            let record = u64_at(locator + 8)? as usize;
+            if !bytes
+                .get(record..)
+                .is_some_and(|b| b.starts_with(b"PK\x06\x06"))
+            {
+                return Err("bad zip64 end-of-central-directory record".to_string());
+            }
+            count = u64_at(record + 32)?;
+            offset = u64_at(record + 48)?;
+        }
+    }
+    let mut arrays = Vec::new();
+    let mut at = offset as usize;
+    for _ in 0..count {
+        if !bytes
+            .get(at..)
+            .is_some_and(|b| b.starts_with(b"PK\x01\x02"))
+        {
+            return Err("bad .npz central directory entry".to_string());
+        }
+        let method = u16_at(at + 10)?;
+        let mut size = u32_at(at + 20)?;
+        let name_len = u16_at(at + 28)? as usize;
+        let extra_len = u16_at(at + 30)? as usize;
+        let comment_len = u16_at(at + 32)? as usize;
+        let mut local = u32_at(at + 42)?;
+        let name = std::str::from_utf8(
+            bytes
+                .get(at + 46..at + 46 + name_len)
+                .ok_or("truncated .npz")?,
+        )
+        .map_err(|_| "an .npz entry name is not UTF-8")?
+        .to_string();
+        // Zip64 extended information: the fields that read 0xffffffff
+        // above, in order (uncompressed size, compressed size, offset).
+        let mut e = at + 46 + name_len;
+        let extra_end = e + extra_len;
+        while e + 4 <= extra_end {
+            let (id, len) = (u16_at(e)?, u16_at(e + 2)? as usize);
+            if id == 1 {
+                let mut f = e + 4;
+                if size == 0xffff_ffff {
+                    size = u64_at(f)?;
+                    f += 8;
+                }
+                if u32_at(at + 24)? == 0xffff_ffff {
+                    f += 8;
+                }
+                if local == 0xffff_ffff {
+                    local = u64_at(f)?;
+                }
+            }
+            e += 4 + len;
+        }
+        at = extra_end + comment_len;
+        if method != 0 {
+            return Err(format!(
+                ".npz entry {name:?} is compressed (numpy.savez_compressed); write the samples \
+                 with numpy.savez"
+            ));
+        }
+        let local = local as usize;
+        if !bytes
+            .get(local..)
+            .is_some_and(|b| b.starts_with(b"PK\x03\x04"))
+        {
+            return Err(format!(".npz entry {name:?}: bad local header"));
+        }
+        let start = local + 30 + u16_at(local + 26)? as usize + u16_at(local + 28)? as usize;
+        let data = bytes
+            .get(start..start + size as usize)
+            .ok_or_else(|| format!(".npz entry {name:?} is truncated"))?;
+        let array = parse(data).map_err(|e| format!(".npz entry {name:?}: {e}"))?;
+        let key = name.strip_suffix(".npy").unwrap_or(&name).to_string();
+        arrays.push((key, array));
+    }
+    Ok(arrays)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -250,4 +367,42 @@ pub(crate) mod tests {
         );
         assert!(parse(b"PK\x03\x04 not npy").is_err());
     }
+
+    /// What `numpy.savez(f, input_ids=..., attention_mask=...)` (numpy
+    /// 2.5) wrote: zip64 placeholders in the local headers, plain sizes in
+    /// the central directory.
+    const SAVEZ: &str = "504b03042d0000000000000021005959fa4effffffffffffffff0d001400696e7075745f6964732e6e707901001000b000000000000000b000000000000000934e554d5059010076007b276465736372273a20273c6938272c2027666f727472616e5f6f72646572273a2046616c73652c20277368617065273a2028312c2036292c207d202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020200a000000000000000001000000000000000200000000000000030000000000000004000000000000000500000000000000504b03042d000000000000002100d9a27c9dffffffffffffffff12001400617474656e74696f6e5f6d61736b2e6e707901001000b000000000000000b000000000000000934e554d5059010076007b276465736372273a20273c6938272c2027666f727472616e5f6f72646572273a2046616c73652c20277368617065273a2028312c2036292c207d202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020200a010000000000000001000000000000000100000000000000010000000000000001000000000000000100000000000000504b01022d032d0000000000000021005959fa4eb0000000b00000000d0000000000000000000000800100000000696e7075745f6964732e6e7079504b01022d032d000000000000002100d9a27c9db0000000b00000001200000000000000000000008001ef000000617474656e74696f6e5f6d61736b2e6e7079504b050600000000020002007b000000e30100000000";
+
+    #[test]
+    fn an_npz_from_numpy_savez_reads_back_by_name() {
+        let bytes: Vec<u8> = (0..SAVEZ.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&SAVEZ[i..i + 2], 16).unwrap())
+            .collect();
+        let arrays = parse_npz(&bytes).unwrap();
+        let names: Vec<&str> = arrays.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["input_ids", "attention_mask"]);
+        let ids = &arrays[0].1;
+        assert_eq!(ids.dtype, Dtype::I64);
+        assert_eq!(ids.shape, [1, 6]);
+        let values: Vec<i64> = ids
+            .data
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(values, [0, 1, 2, 3, 4, 5]);
+        assert!(parse_npz(b"not a zip").is_err());
+    }
+
+    #[test]
+    fn a_compressed_npz_is_refused_with_the_fix() {
+        let bytes: Vec<u8> = (0..SAVEZ_COMPRESSED.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&SAVEZ_COMPRESSED[i..i + 2], 16).unwrap())
+            .collect();
+        let err = parse_npz(&bytes).unwrap_err();
+        assert!(err.contains("numpy.savez_compressed"), "{err}");
+    }
+
+    const SAVEZ_COMPRESSED: &str = "504b03042d000000080000002100a9f69b18ffffffffffffffff05001400782e6e7079010010008c0000000000000047000000000000009bec17ea1b10c9c850c650ad9e925a9c5ca46ea5a06e9366a2aea3a09e965f54529498179f5f94920a12774bcc294e058a17672416a402f91ac63a9a3a0ab50a14002e06240000504b01022d032d000000080000002100a9f69b18470000008c000000050000000000000000000000800100000000782e6e7079504b05060000000001000100330000007e0000000000";
 }

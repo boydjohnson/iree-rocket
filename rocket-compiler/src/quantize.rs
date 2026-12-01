@@ -360,8 +360,9 @@ fn check_taps(taps: usize) -> Result<(), Box<dyn Error>> {
         return Err(
             "--data-type int8: calibration found nothing to quantize in this \
                     model. It quantizes Conv, max pooling, residual Add and a classifier \
-                    Gemm, and no MatMul, so a transformer has no taps; a model quantized \
-                    elsewhere (QDQ) compiles at int8 without --data-type"
+                    Gemm, and MatMul and Gemm only with --quantize-matmul (a transformer: \
+                    agent-docs/int8-matmul-plan.md); a model quantized elsewhere (QDQ) \
+                    compiles at int8 without --data-type"
                 .into(),
         );
     }

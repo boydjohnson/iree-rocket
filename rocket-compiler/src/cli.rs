@@ -433,9 +433,11 @@ pub struct QuantizeArgs {
 
     /// With `--data-type int8`: calibrate here instead of with `rocket-compiler
     /// calibrate`. Each FILE is a `.npy` holding one input of the model's
-    /// input shape or a stack of them along a leading batch dimension, or a
-    /// directory of them read in name order; files are read in the order
-    /// given. onnxruntime runs the ONNX model the import was made from
+    /// input shape or a stack of them along a leading batch dimension, an
+    /// `.npz` (`numpy.savez`) holding one such array per model input by name
+    /// (required for a model with several inputs, a transformer's
+    /// `input_ids` and `attention_mask`), or a directory of them read in name
+    /// order; files are read in the order given. onnxruntime runs the ONNX model the import was made from
     /// (`rocket.source_onnx`, which `tools/import_onnx.py` records, or
     /// `--onnx`), with the same `--quantize-*` and `--place` options as this
     /// compile, so the two cannot disagree. Loads onnxruntime; nothing else in
@@ -505,10 +507,12 @@ pub struct CalibrateArgs {
     #[arg(long)]
     pub onnx: PathBuf,
 
-    /// A directory of `.npy` files, read in name order. Each holds one input
-    /// of the model's input shape, or a stack of them along a leading batch
-    /// dimension when the model's batch is 1. The data type must be the
-    /// input's.
+    /// A directory of `.npy` or `.npz` files, read in name order. An `.npy`
+    /// holds one input of a single-input model's input shape, or a stack of
+    /// them along a leading batch dimension when the model's batch is 1; an
+    /// `.npz` (`numpy.savez`, not `savez_compressed`) holds one such array
+    /// per model input, by name, and arrays no input names are ignored. The
+    /// data types must be the inputs'.
     #[arg(long, value_name = "DIR")]
     pub calibration_inputs: PathBuf,
 

@@ -468,34 +468,106 @@ pub fn augment(
     Ok((out, names))
 }
 
-/// The model's one runtime input: the graph input that is not an
-/// initializer.
-fn model_input<'g>(graph: &'g onnx::Graph<'_>) -> Result<&'g onnx::ValueInfo, String> {
+/// The model's runtime inputs: the graph inputs that are not initializers,
+/// in graph order.
+fn model_inputs<'g>(graph: &'g onnx::Graph<'_>) -> Result<Vec<&'g onnx::ValueInfo>, String> {
     let inputs: Vec<&onnx::ValueInfo> = graph
         .inputs
         .iter()
         .filter(|v| graph.initializer(&v.name).is_none())
         .collect();
-    let [one] = inputs.as_slice() else {
-        let names: Vec<String> = inputs.iter().map(|v| format!("{:?}", v.name)).collect();
-        return Err(format!(
-            "calibration feeds one .npy per sample, so it handles single-input models; this \
-             one has {} inputs ({}). For a transformer, quantize the ONNX model with \
-             onnxruntime's quantize_static (QDQ) and compile that without --data-type \
-             (agent-docs/quantization-byo-measured.md)",
-            inputs.len(),
-            names.join(", ")
-        ));
-    };
-    if one.elem_type == Some(onnx::FLOAT16) {
+    if inputs.is_empty() {
+        return Err("the model has no runtime input to feed".to_string());
+    }
+    if let Some(half) = inputs.iter().find(|v| v.elem_type == Some(onnx::FLOAT16)) {
         return Err(format!(
             "this import is fp16 (its input {:?} is float16), and calibration quantizes from \
              an f32 model: export it as f32 (tools/export_onnx.py --precision f32) and import \
              that with tools/import_onnx.py --for-int8",
-            one.name
+            half.name
         ));
     }
-    Ok(one)
+    Ok(inputs)
+}
+
+/// One calibration sample: a tensor's bytes per model input, in
+/// [`model_inputs`] order.
+type Sample = Vec<Vec<u8>>;
+
+/// The samples one calibration file holds. An `.npy` feeds a single-input
+/// model; an `.npz` (`numpy.savez`) holds one array per model input, by
+/// name, and arrays no input names are ignored. Each array is one sample
+/// or a stack of them (`samples`), and every input's must agree on how
+/// many.
+fn file_samples(
+    bytes: &[u8],
+    path: &Path,
+    inputs: &[&onnx::ValueInfo],
+) -> Result<Vec<Sample>, String> {
+    let named = |v: &[&onnx::ValueInfo]| -> String {
+        v.iter()
+            .map(|i| format!("{:?}", i.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !bytes.starts_with(b"PK") {
+        let [input] = inputs else {
+            return Err(format!(
+                "{}: the model has {} inputs ({}), so each sample is an .npz with one array per \
+                 input, by name: numpy.savez(path, {})",
+                path.display(),
+                inputs.len(),
+                named(inputs),
+                inputs
+                    .iter()
+                    .map(|i| format!("{}=...", i.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        };
+        let array = npy::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(samples(array, input, path)?
+            .into_iter()
+            .map(|data| vec![data])
+            .collect());
+    }
+    let mut arrays = npy::parse_npz(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut per_input: Vec<Vec<Vec<u8>>> = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let Some(at) = arrays.iter().position(|(name, _)| *name == input.name) else {
+            return Err(format!(
+                "{}: no array {:?} for the model input of that name (it holds {})",
+                path.display(),
+                input.name,
+                arrays
+                    .iter()
+                    .map(|(n, _)| format!("{n:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        };
+        let (_, array) = arrays.swap_remove(at);
+        per_input.push(samples(array, input, &path.join(&input.name))?);
+    }
+    let count = per_input[0].len();
+    if let Some((i, other)) = per_input.iter().enumerate().find(|(_, s)| s.len() != count) {
+        return Err(format!(
+            "{}: {:?} holds {count} sample(s) and {:?} {}",
+            path.display(),
+            inputs[0].name,
+            inputs[i].name,
+            other.len()
+        ));
+    }
+    let mut out: Vec<Sample> = (0..count)
+        .map(|_| Vec::with_capacity(inputs.len()))
+        .collect();
+    for tensors in per_input {
+        for (sample, data) in out.iter_mut().zip(tensors) {
+            sample.push(data);
+        }
+    }
+    Ok(out)
 }
 
 /// `[1, 3, 224, 224]`, `?` for a symbolic dimension.
@@ -564,16 +636,16 @@ fn samples(
     ))
 }
 
-/// The `.npy` files in `dir`, in name order.
+/// The `.npy` and `.npz` files in `dir`, in name order.
 pub fn npy_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "npy") && p.is_file())
+        .filter(|p| p.extension().is_some_and(|x| x == "npy" || x == "npz") && p.is_file())
         .collect();
     files.sort();
     if files.is_empty() {
-        return Err(format!("{}: no .npy files", dir.display()));
+        return Err(format!("{}: no .npy or .npz files", dir.display()));
     }
     Ok(files)
 }
@@ -863,15 +935,14 @@ pub fn few_samples_warning(count: usize) -> String {
 /// than after hundreds of runs. Returns the inputs' digest -- sha256 (hex)
 /// over each file's sha256 (hex), one line each, in order -- and the number
 /// of samples.
-fn check_inputs(inputs: &[PathBuf], input: &onnx::ValueInfo) -> Result<(String, usize), String> {
+fn check_inputs(inputs: &[PathBuf], model: &[&onnx::ValueInfo]) -> Result<(String, usize), String> {
     use sha2::{Digest, Sha256};
     let mut all = Sha256::new();
     let mut count = 0;
     for path in inputs {
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         all.update(format!("{:x}\n", Sha256::digest(&bytes)));
-        let array = npy::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        count += samples(array, input, path)?.len();
+        count += file_samples(&bytes, path, model)?.len();
     }
     Ok((format!("{:x}", all.finalize()), count))
 }
@@ -895,7 +966,7 @@ fn run_calibration(
     let onnx_bytes =
         fs::read(&request.onnx).map_err(|e| format!("--onnx {}: {e}", request.onnx.display()))?;
     let model = Model::parse(&onnx_bytes).map_err(|e| format!("--onnx: {e}"))?;
-    let input = model_input(&model.graph)?;
+    let inputs = model_inputs(&model.graph)?;
     let model_dir = request
         .onnx
         .parent()
@@ -920,7 +991,7 @@ fn run_calibration(
     }
     // `compile` warns about too few samples from the ranges file it uses
     // (`CalibrationSummary`), `calibrate` once it has written its own.
-    let (inputs_sha256, _samples) = check_inputs(&request.inputs, input)?;
+    let (inputs_sha256, _samples) = check_inputs(&request.inputs, &inputs)?;
 
     // Everything a ranges file records about how it was made, before the
     // expensive part, so an existing file can be checked against it.
@@ -991,29 +1062,34 @@ fn run_calibration(
         })
         .map(|n| CString::new(n).unwrap())
         .collect();
-    let shape: Vec<i64> = input
-        .shape
-        .as_ref()
-        .ok_or("the model input has no shape")?
+    let shapes: Vec<Vec<i64>> = inputs
         .iter()
-        .map(|d| d.unwrap_or(1))
-        .collect();
+        .map(|input| {
+            input
+                .shape
+                .as_ref()
+                .map(|dims| dims.iter().map(|d| d.unwrap_or(1)).collect())
+                .ok_or_else(|| format!("the model input {:?} has no shape", input.name))
+        })
+        .collect::<Result<_, _>>()?;
     let mut merged: BTreeMap<&TapSource, MinMax> = BTreeMap::new();
     let mut count = 0usize;
     for path in &request.inputs {
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let array = npy::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        let dtype = array.dtype;
-        for sample in samples(array, input, path)? {
-            let values = session.run_f32(
-                &ort::Input {
+        for sample in file_samples(&bytes, path, &inputs)? {
+            // `samples` checked each array's type against its input's.
+            let fed: Vec<ort::Input> = inputs
+                .iter()
+                .zip(&shapes)
+                .zip(&sample)
+                .map(|((input, shape), data)| ort::Input {
                     name: &input.name,
-                    elem_type: dtype.onnx(),
-                    shape: &shape,
-                    data: &sample,
-                },
-                &names,
-            )?;
+                    elem_type: input.elem_type.unwrap_or(onnx::FLOAT),
+                    shape,
+                    data,
+                })
+                .collect();
+            let values = session.run_f32(&fed, &names)?;
             for (i, source) in order.iter().enumerate() {
                 let (min, max) = (&values[2 * i], &values[2 * i + 1]);
                 if min.len() != 1 || max.len() != 1 {
@@ -1294,8 +1370,8 @@ mod tests {
             calibration_source(&[a.clone(), b.clone()]),
             "images: ResNet50_Weights.DEFAULT"
         );
-        assert_eq!(calibration_source(&[c.clone()]), "synthetic");
-        assert_eq!(calibration_source(&[d.clone()]), "unmarked");
+        assert_eq!(calibration_source(std::slice::from_ref(&c)), "synthetic");
+        assert_eq!(calibration_source(std::slice::from_ref(&d)), "unmarked");
         assert_eq!(
             calibration_source(&[a, c, b, d]),
             "images: ResNet50_Weights.DEFAULT + synthetic + unmarked"
@@ -1332,19 +1408,31 @@ mod tests {
         fs::write(&b, f32_npy("(3, 2)", &[3., 4., 5., 6., 7., 8.])).unwrap();
         fs::write(&c, f32_npy("(1, 2)", &[1., 2.])).unwrap();
         let input = float_input(&[1, 2]);
-        let (ab, count) = check_inputs(&[a.clone(), b.clone()], &input).unwrap();
+        let (ab, count) = check_inputs(&[a.clone(), b.clone()], &[&input]).unwrap();
         assert_eq!(count, 4);
-        assert_eq!(ab, check_inputs(&[c.clone(), b.clone()], &input).unwrap().0);
-        assert_ne!(ab, check_inputs(&[b.clone(), a.clone()], &input).unwrap().0);
-        assert_ne!(ab, check_inputs(&[a.clone()], &input).unwrap().0);
+        assert_eq!(
+            ab,
+            check_inputs(&[c.clone(), b.clone()], &[&input]).unwrap().0
+        );
+        assert_ne!(
+            ab,
+            check_inputs(&[b.clone(), a.clone()], &[&input]).unwrap().0
+        );
+        assert_ne!(
+            ab,
+            check_inputs(std::slice::from_ref(&a), &[&input]).unwrap().0
+        );
         fs::write(&b, f32_npy("(1, 2)", &[9., 9.])).unwrap();
-        assert_ne!(ab, check_inputs(&[a.clone(), b.clone()], &input).unwrap().0);
-        assert!(check_inputs(&[dir.join("missing.npy")], &input).is_err());
+        assert_ne!(
+            ab,
+            check_inputs(&[a.clone(), b.clone()], &[&input]).unwrap().0
+        );
+        assert!(check_inputs(&[dir.join("missing.npy")], &[&input]).is_err());
 
         // A bad file is named, with what would have fit.
         let wide = dir.join("wide.npy");
         fs::write(&wide, f32_npy("(1, 3)", &[0.; 3])).unwrap();
-        let err = check_inputs(&[a.clone(), wide], &input).unwrap_err();
+        let err = check_inputs(&[a.clone(), wide], &[&input]).unwrap_err();
         assert!(err.contains("wide.npy: shape [1, 3]"), "{err}");
         assert!(
             err.contains("one sample is [1, 2], or a stack of them [N, 2]"),
@@ -1352,7 +1440,7 @@ mod tests {
         );
         let doubles = dir.join("doubles.npy");
         fs::write(&doubles, npy::tests::npy("<f8", "(1, 2)", &[0; 16])).unwrap();
-        let err = check_inputs(&[doubles], &input).unwrap_err();
+        let err = check_inputs(&[doubles], &[&input]).unwrap_err();
         assert!(
             err.contains("doubles.npy: float64 data, but the model input \"x\" is float32; write the samples as float32"),
             "{err}"
@@ -1361,7 +1449,7 @@ mod tests {
     }
 
     #[test]
-    fn the_model_input_refuses_several_inputs_and_fp16() {
+    fn model_inputs_are_every_runtime_input_and_refuse_fp16() {
         let model = |inputs: &[(&str, i32)]| {
             let mut graph = Vec::new();
             for (name, t) in inputs {
@@ -1372,22 +1460,104 @@ mod tests {
             model
         };
         let two = model(&[("input_ids", onnx::INT64), ("attention_mask", onnx::INT64)]);
-        let err = model_input(&Model::parse(&two).unwrap().graph).unwrap_err();
-        assert!(
-            err.contains("this one has 2 inputs (\"input_ids\", \"attention_mask\")"),
-            "{err}"
-        );
-        assert!(err.contains("quantize_static (QDQ)"), "{err}");
+        let parsed = Model::parse(&two).unwrap();
+        let names: Vec<&str> = model_inputs(&parsed.graph)
+            .unwrap()
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(names, ["input_ids", "attention_mask"]);
         let half = model(&[("input", onnx::FLOAT16)]);
-        let err = model_input(&Model::parse(&half).unwrap().graph).unwrap_err();
+        let err = model_inputs(&Model::parse(&half).unwrap().graph).unwrap_err();
         assert!(err.contains("this import is fp16"), "{err}");
         assert!(err.contains("--precision f32"), "{err}");
-        let one = model(&[("input", onnx::FLOAT)]);
-        assert_eq!(
-            model_input(&Model::parse(&one).unwrap().graph)
-                .unwrap()
-                .name,
-            "input"
+    }
+
+    /// An `.npz` feeds every input by name, stacks agree, extras are
+    /// ignored, and an `.npy` is refused for a two-input model.
+    #[test]
+    fn npz_samples_feed_every_input_by_name() {
+        let ids = onnx::ValueInfo {
+            name: "input_ids".to_string(),
+            elem_type: Some(onnx::INT64),
+            shape: Some(vec![Some(1), Some(2)]),
+        };
+        let mask = onnx::ValueInfo {
+            name: "attention_mask".to_string(),
+            ..ids.clone()
+        };
+        let inputs = [&ids, &mask];
+        let i64s = |v: &[i64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        // numpy.savez(p, input_ids=[[1,2],[3,4]], attention_mask=[[1,1],[1,0]],
+        // token_type_ids=[[0,0],[0,0]]), entries written by hand as stored.
+        let mut zip = Vec::new();
+        let mut central = Vec::new();
+        let entries = [
+            (
+                "input_ids.npy",
+                npy::tests::npy("<i8", "(2, 2)", &i64s(&[1, 2, 3, 4])),
+            ),
+            (
+                "attention_mask.npy",
+                npy::tests::npy("<i8", "(2, 2)", &i64s(&[1, 1, 1, 0])),
+            ),
+            (
+                "token_type_ids.npy",
+                npy::tests::npy("<i8", "(2, 2)", &i64s(&[0, 0, 0, 0])),
+            ),
+        ];
+        for (name, data) in &entries {
+            let offset = zip.len() as u32;
+            zip.extend_from_slice(b"PK\x03\x04");
+            zip.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name.as_bytes());
+            zip.extend_from_slice(data);
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&[0; 12]);
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd = zip.len() as u32;
+        zip.extend_from_slice(&central);
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&[0, 0, 0, 0, 3, 0, 3, 0]);
+        zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&cd.to_le_bytes());
+        zip.extend_from_slice(&[0, 0]);
+
+        let got = file_samples(&zip, Path::new("s.npz"), &inputs).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1], [i64s(&[3, 4]), i64s(&[1, 0])]);
+
+        // A missing input is named.
+        let err = file_samples(
+            &zip,
+            Path::new("s.npz"),
+            &[
+                &ids,
+                &mask,
+                &onnx::ValueInfo {
+                    name: "pixel_values".to_string(),
+                    ..ids.clone()
+                },
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("no array \"pixel_values\""), "{err}");
+        // An .npy cannot feed two inputs.
+        let npy_bytes = npy::tests::npy("<i8", "(1, 2)", &i64s(&[1, 2]));
+        let err = file_samples(&npy_bytes, Path::new("x.npy"), &inputs).unwrap_err();
+        assert!(
+            err.contains("numpy.savez(path, input_ids=..., attention_mask=...)"),
+            "{err}"
         );
     }
 
