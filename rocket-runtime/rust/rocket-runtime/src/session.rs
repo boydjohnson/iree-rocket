@@ -293,9 +293,11 @@ pub struct Function<'s> {
 }
 
 /// How many times [`Function::warm_up`] calls the function: as many as the
-/// runtime takes to reach steady state. Two today, because the driver's
-/// scratch pool reaches its working size only during the second call.
-pub const WARM_UP_CALLS: usize = 2;
+/// runtime takes to reach steady state. One: a first call fills every cache,
+/// and since the driver takes scratch when a dispatch executes rather than
+/// when it is recorded (ISSUES.md P16, closed), it also sizes the scratch
+/// pool for every call after it.
+pub const WARM_UP_CALLS: usize = 1;
 
 /// What [`Function::warm_up`] runs the function on.
 #[derive(Debug, Clone, Copy)]
@@ -344,8 +346,8 @@ impl Function<'_> {
 
     /// Runs the function until the runtime has reached steady state, and
     /// throws the results away. The one-time setup a first call pays then
-    /// lands here, not on the first call whose result is wanted. Today that
-    /// is [`WARM_UP_CALLS`] (two) calls.
+    /// lands here, not on the first call whose result is wanted. That is
+    /// [`WARM_UP_CALLS`] (one) call.
     ///
     /// A first call is much slower than the calls after it: MobileNetV2 fp16
     /// takes about 21 ms against 9. It packs and syncs the constant weights
@@ -356,15 +358,19 @@ impl Function<'_> {
     /// caches are keyed on the bindings, not on the data, so zero-filled
     /// inputs warm the same caches a real call does.
     ///
-    /// One call is not enough. It fills every cache, but the driver's
-    /// scratch pool reaches its working size only during a function's second
-    /// call: ResNet50 fp16 allocates 81 scratch buffers on call 1 and 11
-    /// more on call 2. After one call, the first real call is still about
-    /// 4 ms slow on ResNet50 (44-46 ms against 40). After two, it runs at
-    /// steady state (40-41 ms). The second call costs about one steady call.
+    /// One call is enough. It used not to be: the driver took its scratch
+    /// buffers while IREE recorded a command buffer, and from the second
+    /// call on IREE records a whole inference ahead of the NPU, so the
+    /// scratch pool grew again on call 2 (ResNet50 fp16: 81 buffers, then 11
+    /// more, about 4 ms). Scratch is now taken when each dispatch executes
+    /// and given back when it completes, so call 1 allocates everything any
+    /// later call needs (ISSUES.md P16). After it, MobileNetV2 and ResNet50
+    /// run at steady state; QDQ BERT is up to 2 ms over and Qwen3 prefill at
+    /// three cores 3-5%, because IREE's transient-buffer cache still grows
+    /// after call 1 on those models (ISSUES.md P17).
     ///
     /// It is opt-in. [`Session::function`] never warms on its own, because a
-    /// caller that runs a function once would pay for it three times.
+    /// caller that runs a function once would pay for it twice.
     ///
     /// - **It warms only the shapes it is given.** Plans are memoized per
     ///   shape, so a function with dynamic dimensions needs one
