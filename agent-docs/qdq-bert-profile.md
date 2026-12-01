@@ -1226,12 +1226,14 @@ On BERT, per inference: `pack.bias` 2.0 -> ~0 ms and `record` 1.65 ->
 43 ms, and it overlaps the NPU. On BLIP it is under 0.1% of 735 ms.
 
 **The refusals are a finding.** On Qwen3, BLIP and part of ResNet50 fp16 the
-bias binding is written by an op recorded earlier on the same command buffer
-[hypothesis: the zero bias of a bias-less matmul, filled per inference]. The
-generation check cannot see a write that has not run yet, so those sites
-pack every dispatch, as before. That is the remaining `pack.bias` on those
-models. Recognising a recorded constant fill as a constant would let them
-hit too.
+bias binding is written by an op recorded earlier on the same command buffer:
+the zero bias of a bias-less matmul or convolution, filled per inference
+(confirmed 2026-12-01 with a lookup trace on Qwen3 prefill). The generation
+check cannot see a write that has not run yet, so those sites packed every
+dispatch. That was the remaining `pack.bias` on those models. The spec now
+binds a slice of a module-level zero constant instead (`@rocket_zero_bias_f16`
+and `@rocket_zero_bias_i32`), so the bias cache hits from the second call on.
+Measured on Qwen3 prefill only; BLIP and ResNet50 fp16 should follow.
 
 **Reproducing.** Board directory `orangepi:~/p14-lever6/`:
 - `rt/{base,base2,new,final}` are the runtimes;

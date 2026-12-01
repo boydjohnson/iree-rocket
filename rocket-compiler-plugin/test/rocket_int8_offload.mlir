@@ -36,14 +36,20 @@
 // builds is checked inside the function that used to call it rather than in a
 // `util.func private` of its own.
 
+// The zero bias every int8 conv here binds: one module-level constant,
+// brought in by transform.rocket.import_global, never inlined into a splat.
+// CHECK: util.global private @rocket_zero_bias_i32 <inlining_policy = #util.inline.never> = dense<0> : tensor<4096xi32>
+
 // Each conv is claimed, and the dense one reaches its matcher only because
 // rocket-transpose-quantized-conv-to-nhwc moved it out of NCHW first.
 // CHECK-LABEL: util.func public @dense_1x1
 // CHECK: linalg.transpose {{.*}} permutation = [0, 2, 3, 1]
 // CHECK: linalg.transpose {{.*}} permutation = [2, 3, 1, 0]
 // The bias binding is i32, not i8: rocket-hal-driver reads it as
-// output_channels * i32 for both int8 precisions.
-// CHECK: linalg.fill ins(%{{.+}} : i32) outs(%{{.+}} : tensor<24xi32>)
+// output_channels * i32 for both int8 precisions. It is a slice of that
+// global rather than a fill, so it is not rebuilt on every inference.
+// CHECK: util.global.load @rocket_zero_bias_i32 : tensor<4096xi32>
+// CHECK: tensor.extract_slice %{{.+}}[0] [24] [1] : tensor<4096xi32> to tensor<24xi32>
 // CHECK: flow.dispatch @rocket_dynamic_int8_executable::@rocket_dynamic_conv2d_v1::@rocket_dynamic_conv2d(
 // One i32 push constant per settable Conv2D dimension, as in the fp16 path.
 // CHECK-SAME: : (i32, i32, i32, i32, i32, i32,

@@ -1983,6 +1983,25 @@ module attributes {transform.with_named_sequence} {
   }
 
 
+  // The zero bias of every Rocket dispatch whose op has none: the bias-less
+  // matmul and convolutions below slice [0, N) out of one of these.
+  //
+  // They used to build it with a linalg.fill over tensor.empty(N). N is
+  // dynamic inside these never-inlined functions, so that fill ran on every
+  // inference into a fresh transient buffer. The runtime's packed-bias cache
+  // is keyed on the bias binding's buffer, so each new buffer missed it, and
+  // a fill recorded in the same command buffer as its readers made it refuse
+  // to cache at all: Qwen3 prefill repacked about 60 bias blocks a call.
+  // A global is materialized once, at a stable address.
+  //
+  // #util.inline.never keeps util-fold-globals from turning the loads back
+  // into per-call splats. The sizes are the admission ceilings, so every
+  // slice is in bounds: N <= MAX_ADMITTED_MATMUL_N (262144) for an fp16
+  // matmul or convolution, Cout <= conv::MAX_OUTPUT_CHANNELS (4096) for
+  // an int8 one. Raise these with those constants.
+  util.global private @rocket_zero_bias_f16 <inlining_policy = #util.inline.never> = dense<0.0> : tensor<262144xf16>
+  util.global private @rocket_zero_bias_i32 <inlining_policy = #util.inline.never> = dense<0> : tensor<4096xi32>
+
   // The replacement for a matched linalg.matmul.
   //
   // No reshaping: the dispatch's operands are the 2-D matrices as they
@@ -2023,10 +2042,10 @@ module attributes {transform.with_named_sequence} {
     %k_i32 = arith.index_cast %k : index to i32
     %n_i32 = arith.index_cast %n : index to i32
 
-    %zero_bias_empty = tensor.empty(%n) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%n] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     %layout_i32 = arith.constant 0 : i32
     %raw_f16 = flow.dispatch
@@ -3572,10 +3591,10 @@ module attributes {transform.with_named_sequence} {
     %weights_width_i32 = arith.index_cast %weights_width : index to i32
     %weights_height_i32 = arith.index_cast %weights_height : index to i32
 
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     %layout_i32 = arith.constant 0 : i32
     %raw_f16 = flow.dispatch
@@ -3665,10 +3684,10 @@ module attributes {transform.with_named_sequence} {
     %weights_width_i32 = arith.index_cast %weights_width : index to i32
     %weights_height_i32 = arith.index_cast %weights_height : index to i32
 
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     %layout_i32 = arith.constant 0 : i32
     %raw_f16 = flow.dispatch
@@ -4849,10 +4868,10 @@ module attributes {transform.with_named_sequence} {
     %weights_width_i32 = arith.index_cast %weights_width : index to i32
     %weights_height_i32 = arith.index_cast %weights_height : index to i32
 
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     %layout_i32 = arith.constant 0 : i32
     %raw_f16 = flow.dispatch
@@ -4932,10 +4951,10 @@ module attributes {transform.with_named_sequence} {
     %weights_width_i32 = arith.index_cast %weights_width : index to i32
     %weights_height_i32 = arith.index_cast %weights_height : index to i32
 
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     %layout_i32 = arith.constant 0 : i32
     %raw_f16 = flow.dispatch
@@ -5015,10 +5034,10 @@ module attributes {transform.with_named_sequence} {
     %weights_width_i32 = arith.index_cast %weights_width : index to i32
     %weights_height_i32 = arith.index_cast %weights_height : index to i32
 
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     %layout_i32 = arith.constant 0 : i32
     %raw_f16 = flow.dispatch
@@ -5098,10 +5117,10 @@ module attributes {transform.with_named_sequence} {
     %weights_width_i32 = arith.index_cast %weights_width : index to i32
     %weights_height_i32 = arith.index_cast %weights_height : index to i32
 
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     %layout_i32 = arith.constant 0 : i32
     %raw_f16 = flow.dispatch
@@ -5181,10 +5200,10 @@ module attributes {transform.with_named_sequence} {
     %weights_width_i32 = arith.index_cast %weights_width : index to i32
     %weights_height_i32 = arith.index_cast %weights_height : index to i32
 
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     // linalg.depthwise_conv_2d_nhwc_hwc's filter operand is [kh][kw][c] --
     // required by the op's own semantics, matched by the CPU reference
@@ -5689,10 +5708,10 @@ module attributes {transform.with_named_sequence} {
     %weights_width_i32 = arith.index_cast %weights_width : index to i32
     %weights_height_i32 = arith.index_cast %weights_height : index to i32
 
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     // NCHW [1,C,H,W] -> NHWC [1,H,W,C]: out.shape[i] = in.shape[perm[i]],
     // so perm = [0, 2, 3, 1].
@@ -5799,10 +5818,10 @@ module attributes {transform.with_named_sequence} {
     %weights_width_i32 = arith.index_cast %weights_width : index to i32
     %weights_height_i32 = arith.index_cast %weights_height : index to i32
 
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     // NCHW [1,C,H,W] -> NHWC [1,H,W,C]: out.shape[i] = in.shape[perm[i]],
     // so perm = [0, 2, 3, 1].
@@ -5909,10 +5928,10 @@ module attributes {transform.with_named_sequence} {
     %weights_width_i32 = arith.index_cast %weights_width : index to i32
     %weights_height_i32 = arith.index_cast %weights_height : index to i32
 
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     // NCHW [1,C,H,W] -> NHWC [1,H,W,C]: out.shape[i] = in.shape[perm[i]],
     // so perm = [0, 2, 3, 1].
@@ -6019,10 +6038,10 @@ module attributes {transform.with_named_sequence} {
     %weights_width_i32 = arith.index_cast %weights_width : index to i32
     %weights_height_i32 = arith.index_cast %weights_height : index to i32
 
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xf16>
-    %zero_f16 = arith.constant 0.0 : f16
-    %zero_bias = linalg.fill ins(%zero_f16 : f16)
-        outs(%zero_bias_empty : tensor<?xf16>) -> tensor<?xf16>
+    // The shared zero bias: see @rocket_zero_bias_f16.
+    %zero_bias_all = util.global.load @rocket_zero_bias_f16 : tensor<262144xf16>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<262144xf16> to tensor<?xf16>
 
     // NCHW [1,C,H,W] -> NHWC [1,H,W,C]: out.shape[i] = in.shape[perm[i]],
     // so perm = [0, 2, 3, 1].
@@ -6136,10 +6155,10 @@ module attributes {transform.with_named_sequence} {
     // zero-point correction lives in a separate CPU op that
     // iree-global-opt-quantized-conv-to-conv already emitted next to this
     // convolution.
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xi32>
-    %zero_i32 = arith.constant 0 : i32
-    %zero_bias = linalg.fill ins(%zero_i32 : i32)
-        outs(%zero_bias_empty : tensor<?xi32>) -> tensor<?xi32>
+    // The shared zero bias: see @rocket_zero_bias_i32.
+    %zero_bias_all = util.global.load @rocket_zero_bias_i32 : tensor<4096xi32>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<4096xi32> to tensor<?xi32>
 
     %layout_i32 = arith.constant 0 : i32
     %raw_i32 = flow.dispatch
@@ -6222,10 +6241,10 @@ module attributes {transform.with_named_sequence} {
     // zero-point correction lives in a separate CPU op that
     // iree-global-opt-quantized-conv-to-conv already emitted next to this
     // convolution.
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xi32>
-    %zero_i32 = arith.constant 0 : i32
-    %zero_bias = linalg.fill ins(%zero_i32 : i32)
-        outs(%zero_bias_empty : tensor<?xi32>) -> tensor<?xi32>
+    // The shared zero bias: see @rocket_zero_bias_i32.
+    %zero_bias_all = util.global.load @rocket_zero_bias_i32 : tensor<4096xi32>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<4096xi32> to tensor<?xi32>
 
     %layout_i32 = arith.constant 0 : i32
     %raw_i32 = flow.dispatch
@@ -6849,10 +6868,10 @@ module attributes {transform.with_named_sequence} {
     // zero-point correction lives in a separate CPU op that
     // iree-global-opt-quantized-conv-to-conv already emitted next to this
     // convolution.
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xi32>
-    %zero_i32 = arith.constant 0 : i32
-    %zero_bias = linalg.fill ins(%zero_i32 : i32)
-        outs(%zero_bias_empty : tensor<?xi32>) -> tensor<?xi32>
+    // The shared zero bias: see @rocket_zero_bias_i32.
+    %zero_bias_all = util.global.load @rocket_zero_bias_i32 : tensor<4096xi32>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<4096xi32> to tensor<?xi32>
 
     // Same HWC -> CHW filter transpose call_rocket_dynamic_depthwise_conv2d
     // does, and for the same reason: pack_depthwise_to_rocket_weights takes
@@ -6954,10 +6973,10 @@ module attributes {transform.with_named_sequence} {
     // zero-point correction lives in a separate CPU op that
     // iree-global-opt-quantized-conv-to-conv already emitted next to this
     // convolution.
-    %zero_bias_empty = tensor.empty(%output_channels) : tensor<?xi32>
-    %zero_i32 = arith.constant 0 : i32
-    %zero_bias = linalg.fill ins(%zero_i32 : i32)
-        outs(%zero_bias_empty : tensor<?xi32>) -> tensor<?xi32>
+    // The shared zero bias: see @rocket_zero_bias_i32.
+    %zero_bias_all = util.global.load @rocket_zero_bias_i32 : tensor<4096xi32>
+    %zero_bias = tensor.extract_slice %zero_bias_all[0] [%output_channels] [1]
+        : tensor<4096xi32> to tensor<?xi32>
 
     // Same HWC -> CHW filter transpose call_rocket_dynamic_depthwise_conv2d
     // does, and for the same reason: pack_depthwise_to_rocket_weights takes
@@ -8129,6 +8148,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_depthwise_executable into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_depthwise_conv2d into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -8392,6 +8412,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_matmul_executable into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_matmul into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -8705,6 +8726,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_depthwise_executable into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_depthwise_conv2d_nchw into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -8722,6 +8744,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_depthwise_executable_s2 into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_depthwise_conv2d_nchw_s2 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -8739,6 +8762,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_depthwise_executable_s3 into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_depthwise_conv2d_nchw_s3 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -8756,6 +8780,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_depthwise_executable_s4 into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_depthwise_conv2d_nchw_s4 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -8781,6 +8806,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_executable into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_conv2d into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -8798,6 +8824,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_executable_s2 into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_conv2d_s2 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -8815,6 +8842,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_executable_s3 into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_conv2d_s3 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -8832,6 +8860,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_executable_s4 into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_conv2d_s4 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -12753,6 +12782,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_pad1_executable into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_conv2d_pad1 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -12771,6 +12801,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_pad1_executable_s2 into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_conv2d_pad1_s2 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_f16 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -13202,6 +13233,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_int8_executable into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_conv2d_int8 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_i32 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -13219,6 +13251,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_int8_executable_s2 into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_conv2d_int8_s2 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_i32 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -13236,6 +13269,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_depthwise_int8_executable into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_depthwise_conv2d_int8 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_i32 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
@@ -13253,6 +13287,7 @@ module attributes {transform.with_named_sequence} {
     transform.annotate %module "stream.topology" = %topology_attr : !transform.any_op, !transform.any_param
     %executable = transform.util.import_symbol @rocket_dynamic_depthwise_int8_executable_s2 into %module if undefined : (!transform.any_op) -> !transform.any_op
     %func = transform.util.import_symbol @call_rocket_dynamic_depthwise_conv2d_int8_s2 into %module if undefined : (!transform.any_op) -> !transform.any_op
+    %zero_bias_global = transform.rocket.import_global @rocket_zero_bias_i32 into %module : (!transform.any_op) -> !transform.any_op
     transform.util.cast_and_call %func(%ins) -> %out after %root {
           transform.type_conversion.tensor.cast_shape_dynamic_dims
       } : (!transform.any_op, !transform.any_value, !transform.any_value, !transform.any_op) -> !transform.any_op
