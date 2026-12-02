@@ -1745,6 +1745,39 @@ def complete_shapes(model, onnx, *, strict: bool, symbolic: bool = False):
     return model, len(shaped_names(model) - before)
 
 
+def loosen_interior_dims(model, names: set[str]) -> int:
+    """Hands the dims named `names` in a contrib graph's outputs and value_info to inference.
+
+    ORT's exports write dim names into `value_info` that no graph input
+    carries: `unk__N` from its own symbolic inference (Kokoro has hundreds), an
+    internal `num_heads` (embeddinggemma), `total_token_count` (Qwen3.5). No
+    --dim can be given for them, and pinning refused the whole import: 43
+    graphs in 24 repos of the onnx-community survey. Their extents follow from
+    the inputs, so a `value_info` entry naming one is dropped, as an
+    exporter's guess, and a graph output's dim is cleared; `complete_shapes`
+    then derives both (shape-preserving contrib ops from their input, the
+    rest by ONNX's inference), and any it cannot is named in the final
+    warning. Returns the number of values loosened.
+    """
+    def named(value) -> bool:
+        return any(d.HasField("dim_param") and d.dim_param in names for d in value.type.tensor_type.shape.dim)
+
+    if not names:
+        return 0
+    keep = [v for v in model.graph.value_info if not named(v)]
+    loosened = len(model.graph.value_info) - len(keep)
+    if loosened:
+        del model.graph.value_info[:]
+        model.graph.value_info.extend(keep)
+    for value in model.graph.output:
+        if named(value):
+            loosened += 1
+            for dim in value.type.tensor_type.shape.dim:
+                if dim.HasField("dim_param") and dim.dim_param in names:
+                    dim.Clear()
+    return loosened
+
+
 def untyped_intermediates(model, symbolic: bool) -> list[str]:
     """Node results the importer would have to guess a type for.
 
@@ -1778,9 +1811,13 @@ def blocking_untyped(model, *, contrib: bool, symbolic: bool) -> list[str]:
     if not contrib:
         return untyped
     producers = {o: n for n in model.graph.node for o in n.output}
+    # A graph output's type is the function's result type, so it counts too:
+    # loosen_interior_dims can leave one with a dim to derive.
+    outputs = {v.name for v in model.graph.output}
     return [
         name for name in untyped
-        if producers[name].domain == "com.microsoft"
+        if name in outputs
+        or producers[name].domain == "com.microsoft"
         or producers[name].op_type in CONTRIB_OPS | SHAPE_PRESERVING_CONTRIB
     ]
 
@@ -2534,8 +2571,14 @@ def main() -> None:
             for dim in value.type.tensor_type.shape.dim:
                 if dim.HasField("dim_param") and resolve_dim(dim.dim_param, shape) is None and dim.dim_param not in known:
                     dim.Clear()
-    for value in list(model.graph.input) + list(model.graph.output):
+    # A contrib graph's outputs and value_info may name dims no input has
+    # (`unk__N`, an internal `num_heads`): nothing a --dim can give. Those are
+    # collected apart and handed to inference below rather than refused.
+    interior: set[str] = set()
+    for value in model.graph.input:
         pin_value(value, shape, unresolved, frozenset(ranges))
+    for value in model.graph.output:
+        pin_value(value, shape, interior if contrib else unresolved, frozenset(ranges))
 
     if contrib and ranges:
         raise SystemExit(
@@ -2546,9 +2589,20 @@ def main() -> None:
         # Pin, do not clear: infer_shapes cannot recompute a fused op's result
         # type, and a dropped one becomes !torch.none at the importer.
         for value in model.graph.value_info:
-            pin_value(value, shape, unresolved)
+            pin_value(value, shape, interior)
+        loosened = loosen_interior_dims(model, interior)
+        if loosened:
+            listed = ", ".join(sorted(interior)[:4]) + (", ..." if len(interior) > 4 else "")
+            print(
+                f"    {len(interior)} dim name(s) no input carries ({listed}): {loosened} "
+                "value(s) left to shape inference"
+            )
         dropped = drop_trailing_empty_inputs(model)
         split = split_skip_layernorm(model, onnx)
+        if loosened:
+            # complete_shapes counts only contrib-produced values as blocking;
+            # a loosened output a plain op produces needs inference too.
+            model = infer(model, onnx, strict=False, data_prop=False)
         model, completed = complete_shapes(model, onnx, strict=False)
         shapes = {}
         for value in (
@@ -2556,9 +2610,8 @@ def main() -> None:
             + list(model.graph.output)
             + list(model.graph.value_info)
         ):
-            dims = value.type.tensor_type.shape.dim
-            if all(not d.HasField("dim_param") for d in dims):
-                shapes[value.name] = [d.dim_value for d in dims]
+            if static_shape(value):
+                shapes[value.name] = [d.dim_value for d in value.type.tensor_type.shape.dim]
         for initializer in model.graph.initializer:
             shapes[initializer.name] = list(initializer.dims)
         wrapped = wrap_rank3_rotary_embedding(model, onnx, shapes)

@@ -26,6 +26,12 @@ This builds one small graph per cause, all run on the host CPU:
   contrib      a `SimplifiedLayerNormalization` (ORT's contrib op, default
                domain) whose result `value_info` has no shape, the way
                Gemma 4's export writes it, feeding a MatMul.
+  interior     the same graph with dims no input carries, as ORT's exports
+               name them: `unk__7` in the norm's `value_info`, `unk__3` on
+               the output. No --dim can give those, and the import used to
+               refuse them as unpinned (43 survey graphs: Kokoro, Qwen3.5,
+               embeddinggemma, ERNIE, Voxtral...). Gated on both coming out
+               typed [1, 4, ...] (`loosen_interior_dims`).
 
 Each case checks:
 
@@ -143,6 +149,18 @@ def contrib_model(onnx, np, batch="batch"):
     )
 
 
+def interior_model(onnx, np):
+    """contrib_model with ORT's interior dim names: `unk__7` in value_info, `unk__3` on the output."""
+    from onnx import TensorProto as T, helper
+
+    model = contrib_model(onnx, np)
+    del model.graph.value_info[:]
+    model.graph.value_info.append(helper.make_tensor_value_info("n", T.FLOAT, ["batch", "unk__7", 16]))
+    del model.graph.output[:]
+    model.graph.output.append(helper.make_tensor_value_info("y", T.FLOAT, ["batch", "unk__3", 8]))
+    return model
+
+
 def lowers(mlir: Path, args) -> tuple[bool, str]:
     p = subprocess.run([args.iree_compile, str(mlir), "--compile-to=input", "-o", "/dev/null"],
                        capture_output=True, text=True)
@@ -218,6 +236,8 @@ def run_case(name, build, dims, args, np, onnx, ort, typed=None) -> bool:
                   for v in pinned.graph.value_info}
         # A value folded to a constant is typed by its initializer.
         shapes.update({t.name: list(t.dims) for t in pinned.graph.initializer})
+        shapes.update({v.name: [d.dim_value if d.HasField("dim_value") else "?" for d in v.type.tensor_type.shape.dim]
+                       for v in pinned.graph.output})
         untyped = import_onnx.untyped_intermediates(pinned, symbolic=False)
         before_shapes = {v.name: [d.dim_value if d.HasField("dim_value") else "?" for d in v.type.tensor_type.shape.dim]
                          for v in before.graph.value_info}
@@ -288,6 +308,7 @@ def main() -> int:
         run_case("opset11", opset11_model, [], args, np, onnx, ort),
         run_case("computed", computed_model, [], args, np, onnx, ort, typed={"m": [4, 4]}),
         run_case("contrib", contrib_model, ["batch=1"], args, np, onnx, ort),
+        run_case("interior", interior_model, ["batch=1"], args, np, onnx, ort, typed={"n": [1, 4, 16], "y": [1, 4, 8]}),
         skeleton_case(np, onnx),
     ]
     return 0 if all(results) else 1
