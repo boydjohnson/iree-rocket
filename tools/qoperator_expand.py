@@ -308,12 +308,23 @@ def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Rewrite a QOperator model's contrib, signed and per-channel nodes to QDQ "
-        "(import_onnx.py does this on its own), and compare ONNX Runtime on both."
+        prog="rocket-qoperator-expand",
+        description=(
+            "Rewrite a model ONNX Runtime quantized in QOperator format (QLinearConv,\n"
+            "QLinearAdd, QGemm, ...) as the QDQ model the NPU's int8 path reads, then\n"
+            "check that ONNX Runtime gives the same output on both.\n"
+            "\n"
+            "rocket-import-onnx already does this rewrite on its own. Run this to look at\n"
+            "or check the rewritten model."
+        ),
+        epilog="example:\n  rocket-qoperator-expand model.qop.onnx model.qdq.onnx",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("input", help="QOperator .onnx model")
-    parser.add_argument("output", help="rewritten .onnx path")
-    parser.add_argument("--no-compare", action="store_true", help="skip the ONNX Runtime comparison")
+    parser.add_argument("input", help="the QOperator .onnx model")
+    parser.add_argument("output", help="where to write the rewritten .onnx")
+    parser.add_argument(
+        "--no-compare", action="store_true", help="skip running ONNX Runtime on both models"
+    )
     args = parser.parse_args()
 
     model = onnx.load(args.input)

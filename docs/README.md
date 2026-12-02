@@ -37,12 +37,6 @@ the command is for, then gives its full `--help`.
 | [`rocket-quantize-prepare`](cli/rocket-quantize-prepare.md) | Write int8 calibration samples from images, text or an array |
 | [`rocket-qoperator-expand`](cli/rocket-qoperator-expand.md) | Rewrite an ONNX Runtime QOperator model to QDQ; `rocket-import-onnx` already does this on its own |
 
-The help text was written for the project's developers. It refers to the
-Python commands by their source files (`tools/import_onnx.py` is
-`rocket-import-onnx`, `tools/quantize_prepare.py` is
-`rocket-quantize-prepare`) and to notes in `agent-docs/`. Each page lists the
-names it uses.
-
 ## Elsewhere in the repository
 
 | Topic | Where |
@@ -57,6 +51,9 @@ names it uses.
 
 ## Keeping the command pages current
 
-The `--help` blocks are generated: `tools/cli_docs.py --bin-dir <venv>/bin`
-rewrites them from the installed commands, and `--check` exits 1 if a page is
-stale. Edit the prose around them by hand.
+The `--help` blocks are generated. `tools/cli_docs.py --bin-dir <venv>/bin`
+rewrites them from the installed commands, and `tools/cli_docs.py --source`
+from this checkout's (after `cargo build -p rocket-compiler`, under a Python
+with onnx and numpy). `--check` exits 1 if a page is stale, and CI runs it, so
+a change to a command's help needs its page regenerated in the same PR. Edit
+the prose around the blocks by hand.

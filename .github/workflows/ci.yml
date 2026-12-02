@@ -36,6 +36,15 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+      # docs/cli/*.md carry each command's --help verbatim. The Python tools
+      # import onnx and numpy at load time, so they run from a venv.
+      - name: docs/cli matches the commands' --help
+        run: |
+          set -euo pipefail
+          python3 -m venv "${RUNNER_TEMP}/cli-docs"
+          "${RUNNER_TEMP}/cli-docs/bin/pip" install --quiet onnx numpy
+          "${RUNNER_TEMP}/cli-docs/bin/python" tools/cli_docs.py --source --check
+
   # "Same model, same bytes" (agent-docs/device-placement-design.md,
   # "Determinism contract"). This workflow builds no IREE, so the job borrows
   # libIREECompiler.so, iree-lld and the transform spec from the latest

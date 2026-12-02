@@ -71,6 +71,68 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # The model half lives in onnx_prepare, which import_onnx.py --for-int8 shares.
 from onnx_prepare import pin_batch, prepare  # noqa: E402,F401
 
+
+# What `rocket-quantize-prepare --help` shows. The module docstring above is
+# the developer's account; this is the user's.
+HELP_USAGE = """%(prog)s [-h] [--calibration-out DIR]
+       [--calibration-dir IMAGES | --calibration-npy ARRAY |
+        --calibration-text FILE | --synthetic-calibration N]
+       [--calibration-count N] [--torchvision-weights ENUM.MEMBER]
+       [--tokenizer NAME] [--sequence-length N]
+       [--input INPUT] [--output OUTPUT] [--print-onnxruntime-lib]"""
+
+HELP_DESCRIPTION = """\
+Write the calibration samples that `rocket-compiler compile --data-type int8
+--calibration-file DIR` reads. It does not quantize anything: rocket-compiler
+does that, from these samples.
+
+Calibration needs a few hundred representative inputs, preprocessed exactly as
+the model expects. Pick one source:
+  --calibration-dir      a directory of images, preprocessed with a
+                         torchvision model's eval transform
+                         (--torchvision-weights; needs pillow, torchvision)
+  --calibration-text     one sample per line, tokenized for a transformer's
+                         integer inputs (--tokenizer, --sequence-length;
+                         needs transformers)
+  --calibration-npy      an array you already preprocessed
+  --synthetic-calibration  random inputs, for bring-up only: the model runs,
+                         but its accuracy means nothing
+Each sample is one .npy in --calibration-out, or one .npz holding every array
+the tokenizer returns. For any other preprocessing, write the .npy files
+yourself: one float32 sample per file, in the model's input shape, read in
+name order.
+
+--input and --output also write the prepared model (batch pinned to 1,
+onnxruntime's quant_pre_process applied). You need it only to calibrate as a
+separate step with `rocket-compiler calibrate`; `rocket-import-onnx
+--for-int8` prepares the model itself, to the same bytes.
+"""
+
+HELP_EPILOG = """\
+examples:
+  # images, for a torchvision classifier
+  rocket-quantize-prepare --calibration-dir images/ \\
+      --torchvision-weights ResNet50_Weights.DEFAULT --calibration-out m/calib
+  rocket-import-onnx m.f32.onnx --out-dir m --for-int8
+  rocket-compiler compile --input m/m.f32.mlir --output m.int8.vmfb \\
+      --data-type int8 --calibration-file m/calib
+
+  # text, for a BERT-style model imported at sequence length 128
+  rocket-quantize-prepare --calibration-text sentences.txt \\
+      --tokenizer google-bert/bert-base-uncased --sequence-length 128 \\
+      --calibration-out bert/calib
+
+  # calibration as its own step
+  rocket-quantize-prepare --input m.f32.onnx --output m/m.prepared.onnx \\
+      --calibration-dir images/ --torchvision-weights ResNet50_Weights.DEFAULT \\
+      --calibration-out m/calib
+  rocket-import-onnx m/m.prepared.onnx --out-dir m --skip-oracle
+  rocket-compiler calibrate --input m/m.prepared.mlir --onnx m/m.prepared.onnx \\
+      --calibration-inputs m/calib --output m/m.ranges.json
+  rocket-compiler compile --input m/m.prepared.mlir \\
+      --quantize-ranges m/m.ranges.json --output m.int8.vmfb
+"""
+
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 
@@ -180,67 +242,82 @@ def onnxruntime_library() -> Path | None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--input", type=Path, help="float32 .onnx model")
-    parser.add_argument("--output", type=Path, help="the prepared .onnx to write")
-    parser.add_argument(
+    parser = argparse.ArgumentParser(
+        prog="rocket-quantize-prepare",
+        # Written out because Python 3.13 changed how argparse wraps the
+        # mutually exclusive sources, and docs/cli must not depend on that.
+        usage=HELP_USAGE,
+        description=HELP_DESCRIPTION,
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    samples = parser.add_argument_group("calibration samples")
+    samples.add_argument(
         "--calibration-out",
         type=Path,
         metavar="DIR",
-        help="write the calibration inputs here, one .npy per sample "
-        "(for `rocket-compiler calibrate --calibration-inputs DIR`)",
+        help="write the calibration samples here, for `compile --calibration-file DIR` "
+        "or `calibrate --calibration-inputs DIR`",
     )
-    source = parser.add_mutually_exclusive_group()
+    source = samples.add_mutually_exclusive_group()
     source.add_argument("--calibration-dir", type=Path, metavar="IMAGES", help="a directory of calibration images")
     source.add_argument(
         "--calibration-npy",
         type=Path,
         metavar="ARRAY",
-        help="an already-preprocessed float32 array, [N, ...input dims without batch]",
+        help="an already-preprocessed float32 .npy array, [N, ...the input's dims "
+        "without the batch]",
     )
     source.add_argument(
         "--calibration-text",
         type=Path,
         metavar="FILE",
-        help="a text file, one calibration sample per non-empty line, tokenized with "
-        "--tokenizer into one .npz per sample (every array the tokenizer returns: "
-        "input_ids, attention_mask, ...), for a transformer's int64 inputs",
+        help="a text file, one sample per non-empty line, tokenized with --tokenizer "
+        "into one .npz per sample (input_ids, attention_mask, ...)",
     )
     source.add_argument(
         "--synthetic-calibration",
         type=int,
         metavar="N",
-        help="N random inputs. The model runs, but its accuracy is meaningless: "
-        "for bringing up the offload path, never for judging accuracy",
+        help="N random inputs, shaped from --input's model; for bring-up only, never "
+        "for judging accuracy",
     )
-    parser.add_argument(
+    samples.add_argument(
+        "--calibration-count",
+        type=int,
+        default=500,
+        metavar="N",
+        help="with --calibration-dir or --calibration-text: use the first N images or lines (default 500)",
+    )
+    images = parser.add_argument_group("image samples")
+    images.add_argument(
         "--torchvision-weights",
         metavar="ENUM.MEMBER",
         help="with --calibration-dir: preprocess with these weights' eval transform, "
         "e.g. ResNet50_Weights.DEFAULT",
     )
-    parser.add_argument(
+    text = parser.add_argument_group("text samples")
+    text.add_argument(
         "--tokenizer",
         metavar="NAME",
         help="with --calibration-text: a Hugging Face tokenizer, e.g. google-bert/bert-base-uncased",
     )
-    parser.add_argument(
+    text.add_argument(
         "--sequence-length",
         type=int,
         metavar="N",
         help="with --calibration-text: pad and truncate every sample to N tokens, the length "
         "the model was exported or imported at",
     )
-    parser.add_argument(
-        "--calibration-count",
-        type=int,
-        default=500,
-        help="with --calibration-dir or --calibration-text: use the first N images or lines (default 500)",
-    )
+    prepared = parser.add_argument_group("the prepared model, for calibrating as its own step")
+    prepared.add_argument("--input", type=Path, help="the float32 .onnx model to prepare")
+    prepared.add_argument("--output", type=Path, help="the prepared .onnx to write")
     parser.add_argument(
         "--print-onnxruntime-lib",
         action="store_true",
-        help="print this Python's libonnxruntime.so, for `calibrate --onnxruntime-lib`, and exit",
+        help="print this Python's libonnxruntime.so and exit; rocket-compiler finds it "
+        "on its own, so this is for a rocket-compiler from outside the wheel "
+        "(--onnxruntime-lib or $ORT_DYLIB_PATH)",
     )
     args = parser.parse_args()
 

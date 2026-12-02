@@ -202,6 +202,71 @@ import sys
 import zlib
 from pathlib import Path
 
+# What `rocket-import-onnx --help` shows. The module docstring above is the
+# developer's account of why each step exists; this is the user's.
+HELP_DESCRIPTION = """\
+Import an ONNX model to the MLIR that `rocket-compiler compile` compiles. Use
+it instead of plain `iree-import-onnx`: it also settles the model's symbolic
+dimensions, writes a reference output from ONNX Runtime, keeps the ONNX node
+names (which `rocket-compiler audit` prints and `--place` selects by), and
+rewrites a few graph patterns the importer gets wrong.
+
+Every symbolic dimension (`dim_param`) needs a --dim, by its name in the
+model; one left out is an error that names it. Each can be:
+  NAME=224          pinned to one value
+  NAME=128:256      bounded and left symbolic. The compiler checks the whole
+                    range against what the NPU accepts, and the extent comes
+                    from the input at run time
+  NAME=?            symbolic with no bound: work that needs a bound stays on
+                    the CPU. Needs --sample for the reference output
+  NAME=224,160      a shape set: one static body per position, the lists of
+                    every --dim zipped, behind one entry point that picks the
+                    body from the input's shape. A name given one value
+                    applies to every shape
+The batch must be 1: the NPU path has no batch dimension, so a batch of N
+runs as N calls.
+
+In --out-dir, named after the model's file stem, it writes:
+  <stem>.mlir              the import, for rocket-compiler
+  <stem>.pinned.onnx       the model with its dims settled, which the
+                           reference ran
+  <stem>.<input>.bin, .npy each input the reference ran on. Give the .bin to
+                           iree-run-module: it reads --input=@file as raw
+                           bytes, so a .npy header would shift the tensor
+  <stem>.inputs.json       the inputs' names, shapes, types and files, in order
+  <stem>.oracle.npy        the reference output
+  <stem>.rewritten.onnx    only when a rewrite fired: the model imported
+  <stem>.prepared.onnx     with --for-int8: the model imported
+  <stem>.shapes/<tag>/     for a shape set: each shape's own import
+"""
+
+HELP_EPILOG = """\
+examples:
+  # static shapes, batch 1: nothing to settle
+  rocket-import-onnx model.onnx --out-dir model
+
+  # every input dim symbolic, pinned by name
+  rocket-import-onnx model.onnx --out-dir vit \\
+      --dim batch_size=1 --dim num_channels=3 --dim height=224 --dim width=224
+
+  # any height and width from 128 to 256, chosen at run time
+  rocket-import-onnx model.onnx --out-dir r50 \\
+      --dim batch_size=1 --dim height=128:256 --dim width=128:256
+
+  # two fixed shapes, 224x224 and 160x192, behind one entry point
+  rocket-import-onnx model.onnx --out-dir r50 \\
+      --dim batch_size=1 --dim height=224,160 --dim width=224,192
+
+  # a float32 model to compile with --data-type int8
+  rocket-import-onnx model.f32.onnx --out-dir model --for-int8
+
+Then: rocket-compiler compile --input <out-dir>/<stem>.mlir --output model.vmfb
+
+Needs IREE's `iree-base-compiler` Python package, which the rocket-compiler
+wheel installs; from a source checkout, $IREE_IMPORT_PYTHON or an
+iree-import-onnx on PATH can name another Python that has it.
+"""
+
 CONTRIB_OPS = frozenset(
     {
         "GroupQueryAttention",
@@ -1373,45 +1438,57 @@ def import_shape_set(args, varying, shapes) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", type=Path)
-    parser.add_argument("--out-dir", type=Path, required=True)
+    parser = argparse.ArgumentParser(
+        prog="rocket-import-onnx",
+        description=HELP_DESCRIPTION,
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("model", type=Path, help="the ONNX model")
+    parser.add_argument(
+        "--out-dir", type=Path, required=True, help="the directory to write the import and reference into"
+    )
     parser.add_argument(
         "--dim",
         action="append",
         default=[],
         metavar="NAME=VALUE|NAME=LO:HI|NAME=?|NAME=V1,V2,...",
-        help="value, or range, for one dim_param; repeatable, and every one must be given. "
-        "A comma list makes a shape set: one static specialization per position, the "
-        "lists zipped, behind one entry point that dispatches on the input dims",
+        help="settle one symbolic dimension (see above); repeat it for each one",
     )
-    parser.add_argument(
+    reference = parser.add_argument_group("the reference output")
+    reference.add_argument(
         "--sample",
         action="append",
         default=[],
         metavar="NAME=VALUE",
-        help="the value the oracle samples a ranged dim at (default: its HI)",
+        help="the extent the reference output uses for a symbolic dimension (default: "
+        "a range's HI; required for NAME=?)",
     )
-    parser.add_argument(
+    reference.add_argument(
         "--input",
         action="append",
         default=[],
         metavar="NAME=KIND",
-        help="override an oracle input: zeros, ones, arange, ids or uniform",
+        help="what the reference input NAME holds: zeros, ones, arange, ids or uniform "
+        "(default: chosen from its type)",
     )
     parser.add_argument(
         "--opset-version",
         type=int,
-        help="passed to iree-import-onnx, which upgrades the graph first; 20 is "
-        "what an opset-11 export needs for its MaxPool to legalize",
+        help="upgrade the model to this ONNX opset before importing; an opset-11 export "
+        "with MaxPool needs 20",
     )
-    parser.add_argument("--skip-oracle", action="store_true")
+    reference.add_argument(
+        "--skip-oracle",
+        action="store_true",
+        help="don't run ONNX Runtime for a reference output; the input files are still written",
+    )
     parser.add_argument(
         "--for-int8",
         action="store_true",
-        help="prepare the model for int8 first (batch pinned to 1, onnxruntime's "
-        "quant_pre_process), write it to <out-dir>/<stem>.prepared.onnx and import that; "
-        "the same bytes as quantize_prepare.py --output",
+        help="prepare a float32 model for `rocket-compiler compile --data-type int8`: pin "
+        "every symbolic dimension to 1, run onnxruntime's quant_pre_process, and import "
+        "the result. Takes no --dim",
     )
     args = parser.parse_args()
 

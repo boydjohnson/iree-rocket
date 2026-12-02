@@ -26,11 +26,6 @@ rocket-qoperator-expand model.qop.onnx model.qdq.onnx
 It runs ONNX Runtime on both models and compares them unless you pass
 `--no-compare`.
 
-## Names in the help text
-
-The help calls this command `qoperator_expand.py` (its source file) and
-`rocket-import-onnx` `import_onnx.py`.
-
 ## Full help
 
 The `--help` output of the installed command, verbatim.
@@ -40,18 +35,25 @@ The `--help` output of the installed command, verbatim.
 ### `rocket-qoperator-expand`
 
 ```text
-usage: qoperator_expand.py [-h] [--no-compare] input output
+usage: rocket-qoperator-expand [-h] [--no-compare] input output
 
-Rewrite a QOperator model's contrib, signed and per-channel nodes to QDQ
-(import_onnx.py does this on its own), and compare ONNX Runtime on both.
+Rewrite a model ONNX Runtime quantized in QOperator format (QLinearConv,
+QLinearAdd, QGemm, ...) as the QDQ model the NPU's int8 path reads, then
+check that ONNX Runtime gives the same output on both.
+
+rocket-import-onnx already does this rewrite on its own. Run this to look at
+or check the rewritten model.
 
 positional arguments:
-  input         QOperator .onnx model
-  output        rewritten .onnx path
+  input         the QOperator .onnx model
+  output        where to write the rewritten .onnx
 
 options:
   -h, --help    show this help message and exit
-  --no-compare  skip the ONNX Runtime comparison
+  --no-compare  skip running ONNX Runtime on both models
+
+example:
+  rocket-qoperator-expand model.qop.onnx model.qdq.onnx
 ```
 
 <!-- END GENERATED HELP -->
