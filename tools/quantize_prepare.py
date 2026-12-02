@@ -74,6 +74,13 @@ from onnx_prepare import pin_batch, prepare  # noqa: E402,F401
 
 # What `rocket-quantize-prepare --help` shows. The module docstring above is
 # the developer's account; this is the user's.
+HELP_USAGE = """%(prog)s [-h] [--calibration-out DIR]
+       [--calibration-dir IMAGES | --calibration-npy ARRAY |
+        --calibration-text FILE | --synthetic-calibration N]
+       [--calibration-count N] [--torchvision-weights ENUM.MEMBER]
+       [--tokenizer NAME] [--sequence-length N]
+       [--input INPUT] [--output OUTPUT] [--print-onnxruntime-lib]"""
+
 HELP_DESCRIPTION = """\
 Write the calibration samples that `rocket-compiler compile --data-type int8
 --calibration-file DIR` reads. It does not quantize anything: rocket-compiler
@@ -237,6 +244,9 @@ def onnxruntime_library() -> Path | None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="rocket-quantize-prepare",
+        # Written out because Python 3.13 changed how argparse wraps the
+        # mutually exclusive sources, and docs/cli must not depend on that.
+        usage=HELP_USAGE,
         description=HELP_DESCRIPTION,
         epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,

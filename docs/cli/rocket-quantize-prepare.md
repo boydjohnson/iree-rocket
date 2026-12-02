@@ -56,12 +56,11 @@ The `--help` output of the installed command, verbatim.
 
 ```text
 usage: rocket-quantize-prepare [-h] [--calibration-out DIR]
-                               [--calibration-dir IMAGES | --calibration-npy ARRAY | --calibration-text FILE | --synthetic-calibration N]
-                               [--calibration-count N]
-                               [--torchvision-weights ENUM.MEMBER]
-                               [--tokenizer NAME] [--sequence-length N]
-                               [--input INPUT] [--output OUTPUT]
-                               [--print-onnxruntime-lib]
+       [--calibration-dir IMAGES | --calibration-npy ARRAY |
+        --calibration-text FILE | --synthetic-calibration N]
+       [--calibration-count N] [--torchvision-weights ENUM.MEMBER]
+       [--tokenizer NAME] [--sequence-length N]
+       [--input INPUT] [--output OUTPUT] [--print-onnxruntime-lib]
 
 Write the calibration samples that `rocket-compiler compile --data-type int8
 --calibration-file DIR` reads. It does not quantize anything: rocket-compiler
