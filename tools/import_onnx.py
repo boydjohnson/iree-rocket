@@ -164,6 +164,15 @@ applies them automatically when it sees such a node:
    rejects `SimplifiedLayerNormalization` in the default domain and that flag
    is what skips the checker.
 
+6. **Attention torch-mlir would refuse is written out in plain ops**, into
+   `<stem>.rewritten.onnx`. torch-mlir lowers `GroupQueryAttention` only in
+   its 7- and 9-input forms with no sliding window, softcap or smooth softmax,
+   and `MultiHeadAttention` not at all; Gemma 3/3n/4, LFM, Qwen3.5, Olmo 3 and
+   embeddinggemma write the rest. `decompose_group_query_attention` and
+   `decompose_multi_head_attention` have the semantics (checked against ONNX
+   Runtime by tools/fixtures/import_attention_decomposition.py). A node in the
+   form torch-mlir takes, Qwen3's, is left to it.
+
 ## ONNX Runtime QOperator models
 
 `quantize_static(..., quant_format=QuantFormat.QOperator)` writes residual
@@ -583,6 +592,469 @@ def wrap_rank3_rotary_embedding(model, onnx, shapes) -> int:
         del model.graph.node[:]
         model.graph.node.extend(rewritten)
     return count
+
+
+class NodeEmitter:
+    """Builds the plain-op replacement of one node: fresh names under one prefix,
+    small constants as initializers (one per distinct value)."""
+
+    def __init__(self, prefix: str, np):
+        from onnx import helper, numpy_helper
+
+        self.prefix, self.np = prefix, np
+        self.helper, self.numpy_helper = helper, numpy_helper
+        self.nodes, self.initializers = [], []
+        self.constants = {}
+        self.count = 0
+
+    def fresh(self, tag: str) -> str:
+        self.count += 1
+        return f"{self.prefix}/{tag}_{self.count}"
+
+    def const(self, value, dtype) -> str:
+        array = self.np.asarray(value, dtype=dtype)
+        key = (array.dtype.str, array.shape, array.tobytes())
+        if key not in self.constants:
+            name = self.fresh("const")
+            self.initializers.append(self.numpy_helper.from_array(array, name))
+            self.constants[key] = name
+        return self.constants[key]
+
+    def ints(self, value) -> str:
+        return self.const(value, self.np.int64)
+
+    def op(self, op_type: str, inputs, output: str | None = None, **attrs) -> str:
+        output = output or self.fresh(op_type)
+        self.nodes.append(
+            self.helper.make_node(op_type, list(inputs), [output], name=self.fresh(f"{op_type}_node"), **attrs)
+        )
+        return output
+
+    def slice(self, x: str, start: int, end: int, axis: int) -> str:
+        return self.op("Slice", [x, self.ints([start]), self.ints([end]), self.ints([axis])])
+
+    def reshape(self, x: str, shape, output: str | None = None) -> str:
+        return self.op("Reshape", [x, self.ints(list(shape))], output)
+
+
+def static_dims(model) -> dict[str, list[int]]:
+    """Name -> dims for every value whose shape is fully static (initializers too)."""
+    dims = {}
+    for v in list(model.graph.input) + list(model.graph.output) + list(model.graph.value_info):
+        if static_shape(v):
+            dims[v.name] = [d.dim_value for d in v.type.tensor_type.shape.dim]
+    for tensor in model.graph.initializer:
+        dims[tensor.name] = list(tensor.dims)
+    return dims
+
+
+def elem_types(model) -> dict[str, int]:
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(model.graph.input) + list(model.graph.output) + list(model.graph.value_info)
+        if v.type.HasField("tensor_type") and v.type.tensor_type.elem_type
+    }
+    types.update({t.name: t.data_type for t in model.graph.initializer})
+    return types
+
+
+ATTENTION_FLOAT_TYPES = (1, 10)  # TensorProto.FLOAT, FLOAT16
+
+
+def emit_attention(e, q, k, v, *, batch, heads, kv_heads, seq, total, head_size, v_head_size, scale, dtype,
+                   softcap=0.0, bias=None, bias_dims=None, mask=None, mask_batch=1, mask_fill=None,
+                   sink=None, output=None) -> str:
+    """softmax(Q K^T * scale [softcapped, + bias, masked]) V, in plain ONNX ops.
+
+    q is [B, H, S, D], k [B, Hkv, T, D] and v [B, Hkv, T, Dv]: each group of
+    H / Hkv consecutive query heads shares one key/value head, so Q is viewed
+    as [B, Hkv, G*S, D] (a reshape, no copy) and every MatMul is a plain
+    batched one. The scores are viewed as [B, Hkv, G, S, T] for the bias, the
+    mask and the softmax. `mask` is a bool [mask_batch, S, T], true where a
+    key is attended; the others get `mask_fill` (the dtype's lowest finite
+    value by default, which exp sends to exactly 0). `sink` is a [H] logit
+    that joins each row's softmax denominator and nothing else (ONNX Runtime's
+    head_sink; smooth_softmax is a sink of 0). Returns [B, S, H*Dv].
+    """
+    np = e.np
+    groups = heads // kv_heads
+    rows = e.reshape(q, [batch, kv_heads, groups * seq, head_size])
+    scores = e.op("MatMul", [rows, e.op("Transpose", [k], perm=[0, 1, 3, 2])])
+    scores = e.op("Mul", [scores, e.const(scale, dtype)])
+    scores = e.reshape(scores, [batch, kv_heads, groups, seq, total])
+    if softcap:
+        cap = e.const(softcap, dtype)
+        scores = e.op("Mul", [e.op("Tanh", [e.op("Div", [scores, cap])]), cap])
+    if bias is not None:
+        bias_batch, bias_heads = bias_dims[0], bias_dims[1]
+        per_head = bias_heads == heads
+        scores = e.op("Add", [scores, e.reshape(bias, [bias_batch, kv_heads if per_head else 1,
+                                                       groups if per_head else 1, seq, total])])
+    if mask is not None:
+        fill = np.finfo(dtype).min if mask_fill is None else mask_fill
+        scores = e.op("Where", [e.reshape(mask, [mask_batch, 1, 1, seq, total]), scores, e.const(fill, dtype)])
+    if sink is not None:
+        column = e.op("Expand", [e.reshape(sink, [1, kv_heads, groups, 1, 1]),
+                                 e.ints([batch, kv_heads, groups, seq, 1])])
+        probs = e.op("Softmax", [e.op("Concat", [scores, column], axis=4)], axis=-1)
+        probs = e.slice(probs, 0, total, 4)
+    else:
+        probs = e.op("Softmax", [scores], axis=-1)
+    out = e.op("MatMul", [e.reshape(probs, [batch, kv_heads, groups * seq, total]), v])
+    out = e.op("Transpose", [e.reshape(out, [batch, heads, seq, v_head_size])], perm=[0, 2, 1, 3])
+    return e.reshape(out, [batch, seq, heads * v_head_size], output)
+
+
+def emit_rotary(e, x, cos, sin, *, batch, seq, heads, head_size, rotary_dim, interleaved) -> str:
+    """ONNX Runtime's rotary embedding on x [B, S, H, D], cos/sin gathered to [B, S, R/2].
+
+    The first R = rotary_dim channels rotate; the rest pass through. Halves
+    pair channel i with i + R/2; interleaved pairs 2i with 2i + 1.
+    """
+    half = rotary_dim // 2
+    rotated = x if rotary_dim == head_size else e.slice(x, 0, rotary_dim, 3)
+    if interleaved:
+        pairs = e.reshape(rotated, [batch, seq, heads, half, 2])
+        x1, x2 = e.slice(pairs, 0, 1, 4), e.slice(pairs, 1, 2, 4)
+        c, s = e.reshape(cos, [batch, seq, 1, half, 1]), e.reshape(sin, [batch, seq, 1, half, 1])
+        axis = 4
+    else:
+        x1, x2 = e.slice(rotated, 0, half, 3), e.slice(rotated, half, rotary_dim, 3)
+        c, s = e.reshape(cos, [batch, seq, 1, half]), e.reshape(sin, [batch, seq, 1, half])
+        axis = 3
+    first = e.op("Sub", [e.op("Mul", [x1, c]), e.op("Mul", [x2, s])])
+    second = e.op("Add", [e.op("Mul", [x2, c]), e.op("Mul", [x1, s])])
+    rotated = e.op("Concat", [first, second], axis=axis)
+    if interleaved:
+        rotated = e.reshape(rotated, [batch, seq, heads, rotary_dim])
+    if rotary_dim == head_size:
+        return rotated
+    return e.op("Concat", [rotated, e.slice(x, rotary_dim, head_size, 3)], axis=3)
+
+
+# The GroupQueryAttention form torch-mlir's own pattern lowers, and computes as
+# ONNX Runtime does: separate Q, K and V, past and present, no window, no
+# softcap, no sink. Everything else is decomposed (or, when the decomposition
+# does not cover it either, left for torch-mlir to refuse with a warning).
+GQA_TORCH_MLIR_ATTRS = frozenset(
+    {"do_rotary", "kv_num_heads", "local_window_size", "num_heads", "rotary_interleaved", "scale",
+     "smooth_softmax", "softcap", "causal"}
+)
+
+
+def torch_mlir_lowers_gqa(node, attrs) -> bool:
+    rotary = attrs.get("do_rotary", 0)
+    return (
+        len(node.input) == (9 if rotary else 7)
+        and all(node.input)
+        and attrs.get("local_window_size", -1) == -1
+        and attrs.get("softcap", 0.0) == 0.0
+        and attrs.get("smooth_softmax", -1) <= 0
+        and attrs.get("causal", 1) == 1
+        and set(attrs) <= GQA_TORCH_MLIR_ATTRS
+        and len([o for o in node.output if o]) <= 3
+    )
+
+
+def decompose_group_query_attention(model, onnx) -> tuple[int, list[str]]:
+    """Rewrites each `GroupQueryAttention` torch-mlir would refuse as plain ONNX ops.
+
+    torch-mlir's pattern takes only the 7- and 9-input forms with no sliding
+    window, softcap or smooth softmax. In the onnx-community survey that is
+    a minority: Gemma 3/3n/4, LFM, Qwen3.5, granite-speech, Voxtral, Olmo 3,
+    Trinity and tiny-aya write `local_window_size` or the 11-input form with
+    `position_ids` and `attention_bias` (27 graphs, the top refusal left after
+    shape completion). This computes what ONNX Runtime's CPU kernel computes,
+    for the non-shared KV cache (present = past + this step):
+
+      T_b      = seqlens_k[b] + 1          tokens in the cache after this step
+      past_b   = max(T_b - S, 0)           where this step's rows go (0 for a prompt)
+      pos(b,s) = past_b + s                a query row's absolute position
+      key j is attended by row s iff j <= pos(b,s)        (causal=1)
+                                 and j > pos(b,s) - W      (local_window_size W > 0: W keys)
+                 or iff j < T_b                            (causal=0)
+
+    Rotary (do_rotary=1) rotates Q and K at `position_ids`, or pos(b,s)
+    without them, from cos/sin_cache, half-split or interleaved, a leading
+    2*cos_cache.shape[1] channels of each head. The present cache is the past
+    padded by S rows with this step's K/V scattered in at past_b, as
+    torch-mlir's own lowering does. `attention_bias` is added after scale
+    and softcap, before the mask; `head_sink` or smooth_softmax adds a term
+    to each row's softmax denominator. The query may be packed QKV.
+
+    Not covered, so left in place with a reason: quantized caches,
+    `sliding_window_cache`, `query_seqlens`, the q/k norm inputs, `qk_output`.
+    Returns the number rewritten and the reasons for those left alone.
+    """
+    import numpy as np
+    from onnx import TensorProto, helper
+
+    dims, types = static_dims(model), elem_types(model)
+    opset = default_opset(model)
+    rewritten, refused, count = [], [], 0
+    for node in model.graph.node:
+        if node.op_type != "GroupQueryAttention":
+            rewritten.append(node)
+            continue
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        attrs = {k: v.decode() if isinstance(v, bytes) else v for k, v in attrs.items()}
+        if torch_mlir_lowers_gqa(node, attrs):
+            rewritten.append(node)
+            continue
+
+        def given(i):
+            return node.input[i] if len(node.input) > i and node.input[i] else None
+
+        def shape(i):
+            return dims.get(given(i)) if given(i) else None
+
+        heads, kv_heads = attrs.get("num_heads", 0), attrs.get("kv_num_heads", 0)
+        rotary, interleaved = attrs.get("do_rotary", 0), attrs.get("rotary_interleaved", 0)
+        window, causal = attrs.get("local_window_size", -1), attrs.get("causal", 1)
+        query, past_key = shape(0), shape(3)
+        reason = None
+        if any(given(i) for i in range(12, 17)):
+            reason = "quantized cache scales, q/k norm weights or query_seqlens"
+        elif attrs.get("sliding_window_cache", 0) or attrs.get("qk_output", 0) or (
+                len(node.output) > 3 and node.output[3]):
+            reason = "sliding_window_cache or qk_output"
+        elif attrs.get("kv_cache_bit_width") or attrs.get("k_quant_type", "NONE") != "NONE" or (
+                attrs.get("v_quant_type", "NONE") != "NONE"):
+            reason = "a quantized KV cache"
+        elif opset < 13:
+            reason = f"opset {opset} (the decomposition needs 13)"
+        elif types.get(node.input[0]) not in ATTENTION_FLOAT_TYPES:
+            reason = "a query that is not f32 or f16"
+        elif not heads or not kv_heads or heads % kv_heads:
+            reason = f"num_heads {heads} / kv_num_heads {kv_heads}"
+        elif not query or len(query) != 3:
+            reason = "a query without a static rank-3 type"
+        elif bool(given(1)) != bool(given(2)) or bool(given(3)) != bool(given(4)):
+            reason = "key without value, or past_key without past_value"
+        elif given(3) and (not past_key or len(past_key) != 4):
+            reason = "past_key without a static rank-4 type"
+        elif not given(5):
+            reason = "no seqlens_k"
+        if reason:
+            refused.append(f"{node.name or node.output[0]}: {reason}")
+            rewritten.append(node)
+            continue
+
+        batch, seq, width = query
+        packed = not given(1)
+        head_size = width // (heads + 2 * kv_heads) if packed else width // heads
+        past = past_key[2] if given(3) else 0
+        total = past + seq
+        dtype = helper.tensor_dtype_to_np_dtype(types[node.input[0]])
+        rotary_dim = 2 * shape(7)[1] if rotary and shape(7) and len(shape(7)) == 2 else 0
+        bias_dims = shape(10)
+        if packed and width != (heads + 2 * kv_heads) * head_size:
+            reason = f"packed QKV width {width} for {heads}+2*{kv_heads} heads"
+        elif not packed and (shape(1) != [batch, seq, kv_heads * head_size] or shape(2) is None
+                             or shape(2)[:2] != [batch, seq] or shape(2)[2] % kv_heads):
+            reason = f"key/value shapes {shape(1)}/{shape(2)} for query {query}"
+        elif given(3) and past_key[:2] + past_key[3:] != [batch, kv_heads, head_size]:
+            reason = f"past_key {past_key} for {kv_heads} heads of {head_size}"
+        elif rotary and (not rotary_dim or rotary_dim > head_size or not given(8)):
+            reason = f"rotary caches {shape(7)}/{shape(8)} for head size {head_size}"
+        elif given(10) and (not bias_dims or len(bias_dims) != 4 or bias_dims[0] not in (1, batch)
+                            or bias_dims[1] not in (1, heads) or bias_dims[2:] != [seq, total]):
+            reason = f"attention_bias {bias_dims} for [{batch}, {heads}, {seq}, {total}]"
+        elif given(11) and shape(11) != [heads]:
+            reason = f"head_sink {shape(11)} for {heads} heads"
+        elif causal not in (0, 1) or (not causal and window > 0):
+            reason = f"causal={causal} with local_window_size={window}"
+        if reason:
+            refused.append(f"{node.name or node.output[0]}: {reason}")
+            rewritten.append(node)
+            continue
+
+        e = NodeEmitter(f"{node.name or node.output[0]}/decomposed", np)
+        v_head_size = head_size if packed else shape(2)[2] // kv_heads
+        if packed:
+            q = e.slice(node.input[0], 0, heads * head_size, 2)
+            k = e.slice(node.input[0], heads * head_size, (heads + kv_heads) * head_size, 2)
+            v = e.slice(node.input[0], (heads + kv_heads) * head_size, (heads + 2 * kv_heads) * head_size, 2)
+        else:
+            q, k, v = node.input[0], node.input[1], node.input[2]
+        q = e.reshape(q, [batch, seq, heads, head_size])
+        k = e.reshape(k, [batch, seq, kv_heads, head_size])
+        v = e.reshape(v, [batch, seq, kv_heads, v_head_size])
+
+        cached = e.op("Add", [e.op("Cast", [node.input[5]], to=TensorProto.INT64), e.ints(1)])  # T_b, [B]
+        start = e.op("Max", [e.op("Sub", [cached, e.ints(seq)]), e.ints(0)])  # past_b, [B]
+        positions = e.op("Add", [e.reshape(start, [batch, 1]), e.ints(np.arange(seq).reshape(1, seq))])  # [B, S]
+        if rotary:
+            at = given(9) or positions
+            cos, sin = e.op("Gather", [node.input[7], at]), e.op("Gather", [node.input[8], at])
+            spec = dict(batch=batch, seq=seq, head_size=head_size, rotary_dim=rotary_dim, interleaved=interleaved)
+            q = emit_rotary(e, q, cos, sin, heads=heads, **spec)
+            k = emit_rotary(e, k, cos, sin, heads=kv_heads, **spec)
+        q = e.op("Transpose", [q], perm=[0, 2, 1, 3])
+
+        presents = []
+        for i, current, size in ((1, k, head_size), (2, v, v_head_size)):
+            out = node.output[i] if len(node.output) > i and node.output[i] else None
+            current = e.op("Transpose", [current], perm=[0, 2, 1, 3], output=None if past else out)
+            if past:
+                rows = e.op("Add", [e.reshape(start, [batch, 1, 1, 1]),
+                                    e.ints(np.arange(seq).reshape(1, 1, seq, 1))])
+                rows = e.op("Expand", [rows, e.ints([batch, kv_heads, seq, size])])
+                padded = e.op("Pad", [node.input[2 + i], e.ints([0, 0, 0, 0, 0, 0, seq, 0])])
+                current = e.op("ScatterElements", [padded, rows, current], out, axis=2)
+            presents.append(current)
+
+        keys = e.ints(np.arange(total).reshape(1, 1, total))
+        if causal:
+            row = e.reshape(positions, [batch, seq, 1])
+            mask = e.op("LessOrEqual", [keys, row])
+            if window > 0:
+                mask = e.op("And", [mask, e.op("Greater", [keys, e.op("Sub", [row, e.ints(window)])])])
+            mask = e.op("Expand", [mask, e.ints([batch, seq, total])])
+        else:
+            mask = e.op("Less", [keys, e.reshape(cached, [batch, 1, 1])])
+            mask = e.op("Expand", [mask, e.ints([batch, seq, total])])
+
+        sink = given(11)
+        if sink is None and attrs.get("smooth_softmax", -1) > 0:
+            sink = e.const(np.zeros(heads), dtype)
+        scale = attrs.get("scale", 0.0) or 1.0 / float(np.sqrt(head_size))
+        emit_attention(
+            e, q, presents[0], presents[1], batch=batch, heads=heads, kv_heads=kv_heads, seq=seq, total=total,
+            head_size=head_size, v_head_size=v_head_size, scale=scale, dtype=dtype,
+            softcap=attrs.get("softcap", 0.0), bias=given(10), bias_dims=bias_dims, mask=mask, mask_batch=batch,
+            sink=sink, output=node.output[0],
+        )
+        rewritten.extend(e.nodes)
+        model.graph.initializer.extend(e.initializers)
+        count += 1
+    if count:
+        del model.graph.node[:]
+        model.graph.node.extend(rewritten)
+    return count, refused
+
+
+def decompose_multi_head_attention(model, onnx) -> tuple[int, list[str]]:
+    """Rewrites each `MultiHeadAttention` as plain ONNX ops; torch-mlir has no lowering.
+
+    The onnx-community survey found it in 23 repos (embeddinggemma, Cohere's
+    transcribe encoder, ...): separate 3-D Q, K and V, usually with an
+    `attention_bias`. Covered: the input-projection `bias`, a
+    `key_padding_mask` of shape [B], [B, T] or [B, S, T], `attention_bias`,
+    `unidirectional`, and past_key/past_value concatenated in front of this
+    step's (present = past + this step). Masked scores are replaced by
+    `mask_filter_value` (-10000 by default), as ONNX Runtime does. Not covered,
+    so left in place with a reason: packed QKV or KV, a 4-D key (a cache passed
+    in key's place), buffer sharing (`past_sequence_length`),
+    `cache_indirection`, the qk output.
+    """
+    import numpy as np
+    from onnx import TensorProto, helper
+
+    dims, types = static_dims(model), elem_types(model)
+    opset = default_opset(model)
+    rewritten, refused, count = [], [], 0
+    for node in model.graph.node:
+        if node.op_type != "MultiHeadAttention":
+            rewritten.append(node)
+            continue
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+
+        def given(i):
+            return node.input[i] if len(node.input) > i and node.input[i] else None
+
+        def shape(i):
+            return dims.get(given(i)) if given(i) else None
+
+        heads = attrs.get("num_heads", 0)
+        query, key, value = shape(0), shape(1), shape(2)
+        reason = None
+        if given(8) or given(9) or (len(node.output) > 3 and node.output[3]):
+            reason = "past_sequence_length, cache_indirection or the qk output"
+        elif opset < 13:
+            reason = f"opset {opset} (the decomposition needs 13)"
+        elif types.get(node.input[0]) not in ATTENTION_FLOAT_TYPES:
+            reason = "a query that is not f32 or f16"
+        elif not heads or not query or len(query) != 3 or query[2] % heads:
+            reason = f"query {query} for {heads} heads"
+        elif not key or not value or len(key) != 3 or len(value) != 3:
+            reason = f"key/value {key}/{value} (packed or 4-D forms are not covered)"
+        elif key[2] != query[2] or key[:2] != value[:2] or key[0] != query[0] or value[2] % heads:
+            reason = f"key/value {key}/{value} for query {query}"
+        elif bool(given(6)) != bool(given(7)):
+            reason = "past_key without past_value"
+        if reason:
+            refused.append(f"{node.name or node.output[0]}: {reason}")
+            rewritten.append(node)
+            continue
+        batch, seq, width = query
+        length, v_width = key[1], value[2]
+        head_size, v_head_size = width // heads, v_width // heads
+        past = shape(6)[2] if given(6) and shape(6) and len(shape(6)) == 4 else 0
+        total = past + length
+        dtype = helper.tensor_dtype_to_np_dtype(types[node.input[0]])
+        padding, bias_dims = shape(4), shape(5)
+        if given(6) and (shape(6) != [batch, heads, past, head_size]
+                         or shape(7) != [batch, heads, past, v_head_size]):
+            reason = f"past_key/past_value {shape(6)}/{shape(7)}"
+        elif given(3) and shape(3) != [2 * width + v_width]:
+            reason = f"bias {shape(3)} for widths {width}+{width}+{v_width}"
+        elif given(4) and padding not in ([batch], [batch, total], [batch, seq, total]):
+            reason = f"key_padding_mask {padding}"
+        elif given(5) and (not bias_dims or len(bias_dims) != 4 or bias_dims[0] not in (1, batch)
+                           or bias_dims[1] not in (1, heads) or bias_dims[2:] != [seq, total]):
+            reason = f"attention_bias {bias_dims} for [{batch}, {heads}, {seq}, {total}]"
+        if reason:
+            refused.append(f"{node.name or node.output[0]}: {reason}")
+            rewritten.append(node)
+            continue
+
+        e = NodeEmitter(f"{node.name or node.output[0]}/decomposed", np)
+        q, k, v = node.input[0], node.input[1], node.input[2]
+        if given(3):
+            q = e.op("Add", [q, e.slice(node.input[3], 0, width, 0)])
+            k = e.op("Add", [k, e.slice(node.input[3], width, 2 * width, 0)])
+            v = e.op("Add", [v, e.slice(node.input[3], 2 * width, 2 * width + v_width, 0)])
+        q = e.op("Transpose", [e.reshape(q, [batch, seq, heads, head_size])], perm=[0, 2, 1, 3])
+        presents = []
+        for i, current, size in ((1, k, head_size), (2, v, v_head_size)):
+            out = node.output[i] if len(node.output) > i and node.output[i] else None
+            current = e.reshape(current, [batch, length, heads, size])
+            current = e.op("Transpose", [current], perm=[0, 2, 1, 3], output=None if past else out)
+            if past:
+                current = e.op("Concat", [node.input[5 + i], current], out, axis=2)
+            presents.append(current)
+
+        masks = []
+        if attrs.get("unidirectional", 0):
+            causal = np.arange(total)[None, :] <= (past + np.arange(seq))[:, None]
+            masks.append(e.const(causal.reshape(1, seq, total), np.bool_))
+        if given(4):
+            if padding == [batch]:
+                lengths = e.reshape(e.op("Cast", [node.input[4]], to=TensorProto.INT64), [batch, 1, 1])
+                masks.append(e.op("Less", [e.ints(np.arange(total).reshape(1, 1, total)), lengths]))
+            else:
+                flag = e.op("Cast", [node.input[4]], to=TensorProto.BOOL)
+                masks.append(e.reshape(flag, [batch, 1, total]) if len(padding) == 2 else flag)
+        mask, mask_batch = None, 1
+        if masks:
+            mask = masks[0] if len(masks) == 1 else e.op("And", masks)
+            mask_batch = batch if given(4) else 1
+            mask = e.op("Expand", [mask, e.ints([mask_batch, seq, total])])
+        scale = attrs.get("scale", 0.0) or 1.0 / float(np.sqrt(head_size))
+        emit_attention(
+            e, q, presents[0], presents[1], batch=batch, heads=heads, kv_heads=heads, seq=seq, total=total,
+            head_size=head_size, v_head_size=v_head_size, scale=scale, dtype=dtype, bias=given(5),
+            bias_dims=bias_dims, mask=mask, mask_batch=mask_batch,
+            mask_fill=attrs.get("mask_filter_value", -10000.0), output=node.output[0],
+        )
+        rewritten.extend(e.nodes)
+        model.graph.initializer.extend(e.initializers)
+        count += 1
+    if count:
+        del model.graph.node[:]
+        model.graph.node.extend(rewritten)
+    return count, refused
 
 
 HALF_TYPES = (10, 16)  # TensorProto.FLOAT16, TensorProto.BFLOAT16
@@ -2141,8 +2613,22 @@ def main() -> None:
     sliced = slice_constant_gathers(model)
     if sliced:
         print(f"    {sliced} constant-index Gather(s) rewritten as Slice + Squeeze (ISSUES.md P15)")
+    # After the pinned model is saved, like the rest: the oracle runs ONNX
+    # Runtime's own kernels, which is what the decomposition is checked against.
+    gqa, gqa_left = decompose_group_query_attention(model, onnx)
+    mha, mha_left = decompose_multi_head_attention(model, onnx)
+    decomposed = gqa + mha
+    if decomposed:
+        print(
+            f"    decomposed {gqa} GroupQueryAttention and {mha} MultiHeadAttention node(s) "
+            "torch-mlir would refuse into plain ops"
+        )
+    for reason in (gqa_left + mha_left)[:5]:
+        print(f"    warning: attention left as is, torch-mlir will refuse it: {reason}")
+    if len(gqa_left + mha_left) > 5:
+        print(f"    warning: ... and {len(gqa_left + mha_left) - 5} more")
     imported = pinned
-    if upgraded or any(widened) or sliced:
+    if upgraded or any(widened) or sliced or decomposed:
         if not contrib:
             # Re-derive the new edges rather than trust the copied value_info,
             # except after an opset upgrade alone: the converter writes some ops
@@ -2156,9 +2642,13 @@ def main() -> None:
             if ranges:
                 model = infer_symbolic_shapes(model)
             onnx.checker.check_model(model)
-        elif upgraded:
+        elif upgraded or decomposed:
             # The converter rewrites nodes (an Unsqueeze's axes become an
-            # input) and their results need types like every other.
+            # input) and their results need types like every other; so do
+            # the decomposition's, which no contrib op produced, so
+            # complete_shapes alone would not count them as blocking.
+            if decomposed:
+                model = infer(model, onnx, strict=False, data_prop=False)
             model, _ = complete_shapes(model, onnx, strict=False)
         imported = args.out_dir / f"{stem}.rewritten.onnx"
         onnx.save(
