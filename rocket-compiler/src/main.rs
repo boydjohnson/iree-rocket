@@ -412,11 +412,11 @@ fn compile_flags(common: &cli::CommonArgs, transform_spec: &Path) -> Vec<String>
         ) {
             flags.push(format!("--iree-llvmcpu-target-cpu-features={features}"));
         }
-        flags.extend(
-            common
-                .int8_data_tiling
-                .iree_flags(&common.llvmcpu_target_triple),
-        );
+        flags.extend(cpu_target::data_tiling_flags(
+            common.int8_data_tiling,
+            common.float_data_tiling,
+            &common.llvmcpu_target_triple,
+        ));
     }
     // Validated in `check_quantize_flags` before anything reads them.
     flags.extend(quantize::plugin_flags(&common.quantize).unwrap_or_default());
@@ -548,23 +548,30 @@ fn build_record(
     record.push("driver_passes", driver_passes(common));
     // Only a `local` device builds llvm-cpu executables; for any other
     // backend the triple and CPU describe nothing in the module.
-    let (triple, cpu, features, data_tiling) = if common.cpu_device_backend == "local" {
-        let triple = &common.llvmcpu_target_triple;
-        (
-            triple.clone(),
-            common.llvmcpu_target_cpu.clone(),
-            cpu_target::resolved_features(&common.llvmcpu_target_cpu_features, triple)
-                .unwrap_or_else(|| "none".to_string()),
-            common.int8_data_tiling.resolve(triple).as_str().to_string(),
-        )
-    } else {
-        let none = || "none".to_string();
-        (none(), none(), none(), none())
-    };
+    let (triple, cpu, features, data_tiling, float_data_tiling) =
+        if common.cpu_device_backend == "local" {
+            let triple = &common.llvmcpu_target_triple;
+            (
+                triple.clone(),
+                common.llvmcpu_target_cpu.clone(),
+                cpu_target::resolved_features(&common.llvmcpu_target_cpu_features, triple)
+                    .unwrap_or_else(|| "none".to_string()),
+                common.int8_data_tiling.resolve(triple).as_str().to_string(),
+                common
+                    .float_data_tiling
+                    .resolve(triple)
+                    .as_str()
+                    .to_string(),
+            )
+        } else {
+            let none = || "none".to_string();
+            (none(), none(), none(), none(), none())
+        };
     record.push("llvmcpu_target_triple", triple);
     record.push("llvmcpu_target_cpu", cpu);
     record.push("llvmcpu_target_cpu_features", features);
     record.push("int8_data_tiling", data_tiling);
+    record.push("float_data_tiling", float_data_tiling);
     // The calibration ranges `--quantize-ranges` quantized the model with
     // (quantize-in-compiler-design.md); the flag itself is recorded without
     // its path.
@@ -1219,6 +1226,11 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
         &resolved.common.llvmcpu_target_triple,
         lib_identity.int8_data_tiling,
     )?;
+    resolved.common.float_data_tiling = cpu_target::check_float_library(
+        resolved.common.float_data_tiling,
+        &resolved.common.llvmcpu_target_triple,
+        lib_identity.float_data_tiling(),
+    )?;
     let common = &resolved.common;
     let transform_spec = resolve_transform_spec(common, lib_identity.no_npu_marker)?;
     announce_no_npu(common, &lib_identity, transform_spec.path());
@@ -1341,6 +1353,11 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
         resolved.common.int8_data_tiling,
         &resolved.common.llvmcpu_target_triple,
         lib_identity.int8_data_tiling,
+    )?;
+    resolved.common.float_data_tiling = cpu_target::check_float_library(
+        resolved.common.float_data_tiling,
+        &resolved.common.llvmcpu_target_triple,
+        lib_identity.float_data_tiling(),
     )?;
     let common = &resolved.common;
     let transform_spec = resolve_transform_spec(common, lib_identity.no_npu_marker)?;
@@ -1471,6 +1488,7 @@ mod tests {
             llvmcpu_target_cpu: "generic".to_string(),
             llvmcpu_target_cpu_features: cpu_target::AUTO_FEATURES.to_string(),
             int8_data_tiling: cpu_target::Int8DataTiling::Auto,
+            float_data_tiling: cpu_target::FloatDataTiling::Auto,
             llvmcpu_target_triple: triple.to_string(),
             module_name: identity::DEFAULT_MODULE_NAME.to_string(),
             iree_flags: Vec::new(),
@@ -1639,11 +1657,12 @@ mod tests {
         );
     }
 
-    /// The board build gets `+dotprod` and the int8 attention data tiling
-    /// (qdq-bert-profile.md, "Lever 1, measured"); a host build gets
-    /// neither, and either can be turned off.
+    /// The board build gets `+dotprod`, the int8 attention data tiling
+    /// (qdq-bert-profile.md, "Lever 1, measured") and the float projections'
+    /// (`cpu_target`'s module comment); a host build gets none of them, and
+    /// each can be turned off.
     #[test]
-    fn the_board_build_data_tiles_int8_attention_with_dotprod() {
+    fn the_board_build_data_tiles_int8_attention_and_float_matmuls_with_dotprod() {
         let spec = PathBuf::from("spec.mlir");
         let has = |flags: &[String], prefix: &str| flags.iter().any(|f| f.starts_with(prefix));
         let board = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
@@ -1654,11 +1673,26 @@ mod tests {
         );
         for flag in [
             "--iree-dispatch-creation-data-tiling=true",
+            "--iree-dispatch-creation-experimental-data-tiling-kinds=integer-batch,float-matmul",
+        ] {
+            assert!(flags.contains(&flag.to_string()), "{flag} not in {flags:?}");
+        }
+
+        // Float off keeps patch 0005's filters, as before float tiling existed.
+        let mut int8_only = board.clone();
+        int8_only.float_data_tiling = cpu_target::FloatDataTiling::Off;
+        let flags = compile_flags(&int8_only, &spec);
+        for flag in [
+            "--iree-dispatch-creation-data-tiling=true",
             "--iree-dispatch-creation-experimental-data-tiling-integer-only=true",
             "--iree-dispatch-creation-experimental-data-tiling-batch-only=true",
         ] {
             assert!(flags.contains(&flag.to_string()), "{flag} not in {flags:?}");
         }
+        assert!(!has(
+            &flags,
+            "--iree-dispatch-creation-experimental-data-tiling-kinds"
+        ));
 
         let host = common_args("rocket_device", "cpu_device", cli::HOST_TARGET_TRIPLE);
         let flags = compile_flags(&host, &spec);
@@ -1671,6 +1705,7 @@ mod tests {
         let mut off = board.clone();
         off.llvmcpu_target_cpu_features = String::new();
         off.int8_data_tiling = cpu_target::Int8DataTiling::Off;
+        off.float_data_tiling = cpu_target::FloatDataTiling::Off;
         let flags = compile_flags(&off, &spec);
         assert!(
             !has(&flags, "--iree-llvmcpu-target-cpu-features"),
