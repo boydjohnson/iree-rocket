@@ -95,6 +95,33 @@ reproduces it. Bit-identical (it is a copy either way), and shape arithmetic
 (`Gather(Shape(x), k)`) is left alone. It goes into `<stem>.rewritten.onnx`
 too.
 
+**Give every intermediate a static type.** The importer types each value
+from its `value_info`: an element type with no shape becomes a rank-0
+tensor, no `value_info` at all becomes `!torch.none`, and torch-mlir refuses
+the op that reads either. A graph typed only in part is no better: where a
+static tensor meets a dynamic one torch-mlir leaves an unresolved cast. In the
+onnx-community survey (survey/onnx-community-2026-12/results.md) 69 of the
+103 graphs torch-mlir refused failed this way rather than on a missing
+lowering; Gemma 4's shapeless `v_norm` outputs are one. `complete_shapes`
+first does what was always done (a plain graph re-inferred strictly, a
+contrib graph's `value_info` kept) and stops there when nothing is left
+untyped, so such a graph imports exactly as before. Otherwise it drops
+shapeless entries, infers with data propagation, types each shape-preserving
+contrib op's result from its input, and folds shape arithmetic over pinned
+extents (masks, Reshape targets) to constants, repeating until nothing new is
+learned. Anything still untyped is named in a warning.
+`tools/fixtures/import_shape_completion.py` is the gate.
+
+**Upgrade a graph whose ops torch-mlir lowers only at a newer opset.** Each
+torch-mlir lowering is registered at an opset, and a graph below it gets none,
+so an opset-11 `Erf`, `Unsqueeze` or `Softmax` fails to legalize although the
+op is unchanged (`LOWERING_SINCE` has the table; 49 survey graphs in 25 repos).
+`upgrade_opset` converts such a graph to opset 17, or the newer opset its ops
+need (ONNX's inference types more of a converted graph at 17 than at the bare
+minimum), into `<stem>.rewritten.onnx` (the oracle stays on the graph as
+shipped). It works where `--opset-version` cannot: on a model needing
+`--large-model`.
+
 ## ONNX Runtime *optimized* exports (com.microsoft contrib ops)
 
 `onnx-community/Qwen3-0.6B-ONNX` and models like it are ORT-optimized exports
@@ -136,6 +163,15 @@ applies them automatically when it sees such a node:
 5. **`--large-model` is passed to the importer**, because `onnx.checker`
    rejects `SimplifiedLayerNormalization` in the default domain and that flag
    is what skips the checker.
+
+6. **Attention torch-mlir would refuse is written out in plain ops**, into
+   `<stem>.rewritten.onnx`. torch-mlir lowers `GroupQueryAttention` only in
+   its 7- and 9-input forms with no sliding window, softcap or smooth softmax,
+   and `MultiHeadAttention` not at all; Gemma 3/3n/4, LFM, Qwen3.5, Olmo 3 and
+   embeddinggemma write the rest. `decompose_group_query_attention` and
+   `decompose_multi_head_attention` have the semantics (checked against ONNX
+   Runtime by tools/fixtures/import_attention_decomposition.py). A node in the
+   form torch-mlir takes, Qwen3's, is left to it.
 
 ## ONNX Runtime QOperator models
 
@@ -558,6 +594,469 @@ def wrap_rank3_rotary_embedding(model, onnx, shapes) -> int:
     return count
 
 
+class NodeEmitter:
+    """Builds the plain-op replacement of one node: fresh names under one prefix,
+    small constants as initializers (one per distinct value)."""
+
+    def __init__(self, prefix: str, np):
+        from onnx import helper, numpy_helper
+
+        self.prefix, self.np = prefix, np
+        self.helper, self.numpy_helper = helper, numpy_helper
+        self.nodes, self.initializers = [], []
+        self.constants = {}
+        self.count = 0
+
+    def fresh(self, tag: str) -> str:
+        self.count += 1
+        return f"{self.prefix}/{tag}_{self.count}"
+
+    def const(self, value, dtype) -> str:
+        array = self.np.asarray(value, dtype=dtype)
+        key = (array.dtype.str, array.shape, array.tobytes())
+        if key not in self.constants:
+            name = self.fresh("const")
+            self.initializers.append(self.numpy_helper.from_array(array, name))
+            self.constants[key] = name
+        return self.constants[key]
+
+    def ints(self, value) -> str:
+        return self.const(value, self.np.int64)
+
+    def op(self, op_type: str, inputs, output: str | None = None, **attrs) -> str:
+        output = output or self.fresh(op_type)
+        self.nodes.append(
+            self.helper.make_node(op_type, list(inputs), [output], name=self.fresh(f"{op_type}_node"), **attrs)
+        )
+        return output
+
+    def slice(self, x: str, start: int, end: int, axis: int) -> str:
+        return self.op("Slice", [x, self.ints([start]), self.ints([end]), self.ints([axis])])
+
+    def reshape(self, x: str, shape, output: str | None = None) -> str:
+        return self.op("Reshape", [x, self.ints(list(shape))], output)
+
+
+def static_dims(model) -> dict[str, list[int]]:
+    """Name -> dims for every value whose shape is fully static (initializers too)."""
+    dims = {}
+    for v in list(model.graph.input) + list(model.graph.output) + list(model.graph.value_info):
+        if static_shape(v):
+            dims[v.name] = [d.dim_value for d in v.type.tensor_type.shape.dim]
+    for tensor in model.graph.initializer:
+        dims[tensor.name] = list(tensor.dims)
+    return dims
+
+
+def elem_types(model) -> dict[str, int]:
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(model.graph.input) + list(model.graph.output) + list(model.graph.value_info)
+        if v.type.HasField("tensor_type") and v.type.tensor_type.elem_type
+    }
+    types.update({t.name: t.data_type for t in model.graph.initializer})
+    return types
+
+
+ATTENTION_FLOAT_TYPES = (1, 10)  # TensorProto.FLOAT, FLOAT16
+
+
+def emit_attention(e, q, k, v, *, batch, heads, kv_heads, seq, total, head_size, v_head_size, scale, dtype,
+                   softcap=0.0, bias=None, bias_dims=None, mask=None, mask_batch=1, mask_fill=None,
+                   sink=None, output=None) -> str:
+    """softmax(Q K^T * scale [softcapped, + bias, masked]) V, in plain ONNX ops.
+
+    q is [B, H, S, D], k [B, Hkv, T, D] and v [B, Hkv, T, Dv]: each group of
+    H / Hkv consecutive query heads shares one key/value head, so Q is viewed
+    as [B, Hkv, G*S, D] (a reshape, no copy) and every MatMul is a plain
+    batched one. The scores are viewed as [B, Hkv, G, S, T] for the bias, the
+    mask and the softmax. `mask` is a bool [mask_batch, S, T], true where a
+    key is attended; the others get `mask_fill` (the dtype's lowest finite
+    value by default, which exp sends to exactly 0). `sink` is a [H] logit
+    that joins each row's softmax denominator and nothing else (ONNX Runtime's
+    head_sink; smooth_softmax is a sink of 0). Returns [B, S, H*Dv].
+    """
+    np = e.np
+    groups = heads // kv_heads
+    rows = e.reshape(q, [batch, kv_heads, groups * seq, head_size])
+    scores = e.op("MatMul", [rows, e.op("Transpose", [k], perm=[0, 1, 3, 2])])
+    scores = e.op("Mul", [scores, e.const(scale, dtype)])
+    scores = e.reshape(scores, [batch, kv_heads, groups, seq, total])
+    if softcap:
+        cap = e.const(softcap, dtype)
+        scores = e.op("Mul", [e.op("Tanh", [e.op("Div", [scores, cap])]), cap])
+    if bias is not None:
+        bias_batch, bias_heads = bias_dims[0], bias_dims[1]
+        per_head = bias_heads == heads
+        scores = e.op("Add", [scores, e.reshape(bias, [bias_batch, kv_heads if per_head else 1,
+                                                       groups if per_head else 1, seq, total])])
+    if mask is not None:
+        fill = np.finfo(dtype).min if mask_fill is None else mask_fill
+        scores = e.op("Where", [e.reshape(mask, [mask_batch, 1, 1, seq, total]), scores, e.const(fill, dtype)])
+    if sink is not None:
+        column = e.op("Expand", [e.reshape(sink, [1, kv_heads, groups, 1, 1]),
+                                 e.ints([batch, kv_heads, groups, seq, 1])])
+        probs = e.op("Softmax", [e.op("Concat", [scores, column], axis=4)], axis=-1)
+        probs = e.slice(probs, 0, total, 4)
+    else:
+        probs = e.op("Softmax", [scores], axis=-1)
+    out = e.op("MatMul", [e.reshape(probs, [batch, kv_heads, groups * seq, total]), v])
+    out = e.op("Transpose", [e.reshape(out, [batch, heads, seq, v_head_size])], perm=[0, 2, 1, 3])
+    return e.reshape(out, [batch, seq, heads * v_head_size], output)
+
+
+def emit_rotary(e, x, cos, sin, *, batch, seq, heads, head_size, rotary_dim, interleaved) -> str:
+    """ONNX Runtime's rotary embedding on x [B, S, H, D], cos/sin gathered to [B, S, R/2].
+
+    The first R = rotary_dim channels rotate; the rest pass through. Halves
+    pair channel i with i + R/2; interleaved pairs 2i with 2i + 1.
+    """
+    half = rotary_dim // 2
+    rotated = x if rotary_dim == head_size else e.slice(x, 0, rotary_dim, 3)
+    if interleaved:
+        pairs = e.reshape(rotated, [batch, seq, heads, half, 2])
+        x1, x2 = e.slice(pairs, 0, 1, 4), e.slice(pairs, 1, 2, 4)
+        c, s = e.reshape(cos, [batch, seq, 1, half, 1]), e.reshape(sin, [batch, seq, 1, half, 1])
+        axis = 4
+    else:
+        x1, x2 = e.slice(rotated, 0, half, 3), e.slice(rotated, half, rotary_dim, 3)
+        c, s = e.reshape(cos, [batch, seq, 1, half]), e.reshape(sin, [batch, seq, 1, half])
+        axis = 3
+    first = e.op("Sub", [e.op("Mul", [x1, c]), e.op("Mul", [x2, s])])
+    second = e.op("Add", [e.op("Mul", [x2, c]), e.op("Mul", [x1, s])])
+    rotated = e.op("Concat", [first, second], axis=axis)
+    if interleaved:
+        rotated = e.reshape(rotated, [batch, seq, heads, rotary_dim])
+    if rotary_dim == head_size:
+        return rotated
+    return e.op("Concat", [rotated, e.slice(x, rotary_dim, head_size, 3)], axis=3)
+
+
+# The GroupQueryAttention form torch-mlir's own pattern lowers, and computes as
+# ONNX Runtime does: separate Q, K and V, past and present, no window, no
+# softcap, no sink. Everything else is decomposed (or, when the decomposition
+# does not cover it either, left for torch-mlir to refuse with a warning).
+GQA_TORCH_MLIR_ATTRS = frozenset(
+    {"do_rotary", "kv_num_heads", "local_window_size", "num_heads", "rotary_interleaved", "scale",
+     "smooth_softmax", "softcap", "causal"}
+)
+
+
+def torch_mlir_lowers_gqa(node, attrs) -> bool:
+    rotary = attrs.get("do_rotary", 0)
+    return (
+        len(node.input) == (9 if rotary else 7)
+        and all(node.input)
+        and attrs.get("local_window_size", -1) == -1
+        and attrs.get("softcap", 0.0) == 0.0
+        and attrs.get("smooth_softmax", -1) <= 0
+        and attrs.get("causal", 1) == 1
+        and set(attrs) <= GQA_TORCH_MLIR_ATTRS
+        and len([o for o in node.output if o]) <= 3
+    )
+
+
+def decompose_group_query_attention(model, onnx) -> tuple[int, list[str]]:
+    """Rewrites each `GroupQueryAttention` torch-mlir would refuse as plain ONNX ops.
+
+    torch-mlir's pattern takes only the 7- and 9-input forms with no sliding
+    window, softcap or smooth softmax. In the onnx-community survey that is
+    a minority: Gemma 3/3n/4, LFM, Qwen3.5, granite-speech, Voxtral, Olmo 3,
+    Trinity and tiny-aya write `local_window_size` or the 11-input form with
+    `position_ids` and `attention_bias` (27 graphs, the top refusal left after
+    shape completion). This computes what ONNX Runtime's CPU kernel computes,
+    for the non-shared KV cache (present = past + this step):
+
+      T_b      = seqlens_k[b] + 1          tokens in the cache after this step
+      past_b   = max(T_b - S, 0)           where this step's rows go (0 for a prompt)
+      pos(b,s) = past_b + s                a query row's absolute position
+      key j is attended by row s iff j <= pos(b,s)        (causal=1)
+                                 and j > pos(b,s) - W      (local_window_size W > 0: W keys)
+                 or iff j < T_b                            (causal=0)
+
+    Rotary (do_rotary=1) rotates Q and K at `position_ids`, or pos(b,s)
+    without them, from cos/sin_cache, half-split or interleaved, a leading
+    2*cos_cache.shape[1] channels of each head. The present cache is the past
+    padded by S rows with this step's K/V scattered in at past_b, as
+    torch-mlir's own lowering does. `attention_bias` is added after scale
+    and softcap, before the mask; `head_sink` or smooth_softmax adds a term
+    to each row's softmax denominator. The query may be packed QKV.
+
+    Not covered, so left in place with a reason: quantized caches,
+    `sliding_window_cache`, `query_seqlens`, the q/k norm inputs, `qk_output`.
+    Returns the number rewritten and the reasons for those left alone.
+    """
+    import numpy as np
+    from onnx import TensorProto, helper
+
+    dims, types = static_dims(model), elem_types(model)
+    opset = default_opset(model)
+    rewritten, refused, count = [], [], 0
+    for node in model.graph.node:
+        if node.op_type != "GroupQueryAttention":
+            rewritten.append(node)
+            continue
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        attrs = {k: v.decode() if isinstance(v, bytes) else v for k, v in attrs.items()}
+        if torch_mlir_lowers_gqa(node, attrs):
+            rewritten.append(node)
+            continue
+
+        def given(i):
+            return node.input[i] if len(node.input) > i and node.input[i] else None
+
+        def shape(i):
+            return dims.get(given(i)) if given(i) else None
+
+        heads, kv_heads = attrs.get("num_heads", 0), attrs.get("kv_num_heads", 0)
+        rotary, interleaved = attrs.get("do_rotary", 0), attrs.get("rotary_interleaved", 0)
+        window, causal = attrs.get("local_window_size", -1), attrs.get("causal", 1)
+        query, past_key = shape(0), shape(3)
+        reason = None
+        if any(given(i) for i in range(12, 17)):
+            reason = "quantized cache scales, q/k norm weights or query_seqlens"
+        elif attrs.get("sliding_window_cache", 0) or attrs.get("qk_output", 0) or (
+                len(node.output) > 3 and node.output[3]):
+            reason = "sliding_window_cache or qk_output"
+        elif attrs.get("kv_cache_bit_width") or attrs.get("k_quant_type", "NONE") != "NONE" or (
+                attrs.get("v_quant_type", "NONE") != "NONE"):
+            reason = "a quantized KV cache"
+        elif opset < 13:
+            reason = f"opset {opset} (the decomposition needs 13)"
+        elif types.get(node.input[0]) not in ATTENTION_FLOAT_TYPES:
+            reason = "a query that is not f32 or f16"
+        elif not heads or not kv_heads or heads % kv_heads:
+            reason = f"num_heads {heads} / kv_num_heads {kv_heads}"
+        elif not query or len(query) != 3:
+            reason = "a query without a static rank-3 type"
+        elif bool(given(1)) != bool(given(2)) or bool(given(3)) != bool(given(4)):
+            reason = "key without value, or past_key without past_value"
+        elif given(3) and (not past_key or len(past_key) != 4):
+            reason = "past_key without a static rank-4 type"
+        elif not given(5):
+            reason = "no seqlens_k"
+        if reason:
+            refused.append(f"{node.name or node.output[0]}: {reason}")
+            rewritten.append(node)
+            continue
+
+        batch, seq, width = query
+        packed = not given(1)
+        head_size = width // (heads + 2 * kv_heads) if packed else width // heads
+        past = past_key[2] if given(3) else 0
+        total = past + seq
+        dtype = helper.tensor_dtype_to_np_dtype(types[node.input[0]])
+        rotary_dim = 2 * shape(7)[1] if rotary and shape(7) and len(shape(7)) == 2 else 0
+        bias_dims = shape(10)
+        if packed and width != (heads + 2 * kv_heads) * head_size:
+            reason = f"packed QKV width {width} for {heads}+2*{kv_heads} heads"
+        elif not packed and (shape(1) != [batch, seq, kv_heads * head_size] or shape(2) is None
+                             or shape(2)[:2] != [batch, seq] or shape(2)[2] % kv_heads):
+            reason = f"key/value shapes {shape(1)}/{shape(2)} for query {query}"
+        elif given(3) and past_key[:2] + past_key[3:] != [batch, kv_heads, head_size]:
+            reason = f"past_key {past_key} for {kv_heads} heads of {head_size}"
+        elif rotary and (not rotary_dim or rotary_dim > head_size or not given(8)):
+            reason = f"rotary caches {shape(7)}/{shape(8)} for head size {head_size}"
+        elif given(10) and (not bias_dims or len(bias_dims) != 4 or bias_dims[0] not in (1, batch)
+                            or bias_dims[1] not in (1, heads) or bias_dims[2:] != [seq, total]):
+            reason = f"attention_bias {bias_dims} for [{batch}, {heads}, {seq}, {total}]"
+        elif given(11) and shape(11) != [heads]:
+            reason = f"head_sink {shape(11)} for {heads} heads"
+        elif causal not in (0, 1) or (not causal and window > 0):
+            reason = f"causal={causal} with local_window_size={window}"
+        if reason:
+            refused.append(f"{node.name or node.output[0]}: {reason}")
+            rewritten.append(node)
+            continue
+
+        e = NodeEmitter(f"{node.name or node.output[0]}/decomposed", np)
+        v_head_size = head_size if packed else shape(2)[2] // kv_heads
+        if packed:
+            q = e.slice(node.input[0], 0, heads * head_size, 2)
+            k = e.slice(node.input[0], heads * head_size, (heads + kv_heads) * head_size, 2)
+            v = e.slice(node.input[0], (heads + kv_heads) * head_size, (heads + 2 * kv_heads) * head_size, 2)
+        else:
+            q, k, v = node.input[0], node.input[1], node.input[2]
+        q = e.reshape(q, [batch, seq, heads, head_size])
+        k = e.reshape(k, [batch, seq, kv_heads, head_size])
+        v = e.reshape(v, [batch, seq, kv_heads, v_head_size])
+
+        cached = e.op("Add", [e.op("Cast", [node.input[5]], to=TensorProto.INT64), e.ints(1)])  # T_b, [B]
+        start = e.op("Max", [e.op("Sub", [cached, e.ints(seq)]), e.ints(0)])  # past_b, [B]
+        positions = e.op("Add", [e.reshape(start, [batch, 1]), e.ints(np.arange(seq).reshape(1, seq))])  # [B, S]
+        if rotary:
+            at = given(9) or positions
+            cos, sin = e.op("Gather", [node.input[7], at]), e.op("Gather", [node.input[8], at])
+            spec = dict(batch=batch, seq=seq, head_size=head_size, rotary_dim=rotary_dim, interleaved=interleaved)
+            q = emit_rotary(e, q, cos, sin, heads=heads, **spec)
+            k = emit_rotary(e, k, cos, sin, heads=kv_heads, **spec)
+        q = e.op("Transpose", [q], perm=[0, 2, 1, 3])
+
+        presents = []
+        for i, current, size in ((1, k, head_size), (2, v, v_head_size)):
+            out = node.output[i] if len(node.output) > i and node.output[i] else None
+            current = e.op("Transpose", [current], perm=[0, 2, 1, 3], output=None if past else out)
+            if past:
+                rows = e.op("Add", [e.reshape(start, [batch, 1, 1, 1]),
+                                    e.ints(np.arange(seq).reshape(1, 1, seq, 1))])
+                rows = e.op("Expand", [rows, e.ints([batch, kv_heads, seq, size])])
+                padded = e.op("Pad", [node.input[2 + i], e.ints([0, 0, 0, 0, 0, 0, seq, 0])])
+                current = e.op("ScatterElements", [padded, rows, current], out, axis=2)
+            presents.append(current)
+
+        keys = e.ints(np.arange(total).reshape(1, 1, total))
+        if causal:
+            row = e.reshape(positions, [batch, seq, 1])
+            mask = e.op("LessOrEqual", [keys, row])
+            if window > 0:
+                mask = e.op("And", [mask, e.op("Greater", [keys, e.op("Sub", [row, e.ints(window)])])])
+            mask = e.op("Expand", [mask, e.ints([batch, seq, total])])
+        else:
+            mask = e.op("Less", [keys, e.reshape(cached, [batch, 1, 1])])
+            mask = e.op("Expand", [mask, e.ints([batch, seq, total])])
+
+        sink = given(11)
+        if sink is None and attrs.get("smooth_softmax", -1) > 0:
+            sink = e.const(np.zeros(heads), dtype)
+        scale = attrs.get("scale", 0.0) or 1.0 / float(np.sqrt(head_size))
+        emit_attention(
+            e, q, presents[0], presents[1], batch=batch, heads=heads, kv_heads=kv_heads, seq=seq, total=total,
+            head_size=head_size, v_head_size=v_head_size, scale=scale, dtype=dtype,
+            softcap=attrs.get("softcap", 0.0), bias=given(10), bias_dims=bias_dims, mask=mask, mask_batch=batch,
+            sink=sink, output=node.output[0],
+        )
+        rewritten.extend(e.nodes)
+        model.graph.initializer.extend(e.initializers)
+        count += 1
+    if count:
+        del model.graph.node[:]
+        model.graph.node.extend(rewritten)
+    return count, refused
+
+
+def decompose_multi_head_attention(model, onnx) -> tuple[int, list[str]]:
+    """Rewrites each `MultiHeadAttention` as plain ONNX ops; torch-mlir has no lowering.
+
+    The onnx-community survey found it in 23 repos (embeddinggemma, Cohere's
+    transcribe encoder, ...): separate 3-D Q, K and V, usually with an
+    `attention_bias`. Covered: the input-projection `bias`, a
+    `key_padding_mask` of shape [B], [B, T] or [B, S, T], `attention_bias`,
+    `unidirectional`, and past_key/past_value concatenated in front of this
+    step's (present = past + this step). Masked scores are replaced by
+    `mask_filter_value` (-10000 by default), as ONNX Runtime does. Not covered,
+    so left in place with a reason: packed QKV or KV, a 4-D key (a cache passed
+    in key's place), buffer sharing (`past_sequence_length`),
+    `cache_indirection`, the qk output.
+    """
+    import numpy as np
+    from onnx import TensorProto, helper
+
+    dims, types = static_dims(model), elem_types(model)
+    opset = default_opset(model)
+    rewritten, refused, count = [], [], 0
+    for node in model.graph.node:
+        if node.op_type != "MultiHeadAttention":
+            rewritten.append(node)
+            continue
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+
+        def given(i):
+            return node.input[i] if len(node.input) > i and node.input[i] else None
+
+        def shape(i):
+            return dims.get(given(i)) if given(i) else None
+
+        heads = attrs.get("num_heads", 0)
+        query, key, value = shape(0), shape(1), shape(2)
+        reason = None
+        if given(8) or given(9) or (len(node.output) > 3 and node.output[3]):
+            reason = "past_sequence_length, cache_indirection or the qk output"
+        elif opset < 13:
+            reason = f"opset {opset} (the decomposition needs 13)"
+        elif types.get(node.input[0]) not in ATTENTION_FLOAT_TYPES:
+            reason = "a query that is not f32 or f16"
+        elif not heads or not query or len(query) != 3 or query[2] % heads:
+            reason = f"query {query} for {heads} heads"
+        elif not key or not value or len(key) != 3 or len(value) != 3:
+            reason = f"key/value {key}/{value} (packed or 4-D forms are not covered)"
+        elif key[2] != query[2] or key[:2] != value[:2] or key[0] != query[0] or value[2] % heads:
+            reason = f"key/value {key}/{value} for query {query}"
+        elif bool(given(6)) != bool(given(7)):
+            reason = "past_key without past_value"
+        if reason:
+            refused.append(f"{node.name or node.output[0]}: {reason}")
+            rewritten.append(node)
+            continue
+        batch, seq, width = query
+        length, v_width = key[1], value[2]
+        head_size, v_head_size = width // heads, v_width // heads
+        past = shape(6)[2] if given(6) and shape(6) and len(shape(6)) == 4 else 0
+        total = past + length
+        dtype = helper.tensor_dtype_to_np_dtype(types[node.input[0]])
+        padding, bias_dims = shape(4), shape(5)
+        if given(6) and (shape(6) != [batch, heads, past, head_size]
+                         or shape(7) != [batch, heads, past, v_head_size]):
+            reason = f"past_key/past_value {shape(6)}/{shape(7)}"
+        elif given(3) and shape(3) != [2 * width + v_width]:
+            reason = f"bias {shape(3)} for widths {width}+{width}+{v_width}"
+        elif given(4) and padding not in ([batch], [batch, total], [batch, seq, total]):
+            reason = f"key_padding_mask {padding}"
+        elif given(5) and (not bias_dims or len(bias_dims) != 4 or bias_dims[0] not in (1, batch)
+                           or bias_dims[1] not in (1, heads) or bias_dims[2:] != [seq, total]):
+            reason = f"attention_bias {bias_dims} for [{batch}, {heads}, {seq}, {total}]"
+        if reason:
+            refused.append(f"{node.name or node.output[0]}: {reason}")
+            rewritten.append(node)
+            continue
+
+        e = NodeEmitter(f"{node.name or node.output[0]}/decomposed", np)
+        q, k, v = node.input[0], node.input[1], node.input[2]
+        if given(3):
+            q = e.op("Add", [q, e.slice(node.input[3], 0, width, 0)])
+            k = e.op("Add", [k, e.slice(node.input[3], width, 2 * width, 0)])
+            v = e.op("Add", [v, e.slice(node.input[3], 2 * width, 2 * width + v_width, 0)])
+        q = e.op("Transpose", [e.reshape(q, [batch, seq, heads, head_size])], perm=[0, 2, 1, 3])
+        presents = []
+        for i, current, size in ((1, k, head_size), (2, v, v_head_size)):
+            out = node.output[i] if len(node.output) > i and node.output[i] else None
+            current = e.reshape(current, [batch, length, heads, size])
+            current = e.op("Transpose", [current], perm=[0, 2, 1, 3], output=None if past else out)
+            if past:
+                current = e.op("Concat", [node.input[5 + i], current], out, axis=2)
+            presents.append(current)
+
+        masks = []
+        if attrs.get("unidirectional", 0):
+            causal = np.arange(total)[None, :] <= (past + np.arange(seq))[:, None]
+            masks.append(e.const(causal.reshape(1, seq, total), np.bool_))
+        if given(4):
+            if padding == [batch]:
+                lengths = e.reshape(e.op("Cast", [node.input[4]], to=TensorProto.INT64), [batch, 1, 1])
+                masks.append(e.op("Less", [e.ints(np.arange(total).reshape(1, 1, total)), lengths]))
+            else:
+                flag = e.op("Cast", [node.input[4]], to=TensorProto.BOOL)
+                masks.append(e.reshape(flag, [batch, 1, total]) if len(padding) == 2 else flag)
+        mask, mask_batch = None, 1
+        if masks:
+            mask = masks[0] if len(masks) == 1 else e.op("And", masks)
+            mask_batch = batch if given(4) else 1
+            mask = e.op("Expand", [mask, e.ints([mask_batch, seq, total])])
+        scale = attrs.get("scale", 0.0) or 1.0 / float(np.sqrt(head_size))
+        emit_attention(
+            e, q, presents[0], presents[1], batch=batch, heads=heads, kv_heads=heads, seq=seq, total=total,
+            head_size=head_size, v_head_size=v_head_size, scale=scale, dtype=dtype, bias=given(5),
+            bias_dims=bias_dims, mask=mask, mask_batch=mask_batch,
+            mask_fill=attrs.get("mask_filter_value", -10000.0), output=node.output[0],
+        )
+        rewritten.extend(e.nodes)
+        model.graph.initializer.extend(e.initializers)
+        count += 1
+    if count:
+        del model.graph.node[:]
+        model.graph.node.extend(rewritten)
+    return count, refused
+
+
 HALF_TYPES = (10, 16)  # TensorProto.FLOAT16, TensorProto.BFLOAT16
 FLOAT = 1  # TensorProto.FLOAT
 
@@ -936,6 +1435,502 @@ def slice_constant_gathers(model) -> int:
     return count
 
 
+# Protobuf refuses to serialize a message of 2 GiB or more, and ONNX's shape
+# inference and version converter both serialize the model they are given.
+PROTOBUF_LIMIT = (1 << 31) - (64 << 20)
+# Initializers above this many serialized bytes are weights: the skeleton keeps
+# their name, type and dims and leaves their bytes behind. Everything shape
+# arithmetic reads (Reshape targets, Gather indices, Slice bounds) is far smaller.
+SKELETON_PAYLOAD = 1 << 20
+
+
+def skeleton(model, onnx) -> tuple[object, set[str]]:
+    """A copy of `model` small enough to serialize: large initializers lose their bytes.
+
+    Copying the whole model and clearing fields does not work for a large one:
+    protobuf's arena keeps a cleared field's bytes until the message is freed,
+    so a 9 GB model would cost 18 GB or more. This builds the copy field by
+    field instead, so only the graph's structure and small constants are copied.
+    Returns the copy and the names of the initializers it holds without data.
+    """
+    def copy_fields(src, dst, skip):
+        for field, value in src.ListFields():
+            if field.name == skip:
+                continue
+            # Repeated fields are containers (upb's descriptors have no `label`).
+            if hasattr(value, "extend"):
+                getattr(dst, field.name).extend(value)
+            elif field.message_type:
+                getattr(dst, field.name).CopyFrom(value)
+            else:
+                setattr(dst, field.name, value)
+
+    skel = onnx.ModelProto()
+    copy_fields(model, skel, "graph")
+    graph, out = model.graph, skel.graph
+    copy_fields(graph, out, "initializer")
+    hollow = set()
+    for tensor in graph.initializer:
+        if serialized_size(tensor) <= SKELETON_PAYLOAD or not tensor.name:
+            out.initializer.add().CopyFrom(tensor)
+            continue
+        light = out.initializer.add()
+        light.name = tensor.name
+        light.data_type = tensor.data_type
+        light.dims.extend(tensor.dims)
+        hollow.add(tensor.name)
+    return skel, hollow
+
+
+def serialized_size(message) -> int:
+    """`ByteSize()`, except that past 2 GiB upb raises instead of answering."""
+    from google.protobuf.message import EncodeError
+
+    try:
+        return message.ByteSize()
+    except EncodeError:
+        return 1 << 31
+
+
+def fits_in_protobuf(model) -> bool:
+    return serialized_size(model) < PROTOBUF_LIMIT
+
+
+def static_shape(value) -> bool:
+    tensor = value.type.tensor_type
+    return tensor.HasField("shape") and all(d.HasField("dim_value") for d in tensor.shape.dim)
+
+
+# Contrib ops whose first result has its first input's shape and type. ONNX has
+# no schema for them, so its inference cannot type their results, and an
+# exporter that left one out (or wrote it with no shape) leaves the importer
+# guessing: no `value_info` becomes `!torch.none`, a shapeless one rank 0.
+SHAPE_PRESERVING_CONTRIB = frozenset(
+    {
+        "SimplifiedLayerNormalization",
+        "SkipSimplifiedLayerNormalization",
+        "SkipLayerNormalization",
+        "RotaryEmbedding",
+        "FastGelu",
+        "QuickGelu",
+        "Gelu",
+        "BiasGelu",
+    }
+)
+
+
+def infer(model, onnx, *, strict: bool, data_prop: bool):
+    """ONNX shape inference, on the skeleton when the model is past protobuf's limit.
+
+    Returns the model to continue with: a new one when it was small enough to
+    infer whole (subgraph `value_info` included), else `model` with its
+    top-level `value_info` replaced by the skeleton's.
+    """
+    from onnx import shape_inference
+
+    if fits_in_protobuf(model):
+        return shape_inference.infer_shapes(model, strict_mode=strict, data_prop=data_prop)
+    skel, _ = skeleton(model, onnx)
+    inferred = shape_inference.infer_shapes(skel, strict_mode=strict, data_prop=data_prop)
+    del model.graph.value_info[:]
+    model.graph.value_info.extend(inferred.graph.value_info)
+    return model
+
+
+def fill_contrib_types(model, onnx) -> int:
+    """Types each shape-preserving contrib op's result from its input."""
+    from onnx import helper
+
+    types = {}
+    for v in list(model.graph.input) + list(model.graph.output) + list(model.graph.value_info):
+        if static_shape(v):
+            types[v.name] = v.type.tensor_type
+    for tensor in model.graph.initializer:
+        types.setdefault(tensor.name, helper.make_tensor_type_proto(tensor.data_type, list(tensor.dims)).tensor_type)
+    added = 0
+    for node in model.graph.node:
+        if node.op_type not in SHAPE_PRESERVING_CONTRIB or not node.input or not node.output:
+            continue
+        source, result = node.input[0], node.output[0]
+        if source in types and result not in types:
+            tensor = types[source]
+            model.graph.value_info.append(
+                helper.make_tensor_value_info(result, tensor.elem_type, [d.dim_value for d in tensor.shape.dim])
+            )
+            types[result] = tensor
+            added += 1
+    return added
+
+
+# Shape arithmetic is folded only into tensors this small (elements): masks
+# and Reshape targets, never anything weight-sized.
+FOLD_ELEMENTS = 1 << 16
+# Ops never folded: random, or carrying subgraphs.
+FOLD_NEVER = frozenset(
+    {"RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike", "Multinomial", "Bernoulli",
+     "If", "Loop", "Scan", "SequenceMap"}
+)
+# Ops whose float result numpy computes bit-identically to any backend: they
+# move, select or fill values and do no arithmetic. A float result of any
+# other op stays a node, so folding never changes the model's numbers.
+FOLD_EXACT_FLOAT = frozenset(
+    {"ConstantOfShape", "Expand", "Where", "Cast", "Reshape", "Unsqueeze", "Squeeze", "Concat", "Slice",
+     "Gather", "Transpose", "Identity", "Tile", "Flatten"}
+)
+
+
+def fold_shape_arithmetic(model, onnx) -> int:
+    """Replaces shape arithmetic over static extents with the constants it computes.
+
+    Exporters build masks and Reshape targets out of `Shape(x)`: Hugging Face's
+    causal mask is a Range of a length read back through Shape, reshaped to
+    [n, 1] and compared with itself. With every extent pinned all of it is
+    constant, but ONNX's inference sizes a Range only from literal bounds, so
+    the mask stays unsized; torch-mlir then meets a statically typed tensor
+    downstream of a dynamic one and leaves an unresolved cast between them
+    (CLIP's and Whisper's text towers in the onnx-community survey). Every
+    default-domain node whose inputs are all known is evaluated with ONNX's
+    reference evaluator, where known means a small initializer, a folded
+    result, or `Shape`/`Size` of a statically typed value. Its results become
+    initializers when integer or boolean, or a float from an op that only
+    moves values (FOLD_EXACT_FLOAT), and FOLD_ELEMENTS or fewer. Returns the
+    number of nodes folded.
+    """
+    import numpy as np
+    from onnx import helper, numpy_helper
+    from onnx.reference import ReferenceEvaluator
+
+    graph = model.graph
+    shapes = {}
+    for v in list(graph.input) + list(graph.output) + list(graph.value_info):
+        if static_shape(v):
+            shapes[v.name] = [d.dim_value for d in v.type.tensor_type.shape.dim]
+    known = {}
+    for tensor in graph.initializer:
+        n = 1
+        for d in tensor.dims:
+            n *= d
+        if n <= FOLD_ELEMENTS and tensor.data_location != tensor.EXTERNAL and (
+            tensor.HasField("raw_data") or n == 0 or len(tensor.int64_data) or len(tensor.int32_data)
+            or len(tensor.float_data) or len(tensor.double_data)
+        ):
+            known[tensor.name] = numpy_helper.to_array(tensor)
+    opsets = list(model.opset_import)
+    folded, kept, new_initializers = 0, [], []
+    for node in graph.node:
+        value = None
+        if node.domain in ("", "ai.onnx") and node.op_type not in FOLD_NEVER and all(
+            i == "" or i in known for i in node.input
+        ) or (node.op_type in ("Shape", "Size") and node.input and node.input[0] in shapes):
+            try:
+                if node.op_type in ("Shape", "Size") and node.input[0] in shapes:
+                    dims = shapes[node.input[0]]
+                    if node.op_type == "Size":
+                        value = [np.array(int(np.prod(dims)), dtype=np.int64)]
+                    else:
+                        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+                        value = [np.array(dims[attrs.get("start", 0): attrs.get("end", len(dims))], dtype=np.int64)]
+                else:
+                    feeds = {i: known[i] for i in node.input if i}
+                    single = helper.make_model(
+                        helper.make_graph(
+                            [node], "fold",
+                            [helper.make_tensor_value_info(i, helper.np_dtype_to_tensor_dtype(known[i].dtype),
+                                                           list(known[i].shape)) for i in feeds],
+                            [helper.make_tensor_value_info(o, 0, None) for o in node.output if o],
+                        ),
+                        opset_imports=opsets,
+                        ir_version=model.ir_version,
+                    )
+                    value = ReferenceEvaluator(single).run(None, feeds)
+            except Exception:  # noqa: BLE001 -- anything the evaluator cannot do stays a node
+                value = None
+        if value is not None:
+            arrays = [np.asarray(v) for v in value]
+            exact = all(a.dtype.kind in "iub" or (a.dtype.kind == "f" and node.op_type in FOLD_EXACT_FLOAT)
+                        for a in arrays)
+            if exact and all(a.size <= FOLD_ELEMENTS for a in arrays):
+                for name, array in zip([o for o in node.output if o], arrays):
+                    known[name] = array
+                    new_initializers.append(numpy_helper.from_array(array, name))
+                folded += 1
+                continue
+        kept.append(node)
+    if folded:
+        read = {i for n in kept for i in n.input} | {o.name for o in graph.output}
+        for n in kept:
+            for attr in n.attribute:
+                for g in ([attr.g] if attr.type == attr.GRAPH else []) + list(attr.graphs):
+                    read |= {i for sub in g.node for i in sub.input}
+        del graph.node[:]
+        graph.node.extend(kept)
+        produced = {t.name for t in graph.initializer}
+        graph.initializer.extend(t for t in new_initializers if t.name in read and t.name not in produced)
+        folded_names = {t.name for t in new_initializers}
+        live = [v for v in graph.value_info if v.name not in folded_names]
+        del graph.value_info[:]
+        graph.value_info.extend(live)
+    return folded
+
+
+def complete_shapes(model, onnx, *, strict: bool, symbolic: bool = False):
+    """Gives every intermediate a static type before the importer sees the graph.
+
+    The importer types a value from its `value_info`: one with an element type
+    and no shape becomes a rank-0 tensor, and a value with none at all becomes
+    `!torch.none`. Either way torch-mlir then refuses the op that reads it.
+    Gemma 4's `v_norm` outputs are the first case (the exporter wrote them with
+    no shape); a Reshape or Expand whose target is computed by `Shape -> Gather
+    -> Concat` is the second. In the onnx-community survey
+    (survey/onnx-community-2026-12/results.md) 69 of 103 graphs torch-mlir
+    refused failed this way, not on a missing lowering. A graph typed only in
+    part is not better: torch-mlir leaves an unresolved cast where a static
+    tensor meets a dynamic one.
+
+    So, in order, stopping as soon as every intermediate has a static type:
+    the previous treatment (a plain graph re-inferred strictly, a contrib
+    graph's `value_info` kept, shapeless entries dropped as an exporter's guess);
+    ONNX's inference with data propagation plus each shape-preserving contrib
+    op's result typed from its input; then shape arithmetic folded to
+    constants (`fold_shape_arithmetic`) and inference again, until nothing new
+    is learned. A graph the first step already types is returned exactly as
+    before this existed, and an inference error in a later step keeps the
+    last good model. A model past protobuf's limit is inferred on its
+    skeleton. Returns the model and the number of intermediates that gained a
+    static type.
+    """
+
+    def shaped_names(m) -> set[str]:
+        return {v.name for v in list(m.graph.value_info) + list(m.graph.output) if static_shape(v)}
+
+    keep = [v for v in model.graph.value_info if v.type.tensor_type.HasField("shape")]
+    dropped = len(model.graph.value_info) - len(keep)
+    if dropped:
+        del model.graph.value_info[:]
+        model.graph.value_info.extend(keep)
+    def blocking(m) -> list[str]:
+        return blocking_untyped(m, contrib=not strict, symbolic=symbolic)
+
+    if strict:
+        try:
+            model = infer(model, onnx, strict=True, data_prop=False)
+        except Exception as error:  # noqa: BLE001 -- onnx raises InferenceError and friends
+            # Strict inference finds a contradiction ONNX Runtime would only
+            # meet at run time: often a pin the model was not built for (a
+            # TopK k computed from a 640x640 grid, given 224x224). Say so and
+            # carry on without strictness rather than refuse the import.
+            first = str(error).strip().splitlines()
+            print(f"    warning: strict shape inference failed ({(first[1] if len(first) > 1 else first[0])[:160]}); "
+                  "continuing without it -- check the pinned dims")
+            model = infer(model, onnx, strict=False, data_prop=False)
+    before = shaped_names(model)
+    if not blocking(model) and not dropped:
+        return model, 0
+    for _ in range(8):
+        progress = False
+        try:
+            model = infer(model, onnx, strict=strict, data_prop=True)
+        except Exception:  # noqa: BLE001 -- data propagation trips ONNX bugs; keep what we have
+            try:
+                model = infer(model, onnx, strict=False, data_prop=True)
+            except Exception:  # noqa: BLE001
+                pass
+        progress |= fill_contrib_types(model, onnx) > 0
+        if not blocking(model):
+            break
+        if not symbolic:
+            progress |= fold_shape_arithmetic(model, onnx) > 0
+        if not progress:
+            break
+    return model, len(shaped_names(model) - before)
+
+
+def loosen_interior_dims(model, names: set[str]) -> int:
+    """Hands the dims named `names` in a contrib graph's outputs and value_info to inference.
+
+    ORT's exports write dim names into `value_info` that no graph input
+    carries: `unk__N` from its own symbolic inference (Kokoro has hundreds), an
+    internal `num_heads` (embeddinggemma), `total_token_count` (Qwen3.5). No
+    --dim can be given for them, and pinning refused the whole import: 43
+    graphs in 24 repos of the onnx-community survey. Their extents follow from
+    the inputs, so a `value_info` entry naming one is dropped, as an
+    exporter's guess, and a graph output's dim is cleared; `complete_shapes`
+    then derives both (shape-preserving contrib ops from their input, the
+    rest by ONNX's inference), and any it cannot is named in the final
+    warning. Returns the number of values loosened.
+    """
+    def named(value) -> bool:
+        return any(d.HasField("dim_param") and d.dim_param in names for d in value.type.tensor_type.shape.dim)
+
+    if not names:
+        return 0
+    keep = [v for v in model.graph.value_info if not named(v)]
+    loosened = len(model.graph.value_info) - len(keep)
+    if loosened:
+        del model.graph.value_info[:]
+        model.graph.value_info.extend(keep)
+    for value in model.graph.output:
+        if named(value):
+            loosened += 1
+            for dim in value.type.tensor_type.shape.dim:
+                if dim.HasField("dim_param") and dim.dim_param in names:
+                    dim.Clear()
+    return loosened
+
+
+def untyped_intermediates(model, symbolic: bool) -> list[str]:
+    """Node results the importer would have to guess a type for.
+
+    In a static import a value is typed when every dim is a value. A symbolic
+    import (`--dim NAME=LO:HI`) keeps named dims on purpose, and ONNX Runtime's
+    inference names the ones it derives, so there any dim counts, value or
+    name; only a value with no `value_info` or no shape is untyped.
+    """
+    typed = set()
+    for v in list(model.graph.input) + list(model.graph.output) + list(model.graph.value_info):
+        tensor = v.type.tensor_type
+        if tensor.HasField("shape") and all(
+            d.HasField("dim_value") or (symbolic and d.HasField("dim_param")) for d in tensor.shape.dim
+        ):
+            typed.add(v.name)
+    typed |= {t.name for t in model.graph.initializer}
+    return [o for n in model.graph.node for o in n.output if o and o not in typed]
+
+
+def blocking_untyped(model, *, contrib: bool, symbolic: bool) -> list[str]:
+    """The untyped intermediates the importer cannot type for itself.
+
+    In a plain graph that is all of them: `value_info` is cleared and
+    re-inferred here, so whatever inference left open stays open. A contrib
+    graph keeps its `value_info`, and a value with none is typed by the
+    importer's own ONNX inference, unless a contrib op produced it: ONNX has
+    no schema to infer that one from. (Qwen3's export leaves its logits
+    MatMul untyped and imports fine; the importer types it.)
+    """
+    untyped = untyped_intermediates(model, symbolic)
+    if not contrib:
+        return untyped
+    producers = {o: n for n in model.graph.node for o in n.output}
+    # A graph output's type is the function's result type, so it counts too:
+    # loosen_interior_dims can leave one with a dim to derive.
+    outputs = {v.name for v in model.graph.output}
+    return [
+        name for name in untyped
+        if name in outputs
+        or producers[name].domain == "com.microsoft"
+        or producers[name].op_type in CONTRIB_OPS | SHAPE_PRESERVING_CONTRIB
+    ]
+
+
+# The opset each torch-mlir ONNX lowering is registered at, for every lowering
+# registered above opset 1: IREE v3.14.0's torch-mlir (68244564),
+# lib/Conversion/TorchOnnxToTorch/DefaultDomain*.cpp, `onOp(NAME, SINCE, ...)`.
+# A lowering applies only to a graph whose opset is at least SINCE, so an
+# opset-11 graph's Erf has none, although Erf has not changed since opset 13
+# and was there long before. Regenerate this table after an IREE bump.
+LOWERING_SINCE = {
+    "GlobalLpPool": 2, "Reshape": 5,
+    **dict.fromkeys(("Elu", "Exp", "HardSigmoid", "InstanceNormalization", "Selu", "Tile"), 6),
+    **dict.fromkeys(("Acos", "Add", "Asin", "Atan", "Cos", "Div", "Greater", "Mul", "Multinomial", "Sin", "Tan"), 7),
+    **dict.fromkeys(("Acosh", "Asinh", "Atanh", "Compress", "Cosh", "EyeLike", "IsNaN", "MaxUnpool", "Scatter",
+                     "Shape", "Shrink", "Sign", "Sinh", "TfIdfVectorizer", "Upsample"), 9),
+    **dict.fromkeys(("ConvInteger", "IsInf", "MatMulInteger", "NonMaxSuppression", "ReverseSequence",
+                     "ThresholdedRelu"), 10),
+    **dict.fromkeys(("BitShift", "Concat", "ConvTranspose", "CumSum", "DynamicQuantizeLinear", "Flatten", "Range",
+                     "Resize", "Round", "Scan", "ScatterND", "SequenceAt", "SequenceConstruct", "SequenceEmpty",
+                     "SequenceErase", "SequenceInsert", "SequenceLength", "SplitToSequence", "TopK", "Unique"), 11),
+    **dict.fromkeys(("Celu", "Dropout", "Einsum", "MaxPool", "SoftmaxCrossEntropyLoss"), 12),
+    **dict.fromkeys(("Ceil", "Erf", "Floor", "GatherElements", "GatherND", "Less", "Loop",
+                     "MeanVarianceNormalization", "Mod", "NegativeLogLikelihoodLoss", "NonZero", "ReduceMax",
+                     "ReduceMin", "ReduceProd", "Slice", "Softmax", "Unsqueeze"), 13),
+    **dict.fromkeys(("HardSwish", "Trilu"), 14),
+    **dict.fromkeys(("BatchNormalization", "Bernoulli", "CastLike", "Optional", "OptionalGetElement",
+                     "OptionalHasElement"), 15),
+    **dict.fromkeys(("GreaterOrEqual", "RoiAlign"), 16),
+    **dict.fromkeys(("BlackmanWindow", "GridSample", "HammingWindow", "HannWindow", "LayerNormalization",
+                     "MelWeightMatrix", "STFT", "SequenceMap"), 17),
+    **dict.fromkeys(("BitwiseAnd", "BitwiseNot", "BitwiseOr", "BitwiseXor", "CenterCropPad", "Col2Im",
+                     "GroupNormalization", "LpPool", "Mish"), 18),
+    "DeformConv": 19, "DFT": 20, "Gelu": 20, "Softsign": 22,
+}
+
+
+UPGRADE_TARGET = 17
+
+
+def default_opset(model) -> int:
+    return next((o.version for o in model.opset_import if o.domain in ("", "ai.onnx")), 0)
+
+
+def opset_gated_ops(model) -> dict[str, int]:
+    """Default-domain ops in `model` (subgraphs included) whose lowering needs a newer opset."""
+    opset = default_opset(model)
+    gated = {}
+
+    def walk(graph):
+        for node in graph.node:
+            if node.domain in ("", "ai.onnx"):
+                since = LOWERING_SINCE.get(node.op_type, 0)
+                if since > opset:
+                    gated[node.op_type] = since
+            for attr in node.attribute:
+                if attr.type == attr.GRAPH:
+                    walk(attr.g)
+                for g in attr.graphs:
+                    walk(g)
+
+    walk(model.graph)
+    return gated
+
+
+def upgrade_opset(model, onnx):
+    """Converts `model` to an opset every one of its ops has a lowering at (17 at least).
+
+    The onnx-community survey found 49 graphs in 25 repos (DETR, OWL-ViT,
+    MaskFormer, ConvNeXt, Marian, older optimum exports at opsets 11 and 12)
+    holding such an op, and 41 of torch-mlir's refusals were exactly that.
+    `iree-import-onnx --opset-version` cannot do this for a model needing
+    `--large-model`, and the converter's own 2 GiB limit applies, so the
+    conversion runs here, on the skeleton when the model is large, with the
+    weights copied back by name. Returns the model to continue with (the
+    converted one, or `model` itself) and `(old, new, gated ops)`, or None when
+    nothing was converted; a graph the converter cannot convert is left as it
+    was, with a warning, since its other ops may still lower.
+    """
+    from onnx import version_converter
+
+    gated = opset_gated_ops(model)
+    if not gated:
+        return model, None
+    old, needed = default_opset(model), max(gated.values())
+
+    def convert(target):
+        if fits_in_protobuf(model):
+            return version_converter.convert_version(model, target)
+        skel, hollow = skeleton(model, onnx)
+        converted = version_converter.convert_version(skel, target)
+        weights = {t.name: t for t in model.graph.initializer if t.name in hollow}
+        for tensor in converted.graph.initializer:
+            if tensor.name in weights:
+                tensor.CopyFrom(weights[tensor.name])
+        return converted
+
+    # Opset 17 at least, not just the opset the gated ops need: ONNX's own
+    # inference types more of the converted graph there. DETR's decoder at 13
+    # keeps 37 values unsized after inference (Softmax written out longhand,
+    # Squeeze with input axes); at 17 none. The minimal opset is the fallback.
+    targets = sorted({max(needed, UPGRADE_TARGET), needed}, reverse=True)
+    errors = []
+    for target in targets:
+        try:
+            return convert(target), (old, target, gated)
+        except Exception as error:  # noqa: BLE001 -- the converter raises bare RuntimeErrors
+            first = str(error).strip().splitlines()[0] if str(error).strip() else type(error).__name__
+            errors.append(f"{target}: {first}")
+    print(f"    warning: opset {old} -> {needed} failed ({'; '.join(errors)}); importing as is")
+    return model, None
+
+
 def infer_symbolic_shapes(model):
     """Re-types `model`'s intermediates with ONNX Runtime's symbolic shape inference.
 
@@ -946,8 +1941,9 @@ def infer_symbolic_shapes(model):
     from `?x16x?` to `1x12x16x?` (BLIP's text cross-attention, whose keys are
     the image tokens). ONNX Runtime's inference carries the arithmetic as an
     expression, `floor(height/16)*floor(width/16) + 1`, and keeps every dim it
-    can prove static. Only for a symbolic import: with every dim pinned, ONNX's
-    inference already types everything (agent-docs/runtime-shapes-design.md).
+    can prove static. Only for a symbolic import: with every dim pinned,
+    `complete_shapes` types what ONNX's inference alone leaves open
+    (agent-docs/runtime-shapes-design.md).
     """
     from onnxruntime.tools.symbolic_shape_infer import SymbolicShapeInference
 
@@ -1505,7 +2501,6 @@ def main() -> None:
 
     import numpy as np
     import onnx
-    from onnx import shape_inference
 
     from qoperator_expand import drop_unused_microsoft_opset, expand_qoperator_ops
 
@@ -1576,8 +2571,14 @@ def main() -> None:
             for dim in value.type.tensor_type.shape.dim:
                 if dim.HasField("dim_param") and resolve_dim(dim.dim_param, shape) is None and dim.dim_param not in known:
                     dim.Clear()
-    for value in list(model.graph.input) + list(model.graph.output):
+    # A contrib graph's outputs and value_info may name dims no input has
+    # (`unk__N`, an internal `num_heads`): nothing a --dim can give. Those are
+    # collected apart and handed to inference below rather than refused.
+    interior: set[str] = set()
+    for value in model.graph.input:
         pin_value(value, shape, unresolved, frozenset(ranges))
+    for value in model.graph.output:
+        pin_value(value, shape, interior if contrib else unresolved, frozenset(ranges))
 
     if contrib and ranges:
         raise SystemExit(
@@ -1588,27 +2589,40 @@ def main() -> None:
         # Pin, do not clear: infer_shapes cannot recompute a fused op's result
         # type, and a dropped one becomes !torch.none at the importer.
         for value in model.graph.value_info:
-            pin_value(value, shape, unresolved)
+            pin_value(value, shape, interior)
+        loosened = loosen_interior_dims(model, interior)
+        if loosened:
+            listed = ", ".join(sorted(interior)[:4]) + (", ..." if len(interior) > 4 else "")
+            print(
+                f"    {len(interior)} dim name(s) no input carries ({listed}): {loosened} "
+                "value(s) left to shape inference"
+            )
         dropped = drop_trailing_empty_inputs(model)
         split = split_skip_layernorm(model, onnx)
+        if loosened:
+            # complete_shapes counts only contrib-produced values as blocking;
+            # a loosened output a plain op produces needs inference too.
+            model = infer(model, onnx, strict=False, data_prop=False)
+        model, completed = complete_shapes(model, onnx, strict=False)
         shapes = {}
         for value in (
             list(model.graph.input)
             + list(model.graph.output)
             + list(model.graph.value_info)
         ):
-            dims = value.type.tensor_type.shape.dim
-            if all(not d.HasField("dim_param") for d in dims):
-                shapes[value.name] = [d.dim_value for d in dims]
+            if static_shape(value):
+                shapes[value.name] = [d.dim_value for d in value.type.tensor_type.shape.dim]
         for initializer in model.graph.initializer:
             shapes[initializer.name] = list(initializer.dims)
         wrapped = wrap_rank3_rotary_embedding(model, onnx, shapes)
         print(f"    dropped {dropped} empty optional input(s)")
         print(f"    split {split} SkipSimplifiedLayerNormalization node(s)")
         print(f"    wrapped {wrapped} rank-3 RotaryEmbedding node(s)")
+        if completed:
+            print(f"    typed {completed} intermediate(s) the export left without a static shape")
     else:
         del model.graph.value_info[:]
-        model = shape_inference.infer_shapes(model, strict_mode=True)
+        model, _ = complete_shapes(model, onnx, strict=True, symbolic=bool(ranges))
         if ranges:
             model = infer_symbolic_shapes(model)
         onnx.checker.check_model(model)
@@ -1631,6 +2645,14 @@ def main() -> None:
         location=f"{stem}.pinned.onnx_data" if contrib else None,
     )
 
+    # The opset upgrade goes into the rewritten file like the rewrites below,
+    # so the oracle stays on the graph as shipped. It runs first because
+    # slice_constant_gathers writes the opset-13 forms of Slice and Squeeze.
+    model, upgraded = upgrade_opset(model, onnx)
+    if upgraded:
+        old, new, gated = upgraded
+        listed = ", ".join(f"{op} ({since})" for op, since in sorted(gated.items(), key=lambda kv: (kv[1], kv[0])))
+        print(f"    opset {old} -> {new}: torch-mlir lowers these only from the opset given: {listed}")
     # After the pinned model is saved, because the oracle is built from that
     # one: it should be ONNX Runtime on the model as shipped, not on this
     # rewrite of it (and ORT cannot load the rewrite anyway -- its
@@ -1644,15 +2666,43 @@ def main() -> None:
     sliced = slice_constant_gathers(model)
     if sliced:
         print(f"    {sliced} constant-index Gather(s) rewritten as Slice + Squeeze (ISSUES.md P15)")
+    # After the pinned model is saved, like the rest: the oracle runs ONNX
+    # Runtime's own kernels, which is what the decomposition is checked against.
+    gqa, gqa_left = decompose_group_query_attention(model, onnx)
+    mha, mha_left = decompose_multi_head_attention(model, onnx)
+    decomposed = gqa + mha
+    if decomposed:
+        print(
+            f"    decomposed {gqa} GroupQueryAttention and {mha} MultiHeadAttention node(s) "
+            "torch-mlir would refuse into plain ops"
+        )
+    for reason in (gqa_left + mha_left)[:5]:
+        print(f"    warning: attention left as is, torch-mlir will refuse it: {reason}")
+    if len(gqa_left + mha_left) > 5:
+        print(f"    warning: ... and {len(gqa_left + mha_left) - 5} more")
     imported = pinned
-    if any(widened) or sliced:
+    if upgraded or any(widened) or sliced or decomposed:
         if not contrib:
-            # Re-derive the new edges rather than trust the copied value_info.
-            del model.graph.value_info[:]
-            model = shape_inference.infer_shapes(model, strict_mode=True)
+            # Re-derive the new edges rather than trust the copied value_info,
+            # except after an opset upgrade alone: the converter writes some ops
+            # out longhand under their old result names (opset-12 Softmax becomes
+            # Flatten -> Softmax -> Reshape(Shape(x))), and that Reshape's rank
+            # is lost to inference while the old type still holds. Dropping it
+            # unsized the rest of DETR's decoder. Widening does retype edges.
+            if not upgraded or any(widened):
+                del model.graph.value_info[:]
+            model, _ = complete_shapes(model, onnx, strict=True, symbolic=bool(ranges))
             if ranges:
                 model = infer_symbolic_shapes(model)
             onnx.checker.check_model(model)
+        elif upgraded or decomposed:
+            # The converter rewrites nodes (an Unsqueeze's axes become an
+            # input) and their results need types like every other; so do
+            # the decomposition's, which no contrib op produced, so
+            # complete_shapes alone would not count them as blocking.
+            if decomposed:
+                model = infer(model, onnx, strict=False, data_prop=False)
+            model, _ = complete_shapes(model, onnx, strict=False)
         imported = args.out_dir / f"{stem}.rewritten.onnx"
         onnx.save(
             model,
@@ -1660,6 +2710,15 @@ def main() -> None:
             save_as_external_data=contrib,
             all_tensors_to_one_file=True,
             location=f"{stem}.rewritten.onnx_data" if contrib else None,
+        )
+
+    untyped = blocking_untyped(model, contrib=contrib, symbolic=bool(ranges))
+    if untyped:
+        shown = ", ".join(untyped[:5]) + (", ..." if len(untyped) > 5 else "")
+        print(
+            f"    warning: {len(untyped)} intermediate(s) still have no static type ({shown}); "
+            "the importer will type them rank 0 or !torch.none and torch-mlir will likely "
+            "refuse the op that reads them"
         )
 
     samples = {
