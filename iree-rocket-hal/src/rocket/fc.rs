@@ -480,6 +480,10 @@ mod tests {
             (1, 960, 49152),
             (1, 1024, 151936),
             (128, 1024, 151936),
+            // Gemma 4 E2B's head: 768 MiB of coefficients, so slices 43.. start
+            // past 512 MiB. K 1056 puts only the last slice's start past it.
+            (1, 1536, 262144),
+            (1, 1056, 262144),
         ] {
             let shape = Shape::new(m, k, n, Precision::Fp16);
             let plan = Plan::try_new(shape).unwrap();

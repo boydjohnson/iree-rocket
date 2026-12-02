@@ -848,18 +848,19 @@ impl Precision {
     /// Panics on a count that would end mid-byte. Every quantity this is
     /// asked for is a padded whole atom, so a half byte here means a padding
     /// rule went wrong rather than that a caller wanted a ragged buffer.
-    /// Bytes `elements` input-feature or coefficient elements occupy.
     ///
-    /// Panics on a count that would end mid-byte. Every quantity this is
-    /// asked for is a padded whole atom, so a half byte here means a padding
-    /// rule went wrong rather than that a caller wanted a ragged buffer.
+    /// The bit count is formed in `u64`. In `u32` it wrapped at 2^32 bits --
+    /// 512 MiB of fp16 -- and a release build wraps silently: every
+    /// output-channel slice of Gemma 4 E2B's 768 MiB head that started past
+    /// 512 MiB read its coefficients 512 MiB too low. Panics if the bytes
+    /// themselves do not fit a `u32`, past what one NPU file can map.
     pub fn bytes_for(&self, elements: u32) -> u32 {
-        let bits = elements * self.element_bits();
+        let bits = u64::from(elements) * u64::from(self.element_bits());
         assert!(
             bits.is_multiple_of(8),
             "{elements} {self:?} elements are {bits} bits, not a whole number of bytes"
         );
-        bits / 8
+        u32::try_from(bits / 8).expect("byte count past 4 GiB")
     }
 
     /// Whether this precision shares the fp16 *layout* family.
@@ -5303,6 +5304,16 @@ mod tests {
         // Splitting again asks for nothing new.
         assert_eq!(split.try_split_output_channels(3).unwrap(), split);
         assert_eq!(split.try_split_output_channels(2).unwrap(), split);
+    }
+
+    #[test]
+    fn bytes_for_counts_past_512_mib_of_fp16() {
+        // 2^28 fp16 elements are 2^32 bits: the u32 bit count wrapped to 0
+        // here, which put Gemma 4 E2B's head slices past 512 MiB on the
+        // wrong coefficients.
+        assert_eq!(Precision::Fp16.bytes_for(1 << 28), 1 << 29);
+        assert_eq!(Precision::Fp16.bytes_for((1 << 28) + 16), (1 << 29) + 32);
+        assert_eq!(Precision::Fp16.bytes_for(u32::MAX >> 1), u32::MAX - 1);
     }
 
     #[test]
