@@ -10,7 +10,7 @@ Contents, in file order:
 
 - **P8**, the per-dispatch cost law. Closed as a verdict, 2026-11-25; the
   mechanism stands.
-- **Closed, narratives kept**: P2, P7, C15, P10, P12, P15, P13, P11, P14, P1, P16, P17, whose full text
+- **Closed, narratives kept**: P2, P7, C15, P10, P12, P15, P13, P11, P14, P1, P16, P17, C20, whose full text
   other files cite.
 - **Resolved**: everything else, newest first.
 - **Suggested order, as of 2026-11-27**: the old priority list, kept for its
@@ -3270,6 +3270,121 @@ Board artifacts: `orangepi:~/p17-2026-12-01/` (`ab.sh` with arms main / base / n
 `prof.sh`, `time.sh`, `cts.sh`; `log/` holds every run, and
 `log/old-contaminated/` the first BERT rounds, one of which outside load
 disturbed).
+
+
+---
+
+## C20 (S1) — CLOSED 2026-12-01 (the fan-out gather now cleans the home output scratch; ConvNeXt-tiny fp16 is exact and deterministic again at 1 and 3 cores, deferred scratch stays on): a slice-fanned matmul left dirty CPU cache lines in a scratch buffer that the next dispatch took as its NPU output
+
+Found 2026-12-01 gating release candidate v0.1.0-rc3 against rc1 (#218).
+ConvNeXt-tiny fp16 on the NPU was wrong on rc2 and rc3, with a different
+output on every run (top-1 549 instead of 21, max |err| vs ONNX Runtime
+about 4.1). rc3's compiled module run on rc1's runner gave rc1's exact
+output, so the module was fine. Nothing in the kernel log: silent
+corruption, not a hung job.
+
+**Narrowing [measured].** All on the rc3 runner, the same module and input,
+three runs per arm, md5 of the output:
+
+| arm | result |
+|---|---|
+| default (3 cores) | wrong, a different hash each run |
+| `ROCKET_NPU_CORES=1` | correct, 3 of 3 |
+| `ROCKET_DEFERRED_SCRATCH=0` (P16 off) | correct |
+| `ROCKET_BUFFER_ORDERED=0` (P17 off) | still wrong |
+| `ROCKET_FANOUT=0` | correct |
+| `ROCKET_SLICE_FANOUT=0` | correct |
+| `ROCKET_WEIGHT_CACHE=0` (slice fan-out needs it) | correct |
+| `ROCKET_BIAS_CACHE=0` | still wrong |
+| `ROCKET_SCRATCH_POOL=0` | correct |
+
+`ROCKET_DISPATCH_TIMES=1` showed every command buffer on context 0, so
+execution was serial on one worker. Two cores never raced for a buffer.
+What the failing arms share is P11's channel-split matmul fan-out
+(ConvNeXt's stage-3 and stage-4 MLP matmuls, 1.18 and 4.7 MiB of f16
+coefficients) together with pooled scratch reuse.
+
+**Cause [verified].** A split matmul's siblings write their slices into
+their own output scratch, and `queue_execute` copies those runs into the
+home output scratch on the CPU (`slice_gather`) before compaction. That
+was the one CPU write into a scratch BO with no `FINI_BO` after it. Every
+packer, staged copy and replica copy cleans what it wrote. The kernel's
+sync is not symmetric on arm64: `FINI_BO` is `dma_sync_sgtable_for_device`
+(a clean), `PREP_BO` is `..._for_cpu` (an invalidate). An output buffer is
+never `FINI_BO`'d before its job, only `PREP_BO`'d after. So a dirty line
+from the gather that is written back while the NPU writes the next user's
+output lands on top of the NPU's bytes. Whether it does depends on when
+that line is evicted, which is why every run differed.
+
+The gather is older than P16, and so is the missing clean. Before P16 a
+command buffer held its scratch until IREE destroyed it, so the gathered
+buffer was reused only by a later command buffer, long after its lines had
+been evicted. P16 gives scratch back as soon as the last dispatch naming it
+completes, so the very next dispatch of the same size class takes the
+gathered buffer as its output while the lines are still dirty. With the
+pool off (`ROCKET_SCRATCH_POOL=0`) every slot gets a fresh, already-clean
+BO, which is why that arm passed too.
+
+**Fix.** The gather resolves the home scratch's GEM handle
+(`OutputCompaction::scratch_handle`) and `FINI_BO`s it on the home file
+before compaction, as every other CPU write into scratch already is. The
+rule is now written down in `scratch_pool.rs`: every CPU write into a
+scratch buffer is followed by `FINI_BO`. Deferred scratch stays on by
+default; nothing in P16's design changed.
+
+**Regression test.** `tools/e2e_matmul_regression.py` gains
+`slice_fanout_then_matmul`: two pairs of an M = 196, K = 384, N = 1536
+matmul (1.18 MiB of coefficients, so it splits one slice run per core at
+N > 1) followed by an unsplit K = 256 one, whose output scratch is the same
+pool class. Ternary data, exact compare. Before the fix the unsplit outputs
+differed from the CPU on every run: 10 of 10 standalone runs, max |err| 76
+and 77 with 62,456 and 89,124 of 301,056 elements wrong in the gate itself.
+With the fix all four outputs are exact. At N = 1 nothing splits and it is
+four plain matmuls.
+
+**Measured 2026-12-01** on orangepi (NPU 1 GHz `performance`, cpus 4-7),
+with the fixed runtime built from this change:
+
+- ConvNeXt-tiny fp16 (the rc3 module and the survey input): md5
+  `75136bfaf20b`, rc1's correct output, on 20 of 20 runs at the default core
+  count and 20 of 20 at `ROCKET_NPU_CORES=3`. The unfixed runtime built from
+  the same tree gives a different wrong hash on every run.
+- Outputs, one call per arm through `examples/run.rs` at 1 and 3 cores, are
+  byte-identical between this change and `ROCKET_DEFERRED_SCRATCH=0` on
+  MobileNetV2 fp16, ResNet50 fp16, QDQ BERT and ConvNeXt-tiny fp16. The first
+  three also match P16's recorded digests.
+- The conv (65 outputs), pooling (20) and matmul (22, the new case included)
+  e2e gates pass at `ROCKET_NPU_CORES` 1 and 3, compiled halves; the raw
+  oracles test `iree-rocket-hal`, which this change does not touch.
+
+**Latency** (P16's cases, P16's method: 3 alternating rounds of 20 calls,
+16 for Qwen3 prefill with `--warm-up=inputs`; ms, min-max over the rounds;
+"before" is main `a711c7f`):
+
+| Model, cores | cold first call, before / fixed | after 1, before / fixed | gap, before / fixed | steady, before / fixed |
+|---|---|---|---|---|
+| QDQ BERT, 1 | 46.7-53.4 / 45.5-50.4 | 36.8-38.2 / 37.1-38.9 | -0.5 to +0.8 / +0.2 to +2.0 | 36.9-37.4 / 36.9-37.7 |
+| QDQ BERT, 3 | 45.4-47.1 / 45.1-48.5 | 36.2-37.2 / 36.7-37.6 | -1.2 to 0.0 / -1.0 to +0.5 | 37.1-37.4 / 37.0-37.7 |
+| Qwen3 prefill, 1 | 760-770 / 756-768 | 673-690 / 674-681 | -6.5 to +5.8 / -6.3 to -2.7 | 677-687 / 675-685 |
+| Qwen3 prefill, 3 | 1154-1183 / 1159-1167 | 573-581 / 572-586 | -4.2 to +10.4 / -7.3 to +10.8 | 565-582 / 570-579 |
+
+At one core nothing splits and the new clean never runs, so those rows show
+only the noise. P16's gain is intact: one `warm_up` call still reaches
+steady state on both models. Steady state is level; the medians of the
+runs' medians are 37.14 / 37.12 and 37.24 / 37.27 on BERT, and 679.1 / 678.6
+and 570.7 / 576.4 on prefill. The last, +5.7 ms (1.0%), is inside that
+arm's round-to-round spread. It is also about what one whole-BO clean per
+split matmul (most of prefill's projections) would cost, so read it as
+possibly real.
+
+Board artifacts: `orangepi:~/dsr/` (`run.sh` for the ConvNeXt repro,
+`exp/` for the standalone pair, `models.sh`, `time.sh`, `ab.sh`; `log/` and
+`out/` hold every run).
+
+Also found: the gates' `--keep-remote` directories fill the board's 3.9 GB
+`/tmp` tmpfs. Four 660 MB matmul directories from earlier sessions were
+left there, and a full `/tmp` fails a gate with `scp ... Failure`, which
+looks like a gate failure until the log is read.
 
 
 ---

@@ -23,6 +23,16 @@
 //! its padding explicitly, the hardware's output is read back only where a
 //! tile wrote it, and a regcmd BO is read only to its task's word count.
 //!
+//! What a reused buffer does carry is its cache state, and that matters:
+//! **every CPU write into a scratch buffer is followed by `FINI_BO`** (a
+//! clean), wherever the buffer goes next. A buffer the NPU writes is not
+//! synced before the job (an output never is), so a dirty line left by the
+//! buffer's previous user can be written back on top of the NPU's bytes
+//! before `PREP_BO` invalidates it -- silent, and timing-dependent. The
+//! fan-out gather into a home output scratch broke this rule, and once
+//! P16 handed that buffer straight to the next dispatch it corrupted
+//! ConvNeXt on three cores (ISSUES.md C20).
+//!
 //! ```text
 //! ROCKET_SCRATCH_POOL=0      allocate and free every buffer, as before
 //! ROCKET_SCRATCH_POOL_MB=N   bytes the free lists may hold, default 256 per context
