@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boyd Johnson <boyd@boundarybit.io>
+Date: Wed, 2 Dec 2026 08:49:06 -0600
+Subject: [PATCH 8/8] accel/rocket: Fix BO creation failing for buffers of 2
+ GiB and over
+
+rocket_ioctl_create_bo() stores the return value of iommu_map_sgtable(),
+an ssize_t holding the number of bytes mapped, in an int.  Once a buffer
+is 2 GiB or larger the mapping succeeds but the count no longer fits,
+the int goes negative, and the ioctl reports the successful mapping as
+a failure:
+
+  platform rknn: [drm] *ERROR* failed to map buffer: size=-2147483648 request_size=2147483648
+  platform rknn: [drm] *ERROR* failed to map buffer: size=-774111232 request_size=3520856064
+
+and returns -ENOMEM.  The error path then releases the drm_mm node but
+not the IOMMU mapping it believes never happened, so the range stays
+mapped in the file's domain.  The next CREATE_BO on that file is handed
+the same IOVA and fails in iommu_map() with -EADDRINUSE, whatever its
+size:
+
+  platform rknn: [drm] *ERROR* failed to map buffer: size=-98 request_size=104857600
+
+The NPU is still limited to a 4 GiB aperture per file, but a single
+buffer of up to that size is legitimate: an IREE module packs a model's
+constants into one buffer, and a 2B-parameter fp16 language model needs
+3.3 GiB of them.
+
+Keep the mapped size in an ssize_t, as iommu_map_sgtable() returns it.
+With the type fixed, the error branch is reached only when the mapping
+itself failed, and iommu_map_sg() has already unwound it by then, so the
+error path no longer leaks a mapping.
+
+Fixes: 658ebeac3351 ("accel/rocket: Add IOCTL for BO creation")
+
+[Boyd Johnson: written against drm-misc-next 28f286b0df (2026-12-01).
+ Applies unchanged to Armbian 7.3.6-edge-rockchip64 on top of 0001-0007.
+ Not yet posted upstream.]
+---
+ drivers/accel/rocket/rocket_gem.c | 17 +++++++++--------
+ 1 file changed, 9 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_gem.c b/drivers/accel/rocket/rocket_gem.c
+index d981c6a93f..c1fd1e5213 100644
+--- a/drivers/accel/rocket/rocket_gem.c
++++ b/drivers/accel/rocket/rocket_gem.c
+@@ -65,6 +65,7 @@ int rocket_ioctl_create_bo(struct drm_device *dev, void *data, struct drm_file *
+ 	struct rocket_gem_object *rkt_obj;
+ 	struct drm_gem_object *gem_obj;
+ 	struct sg_table *sgt;
++	ssize_t mapped;
+ 	int ret;
+ 
+ 	shmem_obj = drm_gem_shmem_create(dev, args->size);
+@@ -93,19 +94,19 @@ int rocket_ioctl_create_bo(struct drm_device *dev, void *data, struct drm_file *
+ 	if (ret)
+ 		goto err;
+ 
+-	ret = iommu_map_sgtable(rocket_priv->domain->domain,
+-				rkt_obj->mm.start,
+-				shmem_obj->sgt,
+-				IOMMU_READ | IOMMU_WRITE);
+-	if (ret < 0 || ret < args->size) {
+-		drm_err(dev, "failed to map buffer: size=%d request_size=%u\n",
+-			ret, args->size);
++	mapped = iommu_map_sgtable(rocket_priv->domain->domain,
++				   rkt_obj->mm.start,
++				   shmem_obj->sgt,
++				   IOMMU_READ | IOMMU_WRITE);
++	if (mapped < 0 || mapped < args->size) {
++		drm_err(dev, "failed to map buffer: size=%zd request_size=%u\n",
++			mapped, args->size);
+ 		ret = -ENOMEM;
+ 		goto err_remove_node;
+ 	}
+ 
+ 	/* iommu_map_sgtable might have aligned the size */
+-	rkt_obj->size = ret;
++	rkt_obj->size = mapped;
+ 	args->offset = drm_vma_node_offset_addr(&gem_obj->vma_node);
+ 	args->dma_address = rkt_obj->mm.start;
+ 
+-- 
+2.43.0
+

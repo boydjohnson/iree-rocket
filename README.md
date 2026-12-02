@@ -182,7 +182,7 @@ and [`rocket-runtime/rust`](rocket-runtime/rust) the Rust bindings.
 
 ## Known limitations
 
-- **The board needs a patched kernel module.** The seven patches, the
+- **The board needs a patched kernel module.** The eight patches, the
   devicetree overlay and the udev rule are in
   [`kernel-patches/7.3/`](kernel-patches/7.3/README.md), with what each fixes and
   how to apply it. None is upstream yet, so this remains the biggest obstacle to
@@ -218,12 +218,12 @@ external HAL driver registered through IREE's own
 `iree_register_external_hal_driver()`. IREE itself is a pinned commit of
 `iree-org/iree` as a submodule, with no patches applied by the build.
 
-The kernel side is mainline `accel/rocket` plus seven patches that are not
+The kernel side is mainline `accel/rocket` plus eight patches that are not
 upstream, carried in [`kernel-patches/7.3/`](kernel-patches/7.3/README.md) and
 rebased onto Armbian 7.3.6: Igor Paunovic's NPU DVFS series (v2, posted to
-linux-rockchip), this project's PPU change, and Greg Tomko's reset fix from
-the external [`gregordinary/patches`](https://github.com/gregordinary/patches)
-series. Getting them upstream is the useful next step for anyone working on
+linux-rockchip), this project's PPU change and large-buffer fix, and Greg
+Tomko's reset fix from the external
+[`gregordinary/patches`](https://github.com/gregordinary/patches) series. Getting them upstream is the useful next step for anyone working on
 that driver. **NPU devfreq**: the SoC boots the NPU pinned at 200 MHz with no
 devfreq; the DVFS series adds an OPP table, a governor and a cooling device.
 **Unconditional PPU completion**: upstream arms only the DPU interrupts, so a
