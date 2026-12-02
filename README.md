@@ -19,22 +19,22 @@ Ten ONNX models compile, offload and run correctly on an RK3588, each
 measured against a CPU baseline built by the **same compiler pipeline** with
 offload disabled. Medians on four Cortex-A76 cores, NPU at 1 GHz (the
 [`kernel-patches/7.3/`](kernel-patches/7.3/README.md) DVFS patch set), measured on the
-v0.1.0 release candidate's own packages
+v0.1.0-rc4 release candidate's own packages
 ([the release survey](agent-docs/release-survey-0.1.0.md), with the
 eight-core column, the method and the accuracy runs):
 
 | model | NPU | CPU baseline | |
 |---|---|---|---|
-| mobilenet_v2 fp16 | 8.1 ms | 42.6 ms | 5.2x |
-| resnet50 fp16 | 39.6 ms | 839 ms | 21.2x |
-| resnext50_32x4d fp16 | 44.4 ms | 456 ms | 10.3x |
-| wide_resnet50_2 fp16 | 74.2 ms | 2016 ms | 27.2x |
-| convnext_tiny fp16 | 78.8 ms | 264 ms | 3.4x |
-| vit_b_16 fp16 | 166 ms | 1570 ms | 9.5x |
-| vit_l_16 fp16 | 472 ms | 11171 ms | 23.7x |
-| blip fp16 | 652 ms | 4363 ms | 6.7x |
-| bert_base f32 | 91.9 ms | 1253 ms | 13.6x |
-| bert_base_384 f32 | 370 ms | 4641 ms | 12.5x |
+| mobilenet_v2 fp16 | 7.7 ms | 42.6 ms | 5.5x |
+| resnet50 fp16 | 42.0 ms | 834 ms | 19.9x |
+| resnext50_32x4d fp16 | 47.1 ms | 457 ms | 9.7x |
+| wide_resnet50_2 fp16 | 74.7 ms | 2081 ms | 27.9x |
+| convnext_tiny fp16 | 78.0 ms | 255 ms | 3.3x |
+| vit_b_16 fp16 | 159 ms | 1584 ms | 10.0x |
+| vit_l_16 fp16 | 459 ms | 11041 ms | 24.1x |
+| blip fp16 | 644 ms | 4627 ms | 7.2x |
+| bert_base f32 | 89.3 ms | 1242 ms | 13.9x |
+| bert_base_384 f32 | 359 ms | 4682 ms | 13.0x |
 
 All twenty arms agreed with an ONNX Runtime oracle on the predicted class,
 with no NPU timeouts.
@@ -45,19 +45,19 @@ the same model's f32 ONNX Runtime run:
 
 | model | data | f32 top-1 | int8 top-1 | int8 NPU | fp16 NPU |
 |---|---|---|---|---|---|
-| resnet50 | ImageNet, 10000 | 81.27% | 80.86% | 15.0 ms | 39.6 ms |
-| mobilenet_v2 | ImageNet, 10000 | 72.03% | 71.79% | 7.6 ms | 8.1 ms |
-| mobilenet_v1 | ImageNet, 10000 | 75.29% | 72.08% | 4.1 ms | 6.5 ms |
+| resnet50 | ImageNet, 10000 | 81.27% | 80.86% | 15.1 ms | 42.0 ms |
+| mobilenet_v2 | ImageNet, 10000 | 72.03% | 71.79% | 7.7 ms | 7.7 ms |
+| mobilenet_v1 | ImageNet, 10000 | 75.29% | 72.08% | 3.9 ms | 6.5 ms |
 | vgg19 | ImageNet, 2000 | 72.15% | 72.05% | 59.4 ms | |
-| vit_b_16 | ImageNet, 2000 | 80.80% | 80.45% | 72.1 ms | 166 ms |
-| convnext_tiny | ImageNet, 2000 | 82.30% | 81.60% | 54.3 ms | 78.8 ms |
-| bert_base (SST-2), seq 128 | SST-2, 872 | 92.43% | 91.97% | 38.3 ms | 91.9 ms (f32) |
+| vit_b_16 | ImageNet, 2000 | 80.80% | 80.45% | 73.8 ms | 159 ms |
+| convnext_tiny | ImageNet, 2000 | 82.30% | 81.60% | 54.4 ms | 78.0 ms |
+| bert_base (SST-2), seq 128 | SST-2, 872 | 92.43% | 91.97% | 38.6 ms | 89.3 ms (f32) |
 
 ONNX Runtime's own int8 of the same models scores 80.58% (ResNet50),
 71.80% (MobileNetV2) and 72.04% (MobileNetV1) on the same images, and
 91.63% on SST-2. Sampling noise on the 2000-image sets is about ±0.9
 points. MobileNetV1 is timm's `mobilenetv1_100.ra4_e3600_r224_in1k`
-(torchvision has none), measured with the rc2 packages; its 3.2-point loss
+(torchvision has none); its 3.2-point loss
 is what min/max calibration costs these weights in either quantizer, and
 the NPU agrees with ONNX Runtime running the same int8 model on 98.6% of
 images.

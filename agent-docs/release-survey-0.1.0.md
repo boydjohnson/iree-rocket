@@ -1,13 +1,130 @@
-# Release survey: v0.1.0-rc1 (2026-12-01)
+# Release survey: v0.1.0 (2026-12-01)
 
 The model survey and the accuracy gates for the first release (issue #218),
-run on the release candidate's own packages: the `rocket-compiler`
-0.1.0rc1 wheel from the GitHub pre-release compiled every module, and the
-board ran the candidate's `.deb`s (`libiree-rocket-runtime314`,
-`-dev` and `iree-rocket-tools` at `0.1.0~rc1-1`, installed with apt over the
-nightly). Tag `v0.1.0-rc1` is commit `3056ae7`.
+run on release candidates' own packages. **The numbers the release quotes are
+`v0.1.0-rc4`'s** (tag on `d14c995`); 0.1.0 differs from rc4 only in
+documentation. rc4 was checked against rc1 by comparing outputs byte for byte,
+then re-timed. The rc1 survey and the MobileNetV1 run on rc2 follow below as
+the reference those comparisons use.
 
-## Setup
+## v0.1.0-rc4
+
+### What was run
+
+- **Packages:** the `rocket-compiler` 0.1.0rc4 wheel from the GitHub
+  pre-release compiled every module (in a fresh venv with onnxruntime pinned
+  to 1.32.0, rc1's and rc2's version). On the board, rc4's own binaries ran
+  everything: `iree-rocket-run-module` and `iree-rocket-benchmark-module`
+  from the release run's `iree-rocket-tools` `.deb` (statically linked), and
+  `eval_classifier` beside the `libiree_rocket_runtime.so.314` from rc4's
+  `libiree-rocket-runtime314` `.deb`. The binaries were copied from the
+  packages rather than installed with apt; the board's installed packages
+  were still `0.1.0~rc2-1`. The release run's runtime `.deb`s are
+  byte-identical to the ones attached to the pre-release.
+- **Board:** orangepi (RK3588), Armbian `7.3.6-edge-rockchip64` with the
+  [`kernel-patches/7.3/`](../kernel-patches/7.3/README.md) set; NPU devfreq
+  `performance` at 1 GHz; CPU governor `performance`; NPU interrupts on cpu6
+  (`npu-freq bench-setup`); 47 C at the start of timing, 62 C at the end.
+- **Inputs:** the rc1 survey's exports, imports, inputs and oracles,
+  hardlinked; every compile is new. int8 calibration inputs and eval sets are
+  rc1's (rc2's for MobileNetV1).
+- **Method:** as rc1's, below: `tools/model_survey.py` for the float rows,
+  and `iree-rocket-benchmark-module --benchmark_repetitions=5
+  --benchmark_min_warmup_time=1`, median of three interleaved rounds, for the
+  int8 rows (MobileNetV1 included, which rc2 timed with 11 repetitions of one
+  call).
+
+### Outputs: 34 of 34 byte-identical to rc1 (rc2 for MobileNetV1)
+
+| what | compared | result |
+|---|---|---|
+| float survey, NPU and CPU arms | 10 models x 2 arms, `*.out.npy` | 20/20 identical to rc1 |
+| int8 calibration | `taps` and `fingerprint` of each ranges file | 6/6 identical (ViT-B/16, ConvNeXt, BERT, VGG19 vs rc1; both MobileNetV1 builds vs rc2) |
+| int8 logits on the board | ResNet50 and MobileNetV2 (10000 images), ViT-B/16, ConvNeXt, VGG19 (2000), BERT SST-2 (872), both MobileNetV1 builds (10000, vs rc2) | 8/8 identical |
+
+Identical logits carry rc1's (rc2's) accuracy numbers over unchanged, so the
+ImageNet and SST-2 runs were not repeated. ConvNeXt-tiny fp16 was also run 20
+times at the default core count and 10 times at `ROCKET_NPU_CORES=3`: all 30
+outputs are rc1's.
+
+**Why rc4, not rc3.** rc3 failed this comparison on one output: ConvNeXt-tiny
+fp16's NPU arm was wrong (top-1 549 instead of 21, max |err| 4.09 against the
+oracle) and different on every run, at more than one NPU core. rc2 had the
+same fault; rc1 did not. It was #244's deferred scratch exposing a missing
+cache clean after the slice fan-out gather; #253 fixed it (ISSUES.md C20).
+The survey harness recorded `argmax_matches: false` for that arm but exits 0,
+so only the byte comparison caught it.
+
+### Float models
+
+Both arms of every model match the f32 ONNX Runtime oracle's top-1; no NPU
+job timed out. Top-5 differs from the oracle only on rc1's known near-ties
+(mobilenet_v2 in both arms, resnext50's NPU arm).
+
+| model | NPU 4xA76 | CPU 4xA76 | vs CPU | NPU 8 cores | CPU 8 cores | max abs err, NPU |
+|---|---|---|---|---|---|---|
+| mobilenet_v2 fp16 | 7.7 ms | 42.6 ms | 5.5x | 8.3 ms | 44.4 ms | 0.064 |
+| resnet50 fp16 | 42.0 ms | 834 ms | 19.9x | 40.8 ms | 852 ms | 0.030 |
+| resnext50_32x4d fp16 | 47.1 ms | 457 ms | 9.7x | 44.1 ms | 644 ms | 0.031 |
+| wide_resnet50_2 fp16 | 74.7 ms | 2081 ms | 27.9x | 75.2 ms | 3550 ms | 0.013 |
+| convnext_tiny fp16 | 78.0 ms | 255 ms | 3.3x | 76.5 ms | 250 ms | 0.006 |
+| vit_b_16 fp16 | 159 ms | 1584 ms | 10.0x | 147 ms | 1237 ms | 0.004 |
+| vit_l_16 fp16 | 459 ms | 11041 ms | 24.1x | 490 ms | 13394 ms | 0.003 |
+| blip fp16 | 644 ms | 4627 ms | 7.2x | 585 ms | 3883 ms | 0.030 |
+| bert_base f32 | 89.3 ms | 1242 ms | 13.9x | 87.6 ms | 1381 ms | 0.003 |
+| bert_base_384 f32 | 359 ms | 4682 ms | 13.0x | 398 ms | 3886 ms | 0.010 |
+
+Against rc1 every NPU arm is within -5% to +6% (ResNet50 and ResNeXt at four
+cores +6%, the rest closer), and no speedup ratio moves by more than 1.3
+(ResNet50, 21.2x to 19.9x). An A/B of the rc1, rc2, rc3 and rc4 runners on the same rc4 modules,
+interleaved on the same board session (MobileNetV2 fp16 and int8, ResNet50
+int8, MobileNetV1 int8, ResNeXt fp16), put all four within the round spread
+of each other, with `ROCKET_DEFERRED_SCRATCH=0` and `ROCKET_BUFFER_ORDERED=0`
+no different: no runtime change between rc1 and rc4 moves these timings.
+
+### int8 timing
+
+Accuracy as in rc1's table below (identical logits).
+
+| model | int8 NPU, rc4 | published (rc1; MobileNetV1 rc2) | fp16 NPU, rc4 |
+|---|---|---|---|
+| ResNet50 | 15.1 ms | 15.0 ms | 42.0 ms |
+| MobileNetV2 | 7.7 ms | 7.6 ms | 7.7 ms |
+| MobileNetV1, `--quantize-classifier` | 3.9 ms | 4.1 ms | 6.5 ms |
+| MobileNetV1, defaults | 4.6 ms | 4.5 ms | |
+| VGG19 | 59.4 ms | 59.4 ms | |
+| ViT-B/16 | 73.8 ms | 72.1 ms | 159 ms |
+| ConvNeXt-tiny | 54.4 ms | 54.3 ms | 78.0 ms |
+| BERT-base, SST-2, seq 128 | 38.6 ms | 38.3 ms | 89.3 ms (f32) |
+
+MobileNetV1's fp16 export `--no-offload` ran 57.6 ms (8.9x the fp16 NPU arm).
+
+### A board that rebooted is not the benchmark board
+
+The first rc4 timing pass ran after the board had rebooted, which undoes
+`npu-freq bench-setup`: the CPU governors were back on `ondemand` and the NPU
+interrupts on cpus 0-7. That pass read MobileNetV2 fp16 at 15.2 ms (+88%),
+MobileNetV2 int8 +26%, ResNet50 eight-core 62 ms (42-83), while the large
+models were level. `model_survey.py` records both conditions in every
+`result.json` (`governor`, `npu_irq`), which is how it was found, but does not
+warn. The pass was discarded and re-run after `sudo npu-freq bench-setup`;
+its results are kept as `*.result.ondemand.json` and `retime.ondemand.out`.
+
+Artifacts: `survey/2026-12-01-v0.1.0-rc4/` (gitignored): the scripts
+(`survey_all.sh`, `acc-gate/gate.sh`, `int8/build.sh`, `int8/board.sh`,
+`int8/timing.sh`, `compare.py`), logs, `result.json`s, logits, `ab.out`
+(the runner A/B) and `retime.out`. `survey/2026-12-01-v0.1.0-rc3/` holds the
+failed rc3 run.
+
+## The rc1 survey and the MobileNetV1 run on rc2
+
+rc1 (`3056ae7`): the `rocket-compiler` 0.1.0rc1 wheel compiled every module,
+and the board ran the candidate's `.deb`s (`libiree-rocket-runtime314`,
+`-dev` and `iree-rocket-tools` at `0.1.0~rc1-1`, installed with apt over the
+nightly). Its outputs are the reference rc4 was compared against; its
+timings are superseded by rc4's above.
+
+### Setup
 
 - **Board:** orangepi (RK3588), Armbian `7.3.6-edge-rockchip64` with the
   [`dvfs-v2`](../kernel-patches/7.3/README.md) patch set (now the whole of `kernel-patches/7.3/`); NPU devfreq governor
@@ -22,7 +139,7 @@ nightly). Tag `v0.1.0-rc1` is commit `3056ae7`.
 - **Inputs:** the float rows reuse `survey/2026-11-27-main`'s exports and
   imports; every compile is new.
 
-## Float models (`tools/model_survey.py`)
+### Float models (`tools/model_survey.py`)
 
 Both arms of every model match the f32 ONNX Runtime oracle's top-1; no NPU
 job timed out. `cpu` is the same pipeline with `--no-offload`.
@@ -55,7 +172,7 @@ IREE 3.14): every NPU arm is 8-26% faster, ResNeXt and ViT-L the most
 (BLIP and both BERTs 10-12% faster, ConvNeXt 7% slower), so quote ratios
 with their date.
 
-## int8 (`compile --data-type int8 --calibration-file`)
+### int8 (`compile --data-type int8 --calibration-file`)
 
 Each model is the float32 export, quantized by the candidate's compiler as
 the release notes document it: one command, calibrated with onnxruntime on
@@ -101,7 +218,7 @@ Artifacts: `survey/2026-12-01-v0.1.0-rc1/` of the main checkout (gitignored):
 `survey_all.sh`, per-model logs and `result.json`, `acc-gate/` and `int8/`
 (build and board scripts, logs, logits).
 
-## MobileNetV1 (added with rc2)
+### MobileNetV1 (added with rc2)
 
 Added after rc1 because it is the model Mesa's Teflon publishes RK3588
 numbers for. Built by the `rocket-compiler` 0.1.0rc2 wheel and run on the
