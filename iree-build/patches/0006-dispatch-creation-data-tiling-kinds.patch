@@ -1,0 +1,154 @@
+From: Rocket <noreply@iree-rocket>
+Subject: [DispatchCreation] AnnotateDataTilingHints: select contractions by
+ kind
+
+The integer-only and batch-only filters (the previous patch) can tile int8
+attention and nothing else, or every integer contraction. A float matmul
+without a batch dimension -- an LLM's weight-bearing projections and
+matvecs -- gains the most from the mmt4d ukernel: an fp16 1x12288 x
+12288x1536 matvec on a Cortex-A76 cluster goes from 17.0 ms to 1.77 ms,
+bit-identical. But turning data tiling on for every float contraction also
+encodes the f32 attention batch_matmuls, and those exceed the 32 KiB stack
+limit (BERT's Q.K^T: 107 and 336 KiB).
+
+Add --iree-dispatch-creation-experimental-data-tiling-kinds, a list of the
+contraction classes to annotate: integer-batch, integer-matmul, float-batch
+and float-matmul. A contraction is integer when every operand and result
+is, and is a batch one when it has a batch dimension (a group matmul
+counts as one). When the list is given it alone decides and the two
+filters are ignored; when it is not, nothing changes.
+
+--- a/compiler/src/iree/compiler/DispatchCreation/AnnotateDataTilingHints.cpp
++++ b/compiler/src/iree/compiler/DispatchCreation/AnnotateDataTilingHints.cpp
+@@ -43,6 +43,36 @@
+     llvm::cl::init(false));
+ 
+ namespace {
++/// The four classes of contraction
++/// --iree-dispatch-creation-experimental-data-tiling-kinds selects among: by
++/// element type (every operand and result an integer, or not) and by whether
++/// the contraction has a batch dimension.
++enum class DataTilingKind {
++  IntegerBatch,
++  IntegerMatmul,
++  FloatBatch,
++  FloatMatmul,
++};
++} // namespace
++
++static llvm::cl::list<DataTilingKind> clDataTilingKinds(
++    "iree-dispatch-creation-experimental-data-tiling-kinds",
++    llvm::cl::desc(
++        "Annotate only the listed classes of contraction for data tiling. "
++        "When given, this alone decides, and the integer-only and batch-only "
++        "filters are ignored."),
++    llvm::cl::values(
++        clEnumValN(DataTilingKind::IntegerBatch, "integer-batch",
++                   "integer contractions with a batch dimension"),
++        clEnumValN(DataTilingKind::IntegerMatmul, "integer-matmul",
++                   "integer contractions without a batch dimension"),
++        clEnumValN(DataTilingKind::FloatBatch, "float-batch",
++                   "floating-point contractions with a batch dimension"),
++        clEnumValN(DataTilingKind::FloatMatmul, "float-matmul",
++                   "floating-point contractions without a batch dimension")),
++    llvm::cl::CommaSeparated);
++
++namespace {
+ struct AnnotateDataTilingHintsPass final
+     : impl::AnnotateDataTilingHintsPassBase<AnnotateDataTilingHintsPass> {
+   using Base::Base;
+@@ -102,6 +132,19 @@
+          llvm::all_of(op->getResultTypes(), isInteger);
+ }
+ 
++/// Whether --iree-dispatch-creation-experimental-data-tiling-kinds lists the
++/// class `op` falls in. An integer contraction is one whose operands and
++/// results are all integers; anything else is floating-point.
++static bool isSelectedKind(Operation *op, bool hasBatch) {
++  bool isInteger = hasOnlyIntegerElementTypes(op);
++  DataTilingKind kind =
++      isInteger ? (hasBatch ? DataTilingKind::IntegerBatch
++                            : DataTilingKind::IntegerMatmul)
++                : (hasBatch ? DataTilingKind::FloatBatch
++                            : DataTilingKind::FloatMatmul);
++  return llvm::is_contained(clDataTilingKinds, kind);
++}
++
+ /// Common pre-conditions for data tiling. Return true if:
+ ///   1) linalgOp has pure tensor semantics.
+ ///   2) linalgOp does not have a preset compilation info.
+@@ -161,7 +204,11 @@
+   if ((cDims->n.empty() && cDims->m.empty()) || cDims->k.empty()) {
+     return false;
+   }
+-  if (clDataTilingBatchOnly && cDims->batch.empty()) {
++  if (!clDataTilingKinds.empty()) {
++    if (!isSelectedKind(linalgOp, !cDims->batch.empty())) {
++      return false;
++    }
++  } else if (clDataTilingBatchOnly && cDims->batch.empty()) {
+     return false;
+   }
+   if (!hasMatmulLikeBody(linalgOp)) {
+@@ -245,8 +292,13 @@
+     auto linalgOp = dyn_cast<linalg::LinalgOp>(op);
+     bool isCandidateKind =
+         linalgOp || isa<IREE::LinalgExt::GroupMatmulOp>(op);
+-    if (isCandidateKind && clDataTilingIntegerOnly &&
+-        !hasOnlyIntegerElementTypes(op)) {
++    if (isCandidateKind && clDataTilingKinds.empty() &&
++        clDataTilingIntegerOnly && !hasOnlyIntegerElementTypes(op)) {
++      return WalkResult::advance();
++    }
++    // A group matmul is a batch of matmuls.
++    if (isa<IREE::LinalgExt::GroupMatmulOp>(op) && !clDataTilingKinds.empty() &&
++        !isSelectedKind(op, /*hasBatch=*/true)) {
+       return WalkResult::advance();
+     }
+     if (enableMatmul && isa<IREE::LinalgExt::GroupMatmulOp>(op)) {
+--- a/compiler/src/iree/compiler/DispatchCreation/test/annotate_data_tiling_hints.mlir
++++ b/compiler/src/iree/compiler/DispatchCreation/test/annotate_data_tiling_hints.mlir
+@@ -3,6 +3,8 @@
+ // RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-annotate-data-tiling-hints{data-tiling-op-types=convolution}))" --split-input-file %s | FileCheck %s --check-prefixes=CHECK-CONV-ONLY
+ // RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-annotate-data-tiling-hints))" --iree-dispatch-creation-experimental-data-tiling-integer-only --split-input-file %s | FileCheck %s --check-prefixes=CHECK-INT-ONLY
+ // RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-annotate-data-tiling-hints))" --iree-dispatch-creation-experimental-data-tiling-integer-only --iree-dispatch-creation-experimental-data-tiling-batch-only --split-input-file %s | FileCheck %s --check-prefixes=CHECK-INT-BATCH
++// RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-annotate-data-tiling-hints))" --iree-dispatch-creation-experimental-data-tiling-kinds=integer-batch,float-matmul --split-input-file %s | FileCheck %s --check-prefixes=CHECK-KINDS-ATTN-FLOAT
++// RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-annotate-data-tiling-hints))" --iree-dispatch-creation-experimental-data-tiling-kinds=float-matmul --iree-dispatch-creation-experimental-data-tiling-integer-only --split-input-file %s | FileCheck %s --check-prefixes=CHECK-KINDS-FLOAT
+ 
+ util.func public @matmul(%arg0 : tensor<?x?xf32>, %arg1 : tensor<?x?xf32>, %arg2 : tensor<?x?xf32>) -> tensor<?x?xf32> {
+   %0 = linalg.matmul
+@@ -136,3 +138,34 @@
+ // CHECK-INT-BATCH-LABEL: @integer_batch_and_plain_matmuls(
+ // CHECK-INT-BATCH:         linalg.batch_matmul {iree.opt.data_tiling}
+ // CHECK-INT-BATCH:         linalg.matmul ins(
++
++// -----
++
++// --iree-dispatch-creation-experimental-data-tiling-kinds annotates exactly the
++// classes it lists, by element type and batch dimension, and overrides the
++// integer-only filter.
++util.func public @data_tiling_kinds(%a : tensor<?x?x?xi8>, %b : tensor<?x?x?xi8>, %c : tensor<?x?x?xi32>, %d : tensor<?x?xi8>, %e : tensor<?x?xi8>, %f : tensor<?x?xi32>, %x : tensor<?x?x?xf32>, %y : tensor<?x?x?xf32>, %z : tensor<?x?x?xf32>, %p : tensor<?x?xf16>, %q : tensor<?x?xf16>, %r : tensor<?x?xf32>) -> (tensor<?x?x?xi32>, tensor<?x?xi32>, tensor<?x?x?xf32>, tensor<?x?xf32>) {
++  %0 = linalg.batch_matmul
++         ins(%a, %b : tensor<?x?x?xi8>, tensor<?x?x?xi8>)
++         outs(%c : tensor<?x?x?xi32>) -> tensor<?x?x?xi32>
++  %1 = linalg.matmul
++         ins(%d, %e : tensor<?x?xi8>, tensor<?x?xi8>)
++         outs(%f : tensor<?x?xi32>) -> tensor<?x?xi32>
++  %2 = linalg.batch_matmul
++         ins(%x, %y : tensor<?x?x?xf32>, tensor<?x?x?xf32>)
++         outs(%z : tensor<?x?x?xf32>) -> tensor<?x?x?xf32>
++  %3 = linalg.matmul
++         ins(%p, %q : tensor<?x?xf16>, tensor<?x?xf16>)
++         outs(%r : tensor<?x?xf32>) -> tensor<?x?xf32>
++  util.return %0, %1, %2, %3 : tensor<?x?x?xi32>, tensor<?x?xi32>, tensor<?x?x?xf32>, tensor<?x?xf32>
++}
++// CHECK-KINDS-ATTN-FLOAT-LABEL: @data_tiling_kinds(
++// CHECK-KINDS-ATTN-FLOAT:         linalg.batch_matmul {iree.opt.data_tiling} ins({{.*}}tensor<?x?x?xi8>
++// CHECK-KINDS-ATTN-FLOAT:         linalg.matmul ins({{.*}}tensor<?x?xi8>
++// CHECK-KINDS-ATTN-FLOAT:         linalg.batch_matmul ins({{.*}}tensor<?x?x?xf32>
++// CHECK-KINDS-ATTN-FLOAT:         linalg.matmul {iree.opt.data_tiling} ins({{.*}}tensor<?x?xf16>
++// CHECK-KINDS-FLOAT-LABEL: @data_tiling_kinds(
++// CHECK-KINDS-FLOAT:         linalg.batch_matmul ins({{.*}}tensor<?x?x?xi8>
++// CHECK-KINDS-FLOAT:         linalg.matmul ins({{.*}}tensor<?x?xi8>
++// CHECK-KINDS-FLOAT:         linalg.batch_matmul ins({{.*}}tensor<?x?x?xf32>
++// CHECK-KINDS-FLOAT:         linalg.matmul {iree.opt.data_tiling} ins({{.*}}tensor<?x?xf16>

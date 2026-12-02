@@ -66,6 +66,25 @@
 #     stack limit) are left alone. Inert unless the flags are passed.
 #     agent-docs/qdq-bert-profile.md, "Lever 1, measured".
 #
+#   0006-dispatch-creation-data-tiling-kinds.patch
+#     A list flag, --iree-dispatch-creation-experimental-data-tiling-kinds,
+#     selects contractions by element type and batch dimension
+#     (integer-batch, integer-matmul, float-batch, float-matmul) and replaces
+#     0005's two filters when given. rocket-compiler's --float-data-tiling
+#     (its aarch64 default) passes integer-batch,float-matmul: float
+#     projections and matvecs run on the mmt4d ukernel (an fp16 Gemma
+#     down_proj matvec 17.0 -> 1.77 ms, bit-identical) while the f32
+#     attention batch matmuls, whose packed tiles overflow the stack, are
+#     left alone. Inert unless the flag is passed. rocket-compiler/src/cpu_target.rs.
+#
+#   0007-dispatch-creation-encoding-out-of-convolutions.patch
+#     --iree-dispatch-creation-fuse-encoding-into-convolutions=false keeps a
+#     data-tiled matmul's set_encoding out of a dispatch holding a
+#     convolution. Fused, ResNet's 3x3 convolutions store into the packed
+#     layout with a padding loop and split unevenly across workers
+#     (--no-offload ResNet50 833 -> 953 ms); unfused, 779 ms. On by default
+#     (IREE's behaviour); --float-data-tiling passes it off.
+#
 #   third_party/llvm-project/0001-linalg-push-unpack-through-pad-dynamic-dims.patch
 #     MLIR's PushDownUnPackThroughPadOp builds a static tensor.empty for a
 #     pad with a dynamic extent, so every model imported with symbolic

@@ -1,0 +1,101 @@
+From: Rocket <noreply@iree-rocket>
+Subject: [DispatchCreation] FuseEncodingOpsIntoDispatchRegions: an opt-out
+ for convolution producers
+
+With float matmuls data-tiled on the CPU, ResNet's 1x1 convolutions become
+data-tiled matmuls, and the set_encoding on each one's activations is fused
+into the dispatch that produces them: usually a 3x3 convolution. The
+convolution then stores straight into the packed layout, plus a second loop
+that zero-fills the padded rows (M = 49 pads to 56). That dispatch keeps
+its convolution tiling but no longer splits evenly across workers: on four
+Cortex-A76s, ResNet50's 7x7x512 3x3 convolutions ran 1254/1673/2085/3341
+samples per worker instead of four times 2055. The same CPU work took
+longer on the wall clock: ResNet50 833 -> 953 ms, Wide ResNet50 2069 ->
+2798 ms.
+
+Add --iree-dispatch-creation-fuse-encoding-into-convolutions, on by
+default (no change). Off, a dispatch that holds a convolution does not take
+the set_encoding, which gets its own dispatch instead. With it off and
+float matmuls data-tiled, ResNet50 runs 779 ms and Wide ResNet50 1973 ms,
+both faster than without data tiling.
+
+--- a/compiler/src/iree/compiler/DispatchCreation/FuseEncodingOpsIntoDispatchRegions.cpp
++++ b/compiler/src/iree/compiler/DispatchCreation/FuseEncodingOpsIntoDispatchRegions.cpp
+@@ -20,6 +20,7 @@
+ #include "mlir/Interfaces/FunctionInterfaces.h"
+ #include "mlir/Transforms/CSE.h"
+ #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
++#include "llvm/Support/CommandLine.h"
+ 
+ #define DEBUG_TYPE "iree-dispatch-creation-producers-into-dispatch-regions"
+ 
+@@ -28,6 +29,12 @@ namespace mlir::iree_compiler::DispatchCreation {
+ #define GEN_PASS_DEF_FUSEENCODINGOPSINTODISPATCHREGIONSPASS
+ #include "iree/compiler/DispatchCreation/Passes.h.inc"
+ 
++static llvm::cl::opt<bool> clFuseEncodingIntoConvolutions(
++    "iree-dispatch-creation-fuse-encoding-into-convolutions",
++    llvm::cl::desc("Fuse a set_encoding into a producer dispatch that holds a "
++                   "convolution. Off keeps the encoding in its own dispatch."),
++    llvm::cl::init(true));
++
+ namespace {
+ 
+ /// Return true if the op is fusable with a SetEncodingOp consumer. The op's
+@@ -49,6 +56,12 @@ static bool isFusableWithSetEncoding(Operation *target) {
+     if (llvm::none_of(op.getResultTypes(), llvm::IsaPred<ShapedType>)) {
+       continue;
+     }
++    if (!clFuseEncodingIntoConvolutions) {
++      auto linalgOp = dyn_cast<linalg::LinalgOp>(op);
++      if (linalgOp && linalg::isaConvolutionOpInterface(linalgOp)) {
++        return false;
++      }
++    }
+     if (!isa<tensor::CollapseShapeOp, tensor::ExpandShapeOp, tensor::EmptyOp,
+              tensor::ExtractSliceOp, IREE::Encoding::SetEncodingOp,
+              IREE::Encoding::UnsetEncodingOp, linalg::LinalgOp,
+--- a/compiler/src/iree/compiler/DispatchCreation/test/fuse_encoding_ops_into_dispatch_regions.mlir
++++ b/compiler/src/iree/compiler/DispatchCreation/test/fuse_encoding_ops_into_dispatch_regions.mlir
+@@ -1,5 +1,6 @@
+ // RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-fuse-encoding-ops-into-dispatch-regions-pass))" --split-input-file %s | FileCheck %s
+ // RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-fuse-encoding-ops-into-dispatch-regions-pass{enable-aggressive-fusion}))" --split-input-file %s | FileCheck %s --check-prefix=MULTI-USE
++// RUN: iree-opt --pass-pipeline="builtin.module(util.func(iree-dispatch-creation-fuse-encoding-ops-into-dispatch-regions-pass))" --iree-dispatch-creation-fuse-encoding-into-convolutions=false --split-input-file %s | FileCheck %s --check-prefix=NO-CONV
+ 
+ #map = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+ #encoding = #iree_encoding.testing<>
+@@ -389,3 +390,34 @@ util.func public @multi_use_producer_fusion(%arg0: tensor<2x11008x128xf32>) -> (
+ // MULTI-USE:       }
+ // MULTI-USE-NOT:   iree_encoding.set_encoding
+ // MULTI-USE:       util.return %[[DISPATCH]]#0, %[[DISPATCH]]#1 : tensor<2x11008x128xf32>, tensor<2x11008x128xf32, #[[$ENCODING]]>
++
++// -----
++
++#encoding = #iree_encoding.testing<>
++util.func public @convolution_fusion(%arg0: tensor<1x9x9x16xf32>, %arg1: tensor<3x3x16x32xf32>) -> tensor<1x7x7x32xf32, #encoding> {
++  %cst = arith.constant 0.000000e+00 : f32
++  %0 = tensor.empty() : tensor<1x7x7x32xf32>
++  %1 = flow.dispatch.region -> (tensor<1x7x7x32xf32>) {
++    %3 = linalg.fill ins(%cst : f32) outs(%0 : tensor<1x7x7x32xf32>) -> tensor<1x7x7x32xf32>
++    %4 = linalg.conv_2d_nhwc_hwcf
++        {dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>}
++        ins(%arg0, %arg1 : tensor<1x9x9x16xf32>, tensor<3x3x16x32xf32>)
++        outs(%3 : tensor<1x7x7x32xf32>) -> tensor<1x7x7x32xf32>
++    flow.return %4 : tensor<1x7x7x32xf32>
++  }
++  %2 = iree_encoding.set_encoding %1 : tensor<1x7x7x32xf32> -> tensor<1x7x7x32xf32, #encoding>
++  util.return %2 : tensor<1x7x7x32xf32, #encoding>
++}
++// CHECK-LABEL: @convolution_fusion
++// CHECK:       %[[DISPATCH0:.+]] = flow.dispatch.region
++// CHECK:         linalg.conv_2d_nhwc_hwcf
++// CHECK:         %[[SET_ENCODING:.+]] = iree_encoding.set_encoding
++// CHECK:         flow.return %[[SET_ENCODING]] :
++// CHECK:       util.return %[[DISPATCH0]]
++// NO-CONV-LABEL: @convolution_fusion
++// NO-CONV:       %[[DISPATCH0:.+]] = flow.dispatch.region
++// NO-CONV:         linalg.conv_2d_nhwc_hwcf
++// NO-CONV-NOT:     iree_encoding.set_encoding
++// NO-CONV:         flow.return
++// NO-CONV:       %[[SET_ENCODING:.+]] = iree_encoding.set_encoding %[[DISPATCH0]]
++// NO-CONV:       util.return %[[SET_ENCODING]]

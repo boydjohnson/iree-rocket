@@ -284,7 +284,7 @@ running the compiler. That is what makes the result reproducible.
 |---|---|---|---|
 | npu | `rocket` | RK3588, plugin ABI, spec matcher set (`--elementwise` and `--batch-matmul` become profile features) | `rocket-core` admission and planner |
 | gpu | `vulkan-spirv` | `--iree-vulkan-target=valhall3` (G610 = G710 family) | IREE codegen, plus the target's feature list |
-| cpu | `llvm-cpu` | triple, `target-cpu` (`generic` default; `cortex-a76` option), features (`+dotprod` on aarch64) and `--int8-data-tiling` | IREE codegen: everything |
+| cpu | `llvm-cpu` | triple, `target-cpu` (`generic` default; `cortex-a76` option), features (`+dotprod` on aarch64), `--int8-data-tiling` and `--float-data-tiling` | IREE codegen: everything |
 
 The runtime checks the same facts at load time: the Rocket flatbuffer
 format version, the Vulkan features the module needs, the CPU's ISA. A

@@ -226,13 +226,23 @@ CPU code generation:
           [default: auto]
 
       --int8-data-tiling <INT8_DATA_TILING>
-          Which CPU matmuls IREE data-tiles onto its `mmt4d` ukernel. `auto`, the default, is `attention` on an aarch64 triple and `off` otherwise. `attention` is the integer matmuls with a batch dimension (QDQ BERT's `Q·Kᵀ` and `P·V`: 77.8 -> 64.6 ms, bit-identical); `all` adds the weight-bearing integer matmuls, which a `--no-offload` QDQ BERT runs 9.5x faster but ResNet50 int8's `--no-offload` arm fails to compile; `off` is IREE's default. Recorded in the build record
+          Which int8 CPU matmuls IREE data-tiles onto its `mmt4d` ukernel. `auto`, the default, is `attention` on an aarch64 triple and `off` otherwise. `attention` is the integer matmuls with a batch dimension (QDQ BERT's `Q·Kᵀ` and `P·V`: 77.8 -> 64.6 ms, bit-identical); `all` adds the weight-bearing integer matmuls, which a `--no-offload` QDQ BERT runs 9.5x faster but ResNet50 int8's `--no-offload` arm fails to compile; `off` is IREE's default. Recorded in the build record
 
           Possible values:
           - auto:      `attention` on an aarch64 triple, `off` on any other: an x86 host has no `+dotprod` tile, so data tiling would only add pack dispatches
           - attention: Integer contractions with a batch dimension: the attention matmuls
           - all:       Every integer contraction, the weight-bearing ones too. It makes QDQ BERT's `--no-offload` arm 9.5x faster, bit-identical, but fails to compile ResNet50 int8's `--no-offload` arm; for measurements
           - off:       No data tiling: IREE's default
+          
+          [default: auto]
+
+      --float-data-tiling <FLOAT_DATA_TILING>
+          Which float CPU matmuls IREE data-tiles onto its `mmt4d` ukernel. `auto`, the default, is `matmul` on an aarch64 triple and `off` otherwise. `matmul` is the float matmuls without a batch dimension: the weight-bearing projections and matvecs. An fp16 matvec runs about 10x faster (Gemma 4 E2B's decode step: 2.8 s -> 204 ms on `--no-offload`), while attention's batch matmuls keep IREE's default path. It also lifts two llvm-cpu limits that a data-tiled projection with a fused epilogue can exceed (the stack to 64 KiB, and the large-vector check). `off` is IREE's default. Recorded in the build record
+
+          Possible values:
+          - auto:   `matmul` on an aarch64 triple, `off` on any other: the measurements are the RK3588's, and a host build keeps IREE's default
+          - matmul: Floating-point contractions without a batch dimension: the weight-bearing projections and matvecs. Batch matmuls (attention) stay on IREE's default path
+          - off:    No float data tiling: IREE's default
           
           [default: auto]
 
@@ -409,13 +419,23 @@ CPU code generation:
           [default: auto]
 
       --int8-data-tiling <INT8_DATA_TILING>
-          Which CPU matmuls IREE data-tiles onto its `mmt4d` ukernel. `auto`, the default, is `attention` on an aarch64 triple and `off` otherwise. `attention` is the integer matmuls with a batch dimension (QDQ BERT's `Q·Kᵀ` and `P·V`: 77.8 -> 64.6 ms, bit-identical); `all` adds the weight-bearing integer matmuls, which a `--no-offload` QDQ BERT runs 9.5x faster but ResNet50 int8's `--no-offload` arm fails to compile; `off` is IREE's default. Recorded in the build record
+          Which int8 CPU matmuls IREE data-tiles onto its `mmt4d` ukernel. `auto`, the default, is `attention` on an aarch64 triple and `off` otherwise. `attention` is the integer matmuls with a batch dimension (QDQ BERT's `Q·Kᵀ` and `P·V`: 77.8 -> 64.6 ms, bit-identical); `all` adds the weight-bearing integer matmuls, which a `--no-offload` QDQ BERT runs 9.5x faster but ResNet50 int8's `--no-offload` arm fails to compile; `off` is IREE's default. Recorded in the build record
 
           Possible values:
           - auto:      `attention` on an aarch64 triple, `off` on any other: an x86 host has no `+dotprod` tile, so data tiling would only add pack dispatches
           - attention: Integer contractions with a batch dimension: the attention matmuls
           - all:       Every integer contraction, the weight-bearing ones too. It makes QDQ BERT's `--no-offload` arm 9.5x faster, bit-identical, but fails to compile ResNet50 int8's `--no-offload` arm; for measurements
           - off:       No data tiling: IREE's default
+          
+          [default: auto]
+
+      --float-data-tiling <FLOAT_DATA_TILING>
+          Which float CPU matmuls IREE data-tiles onto its `mmt4d` ukernel. `auto`, the default, is `matmul` on an aarch64 triple and `off` otherwise. `matmul` is the float matmuls without a batch dimension: the weight-bearing projections and matvecs. An fp16 matvec runs about 10x faster (Gemma 4 E2B's decode step: 2.8 s -> 204 ms on `--no-offload`), while attention's batch matmuls keep IREE's default path. It also lifts two llvm-cpu limits that a data-tiled projection with a fused epilogue can exceed (the stack to 64 KiB, and the large-vector check). `off` is IREE's default. Recorded in the build record
+
+          Possible values:
+          - auto:   `matmul` on an aarch64 triple, `off` on any other: the measurements are the RK3588's, and a host build keeps IREE's default
+          - matmul: Floating-point contractions without a batch dimension: the weight-bearing projections and matvecs. Batch matmuls (attention) stay on IREE's default path
+          - off:    No float data tiling: IREE's default
           
           [default: auto]
 

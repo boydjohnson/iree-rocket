@@ -260,7 +260,7 @@ pub struct CommonArgs {
     pub llvmcpu_target_cpu_features: String,
 
     // Needs IREE patch 0005 in the library.
-    /// Which CPU matmuls IREE data-tiles onto its `mmt4d` ukernel. `auto`,
+    /// Which int8 CPU matmuls IREE data-tiles onto its `mmt4d` ukernel. `auto`,
     /// the default, is `attention` on an aarch64 triple and `off` otherwise.
     /// `attention` is the integer matmuls with a batch dimension (QDQ BERT's
     /// `Q·Kᵀ` and `P·V`: 77.8 -> 64.6 ms, bit-identical); `all` adds the
@@ -269,6 +269,20 @@ pub struct CommonArgs {
     /// `off` is IREE's default. Recorded in the build record.
     #[arg(help_heading = "CPU code generation", long, value_enum, default_value_t = crate::cpu_target::Int8DataTiling::Auto)]
     pub int8_data_tiling: crate::cpu_target::Int8DataTiling,
+
+    // Needs IREE patches 0006 and 0007 in the library; cpu_target.rs has the measurements.
+    /// Which float CPU matmuls IREE data-tiles onto its `mmt4d` ukernel.
+    /// `auto`, the default, is `matmul` on an aarch64 triple and `off`
+    /// otherwise. `matmul` is the float matmuls without a batch dimension:
+    /// the weight-bearing projections and matvecs. An fp16 matvec runs
+    /// about 10x faster (Gemma 4 E2B's decode step: 2.8 s -> 204 ms on
+    /// `--no-offload`), while attention's batch matmuls keep IREE's default
+    /// path. It also lifts two llvm-cpu limits that a data-tiled projection
+    /// with a fused epilogue can exceed (the stack to 64 KiB, and the
+    /// large-vector check). `off` is IREE's default. Recorded in the build
+    /// record.
+    #[arg(help_heading = "CPU code generation", long, value_enum, default_value_t = crate::cpu_target::FloatDataTiling::Auto)]
+    pub float_data_tiling: crate::cpu_target::FloatDataTiling,
 
     /// Path to libIREECompiler.so. Falls back to $IREE_COMPILER_LIB, then to
     /// the copy installed with this executable. Only for a compiler library
