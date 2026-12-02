@@ -10,7 +10,7 @@ one series at a time, and each holds one approved patch set:
 
 | Directory | Series | Kernel the board runs | Approved set | Status |
 |---|---|---|---|---|
-| [`7.3/`](7.3/README.md) | 7.3 | Armbian `7.3.6-edge-rockchip64` | Igor Paunovic's NPU DVFS series (v2) plus this project's PPU and reset fixes: seven patches, a devicetree overlay, a udev rule. NPU at 1 GHz | **Tracked; approved for v0.1.0** |
+| [`7.3/`](7.3/README.md) | 7.3 | Armbian `7.3.6-edge-rockchip64` | Igor Paunovic's NPU DVFS series (v2) plus this project's PPU, reset and large-buffer fixes: eight patches, a devicetree overlay, a udev rule. NPU at 1 GHz | **Tracked; approved for v0.1.0** |
 
 Until 2026-12-01, `7.3/` held an earlier three-patch set (PPU completion,
 the clock as a module parameter up to 600 MHz, reset before detach). Results

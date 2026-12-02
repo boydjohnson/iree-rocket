@@ -29,10 +29,10 @@ repository has been measured on it.
 
 ## The kernel patches
 
-All seven are in [`kernel-patches/7.3/`](../kernel-patches/7.3/README.md)
+All eight are in [`kernel-patches/7.3/`](../kernel-patches/7.3/README.md)
 with instructions for applying them, the overlay and the udev rule, and that
 directory's README is the detailed account, including authorship: `0001`-`0005`
-are Igor Paunovic's DVFS series, `0006` is this project's, and `0007` is
+are Igor Paunovic's DVFS series, `0006` and `0008` are this project's, and `0007` is
 Greg Tomko's, from the external
 [`gregordinary/patches`](https://github.com/gregordinary/patches) series. None
 of them is upstream.
@@ -42,6 +42,7 @@ of them is upstream.
 | **DVFS** (`0001`-`0005` and the overlay) | devfreq for the NPU over a nine-OPP table, a devfreq cooling device bound to `npu-thermal`, and stable core numbering. | `clk_npu` stays pinned at 200 MHz -- mainline `rocket` has no NPU devfreq and the DT sets `assigned-clock-rates = <200000000>`. In the OPP sweep (200 MHz against 1 GHz) ResNet50-224 fp16 ran 2.1x slower and MobileNetV2 2.5x ([`kernel-patches/7.3/`](../kernel-patches/7.3/README.md#opps-2026-11-30)). Output is bit-identical at every clock; only the time changes. |
 | **Unconditional PPU completion** (`0006`, written against `drm-misc-next`, rebased onto Armbian) | Arms the PPU *and* DPU interrupts for every job, and accepts the PPU bits in the IRQ handler's raw-status check. The flag-gated `093` variant is not enough, because this repo never sets `DRM_ROCKET_JOB_PPU_DONE`. | Armbian's stock module arms only the DPU interrupts, so **every pooling job is watchdog-killed at ~500 ms**. A single-tile pool still returns the right answer; a tiled one fails (`tiled_pooling_matches_oracle`), because only its first task runs before the kill. |
 | **Reset before IOMMU detach** (`0007`) | Resets the core before detaching the IOMMU, instead of after. | Armbian's `rocket_reset` detaches the IOMMU while the core is still running, so the stall handshake times out on every timeout and one burst can be followed by **page-table corruption in the submitting process** (ISSUES.md C17). With it, a timeout recovers with nothing logged but `NPU job timed out`. |
+| **Buffers of 2 GiB and over** (`0008`) | Keeps `iommu_map_sgtable`'s byte count in an `ssize_t` in `rocket_ioctl_create_bo`. | Every buffer of 2 GiB or more fails with `ENOMEM`, and the next one on the same file descriptor fails with `EADDRINUSE`. A model whose NPU weights pack into one such buffer (Gemma 4 E2B fp16, 3.28 GiB) cannot load. The workaround is `--iree-flag=--iree-stream-resource-max-allocation-size=1073741824`. |
 
 Two traps when installing a module by hand: `updates/` only wins over
 `kernel/drivers/` after `depmod -a`, so a `.ko` dropped there without it is
