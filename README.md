@@ -19,22 +19,22 @@ Ten ONNX models compile, offload and run correctly on an RK3588, each
 measured against a CPU baseline built by the **same compiler pipeline** with
 offload disabled. Medians on four Cortex-A76 cores, NPU at 1 GHz (the
 [`kernel-patches/7.3/`](kernel-patches/7.3/README.md) DVFS patch set), measured on the
-v0.1.0-rc4 release candidate's own packages
+v0.1.0-rc5 release candidate's own packages
 ([the release survey](agent-docs/release-survey-0.1.0.md), with the
 eight-core column, the method and the accuracy runs):
 
 | model | NPU | CPU baseline | |
 |---|---|---|---|
-| mobilenet_v2 fp16 | 7.7 ms | 42.6 ms | 5.5x |
-| resnet50 fp16 | 42.0 ms | 834 ms | 19.9x |
-| resnext50_32x4d fp16 | 47.1 ms | 457 ms | 9.7x |
-| wide_resnet50_2 fp16 | 74.7 ms | 2081 ms | 27.9x |
-| convnext_tiny fp16 | 78.0 ms | 255 ms | 3.3x |
-| vit_b_16 fp16 | 159 ms | 1584 ms | 10.0x |
-| vit_l_16 fp16 | 459 ms | 11041 ms | 24.1x |
-| blip fp16 | 644 ms | 4627 ms | 7.2x |
-| bert_base f32 | 89.3 ms | 1242 ms | 13.9x |
-| bert_base_384 f32 | 359 ms | 4682 ms | 13.0x |
+| mobilenet_v2 fp16 | 8.8 ms | 39.4 ms | 4.5x |
+| resnet50 fp16 | 40.1 ms | 765 ms | 19.1x |
+| resnext50_32x4d fp16 | 43.3 ms | 372 ms | 8.6x |
+| wide_resnet50_2 fp16 | 77.9 ms | 1987 ms | 25.5x |
+| convnext_tiny fp16 | 78.4 ms | 201 ms | 2.6x |
+| vit_b_16 fp16 | 159 ms | 652 ms | 4.1x |
+| vit_l_16 fp16 | 460 ms | 2138 ms | 4.6x |
+| blip fp16 | 647 ms | 2287 ms | 3.5x |
+| bert_base f32 | 88.6 ms | 213 ms | 2.4x |
+| bert_base_384 f32 | 355 ms | 697 ms | 2.0x |
 
 All twenty arms agreed with an ONNX Runtime oracle on the predicted class,
 with no NPU timeouts.
@@ -45,13 +45,13 @@ the same model's f32 ONNX Runtime run:
 
 | model | data | f32 top-1 | int8 top-1 | int8 NPU | fp16 NPU |
 |---|---|---|---|---|---|
-| resnet50 | ImageNet, 10000 | 81.27% | 80.86% | 15.1 ms | 42.0 ms |
-| mobilenet_v2 | ImageNet, 10000 | 72.03% | 71.79% | 7.7 ms | 7.7 ms |
-| mobilenet_v1 | ImageNet, 10000 | 75.29% | 72.08% | 3.9 ms | 6.5 ms |
-| vgg19 | ImageNet, 2000 | 72.15% | 72.05% | 59.4 ms | |
-| vit_b_16 | ImageNet, 2000 | 80.80% | 80.45% | 73.8 ms | 159 ms |
-| convnext_tiny | ImageNet, 2000 | 82.30% | 81.60% | 54.4 ms | 78.0 ms |
-| bert_base (SST-2), seq 128 | SST-2, 872 | 92.43% | 91.97% | 38.6 ms | 89.3 ms (f32) |
+| resnet50 | ImageNet, 10000 | 81.27% | 80.86% | 14.9 ms | 40.1 ms |
+| mobilenet_v2 | ImageNet, 10000 | 72.03% | 71.79% | 9.3 ms | 8.8 ms |
+| mobilenet_v1 | ImageNet, 10000 | 75.29% | 72.08% | 4.0 ms | 6.6 ms |
+| vgg19 | ImageNet, 2000 | 72.15% | 72.05% | 59.6 ms | |
+| vit_b_16 | ImageNet, 2000 | 80.80% | 80.45% | 72.5 ms | 159 ms |
+| convnext_tiny | ImageNet, 2000 | 82.30% | 81.60% | 54.6 ms | 78.4 ms |
+| bert_base (SST-2), seq 128 | SST-2, 872 | 92.43% | 91.97% | 38.4 ms | 88.6 ms (f32) |
 
 ONNX Runtime's own int8 of the same models scores 80.58% (ResNet50),
 71.80% (MobileNetV2) and 72.04% (MobileNetV1) on the same images, and
@@ -62,9 +62,12 @@ is what min/max calibration costs these weights in either quantizer, and
 the NPU agrees with ONNX Runtime running the same int8 model on 98.6% of
 images.
 
-**The ratios move when either arm moves.** The CPU baselines drift by up to
-12% between surveys on their own (BLIP and BERT got 10-12% faster since the
-previous one), so quote a ratio with its date.
+**The ratios move when either arm moves.** The CPU baselines data-tile
+float matmuls (`--float-data-tiling`, on by default since rc5). Before rc5
+they ran IREE's plain codegen for every float matmul, and the transformer
+ratios were 7-24x where they are 2-5x above. The NPU arms did not change.
+Apart from that, the baselines drift by up to 12% between surveys on their
+own, so quote a ratio with its date.
 
 **The precision of the baseline is part of the claim.** MobileNetV2's
 baseline above is the model's own fp16 export, and IREE's CPU codegen is
