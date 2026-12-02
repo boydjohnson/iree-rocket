@@ -1978,6 +1978,10 @@ pub struct OutputCompaction {
     pub output_offset: iree_device_size_t,
     pub output_length: iree_device_size_t,
     pub scratch_ptr: *mut u8,
+    /// `scratch_ptr`'s GEM handle on the home context's file: what
+    /// `queue_execute` cleans after a fan-out gather has written into it
+    /// (see `slice_gather`).
+    pub scratch_handle: u32,
     pub scratch_length: usize,
     pub source_pixel_count: usize,
     pub output_pixel_count: usize,
@@ -2973,6 +2977,9 @@ pub unsafe fn apply_ops_until_dispatch(
                         let mut compaction = compaction.clone();
                         compaction.scratch_ptr =
                             slots.ptr(compaction.scratch_ptr).map_err(unresolved)?;
+                        compaction.scratch_handle = slots
+                            .handle(compaction.scratch_handle)
+                            .map_err(unresolved)?;
                         for (ptr, _) in &mut compaction.replica_scratch {
                             *ptr = slots.addr(*ptr).map_err(unresolved)?;
                         }
@@ -4484,6 +4491,7 @@ unsafe fn dispatch_impl(
                 output_offset: refs[output_index].offset,
                 output_length: refs[output_index].length,
                 scratch_ptr: scratch.host_ptr,
+                scratch_handle: scratch.handle,
                 scratch_length: scratch_bytes,
                 source_pixel_count: output_pixel_count,
                 output_pixel_count,
@@ -5403,6 +5411,7 @@ unsafe fn dispatch_impl(
                 output_offset: refs[3].offset,
                 output_length: refs[3].length,
                 scratch_ptr: output_scratch.host_ptr,
+                scratch_handle: output_scratch.handle,
                 scratch_length: output_scratch_bytes,
                 // No row padding to discard (see physical_pixel_count's
                 // own comment) -- source and output pixel counts are the
@@ -5632,6 +5641,7 @@ unsafe fn dispatch_impl(
                 output_offset: refs[1].offset,
                 output_length: refs[1].length,
                 scratch_ptr: output_scratch.host_ptr,
+                scratch_handle: output_scratch.handle,
                 scratch_length: output_scratch_bytes,
                 // Surfaces are strided by the padded count and only the real
                 // pixels are copied back out, which is the same split the
@@ -6180,6 +6190,7 @@ fn compact_elementwise_output(
         output_offset: binding.offset,
         output_length: binding.length,
         scratch_ptr: scratch.host_ptr,
+        scratch_handle: scratch.handle,
         scratch_length: cube.scratch_bytes,
         // No reduction: the output cube is the input cube's geometry, so
         // these are equal and there is no surface padding to skip.
