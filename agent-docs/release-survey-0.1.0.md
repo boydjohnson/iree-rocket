@@ -2,10 +2,13 @@
 
 The model survey and the accuracy gates for the first release (issue #218),
 run on release candidates' own packages. **The numbers the release quotes are
-`v0.1.0-rc5`'s** (tag on `0c9ce17`); 0.1.0 differs from rc5 only in
-documentation. rc4 and rc5 were each checked against rc1 by comparing outputs
-byte for byte, then re-timed. The rc1 survey and the MobileNetV1 run on rc2
-follow below as the reference those comparisons use.
+`v0.1.0-rc5`'s** (tag on `0c9ce17`). Besides documentation, 0.1.0 adds one
+change to rc5: #264 has `rocket-import-onnx` refuse a `--dim` naming a
+dimension the model does not have. It turns arguments that were silently
+inert into an error and cannot change an import that succeeds, so every
+number below carries over. rc4 and rc5 were each checked against rc1 by
+comparing outputs byte for byte, then re-timed. The rc1 survey and the
+MobileNetV1 run on rc2 follow below as the reference those comparisons use.
 
 ## v0.1.0-rc5
 
