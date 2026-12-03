@@ -19,7 +19,8 @@ Ten ONNX models compile, offload and run correctly on an RK3588, each
 measured against a CPU baseline built by the **same compiler pipeline** with
 offload disabled. Medians on four Cortex-A76 cores, NPU at 1 GHz (the
 [`kernel-patches/7.3/`](kernel-patches/7.3/README.md) DVFS patch set), measured on the
-v0.1.0-rc5 release candidate's own packages
+`v0.1.0-rc5` release candidate's own packages -- 0.1.0 changes nothing these
+numbers depend on
 ([the release survey](agent-docs/release-survey-0.1.0.md), with the
 eight-core column, the method and the accuracy runs):
 
