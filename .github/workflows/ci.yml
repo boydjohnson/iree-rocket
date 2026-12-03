@@ -45,6 +45,15 @@ jobs:
           "${RUNNER_TEMP}/cli-docs/bin/pip" install --quiet onnx numpy
           "${RUNNER_TEMP}/cli-docs/bin/python" tools/cli_docs.py --source --check
 
+      # import_onnx.py refuses a --dim naming a dimension the model does not
+      # have, and names the symbolic dims it does have. Every case stops
+      # before the import, so onnx and numpy are all it needs -- the venv
+      # above has both.
+      - name: rocket-import-onnx refuses bad --dim arguments
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/cli-docs/bin/python" tools/fixtures/import_dim_validation.py
+
   # "Same model, same bytes" (agent-docs/device-placement-design.md,
   # "Determinism contract"). This workflow builds no IREE, so the job borrows
   # libIREECompiler.so, iree-lld and the transform spec from the latest

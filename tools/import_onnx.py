@@ -248,7 +248,8 @@ names (which `rocket-compiler audit` prints and `--place` selects by), and
 rewrites a few graph patterns the importer gets wrong.
 
 Every symbolic dimension (`dim_param`) needs a --dim, by its name in the
-model; one left out is an error that names it. Each can be:
+model; one left out is an error that names it, and so is a --dim naming a
+dimension the model does not have. Each can be:
   NAME=224          pinned to one value
   NAME=128:256      bounded and left symbolic. The compiler checks the whole
                     range against what the NPU accepts, and the extent comes
@@ -338,6 +339,78 @@ def resolve_dim(name: str, shape: dict[str, int]) -> int | None:
             product *= value
         return product
     return None
+
+
+def dim_param_names(value) -> set[str]:
+    """Every name a `--dim` could give for one value's shape.
+
+    A `dim_param` is usually a plain name, but ORT writes product
+    expressions (`2*batch`) into a shape as well, and what a `--dim` gives
+    then is a factor of one, not the expression -- `resolve_dim` multiplies
+    them back out. So the factors count as names too.
+    """
+    names = set()
+    for dim in value.type.tensor_type.shape.dim:
+        if not dim.HasField("dim_param"):
+            continue
+        names.add(dim.dim_param)
+        factors = [part.strip() for part in dim.dim_param.split("*")]
+        if len(factors) > 1:
+            names |= {f for f in factors if not f.isdigit()}
+    return names
+
+
+def symbolic_dim_names(model) -> tuple[set[str], set[str]]:
+    """`(on the inputs, only inside the graph)`: the names a --dim can settle.
+
+    The inputs' names are the ones a user pins. A contrib export also names
+    dims no input carries, in its outputs and `value_info` (`unk__7`, an
+    internal `num_heads`); `pin_value` settles those from the same --dim
+    values, so they are names too -- just not ones to suggest.
+    """
+    on_inputs: set[str] = set()
+    for value in model.graph.input:
+        on_inputs |= dim_param_names(value)
+    interior: set[str] = set()
+    for value in list(model.graph.output) + list(model.graph.value_info):
+        interior |= dim_param_names(value)
+    return on_inputs, interior - on_inputs
+
+
+def check_dim_names(model, entries: list[str]) -> None:
+    """Refuse a `--dim` naming a dimension the model does not have.
+
+    Pinning a name nothing in the graph carries used to import the model
+    unchanged and say nothing, so a mistyped name -- or a `--dim` for a
+    model that was exported static all along -- looked like it had worked.
+    The counterpart, a symbolic dim with no `--dim`, is the `unresolved`
+    check in `main`.
+    """
+    on_inputs, interior = symbolic_dim_names(model)
+    given = [entry.partition("=")[0] for entry in entries]
+    unknown = [name for name in dict.fromkeys(given) if name not in on_inputs | interior]
+    if not unknown:
+        return
+    named = ", ".join(unknown)
+    plural = "dimensions" if len(unknown) > 1 else "a dimension"
+    if not on_inputs and not interior:
+        raise SystemExit(
+            f"error: --dim names {plural} this model does not have: {named}\n"
+            "       every dimension of its inputs is already a fixed size -- this "
+            "model is\n       static, so there is nothing for --dim to settle. "
+            "Import it with no --dim."
+        )
+    lines = [
+        f"error: --dim names {plural} this model does not have: {named}",
+        "       its inputs leave these symbolic: "
+        + (", ".join(sorted(on_inputs)) if on_inputs else "(none)"),
+    ]
+    if interior:
+        lines.append(
+            "       named inside the graph, not on an input: " + ", ".join(sorted(interior))
+        )
+    lines.append("       correct the name, or drop that --dim.")
+    raise SystemExit("\n".join(lines))
 
 
 def pin_value(
@@ -2493,6 +2566,14 @@ def main() -> None:
             "error: --for-int8 pins every symbolic dim on the graph boundary to 1 "
             "(onnxruntime's quantization tools want a static batch); it takes no --dim"
         )
+
+    if args.dim:
+        # Before anything else, and before the shape set fans out into one
+        # sub-import per shape: a name the model does not carry settles
+        # nothing, and used to pass without a word.
+        import onnx
+
+        check_dim_names(onnx.load(str(args.model), load_external_data=False), args.dim)
 
     plan = shape_set_plan(args.dim)
     if plan is not None:

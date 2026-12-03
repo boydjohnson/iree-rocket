@@ -99,7 +99,8 @@ names (which `rocket-compiler audit` prints and `--place` selects by), and
 rewrites a few graph patterns the importer gets wrong.
 
 Every symbolic dimension (`dim_param`) needs a --dim, by its name in the
-model; one left out is an error that names it. Each can be:
+model; one left out is an error that names it, and so is a --dim naming a
+dimension the model does not have. Each can be:
   NAME=224          pinned to one value
   NAME=128:256      bounded and left symbolic. The compiler checks the whole
                     range against what the NPU accepts, and the extent comes
