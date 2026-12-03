@@ -113,9 +113,9 @@ a few models.
 
 ## Try it on a board
 
-The compiler and the board runtime both come prebuilt, so nothing below
-builds IREE. Full version, with the ONNX Runtime oracle and the baseline arm,
-in [`agent-docs/onnx-to-numbers.md`](agent-docs/onnx-to-numbers.md).
+The compiler and the board runtime both come as prebuilt packages, so nothing
+below builds IREE. The full version, with the ONNX Runtime oracle and the
+baseline arm, is in [`agent-docs/onnx-to-numbers.md`](agent-docs/onnx-to-numbers.md).
 
 > **First, the board.** Every result above was measured on the mainline
 > `rocket` module **plus out-of-tree patches**: NPU devfreq (Igor Paunovic's
@@ -127,58 +127,62 @@ in [`agent-docs/onnx-to-numbers.md`](agent-docs/onnx-to-numbers.md).
 > [`agent-docs/board-setup.md`](agent-docs/board-setup.md) says what each
 > does, what breaks without it, and how to check what your board has.
 
-**From a release:** `pip install rocket-compiler` on an x86_64 Linux host,
-and the `libiree-rocket-runtime314` `.deb` from the
-[release page](https://github.com/boydjohnson/iree-rocket/releases) on the
-board; the release notes walk through it. The steps below use a nightly
-instead, which also carries the command-line runners.
+**The packages.** Each [release](https://github.com/boydjohnson/iree-rocket/releases)
+publishes these:
+
+| package | where | install on | what it is |
+|---|---|---|---|
+| `rocket-compiler` | PyPI | x86_64 Linux host | The compiler: `rocket-compiler`, `rocket-import-onnx`, `rocket-quantize-prepare` and `rocket-qoperator-expand`, with `onnx`, `onnxruntime` and the matching `iree-base-compiler` |
+| `libiree-rocket-runtime314` | `.deb` on the release page | the board (arm64) | The IREE runtime with the Rocket HAL driver, `libiree_rocket_runtime.so.314` (the number is the bundled IREE version) |
+| `libiree-rocket-runtime-dev` | `.deb` on the release page | the board, or a cross build | Headers, pkg-config and CMake files for building against the runtime |
+| `rocket-runtime`, `rocket-runtime-sys` | crates.io | | Rust bindings, which link the installed runtime package |
+
+Install the compiler and the runtime from the same release: a `.vmfb` is only
+guaranteed to run on the runtime built alongside the compiler that made it.
+The release notes list the glibc each package needs.
+
+Releases don't include a command-line runner yet, so step 5 runs the model
+with `rocket-runtime`'s `run` example, built on the board against the
+installed runtime ([`rocket-runtime/rust`](rocket-runtime/rust) has its
+options). Check out the release tag that matches the runtime you installed:
+the crates' build script refuses any other runtime.
 
 ```sh
-# 1. The last green nightly: an x86_64 Linux compiler and an aarch64 runtime.
-run=$(gh run list --repo boydjohnson/iree-rocket --workflow=nightly.yml \
-    --status=success --limit=1 --json databaseId -q '.[0].databaseId')
-gh run download --repo boydjohnson/iree-rocket "$run" \
-    -n iree-compile-x86_64 -n iree-runtime-aarch64
-# Two -n flags put each artifact in its own directory; each tarball unpacks
-# into that same directory name.
-tar -xzf iree-compile-x86_64/iree-compile-x86_64.tar.gz
-tar -xzf iree-runtime-aarch64/iree-runtime-aarch64.tar.gz
+# 1. On the host: the compiler, in a venv.
+python3 -m venv ~/rocket && . ~/rocket/bin/activate
+pip install rocket-compiler
 
 # 2. An ONNX model, imported with its shapes pinned and an oracle beside it.
+#    (tools/export_onnx.py is in this repository and needs torchvision.)
 tools/export_onnx.py mobilenet_v2 --out-dir models
-tools/import_onnx.py models/mobilenet_v2.fp16.onnx --out-dir mnv2
+rocket-import-onnx models/mobilenet_v2.fp16.onnx --out-dir mnv2
 
-# 3. Compile for the board, and ask where each convolution and matmul went.
-iree-compile-x86_64/bin/rocket-compiler compile \
-    --input mnv2/mobilenet_v2.fp16.mlir --output mnv2/mnv2.npu.vmfb \
-    --llvmcpu-target-triple aarch64-linux-gnu
-iree-compile-x86_64/bin/rocket-compiler audit \
-    --input mnv2/mobilenet_v2.fp16.mlir
+# 3. Compile for the board (the CPU half targets aarch64 by default), and ask
+#    where each convolution and matmul went.
+rocket-compiler compile \
+    --input mnv2/mobilenet_v2.fp16.mlir --output mnv2/mnv2.npu.vmfb
+rocket-compiler audit --input mnv2/mobilenet_v2.fp16.mlir
 
-# 4. Run it on the board.
-scp iree-runtime-aarch64/bin/iree-run-module mnv2/mnv2.npu.vmfb \
-    mnv2/mobilenet_v2.fp16.input.bin board:~/
-ssh board './iree-run-module --module=mnv2.npu.vmfb --function=main_graph \
-    --device=rocket --device=local-task --task_topology_cpu_ids=4,5,6,7 \
-    --input=1x3x224x224xf16=@mobilenet_v2.fp16.input.bin \
-    --output=@out.npy'
+# 4. Copy the module and its input to the board.
+scp mnv2/mnv2.npu.vmfb mnv2/mobilenet_v2.fp16.input.bin board:~/
+
+# 5. On the board: install the runtime and its development files, then build
+#    the run example against them (needs cargo and pkg-config) and run the
+#    model on the NPU, with the CPU half on the four Cortex-A76 cores.
+sudo apt install ./libiree-rocket-runtime314_*_arm64.deb \
+    ./libiree-rocket-runtime-dev_*_arm64.deb
+git clone --branch <release tag> https://github.com/boydjohnson/iree-rocket
+cd iree-rocket/rocket-runtime/rust
+cargo run --release --example run -- --cpus=4,5,6,7 --output-dir=out \
+    ~/mnv2.npu.vmfb module.main_graph \
+    1x3x224x224xf16=@$HOME/mobilenet_v2.fp16.input.bin
 ```
-
-The nightly also ships the compiler as a pip wheel (not on PyPI yet): add
-`-n rocket-compiler-wheel-x86_64` to step 1, then
-`pip install rocket-compiler-wheel-x86_64/*.whl` into a venv. That one
-install gives
-`rocket-compiler`, plus `rocket-import-onnx` in place of
-`tools/import_onnx.py`, along with `onnx`, `onnxruntime` and the
-`iree-base-compiler` release the bundled compiler library was built from.
-Without it, those Python packages go in a venv you set up yourself. See
-[`pip/`](pip).
 
 **int8.** The compiler quantizes a float model itself, from ranges it
 calibrates with onnxruntime: import the f32 model with
-`tools/import_onnx.py --for-int8`, then `rocket-compiler compile --data-type
+`rocket-import-onnx --for-int8`, then `rocket-compiler compile --data-type
 int8 --calibration-file <.npy files or directory>` calibrates and compiles in
-one run (`tools/quantize_prepare.py --calibration-out` turns images into
+one run (`rocket-quantize-prepare --calibration-out` turns images into
 `.npy`). The recipe is
 [step 9 of the walkthrough](agent-docs/onnx-to-numbers.md#9-int8-quantize-inside-the-compiler),
 and the ImageNet cost of each option is in the
@@ -192,13 +196,14 @@ compiled module actually contains. A refusal names its class, so `shape` and
 `semantics` are compiler work, `validation` means nobody has measured that
 configuration yet, and `hardware` never closes.
 
-Every option of the four commands the wheel installs is in
+Every option of the four commands `rocket-compiler` installs is in
 [`docs/`](docs/README.md): an explanation of each and its full `--help`.
 
-To run models from your own program instead of `iree-run-module`, the
-nightly's `iree-rocket-runtime-aarch64` artifact is the runtime as a C/C++
-library; [`rocket-runtime`](rocket-runtime) has the API and a minimal example,
-and [`rocket-runtime/rust`](rocket-runtime/rust) the Rust bindings.
+To run models from your own program instead of a command-line runner,
+build against `libiree-rocket-runtime-dev` from C or C++
+([`rocket-runtime`](rocket-runtime) has the API and a minimal example), or
+depend on the `rocket-runtime` crate from Rust
+([`rocket-runtime/rust`](rocket-runtime/rust)).
 
 ## Known limitations
 
