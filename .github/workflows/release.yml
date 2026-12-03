@@ -30,6 +30,17 @@ name: Release
 # branch: it builds everything with that version, checks the versions agree,
 # runs `twine check` and `cargo publish --dry-run`, and publishes nothing.
 #
+# workflow_dispatch with pypi-from-release set does one thing instead: it
+# uploads to PyPI the wheel that the GitHub release vX.Y.Z (draft or
+# published) already carries, checked against that release's SHA256SUMS. It
+# is for a tag whose pypi job failed after the release was built. Re-running
+# that job would run the tag's own copy of this file again, failure included,
+# while this runs the copy on the branch it is started from. PyPI's trusted
+# publisher matches this file and the `pypi` environment, not the ref, so
+# starting it from main works:
+#
+#   gh workflow run release.yml --ref main -f version=X.Y.Z -f pypi-from-release=true
+#
 # One-time setup, outside this file:
 #   - PyPI: a (pending) trusted publisher for project `rocket-compiler`:
 #     owner boydjohnson, repository iree-rocket, workflow release.yml,
@@ -43,9 +54,14 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to dry-run, e.g. 0.1.0 or 0.1.0-rc1 (publishes nothing)"
+        description: "Version to dry-run, e.g. 0.1.0 or 0.1.0-rc1 (publishes nothing unless pypi-from-release)"
         required: true
         type: string
+      pypi-from-release:
+        description: "Only upload the wheel of the existing GitHub release v<version> to PyPI"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -60,7 +76,10 @@ jobs:
   # the .debs' (debian/changelog, <version>-1, released). build-debs.sh and
   # iree-build.yml's wheel step check their halves again, so a mismatch fails
   # before hours of build, not after.
+  # Skipped by a pypi-from-release run, and with it every job below that
+  # needs it.
   version:
+    if: ${{ !inputs.pypi-from-release }}
     runs-on: ubuntu-24.04
     outputs:
       # X.Y.Z: what the checked-in files say.
@@ -272,7 +291,42 @@ jobs:
         with:
           name: rocket-compiler-wheel-x86_64
           path: dist
-      - uses: pypa/gh-action-pypi-publish@v1.12.4
+      # v1.12.4's twine refused the 0.1.0 wheel: "'2.5' is not a valid
+      # metadata version".
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+
+  # The workflow_dispatch path described at the top: the release's own wheel,
+  # to PyPI, and nothing else.
+  pypi-from-release:
+    if: ${{ inputs.pypi-from-release }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/rocket-compiler/${{ inputs.version }}/
+    permissions:
+      # A draft release is visible only with push access.
+      contents: write
+      id-token: write
+    steps:
+      - name: Download the release's wheel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::'${VERSION}' is not X.Y.Z: a release candidate never goes to PyPI"; exit 1; }
+          gh release download "v${VERSION}" --repo "${GITHUB_REPOSITORY}" --dir release \
+            --pattern "rocket_compiler-${VERSION}-*.whl" --pattern SHA256SUMS
+          [ "$(ls release/*.whl | wc -l)" = 1 ] \
+            || { echo "::error::expected one rocket_compiler-${VERSION} wheel on v${VERSION}"; exit 1; }
+          # SHA256SUMS also lists the .debs, which are not downloaded.
+          (cd release && sha256sum --check --ignore-missing --strict SHA256SUMS)
+          mkdir dist
+          mv release/*.whl dist/
+      - name: Check the wheel's metadata
+        run: pipx run twine check --strict dist/*.whl
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
 
   # Packaged and verified against the release's own runtime .debs, installed
   # the way a user installs them (so pkg-config finds the library in a system
