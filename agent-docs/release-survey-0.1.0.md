@@ -1,11 +1,170 @@
-# Release survey: v0.1.0 (2026-12-01)
+# Release survey: v0.1.0 (2026-12-02)
 
 The model survey and the accuracy gates for the first release (issue #218),
 run on release candidates' own packages. **The numbers the release quotes are
-`v0.1.0-rc4`'s** (tag on `d14c995`); 0.1.0 differs from rc4 only in
-documentation. rc4 was checked against rc1 by comparing outputs byte for byte,
-then re-timed. The rc1 survey and the MobileNetV1 run on rc2 follow below as
-the reference those comparisons use.
+`v0.1.0-rc5`'s** (tag on `0c9ce17`); 0.1.0 differs from rc5 only in
+documentation. rc4 and rc5 were each checked against rc1 by comparing outputs
+byte for byte, then re-timed. The rc1 survey and the MobileNetV1 run on rc2
+follow below as the reference those comparisons use.
+
+## v0.1.0-rc5
+
+Besides the user docs and CLI help (#256, #257), rc5 adds four changes to
+rc4:
+
+- kernel patch `0008`, BOs of 2 GiB and over (#259);
+- `bytes_for` counted in u64 (#260);
+- the ONNX importer's shape completion and attention decomposition (#261);
+- float data tiling on the CPU (#262).
+
+ Only the last moves anything in this survey: `rocket-compiler`
+now data-tiles float matmuls on the CPU by default (`--float-data-tiling
+auto`, IREE patches 0006 and 0007), which makes the `--no-offload` baselines
+of the matmul-heavy models two to five times faster. The NPU arms do not
+change.
+
+### What was run
+
+- **Packages:** as rc4's. The `rocket-compiler` 0.1.0rc5 wheel from the
+  GitHub pre-release compiled every module, in a fresh venv with onnxruntime
+  1.32.0. On the board, rc5's own binaries ran everything, copied from the
+  release's `.deb`s rather than installed:
+  - `iree-rocket-run-module` and `iree-rocket-benchmark-module`;
+  - `eval_classifier`, beside rc5's `libiree_rocket_runtime.so.314`.
+- **Board:** orangepi (RK3588), Armbian `7.3.6-edge-rockchip64` with the
+  `kernel-patches/7.3/` set. `npu-freq bench-setup` set the NPU devfreq to
+  `performance` at 1 GHz, the CPU governor to `performance`, and the NPU
+  interrupts to cpu6. The float survey started at 40 C; the int8 timing ran
+  from 51 C to 60 C.
+- **Inputs:** rc1's exports, imports, inputs, oracles, calibration inputs
+  and eval sets (rc2's for MobileNetV1), hardlinked; every compile is new.
+- **Method:** rc4's. Float rows come from `tools/model_survey.py`. int8 rows
+  come from `iree-rocket-benchmark-module --benchmark_repetitions=5
+  --benchmark_min_warmup_time=1`, taking the median of three interleaved
+  rounds.
+
+### Outputs: 34 of 36 byte-identical to rc1 (rc2 for MobileNetV1)
+
+| what | compared | result |
+|---|---|---|
+| float survey, NPU arms | 10 models, `*.out.npy` | 10/10 identical to rc1 |
+| float survey, CPU arms | 10 models, `*.out.npy` | 8/10 identical; ConvNeXt-tiny and ViT-L/16 differ (below) |
+| int8 calibration | `taps` and `fingerprint` of each ranges file | 8/8 identical: rc4's six plus ResNet50 and MobileNetV2 |
+| int8 logits on the board | ResNet50 and MobileNetV2 (10000 images), ViT-B/16, ConvNeXt and VGG19 (2000), BERT SST-2 (872), both MobileNetV1 builds (10000, vs rc2) | 8/8 identical |
+
+Identical logits carry rc1's and rc2's accuracy numbers over unchanged.
+
+The two CPU arms that differ are float data tiling's doing. It reorders the
+accumulation in their f32 and fp16 matmuls:
+
+- ConvNeXt-tiny fp16 differs from rc1 by at most 0.0020;
+- ViT-L/16 fp16 differs from rc1 by at most 0.0039.
+
+Against the f32 oracle, ConvNeXt-tiny's max |err| is 0.0058 and ViT-L/16's
+is 0.0033. Both still match the oracle's argmax and top-5. Their NPU arms,
+whose matmuls run on the NPU, are rc1's to the byte.
+
+### Float models
+
+Both arms of every model match the f32 ONNX Runtime oracle's top-1, and no
+NPU job timed out. Top-5 differs from the oracle only on rc1's known
+near-ties. The rc4 column is rc4's four-core ratio.
+
+| model | NPU 4xA76 | CPU 4xA76 | vs CPU | rc4 | NPU 8 cores | CPU 8 cores | max abs err, NPU |
+|---|---|---|---|---|---|---|---|
+| mobilenet_v2 fp16 | 8.8 ms | 39.4 ms | 4.5x | 5.5x | 7.8 ms | 42.6 ms | 0.064 |
+| resnet50 fp16 | 40.1 ms | 765 ms | 19.1x | 19.9x | 41.0 ms | 807 ms | 0.030 |
+| resnext50_32x4d fp16 | 43.3 ms | 372 ms | 8.6x | 9.7x | 44.1 ms | 543 ms | 0.031 |
+| wide_resnet50_2 fp16 | 77.9 ms | 1987 ms | 25.5x | 27.9x | 73.6 ms | 3323 ms | 0.013 |
+| convnext_tiny fp16 | 78.4 ms | 201 ms | 2.6x | 3.3x | 77.6 ms | 180 ms | 0.006 |
+| vit_b_16 fp16 | 159 ms | 652 ms | 4.1x | 10.0x | 145 ms | 537 ms | 0.004 |
+| vit_l_16 fp16 | 460 ms | 2138 ms | 4.6x | 24.1x | 483 ms | 1641 ms | 0.003 |
+| blip fp16 | 647 ms | 2287 ms | 3.5x | 7.2x | 584 ms | 1697 ms | 0.030 |
+| bert_base f32 | 88.6 ms | 213 ms | 2.4x | 13.9x | 85.3 ms | 254 ms | 0.003 |
+| bert_base_384 f32 | 355 ms | 697 ms | 2.0x | 13.0x | 396 ms | 716 ms | 0.010 |
+
+**The CPU baselines moved, not the NPU.** Each four-core CPU arm, rc4 to
+rc5:
+
+| model | rc4 | rc5 |
+|---|---|---|
+| BERT-base | 1242 ms | 213 ms |
+| BERT-base, 384 | 4682 ms | 697 ms |
+| ViT-L/16 | 11041 ms | 2138 ms |
+| ViT-B/16 | 1584 ms | 652 ms |
+| BLIP | 4627 ms | 2287 ms |
+| ConvNeXt-tiny | 255 ms | 201 ms |
+| ResNeXt50 | 457 ms | 372 ms |
+
+The CNNs move by 1-8%: ResNet50 834 to 765 ms, Wide ResNet50 2081 to
+1987 ms, MobileNetV2 42.6 to 39.4 ms.
+
+Before rc5, `rocket-compiler` data-tiled only integer matmuls on the CPU, so
+every float matmul in a `--no-offload` build ran IREE's plain codegen. That
+codegen is several times slower than the packed microkernels the integer
+path already used. The old ratios measured the NPU against that weak
+baseline. The rc5 ratios measure it against the best CPU build this compiler
+produces, which is the comparison worth quoting.
+
+The same change on the nightly before the tag shows the cause is the
+baseline alone. `survey/2026-12-02-nightly-fdt` ran the same ten models on
+nightly run 46956004155, the same commit's library. A run the same day
+with tiling off is `survey/float-data-tiling/survey-base6`. Between the
+two, every NPU arm is within -8% to +3%; ResNet50's 43.6 to 40.0 ms is the
+widest. Every CPU arm is faster in the tiled run.
+
+**MobileNetV2 and Wide ResNet50's NPU arms.** On the four A76 cores these
+two read 8.8 ms and 77.9 ms, against rc4's 7.7 and 74.7.
+
+An interleaved A/B (`int8/ab.out`) settles it. It ran rc4's and rc5's
+modules under rc4's and rc5's benchmark runners, three rounds on the same
+board session:
+
+- MobileNetV2 fp16: all four combinations 8.1-8.5 ms.
+- Wide ResNet50: all four 73.7-79.2 ms.
+
+Neither the modules (rc5's NPU dispatches are rc4's) nor the runtime moved
+them. MobileNetV2 runs about 8% slower on today's board than on rc4's
+session whichever build runs it. Its eight-core arm reads 7.8 ms.
+
+### int8 timing
+
+Accuracy as in rc1's table below (identical logits).
+
+| model | int8 NPU, rc5 | rc4 | fp16 NPU, rc5 |
+|---|---|---|---|
+| ResNet50 | 14.9 ms | 15.1 ms | 40.1 ms |
+| MobileNetV2 | 9.3 ms (7.4-9.4) | 7.7 ms | 8.8 ms |
+| MobileNetV1, `--quantize-classifier` | 4.0 ms | 3.9 ms | 6.6 ms |
+| MobileNetV1, defaults | 4.5 ms | 4.6 ms | |
+| VGG19 | 59.6 ms | 59.4 ms | |
+| ViT-B/16 | 72.5 ms | 73.8 ms | 159 ms |
+| ConvNeXt-tiny | 54.6 ms | 54.4 ms | 78.4 ms |
+| BERT-base, SST-2, seq 128 | 38.4 ms | 38.6 ms | 88.6 ms (f32) |
+
+**MobileNetV2 int8 is bimodal on this board session**, at about 7.5 ms or
+about 9.3 ms per five-repetition run:
+
+- in the timing rounds it read 9.27, 9.43 and 7.58 ms, median 9.3;
+- in the A/B, rc4's module read 9.19, 9.03, 7.53, 7.76, 7.57 and 8.14 ms;
+- rc5's module read 7.60, 9.42, 9.22, 9.38, 7.38 and 7.63 ms.
+
+The two modules share both modes, so the spread is the board's, not rc5's.
+The table keeps the method's median and the range.
+
+MobileNetV1's fp16 export with `--no-offload` ran 50.7 ms against rc4's
+57.6 ms, which is float data tiling again: it is 7.7x the fp16 NPU arm's
+6.6 ms.
+
+Artifacts: `survey/2026-12-02-v0.1.0-rc5/` (gitignored). It holds:
+
+- the scripts: `survey_all.sh`, `acc-gate/gate.sh`, `int8/build.sh`,
+  `int8/board.sh`, `int8/timing.sh`, `int8/ab.sh` and `compare.py`;
+- the logs, `result.json`s and logits;
+- `int8/board.out`, which has the int8 logits and the timing rounds;
+- `int8/ab.out`.
+
+`survey/2026-12-02-nightly-fdt/` is the nightly run.
 
 ## v0.1.0-rc4
 
