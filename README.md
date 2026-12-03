@@ -53,52 +53,69 @@ the same model's f32 ONNX Runtime run:
 | convnext_tiny | ImageNet, 2000 | 82.30% | 81.60% | 54.6 ms | 78.4 ms |
 | bert_base (SST-2), seq 128 | SST-2, 872 | 92.43% | 91.97% | 38.4 ms | 88.6 ms (f32) |
 
-ONNX Runtime's own int8 of the same models scores 80.58% (ResNet50),
-71.80% (MobileNetV2) and 72.04% (MobileNetV1) on the same images, and
-91.63% on SST-2. Sampling noise on the 2000-image sets is about ±0.9
-points. MobileNetV1 is timm's `mobilenetv1_100.ra4_e3600_r224_in1k`
-(torchvision has none); its 3.2-point loss
-is what min/max calibration costs these weights in either quantizer, and
-the NPU agrees with ONNX Runtime running the same int8 model on 98.6% of
-images.
+### Beyond the models above: the onnx-community survey
 
-**The ratios move when either arm moves.** The CPU baselines data-tile
-float matmuls (`--float-data-tiling`, on by default since rc5). Before rc5
-they ran IREE's plain codegen for every float matmul, and the transformer
-ratios were 7-24x where they are 2-5x above. The NPU arms did not change.
-Apart from that, the baselines drift by up to 12% between surveys on their
-own, so quote a ratio with its date.
+The tables above cover models this project chose. To see how the toolchain
+does on models it didn't choose, a survey in December 2026 started from the
+1,000 most-downloaded repos in Hugging Face's
+[onnx-community](https://huggingface.co/onnx-community) organization. It took
+the top repo for each of their 166 architectures (`config.json`'s
+`model_type`), plus the newest repo for the 25 architectures that have ten or
+more. That came to 194 repos, 185 of which publish fp32 or fp16 graphs. It
+included every graph in those repos: encoders, decoders, merged decoders,
+vision towers and embedding graphs, in both fp32 and fp16 where a repo has
+both. That made **583 graphs**. Only the graphs were downloaded: any tensor
+over 64 KiB was replaced by zeros, while small constants such as Reshape
+targets and Gather indices were kept, so each graph imports the way the real
+model would. Each graph went through `rocket-import-onnx` and then IREE's
+first lowering (`iree-compile --compile-to=input`).
 
-**The precision of the baseline is part of the claim.** MobileNetV2's
-baseline above is the model's own fp16 export, and IREE's CPU codegen is
-1.76x worse at fp16 than f32 on an A76. The precision-matched comparison is
-against the f32 import, which was **3.1x** (10.0 ms against 30.9) when it was
-last measured, on the 3.12 toolchain -- it has not been re-run on 3.14, where
-both arms have moved. Quote it with its date, or quote the fp16 row and say
-so.
+The survey checks whether a graph lowers, nothing more. It doesn't check
+numerics or NPU placement, and nothing in it ran on a board. Its main finding
+was that most of the failures were in the import, not in a missing lowering:
 
-**On the NPU today:** dense 2-D convolution at stride 1 and 2 and depthwise
-at stride 1 to 4, in fp16 and (a narrower set) int8; matmul (including
-`matvec`/`vecmat`) in fp16; max, min and average pooling in fp16, plus int8
-max pooling at stride 2 ([`LIMITS.md`](LIMITS.md) has the per-matcher
-table); with constant filters packed at compile time and NPU-to-NPU dispatch
-chaining that keeps intermediate tensors in the hardware's own layout.
-Two-tensor element-wise and batched attention are implemented and **off by
-default** because they are measured slower -- the flags exist so either arm
-can be measured rather than argued about. Softmax is built too and off by
-default for the same reason: 2.4x slower than four A76 cores at the widest
-shape it can run ([`SOFTMAX.md`](SOFTMAX.md) §13).
+- **Intermediates without a static type.** 69 of the 103 graphs that
+  torch-mlir refused failed on a `value_info` with no shape, or none at all,
+  which the importer reads as a scalar or `!torch.none`.
+- **Old opsets.** 49 graphs in 25 repos are below the opset at which
+  torch-mlir registers a lowering for one of their ops (`Erf`, `Softmax`,
+  `Unsqueeze` at opset 11, for example), even though the op itself hasn't
+  changed.
+- **ONNX Runtime's attention ops.** `GroupQueryAttention` (36 repos) mostly
+  uses forms torch-mlir doesn't lower: a sliding window, or the 11-input form.
+  `MultiHeadAttention` (23 repos) has no lowering at all.
+- **Interior dims no `--dim` can name.** ONNX Runtime's exports name dims
+  like `unk__N` and `total_token_count`, and the import refused to pin them.
+  That was 43 graphs in 24 repos.
 
-**Not reached yet:** layernorm, the reductions and transposes around it,
-and element-wise at a profitable cost. [`ROADMAP.md`](ROADMAP.md) is the
-operation-by-operation account of what the hardware could run, what it would
-take, and in what order.
+`rocket-import-onnx` now handles each of these itself
+([#261](https://github.com/boydjohnson/iree-rocket/pull/261)): it completes
+shapes, upgrades the opset, rewrites both attention ops into plain ONNX ops,
+and derives the interior dims. Each step leaves the reference imports
+byte-identical. Here is what each step did to the survey's results:
+
+| `rocket-import-onnx` | graphs that lower | repos that lower completely |
+|---|---|---|
+| before | 262 / 583 | 60 / 185 |
+| + shape completion and opset upgrade | 310 | 80 |
+| + attention decomposition | 331 | 83 |
+| + derived interior dims | **338** | **84** |
+
+Gemma 4 E2B's decoder, which prompted the survey, now imports, compiles and
+agrees with ONNX Runtime on the board, with the NPU running its matmuls. Its
+weights pack into one NPU buffer larger than 2 GiB, which needs kernel patch
+`0008` ([`kernel-patches/7.3/`](kernel-patches/7.3/README.md)). What
+still blocks the remaining graphs is mostly not in the import:
+`CausalConvWithState` and mixture-of-experts ops, `If` control flow in merged
+decoders, a torch-mlir bug in `RotaryEmbedding`, `iree-compile` crashing on
+Mamba-style hybrid models, and fp16 `Pow`, `GridSample` and `STFT` failing on
+a few models.
 
 ## Try it on a board
 
-The compiler and the board runtime both come prebuilt, so nothing below
-builds IREE. Full version, with the ONNX Runtime oracle and the baseline arm,
-in [`agent-docs/onnx-to-numbers.md`](agent-docs/onnx-to-numbers.md).
+The compiler and the board runtime both come as prebuilt packages, so nothing
+below builds IREE. The full version, with the ONNX Runtime oracle and the
+baseline arm, is in [`agent-docs/onnx-to-numbers.md`](agent-docs/onnx-to-numbers.md).
 
 > **First, the board.** Every result above was measured on the mainline
 > `rocket` module **plus out-of-tree patches**: NPU devfreq (Igor Paunovic's
@@ -110,58 +127,62 @@ in [`agent-docs/onnx-to-numbers.md`](agent-docs/onnx-to-numbers.md).
 > [`agent-docs/board-setup.md`](agent-docs/board-setup.md) says what each
 > does, what breaks without it, and how to check what your board has.
 
-**From a release:** `pip install rocket-compiler` on an x86_64 Linux host,
-and the `libiree-rocket-runtime314` `.deb` from the
-[release page](https://github.com/boydjohnson/iree-rocket/releases) on the
-board; the release notes walk through it. The steps below use a nightly
-instead, which also carries the command-line runners.
+**The packages.** Each [release](https://github.com/boydjohnson/iree-rocket/releases)
+publishes these:
+
+| package | where | install on | what it is |
+|---|---|---|---|
+| `rocket-compiler` | PyPI | x86_64 Linux host | The compiler: `rocket-compiler`, `rocket-import-onnx`, `rocket-quantize-prepare` and `rocket-qoperator-expand`, with `onnx`, `onnxruntime` and the matching `iree-base-compiler` |
+| `libiree-rocket-runtime314` | `.deb` on the release page | the board (arm64) | The IREE runtime with the Rocket HAL driver, `libiree_rocket_runtime.so.314` (the number is the bundled IREE version) |
+| `libiree-rocket-runtime-dev` | `.deb` on the release page | the board, or a cross build | Headers, pkg-config and CMake files for building against the runtime |
+| `rocket-runtime`, `rocket-runtime-sys` | crates.io | | Rust bindings, which link the installed runtime package |
+
+Install the compiler and the runtime from the same release: a `.vmfb` is only
+guaranteed to run on the runtime built alongside the compiler that made it.
+The release notes list the glibc each package needs.
+
+Releases don't include a command-line runner yet, so step 5 runs the model
+with `rocket-runtime`'s `run` example, built on the board against the
+installed runtime ([`rocket-runtime/rust`](rocket-runtime/rust) has its
+options). Check out the release tag that matches the runtime you installed:
+the crates' build script refuses any other runtime.
 
 ```sh
-# 1. The last green nightly: an x86_64 Linux compiler and an aarch64 runtime.
-run=$(gh run list --repo boydjohnson/iree-rocket --workflow=nightly.yml \
-    --status=success --limit=1 --json databaseId -q '.[0].databaseId')
-gh run download --repo boydjohnson/iree-rocket "$run" \
-    -n iree-compile-x86_64 -n iree-runtime-aarch64
-# Two -n flags put each artifact in its own directory; each tarball unpacks
-# into that same directory name.
-tar -xzf iree-compile-x86_64/iree-compile-x86_64.tar.gz
-tar -xzf iree-runtime-aarch64/iree-runtime-aarch64.tar.gz
+# 1. On the host: the compiler, in a venv.
+python3 -m venv ~/rocket && . ~/rocket/bin/activate
+pip install rocket-compiler
 
 # 2. An ONNX model, imported with its shapes pinned and an oracle beside it.
+#    (tools/export_onnx.py is in this repository and needs torchvision.)
 tools/export_onnx.py mobilenet_v2 --out-dir models
-tools/import_onnx.py models/mobilenet_v2.fp16.onnx --out-dir mnv2
+rocket-import-onnx models/mobilenet_v2.fp16.onnx --out-dir mnv2
 
-# 3. Compile for the board, and ask where each convolution and matmul went.
-iree-compile-x86_64/bin/rocket-compiler compile \
-    --input mnv2/mobilenet_v2.fp16.mlir --output mnv2/mnv2.npu.vmfb \
-    --llvmcpu-target-triple aarch64-linux-gnu
-iree-compile-x86_64/bin/rocket-compiler audit \
-    --input mnv2/mobilenet_v2.fp16.mlir
+# 3. Compile for the board (the CPU half targets aarch64 by default), and ask
+#    where each convolution and matmul went.
+rocket-compiler compile \
+    --input mnv2/mobilenet_v2.fp16.mlir --output mnv2/mnv2.npu.vmfb
+rocket-compiler audit --input mnv2/mobilenet_v2.fp16.mlir
 
-# 4. Run it on the board.
-scp iree-runtime-aarch64/bin/iree-run-module mnv2/mnv2.npu.vmfb \
-    mnv2/mobilenet_v2.fp16.input.bin board:~/
-ssh board './iree-run-module --module=mnv2.npu.vmfb --function=main_graph \
-    --device=rocket --device=local-task --task_topology_cpu_ids=4,5,6,7 \
-    --input=1x3x224x224xf16=@mobilenet_v2.fp16.input.bin \
-    --output=@out.npy'
+# 4. Copy the module and its input to the board.
+scp mnv2/mnv2.npu.vmfb mnv2/mobilenet_v2.fp16.input.bin board:~/
+
+# 5. On the board: install the runtime and its development files, then build
+#    the run example against them (needs cargo and pkg-config) and run the
+#    model on the NPU, with the CPU half on the four Cortex-A76 cores.
+sudo apt install ./libiree-rocket-runtime314_*_arm64.deb \
+    ./libiree-rocket-runtime-dev_*_arm64.deb
+git clone --branch <release tag> https://github.com/boydjohnson/iree-rocket
+cd iree-rocket/rocket-runtime/rust
+cargo run --release --example run -- --cpus=4,5,6,7 --output-dir=out \
+    ~/mnv2.npu.vmfb module.main_graph \
+    1x3x224x224xf16=@$HOME/mobilenet_v2.fp16.input.bin
 ```
-
-The nightly also ships the compiler as a pip wheel (not on PyPI yet): add
-`-n rocket-compiler-wheel-x86_64` to step 1, then
-`pip install rocket-compiler-wheel-x86_64/*.whl` into a venv. That one
-install gives
-`rocket-compiler`, plus `rocket-import-onnx` in place of
-`tools/import_onnx.py`, along with `onnx`, `onnxruntime` and the
-`iree-base-compiler` release the bundled compiler library was built from.
-Without it, those Python packages go in a venv you set up yourself. See
-[`pip/`](pip).
 
 **int8.** The compiler quantizes a float model itself, from ranges it
 calibrates with onnxruntime: import the f32 model with
-`tools/import_onnx.py --for-int8`, then `rocket-compiler compile --data-type
+`rocket-import-onnx --for-int8`, then `rocket-compiler compile --data-type
 int8 --calibration-file <.npy files or directory>` calibrates and compiles in
-one run (`tools/quantize_prepare.py --calibration-out` turns images into
+one run (`rocket-quantize-prepare --calibration-out` turns images into
 `.npy`). The recipe is
 [step 9 of the walkthrough](agent-docs/onnx-to-numbers.md#9-int8-quantize-inside-the-compiler),
 and the ImageNet cost of each option is in the
@@ -175,13 +196,14 @@ compiled module actually contains. A refusal names its class, so `shape` and
 `semantics` are compiler work, `validation` means nobody has measured that
 configuration yet, and `hardware` never closes.
 
-Every option of the four commands the wheel installs is in
+Every option of the four commands `rocket-compiler` installs is in
 [`docs/`](docs/README.md): an explanation of each and its full `--help`.
 
-To run models from your own program instead of `iree-run-module`, the
-nightly's `iree-rocket-runtime-aarch64` artifact is the runtime as a C/C++
-library; [`rocket-runtime`](rocket-runtime) has the API and a minimal example,
-and [`rocket-runtime/rust`](rocket-runtime/rust) the Rust bindings.
+To run models from your own program instead of a command-line runner,
+build against `libiree-rocket-runtime-dev` from C or C++
+([`rocket-runtime`](rocket-runtime) has the API and a minimal example), or
+depend on the `rocket-runtime` crate from Rust
+([`rocket-runtime/rust`](rocket-runtime/rust)).
 
 ## Known limitations
 
