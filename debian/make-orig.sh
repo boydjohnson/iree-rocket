@@ -4,12 +4,11 @@
 #
 #   - this repository at HEAD, minus debian/ (which ships as debian.tar);
 #   - IREE (iree-build/iree-src) at the commit this repository records, with
-#     only the IREE submodules the compiler build reads, each at the commit
-#     IREE records: llvm-project, torch-mlir, flatcc, benchmark, googletest.
-#     The compiler build needs all five and the runtime build (tests off)
-#     the last three. The rest (Vulkan, HIP, tracy, stablehlo, ...) are for
-#     backends and tools debian/rules turns off; torch-mlir's own nested externals/ are
-#     IREE's to replace and are left out too;
+#     only the three IREE submodules the runtime build (tests off) reads,
+#     each at the commit IREE records: flatcc, benchmark, googletest. The
+#     rest (llvm-project, torch-mlir, Vulkan, HIP, tracy, ...) are for the
+#     compiler, which ships as a pip wheel instead, and for backends and
+#     tools debian/rules turns off;
 #   - every crate in Cargo.lock, vendored under vendor/ (debian/rules finds
 #     it and builds --offline).
 #
@@ -41,7 +40,7 @@ UPSTREAM="${VERSION%-*}"
 UPSTREAM="${UPSTREAM#*:}"
 NAME="${SOURCE}-${UPSTREAM}"
 
-IREE_SUBMODULES=(llvm-project torch-mlir flatcc benchmark googletest)
+IREE_SUBMODULES=(flatcc benchmark googletest)
 
 # The commit `repo` records for a gitlink: `path` (at HEAD) or `rev:path`.
 recorded() {

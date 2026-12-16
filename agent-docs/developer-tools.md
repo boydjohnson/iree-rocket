@@ -14,7 +14,7 @@ is the compiler-side plan those section numbers point into.
 | Section | What it covers |
 |---|---|
 | [Building](#building) | The three CMake configurations and the Cargo workspace. |
-| [Compiling a model](#compiling-a-model) | `rocket-compiler`, `audit`, and every flag that changes placement. |
+| [Compiling a model](#compiling-a-model) | `rocket compile`, `audit`, and every flag that changes placement. |
 | [Profiling a run](#profiling-a-run) | `ROCKET_PROFILE` and the runtime's environment knobs. |
 | [Board convolution regression gate](#board-convolution-regression-gate) | The conv/matmul/pooling gates that run against real hardware. |
 | [Whole-model survey](#whole-model-survey) | `tools/model_survey.py` and the pooled offload-reason histogram. |
@@ -36,7 +36,7 @@ version.
 | [`rocket-compiler-plugin`](../rocket-compiler-plugin) | C++ IREE compiler target plugin ("Rocket"), loaded via `IREE_CMAKE_PLUGIN_PATHS`. Serializes executables using `rocket-schema`'s FlatBuffer format. |
 | [`rocket-compiler`](../rocket-compiler) | Rust driver over `libIREECompiler.so`. Applies the Rocket transform spec and the device flags it expects, and can audit why each convolution and matmul is where it is. |
 | [`rocket-runtime`](../rocket-runtime) | The runtime as one library, `libiree_rocket_runtime.so`/`.a`, with `rocket_runtime_session_create()` setting up the NPU + CPU device group every rocket-compiler module needs; built in `iree-build/host-aarch64`. [`rocket-runtime/rust`](../rocket-runtime/rust) holds the Rust bindings (`rocket-runtime-sys`, `rocket-runtime`) as a separate Cargo workspace. |
-| [`debian`](../debian) | Packaging for one source, four binaries: `rocket-compiler`, `libiree-rocket-runtime314`, `libiree-rocket-runtime-dev`, `iree-rocket-tools`. |
+| [`debian`](../debian) | Packaging for the runtime: `libiree-rocket-runtime314`, `libiree-rocket-runtime-dev`, `iree-rocket-tools`. The compiler ships as the pip wheel ([`pip`](../pip)). |
 | [`kernel-patches`](../kernel-patches) | The out-of-tree `accel/rocket` changes every measurement assumes (NPU devfreq with its devicetree overlay, PPU IRQ status checks, reset before IOMMU detach) and how to rebuild the module, one directory per kernel series; [`7.3/`](../kernel-patches/7.3/README.md) is the tracked one. |
 | [`tools`](../tools) | Python harnesses: ONNX import/export, the board regression gates, the whole-model survey, the precision-transition probe. |
 | `iree-build/iree-src` | `iree-org/iree` as a pinned git submodule. |
@@ -91,62 +91,73 @@ cargo test --workspace
 
 The runtime library is the `rocket_runtime_package` target of the aarch64
 build; [rocket-runtime/README.md](../rocket-runtime/README.md) has the install
-command and the API. The Debian packages are built by
-[`.github/scripts/build-debs.sh`](../.github/scripts/build-debs.sh) in CI
-(`compiler` or `runtime` half), and locally with `dpkg-buildpackage` as
-[debian/README.source](../debian/README.source) describes, including the
-runtime-only and cross-built profiles.
+command and the API. The runtime's Debian packages are built by
+[`.github/scripts/build-debs.sh`](../.github/scripts/build-debs.sh) in CI,
+and locally with `dpkg-buildpackage` as
+[debian/README.source](../debian/README.source) describes, including a cross
+build.
 
 ## Compiling a model
 
-`rocket-compiler` wraps `libIREECompiler.so` with the Rocket transform spec and
-the device flags that spec hardcodes, so a model does not have to be compiled
-by hand. It is also the only way to compile a model correctly: it runs the
-pipeline in two stages so it can pin placement in the middle (see **Placement
-pinning** below), which a single `iree-compile` invocation cannot do.
+`rocket compile` wraps `libIREECompiler.so` with the Rocket transform spec
+and the device flags that spec hardcodes, so a model does not have to be
+compiled by hand. It is also the only way to compile a model correctly: it
+runs the pipeline in two stages so it can pin placement in the middle (see
+**Placement pinning** below), which a single `iree-compile` invocation cannot
+do. The `rocket` command is Python (`pip/src/rocket_compiler`): it parses the
+options, imports an `.onnx` model, and calls the `rocket-compiler` library's
+typed `compile` / `audit` / `calibrate` through the PyO3 extension module
+(`rocket-compiler-py`), in its own process. The library can be loaded once
+per process, so each `rocket` run compiles once.
+
+From a source checkout, `tools/rocket` runs `pip/src` with the extension
+cargo built (the newest of `target/{release,debug}/lib_compiler.so`):
 
 ```sh
+cargo build -p rocket-compiler-py --release
 export IREE_COMPILER_LIB=iree-build/build/lib/libIREECompiler.so
-cargo run -p rocket-compiler -- compile --input model.mlir --output model.vmfb
+tools/rocket compile model.mlir --output model.vmfb
 
 # What actually ended up on the NPU:
-cargo run -p rocket-compiler -- audit --input model.mlir
+tools/rocket audit model.mlir
 ```
 
-### Prebuilt compiler (pip wheel, .deb, nightly)
+`rocket` looks for `libIREECompiler.so` as `--iree-compiler-lib`, then
+`IREE_COMPILER_LIB`, then the package directory's `lib/`; and for the spec as
+`--transform-spec`, then the package directory's `share/rocket/`, then the
+source checkout the extension was built from. The package directory is the
+wheel's `_native/`, or in a source checkout `$ROCKET_PACKAGE_DIR` (an
+unpacked nightly `iree-compile-x86_64`, below). `libIREECompiler.so` finds
+`iree-lld` beside itself or in `../bin/` on its own.
 
-The same compiler ships three other ways: a pip wheel (`pip install
-rocket-compiler`, with `rocket-import-onnx`, `rocket-quantize-prepare` and the
-`calibrate` subcommand; see [pip/README.md](../pip/README.md)), a `.deb`
-built from the same IREE build, and the nightly artifacts below. All of them
-are built by [ci.md](ci.md).
+### Prebuilt compiler (pip wheel, nightly)
+
+The same compiler ships as a pip wheel (`pip install rocket-compiler`, the
+`rocket` command; see [pip/README.md](../pip/README.md)), built from the
+nightly artifact below. Both are built by [ci.md](ci.md). 0.1.0 also shipped
+a `rocket-compiler` binary and its `.deb`; the wheel replaced both.
 
 ### Prebuilt compiler (nightly)
 
-The `Nightly artifacts` workflow ships `rocket-compiler` ready to run, in the
+The `Nightly artifacts` workflow ships the compiler's library in the
 `iree-compile-x86_64` artifact (x86_64 Linux; there is no nightly aarch64
-compiler, see agent-docs/ci.md): `bin/rocket-compiler`,
-`bin/iree-compile`, `bin/iree-lld`, `lib/libIREECompiler.so` and the transform
-spec under `share/rocket/`. Every nightly binary is built on ubuntu-24.04 and
-needs glibc 2.39 or newer (the job fails if one needs more), which covers both
-an Ubuntu 24.04 host and the board's Debian 13. Unpacked anywhere, it needs no
-environment setup:
+compiler, see agent-docs/ci.md): `bin/iree-compile`, `bin/iree-lld`,
+`lib/libIREECompiler.so` and the transform spec under `share/rocket/`. Every
+nightly binary is built on ubuntu-24.04 and needs glibc 2.39 or newer (the
+job fails if one needs more), which covers both an Ubuntu 24.04 host and the
+board's Debian 13. A source checkout's `rocket` uses it as its package
+directory:
 
 ```sh
 gh run download --repo boydjohnson/iree-rocket -n iree-compile-x86_64
 tar -xzf iree-compile-x86_64.tar.gz
-iree-compile-x86_64/bin/rocket-compiler compile --input model.mlir \
-  --output model.vmfb --llvmcpu-target-triple aarch64-linux-gnu
+cargo build -p rocket-compiler-py --release
+ROCKET_PACKAGE_DIR=$PWD/iree-compile-x86_64 tools/rocket compile model.mlir \
+  --output model.vmfb
 ```
 
-`rocket-compiler` looks for `libIREECompiler.so` as `--iree-compiler-lib`,
-then `IREE_COMPILER_LIB`, then the Debian package's private directory (when
-built with `ROCKET_COMPILER_LIBDIR`, see [debian/README.source](../debian/README.source)),
-then `../lib/` beside its own executable; and for the spec as
-`--transform-spec`, then the package's `ROCKET_COMPILER_DATADIR`, then
-`../share/rocket/` beside it, then the source checkout it was built from.
-`libIREECompiler.so` finds `iree-lld` beside itself or in `../bin/` on its own. The board-side `iree-run-module` is the `iree-runtime-aarch64`
-artifact of the same run.
+The board-side `iree-run-module` is the `iree-runtime-aarch64` artifact of
+the same run.
 
 `audit` answers "why is this operation where it is". It prints one line per
 convolution and matmul candidate -- source location, kind, layout, shape,
@@ -269,9 +280,9 @@ existed is refused, since its plugin would offload regardless:
 
 ```sh
 # The arm under test, and its like-for-like baseline.
-cargo run -p rocket-compiler -- compile --input mnv2.int8.mlir \
+tools/rocket compile mnv2.int8.mlir \
     --output mnv2.int8.npu.vmfb --llvmcpu-target-triple aarch64-linux-gnu
-cargo run -p rocket-compiler -- compile --input mnv2.int8.mlir --no-offload \
+tools/rocket compile mnv2.int8.mlir --no-offload \
     --output mnv2.int8.cpu.vmfb --llvmcpu-target-triple aarch64-linux-gnu
 ```
 
@@ -332,8 +343,8 @@ for a defeatable predicate and disarmed along with the rest, and the baseline
 arm runs the identical pipeline.
 
 ```sh
-cargo run -p rocket-compiler -- audit --input vit.mlir --elementwise
-cargo run -p rocket-compiler -- audit --input vit.mlir --elementwise --no-offload
+tools/rocket audit vit.mlir --elementwise
+tools/rocket audit vit.mlir --elementwise --no-offload
 ```
 
 ### The pre-hoist configuration: `--no-pack-weights`
@@ -353,7 +364,7 @@ packer is on a model's path, so it is the arm to use when pricing
 `pack.weights`. Outputs are bit-identical to the hoisted module's.
 
 ```sh
-cargo run -p rocket-compiler -- compile --input mnv2.fp16.mlir \
+tools/rocket compile mnv2.fp16.mlir \
     --llvmcpu-target-triple aarch64-linux-gnu \
     --no-pack-weights --output mnv2.unhoisted.vmfb
 ```
@@ -372,7 +383,7 @@ has the recipe.
 
 - `tools/quantize_prepare.py` pins the batch, runs `quant_pre_process` and
   writes the calibration inputs as `.npy`; import its output as usual.
-- `rocket-compiler calibrate` writes `ranges.json` from onnxruntime's own
+- `rocket calibrate` writes `ranges.json` from onnxruntime's own
   kernels, loaded from `libonnxruntime.so` (`--onnxruntime-lib` or
   `$ORT_DYLIB_PATH`). It runs one intra-op thread by default, so the file
   does not depend on the core count.
@@ -450,7 +461,7 @@ ISSUES.md P8) that now breaks a **single convolution** too, not just a whole
 model: the epilogue dispatch's only producer is the Rocket dispatch, so
 Stream's affinity analysis places it on `@rocket_device` and serialization
 fails on an op that is not a convolution. `tools/e2e_conv_regression.py` runs
-the three-stage build for exactly this reason; use `rocket-compiler`, or
+the three-stage build for exactly this reason; use `rocket compile`, or
 replicate its `--compile-to=flow` / `iree-opt
 --pass-pipeline=builtin.module(rocket-pin-unclaimed-dispatches)` /
 `--compile-from=flow` sequence.
@@ -748,7 +759,7 @@ declarations since COMPILER_ROADMAP.md 6.2 (`rocket-assign-layout`, the
 trailing layout push constant): the driver chains only an input declared
 packed, fails `INTERNAL` if the producer it finds does not match, and keeps
 the dense write whenever a declared reader is not on the same command
-buffer. `rocket-compiler audit` prints every NPU -> NPU edge with its
+buffer. `rocket audit` prints every NPU -> NPU edge with its
 verdict, and `--strict-layout` fails a compile that leaves one dense. The
 former `ROCKET_CHAIN` and `ROCKET_LAZY_COMPACT` switches are gone; a
 `.vmfb` built without the declaration behaves as `ROCKET_CHAIN=0` did.
@@ -839,7 +850,7 @@ RK3588's Mali-G610 through panthor/panvk instead:
 
 ```sh
 export IREE_COMPILER_LIB=iree-build/build-vulkan/lib/libIREECompiler.so
-cargo run -p rocket-compiler -- compile --input model.mlir --output model.vmfb \
+tools/rocket compile model.mlir --output model.vmfb \
   --cpu-device-name=gpu_device --cpu-device-backend=vulkan \
   --iree-flag=--iree-vulkan-target=valhall3
 ```

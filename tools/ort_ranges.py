@@ -17,7 +17,7 @@ tensor and writes the ranges file `compile --quantize-ranges` reads.
 
 MODEL is the ONNX file the import was made from (its `rocket.source_onnx`).
 A tap names its op by type and ordinal in graph order, and a slot
-(`input<N>`, `result0`), exactly as `rocket-compiler calibrate` maps it.
+(`input<N>`, `result0`), exactly as `rocket calibrate` maps it.
 """
 
 from __future__ import annotations

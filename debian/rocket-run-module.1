@@ -1,6 +1,6 @@
 .TH ROCKET-RUN-MODULE 1 "November 2026" "iree-rocket" "User Commands"
 .SH NAME
-rocket-run-module \- run one function of a rocket-compiler module on the RK3588 NPU
+rocket-run-module \- run one function of a rocket module on the RK3588 NPU
 .SH SYNOPSIS
 .B rocket-run-module
 [\fB\-\-cpu\-only\fR]
@@ -12,7 +12,7 @@ rocket-run-module \- run one function of a rocket-compiler module on the RK3588 
 Loads
 .I MODULE.vmfb
 (as produced by
-.BR rocket-compiler (1))
+.BR "rocket compile" )
 into a libiree_rocket_runtime session over the Rocket NPU and CPU devices
 together, calls
 .I FUNCTION
@@ -53,6 +53,5 @@ write access, which Debian gives the
 .B render
 group.
 .SH SEE ALSO
-.BR rocket-compiler (1),
 .BR iree-rocket-run-module (1),
 .BR iree-rocket-benchmark-module (1)

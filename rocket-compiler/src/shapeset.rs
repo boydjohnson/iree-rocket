@@ -1,7 +1,7 @@
 //! Shape sets: static specializations behind one entry point
 //! (agent-docs/runtime-shapes-design.md, section 5 and Phase 4).
 //!
-//! `tools/import_onnx.py --dim height=224,160 --dim width=224,192` writes one
+//! ``rocket import` --dim height=224,160 --dim width=224,192` writes one
 //! torch module holding one entry function per shape, `@main_graph$224x224`
 //! and `@main_graph$160x192`, plus a `rocket.shape_set` module attribute that
 //! says which input dims select each. IREE's input conversion gives every
@@ -35,7 +35,7 @@ use std::ffi::c_void;
 
 use crate::compiler::mlir::{MlirApi, MlirAttribute, MlirBlock, MlirOperation, MlirStringRef};
 
-/// The module attribute `tools/import_onnx.py` writes.
+/// The module attribute ``rocket import`` writes.
 pub const ATTR: &str = "rocket.shape_set";
 
 /// The phase whose output holds the ABI stubs; [`install`] runs on it.
@@ -461,9 +461,8 @@ pub fn read(api: &MlirApi, module: MlirOperation) -> Result<Option<ShapeSet>, St
     let Some(set) = attr(api, module, ATTR) else {
         return Ok(None);
     };
-    let bad = |what: &str| {
-        format!("{ATTR}: {what} (written by tools/import_onnx.py with a set-valued --dim)")
-    };
+    let bad =
+        |what: &str| format!("{ATTR}: {what} (written by `rocket import` with a set-valued --dim)");
     if !unsafe { (api.mlirAttributeIsADictionary)(set) } {
         return Err(bad("not a dictionary"));
     }

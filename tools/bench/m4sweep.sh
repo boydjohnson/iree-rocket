@@ -8,8 +8,8 @@
 # copy them to ~/bench on the board under the names in ARMS:
 #
 #   for m in int8 fp16; do
-#     cargo run -p rocket-compiler -- compile --input mnv2.$m.mlir #       --llvmcpu-target-triple aarch64-linux-gnu --output $m.landed.vmfb
-#     cargo run -p rocket-compiler -- compile --input mnv2.$m.mlir --no-offload #       --llvmcpu-target-triple aarch64-linux-gnu --output $m.cpu.vmfb
+#     tools/rocket compile mnv2.$m.mlir #       --llvmcpu-target-triple aarch64-linux-gnu --output $m.landed.vmfb
+#     tools/rocket compile mnv2.$m.mlir --no-offload #       --llvmcpu-target-triple aarch64-linux-gnu --output $m.cpu.vmfb
 #   done
 #
 # Pin the A76 governors to `performance` and put the NPU IRQs on a big core

@@ -1,11 +1,6 @@
 # None of these needs the NPU, so they run on any autopkgtest testbed of the
-# right architecture. The runtime packages are arm64 only; on other
-# architectures their tests are skipped as not installable.
-
-# Compiling needs no NPU.
-Tests: smoke
-Depends: rocket-compiler
-Restrictions: superficial
+# right architecture. The packages are arm64 only; on other architectures
+# the tests are skipped as not installable.
 
 # One function of a VMVX module on the CPU device, through both runners.
 Tests: runtime-smoke

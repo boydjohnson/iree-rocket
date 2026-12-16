@@ -12,44 +12,11 @@ Build-Depends:
  g++,
  python3,
  patchelf,
- help2man <!pkg.iree-rocket.nocompiler>,
- liblzma-dev <!pkg.iree-rocket.nocompiler>,
 Standards-Version: 4.7.0
 Homepage: https://github.com/boydjohnson/iree-rocket
 Vcs-Browser: https://github.com/boydjohnson/iree-rocket
 Vcs-Git: https://github.com/boydjohnson/iree-rocket.git
 Rules-Requires-Root: no
-
-Package: rocket-compiler
-Architecture: amd64 arm64
-Multi-Arch: foreign
-Build-Profiles: <!pkg.iree-rocket.nocompiler>
-Depends:
- ${shlibs:Depends},
- ${misc:Depends},
-Suggests:
- iree-rocket-tools,
-Description: IREE model compiler with the Rockchip RK3588 NPU (Rocket) target
- rocket-compiler compiles ONNX-imported MLIR models into IREE .vmfb modules
- that run convolutions, matmuls, pooling and elementwise work on the RK3588
- NPU through the mainline "rocket" accel driver, and everything else on the
- CPU. It also explains, per operation, why each candidate did or did not
- offload (the "audit" subcommand).
- .
- The package carries its own build of IREE's libIREECompiler.so with the
- Rocket target plugin compiled in, plus the iree-lld linker it needs, in a
- private directory. Neither is meant to be used by anything else, and
- neither conflicts with an upstream IREE installation.
- .
- Compiling does not need the NPU, so the package is useful on a desktop
- that cross-compiles models for the board. Modules run on the IREE runtime
- of the same version: iree-rocket-tools, or libiree-rocket-runtime314.
- .
- For int8, the compiler quantizes a float model itself ("compile
- --quantize-ranges"). The "calibrate" subcommand that writes the ranges
- loads libonnxruntime.so at run time, from --onnxruntime-lib or
- ORT_DYLIB_PATH, for example the copy in onnxruntime's pip wheel. Nothing
- else loads it, so the package does not depend on it.
 
 # The package name carries the SONAME, which follows IREE's version
 # (rocket-runtime/CMakeLists.txt): libiree_rocket_runtime.so.314 for IREE
@@ -59,7 +26,6 @@ Package: libiree-rocket-runtime314
 Section: libs
 Architecture: arm64
 Multi-Arch: same
-Build-Profiles: <!pkg.iree-rocket.noruntime>
 Depends:
  ${shlibs:Depends},
  ${misc:Depends},
@@ -67,7 +33,8 @@ Description: IREE runtime with the Rockchip RK3588 NPU (Rocket) HAL driver
  libiree_rocket_runtime is IREE's runtime, the Rocket HAL driver for the
  RK3588 NPU (mainline "rocket" accel driver, /dev/accel/accel0) and a small
  session API (rocket/runtime.h) in one shared library. It runs the .vmfb
- modules rocket-compiler produces, on the NPU and the CPU together.
+ modules the rocket compiler produces (the rocket-compiler pip wheel), on
+ the NPU and the CPU together.
  .
  Opening the NPU needs read and write access to /dev/accel/accel0, which
  Debian's udev rules give the "render" group.
@@ -78,7 +45,6 @@ Package: libiree-rocket-runtime-dev
 Section: libdevel
 Architecture: arm64
 Multi-Arch: same
-Build-Profiles: <!pkg.iree-rocket.noruntime>
 Depends:
  libiree-rocket-runtime314 (= ${binary:Version}),
  ${misc:Depends},
@@ -94,17 +60,15 @@ Description: IREE runtime with the RK3588 NPU (Rocket) HAL driver - development 
 
 Package: iree-rocket-tools
 Architecture: arm64
-Build-Profiles: <!pkg.iree-rocket.noruntime>
 Depends:
  ${shlibs:Depends},
  ${misc:Depends},
-Suggests:
- rocket-compiler,
 Description: run IREE modules on the Rockchip RK3588 NPU (Rocket)
- Command-line tools for the .vmfb modules rocket-compiler produces:
+ Command-line tools for the .vmfb modules the rocket compiler produces (the
+ rocket-compiler pip wheel):
  .
   * rocket-run-module: runs one function through the libiree-rocket-runtime
-    session API, with the NPU and CPU devices set up the way rocket-compiler
+    session API, with the NPU and CPU devices set up the way the compiler
     expects;
   * iree-rocket-run-module and iree-rocket-benchmark-module: IREE's
     iree-run-module and iree-benchmark-module with the Rocket HAL driver

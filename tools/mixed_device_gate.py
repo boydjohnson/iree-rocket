@@ -270,7 +270,7 @@ def capture(command: list[str], *, env: dict[str, str] | None = None) -> str:
 
 
 def capture_both(command: list[str], *, env: dict[str, str] | None = None) -> str:
-    """stdout+stderr, for tools that diagnose on stderr (rocket-compiler does)."""
+    """stdout+stderr, for tools that diagnose on stderr (`rocket` does)."""
     print(f"$ {command_text(command)}", flush=True)
     done = subprocess.run(command, check=True, capture_output=True, text=True, env=env)
     return done.stdout + done.stderr
@@ -503,16 +503,16 @@ def compile_arm(
     env["IREE_COMPILER_LIB"] = str(args.compiler_lib)
     run(
         [
-            str(args.rocket_compiler),
+            str(args.rocket),
             "compile",
-            f"--input={mlir}",
+            str(mlir),
             f"--output={vmfb}",
             *extra,
         ],
         env=env,
     )
     report = capture_both(
-        [str(args.rocket_compiler), "audit", f"--input={mlir}", *extra], env=env
+        [str(args.rocket), "audit", str(mlir), *extra], env=env
     )
 
     result = ArmResult(arm=arm, vmfb=vmfb)
@@ -821,9 +821,9 @@ def parse_args() -> argparse.Namespace:
         help="libIREECompiler.so carrying BOTH vulkan-spirv and rocket",
     )
     parser.add_argument(
-        "--rocket-compiler",
+        "--rocket",
         type=Path,
-        default=REPO / "target/release/rocket-compiler",
+        default=REPO / "tools/rocket",
     )
     parser.add_argument(
         "--board-runtime",

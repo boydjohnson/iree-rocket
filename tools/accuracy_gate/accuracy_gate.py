@@ -28,9 +28,9 @@ Stages (each skips work whose output already exists):
               with the weights' own torchvision transform
     quantize  build each variant's .onnx from the fp32 model
     ort       run every .onnx in onnxruntime on eval.f32 -> logits
-    compile   import + rocket-compiler compile, NPU and --no-offload arms;
+    compile   import + rocket compile, NPU and --no-offload arms;
               for the `rc_*` variants, import the prepared model,
-              `rocket-compiler calibrate` it and compile with
+              `rocket calibrate` it and compile with
               --quantize-ranges (the documented int8 path)
     board     eval_classifier on the board for every compiled arm -> logits
     score     the table: accuracy, paired deltas with 95% intervals,
@@ -101,7 +101,7 @@ VARIANTS: dict[str, dict] = {
     "ort_qdq": {"kind": "ort", "per_channel": False},
     "ort_qdq_pc": {"kind": "ort", "per_channel": True},
     # The documented path (agent-docs/quantize-in-compiler-design.md, Phase
-    # 2): tools/quantize_prepare.py, then `rocket-compiler calibrate` at its
+    # 2): tools/quantize_prepare.py, then `rocket calibrate` at its
     # default thread count and `compile --quantize-ranges`. The same recipe
     # as the `ours_*` variant named in "reference", calibrated by
     # onnxruntime's C API instead of from Python. There is no quantized
@@ -304,7 +304,7 @@ def onnx_path(work: Path, model: str, variant: str) -> Path:
 
 
 def calib_dir(work: Path) -> Path:
-    """calib.npy as one .npy per image, for `rocket-compiler calibrate`."""
+    """calib.npy as one .npy per image, for `rocket calibrate`."""
     return work / "calib"
 
 
@@ -470,10 +470,10 @@ def stage_compile(args: argparse.Namespace) -> None:
                     continue
                 log = vmfb.with_suffix(".log")
                 command = [
-                    str(args.rocket_compiler), "compile",
+                    str(args.rocket), "compile", str(mlir),
                     "--iree-compiler-lib", str(args.compiler_lib),
                     "--transform-spec", str(args.transform_spec),
-                    "--input", str(mlir), "--output", str(vmfb),
+                    "--output", str(vmfb),
                     "--llvmcpu-target-triple", "aarch64-linux-gnu",
                     "--report-json", str(vmfb.with_suffix(".report.json")),
                     *quantize, *flags, *args.compiler_flag,
@@ -487,17 +487,17 @@ def stage_compile(args: argparse.Namespace) -> None:
 
 
 def calibrate(args: argparse.Namespace, mlir: Path, prepared: Path, out: Path, options: list[str]) -> None:
-    """`rocket-compiler calibrate` at its default (1-thread) setting."""
+    """`rocket calibrate` at its default (1-thread) setting."""
     from quantize_prepare import onnxruntime_library
 
     lib = args.onnxruntime_lib or onnxruntime_library()
     if lib is None:
         raise SystemExit("no libonnxruntime.so: pass --onnxruntime-lib")
     command = [
-        str(args.rocket_compiler), "calibrate",
+        str(args.rocket), "calibrate", str(mlir),
         "--iree-compiler-lib", str(args.compiler_lib),
         "--onnxruntime-lib", str(lib),
-        "--input", str(mlir), "--onnx", str(prepared),
+        "--onnx", str(prepared),
         "--calibration-inputs", str(calib_dir(args.work)),
         "--output", str(out),
         *(f"--quantize-{o}" for o in options),
@@ -690,7 +690,9 @@ def main() -> None:
     # ort
     parser.add_argument("--threads", type=int, default=os.cpu_count() or 4)
     # compile
-    parser.add_argument("--rocket-compiler", type=Path, default=ROOT / "target/release/rocket-compiler")
+    parser.add_argument("--rocket", type=Path, default=ROOT / "tools/rocket",
+                        help="the `rocket` command (default: this checkout's, with the "
+                        "extension cargo built)")
     parser.add_argument("--compiler-lib", type=Path, default=MAIN / "iree-build/build/lib/libIREECompiler.so")
     parser.add_argument("--transform-spec", type=Path,
                         default=ROOT / "rocket-compiler-plugin/target/Rocket/rocket_conv2d_transform_spec.mlir")
@@ -698,7 +700,7 @@ def main() -> None:
                         help="libonnxruntime.so for the rc_* variants' calibrate "
                         "(default: this Python's onnxruntime)")
     parser.add_argument("--compiler-flag", action="append", default=[],
-                        help="extra rocket-compiler flag, e.g. "
+                        help="extra `rocket compile` flag, e.g. "
                         "--iree-flag=--iree-llvmcpu-embedded-linker-path=...; repeatable")
     # board
     parser.add_argument("--host", default="orangepi")

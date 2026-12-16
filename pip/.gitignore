@@ -1,6 +1,6 @@
 # Staged by tools/build_wheel.py on every build.
 /src/rocket_compiler/_native/
-/src/rocket_compiler/_tools/
+/src/rocket_compiler/_compiler.abi3.so
 /src/rocket_compiler/_version.py
 /LICENSE
 /LLVM-exception.txt

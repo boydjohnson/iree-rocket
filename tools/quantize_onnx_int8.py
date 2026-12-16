@@ -2,15 +2,15 @@
 """Statically quantize an fp32 ONNX model into the int8 form Rocket can offload.
 
 FROZEN REFERENCE (2026-11-29). To quantize a model, use the compiler:
-`tools/quantize_prepare.py`, then `rocket-compiler calibrate` and
-`rocket-compiler compile --quantize-ranges` (agent-docs/onnx-to-numbers.md,
+`tools/quantize_prepare.py`, then `rocket calibrate` and
+`rocket compile --quantize-ranges` (agent-docs/onnx-to-numbers.md,
 "int8"). This script stays, unchanged, as the reference the compiler's
 quantizer is gated against: the ImageNet accuracy table's `ours_*` models
 (agent-docs/accuracy-gate-imagenet.md) and the bit-exact Phase 0 and Phase 1
 gates (agent-docs/quantize-in-compiler-design.md) are its output. Do not add
 features or change its numbers; a change here moves the reference. Its
 calibration runs at onnxruntime's default thread count, one per physical
-core, so its ranges belong to the machine that ran it; `rocket-compiler
+core, so its ranges belong to the machine that ran it; `rocket
 calibrate --intra-op-threads 0` reproduces them on that machine.
 
 Run with a Python that has onnxruntime, e.g.
@@ -719,7 +719,7 @@ def tensor_shapes(model: onnx.ModelProto) -> dict[str, list[int]]:
 
 
 def write_ranges(taps_path: Path, prepared: Path, tensors_data_path: Path, out: Path, inputs: int) -> None:
-    """Write `ranges.json` for `rocket-compiler --quantize-ranges` (Phase 0).
+    """Write `ranges.json` for `rocket compile --quantize-ranges` (Phase 0).
 
     Reads the tap list `rocket-quantize-taps` wrote for the import of
     |prepared|, maps each tap to its ONNX tensor by ordinal, checks the
@@ -790,7 +790,7 @@ def main() -> None:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Frozen reference: quantize with tools/quantize_prepare.py, "
-        "`rocket-compiler calibrate` and `compile --quantize-ranges` instead.",
+        "`rocket calibrate` and `compile --quantize-ranges` instead.",
     )
     parser.add_argument("--input", type=Path, required=True, help="fp32 .onnx model")
     parser.add_argument("--output", type=Path, required=True, help="quantized .onnx path")
@@ -896,7 +896,7 @@ def main() -> None:
         type=Path,
         metavar="PATH",
         help="also save the model as quant_pre_process left it (batch pinned, before "
-        "any rewrite of this tool's) to PATH: the model `rocket-compiler "
+        "any rewrite of this tool's) to PATH: the model `rocket compile "
         "--quantize-ranges` quantizes (agent-docs/quantize-in-compiler-design.md)",
     )
     parser.add_argument(
@@ -923,7 +923,7 @@ def main() -> None:
         "--ranges-output",
         type=Path,
         metavar="RANGES",
-        help="write ranges.json for `rocket-compiler --quantize-ranges` (needs --quantize-taps)",
+        help="write ranges.json for `rocket compile --quantize-ranges` (needs --quantize-taps)",
     )
     args = parser.parse_args()
     if bool(args.quantize_taps) != bool(args.ranges_output):
@@ -937,7 +937,7 @@ def main() -> None:
 
     print(
         "quantize_onnx_int8.py is the frozen reference; to quantize a model, use "
-        "tools/quantize_prepare.py + `rocket-compiler calibrate` + "
+        "tools/quantize_prepare.py + `rocket calibrate` + "
         "`compile --quantize-ranges` (agent-docs/onnx-to-numbers.md)",
         file=sys.stderr,
     )
@@ -1080,7 +1080,7 @@ def main() -> None:
     for scratch in (work, prepared):
         scratch.unlink(missing_ok=True)
     print(f"\nwrote {args.output}")
-    print("next: iree-import-onnx, then rocket-compiler audit")
+    print("next: iree-import-onnx, then rocket audit")
 
 
 if __name__ == "__main__":

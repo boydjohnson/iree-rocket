@@ -16,8 +16,8 @@ name: Release
 #                           release needs a token (switch to
 #                           rust-lang/crates-io-auth-action once both exist).
 #
-# Not shipped, though debian/control builds them: the rocket-compiler .deb
-# and iree-rocket-tools (#218).
+# Not shipped, though debian/control builds it: iree-rocket-tools (#218).
+# There is no compiler .deb since 0.1.0; the wheel is the compiler.
 #
 # A `vX.Y.Z` tag builds and publishes. A `vX.Y.Z-rcN` tag is a release
 # candidate: the same build, with the files' own spellings of the candidate

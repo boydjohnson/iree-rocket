@@ -13,7 +13,10 @@
 # `--gpu --cpu` and `--npu --gpu --cpu` have no older spelling to match:
 # tools/gpu_cpu_section_gate.py gates them on the board.
 #
-# usage: tools/check_device_forms.sh [--gpu-row] ROCKET_COMPILER INPUT.mlir [-- EXTRA_FLAGS...]
+# usage: tools/check_device_forms.sh [--gpu-row] ROCKET INPUT.mlir [-- EXTRA_FLAGS...]
+#
+# ROCKET is a `rocket` command: an installed one, or tools/rocket in a source
+# checkout.
 #
 # --gpu-row needs a compiler built with vulkan-spirv (no shipped build has it).
 # EXTRA_FLAGS go to every compile. Exit status 0 means every row matched.
@@ -42,7 +45,7 @@ trap 'rm -rf "$work"' EXIT
 build() { # name flags...
   local name=$1
   shift
-  "$compiler" compile --input "$input" --output "$work/$name.vmfb" "${extra[@]}" "$@" \
+  "$compiler" compile "$input" --output "$work/$name.vmfb" "${extra[@]}" "$@" \
     >"$work/$name.log" 2>&1 || { tail -n 30 "$work/$name.log"; echo "error: $name failed"; exit 3; }
 }
 
@@ -78,7 +81,7 @@ if [ $gpu_row -eq 1 ]; then
   row "mixed-device gate's mixed arm == --npu --gpu" mixed-old mixed
 fi
 
-if "$compiler" compile --input "$input" --output "$work/npu.vmfb" "${extra[@]}" --npu \
+if "$compiler" compile "$input" --output "$work/npu.vmfb" "${extra[@]}" --npu \
   >"$work/npu.log" 2>&1; then
   echo "note  --npu: every dispatch reached the NPU, so it compiled"
 elif grep -q -- "--npu: [0-9]* dispatch(es) have no device in this set" "$work/npu.log"; then

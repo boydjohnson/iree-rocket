@@ -16,7 +16,7 @@
 //!   quantized: with int8 sections, the pass's per-node verdict; otherwise
 //!   every Conv, and the classifier Gemm with `--quantize-classifier`, that
 //!   the pass did not report as left float. This needs ONNX node names
-//!   (`tools/import_onnx.py` keeps them); a QDQ or integer op is matched by
+//!   (`rocket import` keeps them); a QDQ or integer op is matched by
 //!   file position when there are none.
 //!
 //! A candidate asked for int8 whose rung is not an int8 one is a downgrade:
@@ -26,8 +26,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    cli::QuantizeArgs,
     decisions::{Decision, DecisionRecord},
+    options::QuantizeArgs,
     placement::{Graph, Source},
     quantize::QuantizeRecord,
 };

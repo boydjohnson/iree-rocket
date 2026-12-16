@@ -1,9 +1,9 @@
 """Tag the wheel for the platform its staged binaries were built for.
 
-The wheel carries ELF binaries, so it is not pure Python and its tag is
-`py3-none-<platform>`: any Python 3 (nothing here is an extension module),
-one OS and architecture. tools/build_wheel.py works the platform out from
-the staged binaries and passes it in ROCKET_WHEEL_PLATFORM.
+The wheel carries an extension module built for Python's stable ABI from
+3.10 on, so its tag is `cp310-abi3-<platform>`: CPython 3.10 and later, one
+OS and architecture. tools/build_wheel.py works the platform out from the
+staged binaries and passes it in ROCKET_WHEEL_PLATFORM.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from pathlib import Path
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 STAGED = (
-    "src/rocket_compiler/_native/bin/rocket-compiler",
+    "src/rocket_compiler/_compiler.abi3.so",
     "src/rocket_compiler/_native/lib/libIREECompiler.so",
     "src/rocket_compiler/_version.py",
 )
@@ -33,4 +33,4 @@ class CustomBuildHook(BuildHookInterface):
                 + "); build the wheel with tools/build_wheel.py"
             )
         build_data["pure_python"] = False
-        build_data["tag"] = f"py3-none-{platform}"
+        build_data["tag"] = f"cp310-abi3-{platform}"

@@ -2,8 +2,7 @@
 """Build the rocket-compiler wheel (pip/) from a finished compiler build.
 
     tools/build_wheel.py --from iree-compile-x86_64.tar.gz
-    tools/build_wheel.py --iree-build iree-build/build \\
-        --rocket-compiler target/release/rocket-compiler
+    tools/build_wheel.py --iree-build iree-build/build
 
 `--from` takes the nightly `iree-compile-x86_64` artifact, as the .tar.gz or
 unpacked. That is the build to publish: its job pins the glibc it links
@@ -15,13 +14,17 @@ against. A tree that links liblzma, as one configured with liblzma-dev
 installed does, is refused: no manylinux wheel may take liblzma from the
 system.
 
+The extension module (`rocket-compiler-py`) is built here with cargo, from
+this checkout, unless `--extension` names one already built. It is the
+rocket-compiler library, so build it from the commit the compiler library
+was built from, as the nightly job does.
+
 Staged into pip/src/rocket_compiler/ (all untracked, replaced on every run):
 
-    _native/bin/rocket-compiler      the tarball layout, which the binary
-    _native/bin/iree-lld             resolves beside itself
-    _native/lib/libIREECompiler.so   (rocket-compiler/src/main.rs, PACKAGED_*)
-    _native/share/rocket/<spec>
-    _tools/<import tools>            from tools/, run as scripts
+    _compiler.abi3.so                the extension module
+    _native/bin/iree-lld             the tarball layout, which the extension
+    _native/lib/libIREECompiler.so   resolves (`rocket_compiler::
+    _native/share/rocket/<spec>      set_package_dir`, PACKAGED_*)
     _version.py
 
 Then checks, before building anything:
@@ -58,20 +61,6 @@ PACKAGE = PIP / "src" / "rocket_compiler"
 SPEC_NAME = "rocket_conv2d_transform_spec.mlir"
 SPEC_SRC = REPO / "rocket-compiler-plugin" / "target" / "Rocket" / SPEC_NAME
 
-# rocket-import-onnx and what it loads by name or path: import_onnx.py imports
-# qoperator_expand and runs import_onnx_named.py beside itself.
-# rocket-quantize-prepare is quantize_prepare.py, which imports
-# imagenet_preprocess for --torchvision-weights. Both import onnx_prepare
-# (import_onnx.py only with --for-int8).
-TOOLS = (
-    "import_onnx.py",
-    "import_onnx_named.py",
-    "qoperator_expand.py",
-    "onnx_prepare.py",
-    "quantize_prepare.py",
-    "imagenet_preprocess.py",
-)
-
 # What a manylinux wheel may leave to the system (PEP 599's list, the part
 # these binaries could plausibly need), plus the library this wheel carries.
 ALLOWED_NEEDED = re.compile(
@@ -98,9 +87,9 @@ def run(*cmd: str, **kwargs) -> str:
 class Inputs:
     """The files a build provides, and what it says about where it came from."""
 
-    def __init__(self, rocket_compiler: Path, lib: Path, lld: Path, spec: Path,
+    def __init__(self, lib: Path, lld: Path, spec: Path,
                  iree_sha: str | None, built: dt.date, relink_lld: bool):
-        self.rocket_compiler = rocket_compiler
+        self.extension: Path | None = None
         self.lib = lib
         self.lld = lld
         self.spec = spec
@@ -130,7 +119,6 @@ def from_tarball(path: Path, scratch: Path) -> Inputs:
     else:
         warn(f"{root} has no VERSION.txt: cannot tell which IREE it was built from")
     return Inputs(
-        rocket_compiler=root / "bin" / "rocket-compiler",
         lib=root / "lib" / "libIREECompiler.so",
         lld=root / "bin" / "iree-lld",
         spec=root / "share" / "rocket" / SPEC_NAME,
@@ -140,12 +128,11 @@ def from_tarball(path: Path, scratch: Path) -> Inputs:
     )
 
 
-def from_build(build: Path, rocket_compiler: Path, iree_src: Path | None) -> Inputs:
+def from_build(build: Path, iree_src: Path | None) -> Inputs:
     sha = None
     if iree_src is not None:
         sha = run("git", "-C", str(iree_src), "rev-parse", "HEAD").strip()
     return Inputs(
-        rocket_compiler=rocket_compiler,
         lib=build / "lib" / "libIREECompiler.so",
         lld=build / "tools" / "iree-lld",
         spec=SPEC_SRC,
@@ -232,8 +219,19 @@ def cargo_version() -> str:
     return re.search(r'^version\s*=\s*"([^"]+)"', text, re.M).group(1)
 
 
+def build_extension() -> Path:
+    """`cargo build -p rocket-compiler-py --release`; returns the library."""
+    metadata = run("cargo", "metadata", "--format-version", "1", "--no-deps",
+                   "--manifest-path", str(REPO / "Cargo.toml"))
+    target = Path(re.search(r'"target_directory":"([^"]+)"', metadata).group(1))
+    print("build_wheel: building the extension module (cargo build -p rocket-compiler-py)")
+    subprocess.run(["cargo", "build", "-p", "rocket-compiler-py", "--release", "--locked"],
+                   check=True, cwd=REPO)
+    return target / "release" / "lib_compiler.so"
+
+
 def check_present(inputs: Inputs) -> None:
-    for path in (inputs.rocket_compiler, inputs.lib, inputs.lld, inputs.spec):
+    for path in (inputs.extension, inputs.lib, inputs.lld, inputs.spec):
         if not path.is_file():
             fail(f"missing {path}")
     if inputs.relink_lld and not shutil.which("patchelf"):
@@ -241,16 +239,16 @@ def check_present(inputs: Inputs) -> None:
 
 
 def stage(inputs: Inputs, version: str, strip: bool) -> None:
-    native, tools = PACKAGE / "_native", PACKAGE / "_tools"
-    for directory in (native, tools):
+    native = PACKAGE / "_native"
+    # _tools/ held the import scripts before they were the importer package.
+    for directory in (native, PACKAGE / "_tools"):
         shutil.rmtree(directory, ignore_errors=True)
     (native / "bin").mkdir(parents=True)
     (native / "lib").mkdir()
     (native / "share" / "rocket").mkdir(parents=True)
-    tools.mkdir()
 
     elves = [
-        Path(shutil.copy2(inputs.rocket_compiler, native / "bin" / "rocket-compiler")),
+        Path(shutil.copy2(inputs.extension, PACKAGE / "_compiler.abi3.so")),
         Path(shutil.copy2(inputs.lld, native / "bin" / "iree-lld")),
         Path(shutil.copy2(inputs.lib, native / "lib" / "libIREECompiler.so")),
     ]
@@ -260,15 +258,13 @@ def stage(inputs: Inputs, version: str, strip: bool) -> None:
         # findToolFromDylibDir); a build tree's copy has an absolute RUNPATH.
         run("patchelf", "--set-rpath", "$ORIGIN/../lib", str(elves[1]))
     if strip:
-        # Debug info only: the Rust binary is built with debug = true (27 MB
-        # -> 2 MB), and the library sheds a few MB toward PyPI's limit.
+        # Debug info only: the extension is built with debug = true (47 MB
+        # -> 3 MB), and the library sheds a few MB toward PyPI's limit.
         for elf in elves:
             run("strip", "--strip-debug", str(elf))
     for elf in elves:
         elf.chmod(0o755)
 
-    for name in TOOLS:
-        shutil.copy2(REPO / "tools" / name, tools / name)
     for name in ("LICENSE", "LLVM-exception.txt"):
         shutil.copy2(REPO / name, PIP / name)
     (PACKAGE / "_version.py").write_text(
@@ -297,9 +293,9 @@ def main() -> None:
     source.add_argument("--from", dest="tarball", type=Path,
                         help="nightly iree-compile-<arch> artifact (.tar.gz or unpacked)")
     source.add_argument("--iree-build", type=Path, help="local compiler-host build tree")
-    parser.add_argument("--rocket-compiler", type=Path,
-                        default=REPO / "target" / "release" / "rocket-compiler",
-                        help="rocket-compiler binary, with --iree-build")
+    parser.add_argument("--extension", type=Path,
+                        help="an already built rocket-compiler-py library (lib_compiler.so); "
+                        "default: build it from this checkout with cargo")
     parser.add_argument("--iree-src", type=Path,
                         help="iree-src checkout for the pin check (default: the submodule)")
     parser.add_argument("--version", help="wheel version (default: <cargo>.dev<build date>)")
@@ -314,11 +310,12 @@ def main() -> None:
         if args.tarball is not None:
             inputs = from_tarball(args.tarball.resolve(), Path(scratch))
         else:
-            inputs = from_build(args.iree_build.resolve(), args.rocket_compiler.resolve(), iree_src)
+            inputs = from_build(args.iree_build.resolve(), iree_src)
+        inputs.extension = args.extension.resolve() if args.extension else build_extension()
         check_present(inputs)
         # Stripping and the RUNPATH rewrite change neither NEEDED nor the
         # GLIBC versions, so the inputs answer for the staged copies.
-        platform = platform_tag([inputs.rocket_compiler, inputs.lld, inputs.lib])
+        platform = platform_tag([inputs.extension, inputs.lld, inputs.lib])
         pin = check_iree_pin(inputs, iree_src, args.require_pin_check)
         version = args.version or f"{cargo_version()}.dev{inputs.built:%Y%m%d}"
         stage(inputs, version, strip=not args.no_strip)

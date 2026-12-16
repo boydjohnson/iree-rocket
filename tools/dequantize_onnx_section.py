@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes the QDQ model a `--place` float section computes, for ONNX Runtime.
 
-`rocket-compiler --place 'npu fp16 SELECTOR'` on a QDQ model runs the
+`rocket compile --place 'npu fp16 SELECTOR'` on a QDQ model runs the
 selected nodes in float: it removes every QuantizeLinear -> DequantizeLinear
 pair *inside* the section, meaning a pair whose Q reads a selected node and
 whose DQ is read only by selected nodes. Pairs on the section's boundary stay
@@ -12,7 +12,7 @@ is the reference for the Phase 3 gate.
 The selected nodes come from the compile's own report, so the two cannot
 disagree on which nodes a rule picked:
 
-    rocket-compiler audit --input model.mlir --place 'npu fp16 ...' \\
+    rocket audit model.mlir --place 'npu fp16 ...' \\
         --report-json report.json
     tools/dequantize_onnx_section.py model.onnx report.json -o mixed.onnx
 

@@ -1,0 +1,17 @@
+#!/bin/sh
+# `rocket` from this source checkout: pip/src/rocket_compiler, with the
+# compiler extension cargo built (`cargo build -p rocket-compiler-py
+# --release`; the newest of target/{release,debug}/lib_compiler.so).
+#
+# The checkout has no packaged compiler, so name one: `--iree-compiler-lib`
+# or $IREE_COMPILER_LIB, or $ROCKET_PACKAGE_DIR for a directory laid out like
+# the nightly iree-compile-x86_64 tarball (lib/, share/rocket/, bin/), whose
+# spec then stands in for the checkout's. $PYTHON picks the interpreter;
+# `rocket import` and an .onnx MODEL need onnx and onnxruntime in it.
+#
+#   cargo build -p rocket-compiler-py --release
+#   IREE_COMPILER_LIB=iree-build/build/lib/libIREECompiler.so \
+#     tools/rocket compile model.mlir --output model.vmfb
+here="$(dirname "$(realpath "$0")")"
+PYTHONPATH="${here}/../pip/src${PYTHONPATH:+:${PYTHONPATH}}" \
+  exec "${PYTHON:-python3}" -m rocket_compiler "$@"

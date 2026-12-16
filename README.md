@@ -89,7 +89,7 @@ was that most of the failures were in the import, not in a missing lowering:
   like `unk__N` and `total_token_count`, and the import refused to pin them.
   That was 43 graphs in 24 repos.
 
-`rocket-import-onnx` now handles each of these itself
+The importer (`rocket import`; `rocket-import-onnx` at the time) now handles each of these itself
 ([#261](https://github.com/boydjohnson/iree-rocket/pull/261)): it completes
 shapes, upgrades the opset, rewrites both attention ops into plain ONNX ops,
 and derives the interior dims. Each step leaves the reference imports
@@ -133,7 +133,7 @@ publishes these:
 
 | package | where | install on | what it is |
 |---|---|---|---|
-| `rocket-compiler` | PyPI | x86_64 Linux host | The compiler: `rocket-compiler`, `rocket-import-onnx`, `rocket-quantize-prepare` and `rocket-qoperator-expand`, with `onnx`, `onnxruntime` and the matching `iree-base-compiler` |
+| `rocket-compiler` | PyPI | x86_64 Linux host | The compiler: the `rocket` command, which takes an ONNX model to a `.vmfb` (`rocket compile model.onnx`), with `onnx`, `onnxruntime` and the matching `iree-base-compiler`. (0.1.0 installed `rocket-compiler`, `rocket-import-onnx`, `rocket-quantize-prepare` and `rocket-qoperator-expand` instead.) |
 | `libiree-rocket-runtime314` | `.deb` on the release page | the board (arm64) | The IREE runtime with the Rocket HAL driver, `libiree_rocket_runtime.so.314` (the number is the bundled IREE version) |
 | `libiree-rocket-runtime-dev` | `.deb` on the release page | the board, or a cross build | Headers, pkg-config and CMake files for building against the runtime |
 | `rocket-runtime`, `rocket-runtime-sys` | crates.io | | Rust bindings, which link the installed runtime package |
@@ -153,16 +153,16 @@ the crates' build script refuses any other runtime.
 python3 -m venv ~/rocket && . ~/rocket/bin/activate
 pip install rocket-compiler
 
-# 2. An ONNX model, imported with its shapes pinned and an oracle beside it.
-#    (tools/export_onnx.py is in this repository and needs torchvision.)
+# 2. An ONNX model. (tools/export_onnx.py is in this repository and needs
+#    torchvision.)
 tools/export_onnx.py mobilenet_v2 --out-dir models
-rocket-import-onnx models/mobilenet_v2.fp16.onnx --out-dir mnv2
 
-# 3. Compile for the board (the CPU half targets aarch64 by default), and ask
-#    where each convolution and matmul went.
-rocket-compiler compile \
-    --input mnv2/mobilenet_v2.fp16.mlir --output mnv2/mnv2.npu.vmfb
-rocket-compiler audit --input mnv2/mobilenet_v2.fp16.mlir
+# 3. Compile it for the board (the CPU half targets aarch64 by default). The
+#    import, its reference input and ONNX Runtime's output on that input stay
+#    in mnv2/. Then ask where each convolution and matmul went.
+rocket compile models/mobilenet_v2.fp16.onnx --work-dir mnv2 \
+    --output mnv2/mnv2.npu.vmfb
+rocket audit mnv2/mobilenet_v2.fp16.mlir
 
 # 4. Copy the module and its input to the board.
 scp mnv2/mnv2.npu.vmfb mnv2/mobilenet_v2.fp16.input.bin board:~/
@@ -180,11 +180,10 @@ cargo run --release --example run -- --cpus=4,5,6,7 --output-dir=out \
 ```
 
 **int8.** The compiler quantizes a float model itself, from ranges it
-calibrates with onnxruntime: import the f32 model with
-`rocket-import-onnx --for-int8`, then `rocket-compiler compile --data-type
-int8 --calibration-file <.npy files or directory>` calibrates and compiles in
-one run (`rocket-quantize-prepare --calibration-out` turns images into
-`.npy`). The recipe is
+calibrates with onnxruntime: `rocket compile model.f32.onnx --data-type
+int8 --calibration-file <.npy files or directory>` prepares the f32 model,
+calibrates and compiles in one run (`rocket prepare --calibration-out` turns
+images into `.npy`). The recipe is
 [step 9 of the walkthrough](agent-docs/onnx-to-numbers.md#9-int8-quantize-inside-the-compiler),
 and the ImageNet cost of each option is in the
 [accuracy gate](agent-docs/accuracy-gate-imagenet.md). A model onnxruntime
@@ -197,8 +196,8 @@ compiled module actually contains. A refusal names its class, so `shape` and
 `semantics` are compiler work, `validation` means nobody has measured that
 configuration yet, and `hardware` never closes.
 
-Every option of the four commands `rocket-compiler` installs is in
-[`docs/`](docs/README.md): an explanation of each and its full `--help`.
+Every option of `rocket` is in [`docs/`](docs/README.md): an explanation of
+each command and its full `--help`.
 
 To run models from your own program instead of a command-line runner,
 build against `libiree-rocket-runtime-dev` from C or C++
@@ -274,8 +273,9 @@ extent of an actual measurement and the register encodings are wider.
 | [`rocket-hal-driver`](rocket-hal-driver) | The IREE HAL driver, statically linked into IREE's tools. Includes HAL CTS wiring. |
 | [`rocket-runtime`](rocket-runtime) | The runtime as a library for C, C++ and Rust programs: `rocket/runtime.h`, a session over the NPU+CPU device pair every module needs (IREE's own session API takes one device), packaged as `libiree_rocket_runtime.{so,a}` with pkg-config and CMake files, plus Rust bindings in [`rocket-runtime/rust`](rocket-runtime/rust). |
 | [`rocket-compiler-plugin`](rocket-compiler-plugin) | The IREE compiler target plugin ("Rocket"), in C++, plus the transform spec that matches and rewrites operations. |
-| [`rocket-compiler`](rocket-compiler) | The compiler driver: applies the transform spec and the device flags it expects, and audits where every convolution and matmul went. |
-| [`pip`](pip) | The `rocket-compiler` wheel: a nightly compiler build plus the ONNX import tools, depending on `iree-base-compiler` (pinned to the same IREE release), `onnx` and `onnxruntime`. Built by `tools/build_wheel.py`. |
+| [`rocket-compiler`](rocket-compiler) | The compiler driver, as a library with typed `compile`, `audit` and `calibrate` entry points: applies the transform spec and the device flags it expects, and audits where every convolution and matmul went. |
+| [`rocket-compiler-py`](rocket-compiler-py) | That library as the wheel's Python extension module, which `rocket` calls in its own process. |
+| [`pip`](pip) | The `rocket-compiler` wheel and its `rocket` command: the ONNX importer (`rocket_compiler.importer`) and a nightly compiler build behind the extension module, depending on `iree-base-compiler` (pinned to the same IREE release), `onnx` and `onnxruntime`. Built by `tools/build_wheel.py`. |
 | [`rocket-schema`](rocket-schema) | The FlatBuffers executable format shared by both sides. |
 | [`tools`](tools) | ONNX import/export, the board regression gates, the model survey, the precision probe. |
 | [`kernel-patches`](kernel-patches) | The out-of-tree `accel/rocket` patches the measured configuration runs, one directory per kernel series: [`7.3/`](kernel-patches/7.3/README.md) is the tracked one, at Armbian 7.3.6, with the NPU DVFS set approved for v0.1.0. GPL-2.0, unlike the rest of this repository. |

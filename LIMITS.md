@@ -400,7 +400,7 @@ These are the enabled matcher families, by the shapes they admit. Everything
 else falls back silently and correctly. The authority is the two
 `transform.foreach_match` loops at the end of
 `rocket_conv2d_transform_spec.mlir` (the epilogue-rooted loop first, then the
-op-rooted one), and for any one model `rocket-compiler audit` names what each
+op-rooted one), and for any one model `rocket audit` names what each
 op hit; if this section and those disagree, they are right.
 
 Besides the plain rows in the table, the epilogue-rooted loop claims fused
@@ -486,7 +486,7 @@ narrowed to f16 for the Conv2D ABI's bias binding.
 
 All of these additionally require batch 1 and dilation 1. The two-tensor
 element-wise matchers (f32 `add`/`sub`/`mul`) are in the list too but
-commented out behind `//@ROCKET_ELEMENTWISE@`; `rocket-compiler --elementwise`
+commented out behind `//@ROCKET_ELEMENTWISE@`; `rocket compile --elementwise`
 enables them.
 
 The conv and matmul channel columns are `rocket-core/src/admission.rs`
@@ -602,7 +602,7 @@ that share one command buffer the way a real model does. All of them gate; the
 mixed int8-then-fp16-depthwise case was a `known_failure` until 2026-09-05 and
 is now an ordinary one (ISSUES.md C8).
 
-Build the arms with `rocket-compiler`, not a bare `iree-compile`: the
+Build the arms with `rocket compile`, not a bare `iree-compile`: the
 `rocket-pin-unclaimed-dispatches` pass has to run between the `flow` and
 `stream` phases, and without it Stream's affinity analysis places the int8
 epilogue on `@rocket_device` and serialization fails on an op that is not a

@@ -30,7 +30,9 @@ use crate::compiler::mlir::{
 };
 
 /// IREE's own default for an unnamed module, and what every caller in this
-/// repository already resolves functions against.
+/// repository already resolves functions against. The command line's
+/// default (`--module-name`, pip/src/rocket_compiler/options.py).
+#[cfg(test)]
 pub const DEFAULT_MODULE_NAME: &str = "module";
 
 /// The module attribute IREE's VM bytecode writer serializes as module-level

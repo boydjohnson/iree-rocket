@@ -15,7 +15,10 @@
 # Then `strings` must not find either directory, either input file name or the
 # spec's directory in the output.
 #
-# usage: tools/check_determinism.sh [--transform-spec SPEC] ROCKET_COMPILER INPUT.mlir [-- EXTRA_FLAGS...]
+# usage: tools/check_determinism.sh [--transform-spec SPEC] ROCKET INPUT.mlir [-- EXTRA_FLAGS...]
+#
+# ROCKET is a `rocket` command: an installed one, or tools/rocket in a source
+# checkout.
 #
 # EXTRA_FLAGS go to both compiles, e.g. `-- --no-offload`. Exit status 0 means
 # identical and clean; 1 means a difference or a leaked path; anything else is
@@ -58,12 +61,12 @@ if [ -n "$spec" ]; then
 fi
 
 echo "== compile 1: absolute path, $(nproc) CPU(s), cwd $first"
-(cd "$first" && "$compiler" compile --input "$first/model.mlir" --output "$work/first.vmfb" \
+(cd "$first" && "$compiler" compile "$first/model.mlir" --output "$work/first.vmfb" \
   "${spec_args_first[@]}" "${extra[@]}" >"$work/first.log" 2>&1) || {
   tail -n 40 "$work/first.log"; echo "error: compile 1 failed"; exit 3; }
 
 echo "== compile 2: relative path to a renamed copy, 1 CPU, cwd $second"
-(cd "$second" && taskset -c 0 "$compiler" compile --input models/renamed-copy.mlir \
+(cd "$second" && taskset -c 0 "$compiler" compile models/renamed-copy.mlir \
   --output "$work/second.vmfb" "${spec_args_second[@]}" "${extra[@]}" >"$work/second.log" 2>&1) || {
   tail -n 40 "$work/second.log"; echo "error: compile 2 failed"; exit 3; }
 

@@ -343,7 +343,7 @@ impl Graph {
         if !self.has_node_outputs {
             return Err(format!(
                 "{}: `between:` needs ONNX tensor names, and this module has none: \
-                 re-import it with tools/import_onnx.py, which records them",
+                 re-import it with `rocket import`, which records them",
                 rule.origin
             ));
         }
@@ -434,7 +434,7 @@ pub fn resolve(graph: &Graph, rules: Vec<Rule>, set: DeviceSet) -> Result<Resolu
     if !rules.is_empty() && graph.nodes.iter().all(|n| n.name.is_empty()) {
         return Err(
             "--place selects ONNX nodes by name, and this module carries none: import it \
-             with tools/import_onnx.py, which keeps them"
+             with `rocket import`, which keeps them"
                 .to_string(),
         );
     }
