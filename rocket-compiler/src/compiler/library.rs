@@ -1,14 +1,19 @@
 use std::{
+    error::Error,
     ffi::{CString, OsStr},
     os::raw::c_char,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::{bindings::IREECompilerApi, compiler::mlir::MlirApi};
 
 /// A loaded `libIREECompiler.so`. Global compiler state (`ireeCompilerGlobalInitialize`
 /// / `ireeCompilerGlobalShutdown`) is tied to this value's lifetime -- one `Library`
-/// is expected per process (this CLI never constructs more than one), so no
-/// reference counting is needed to keep the init/shutdown calls balanced.
+/// is allowed per process, ever: `GlobalShutdown` cannot be undone and
+/// `SetupGlobalCL` runs once, so [`Library::load`] refuses a second load
+/// even after the first was dropped. The binary runs one command per
+/// process anyway; the Python extension can be called twice, and the second
+/// call gets this error rather than a compiler shut down under it.
 pub struct Library {
     pub(crate) api: IREECompilerApi,
     /// The MLIR C API entry points the embedding header does not declare; see
@@ -23,7 +28,16 @@ impl Library {
     /// The loaded library must actually be a build of IREE's compiler
     /// embedding API matching the vendored header this crate binds against.
     /// Loading an unrelated or ABI-incompatible library is undefined behavior.
-    pub unsafe fn load(path: impl AsRef<OsStr>) -> Result<Self, libloading::Error> {
+    pub unsafe fn load(path: impl AsRef<OsStr>) -> Result<Self, Box<dyn Error>> {
+        static LOADED: AtomicBool = AtomicBool::new(false);
+        if LOADED.swap(true, Ordering::SeqCst) {
+            return Err(
+                "the IREE compiler can be loaded once per process, and this process \
+                        already compiled: run each compile, audit or calibrate in its own \
+                        process"
+                    .into(),
+            );
+        }
         let path = path.as_ref();
         let api = unsafe { IREECompilerApi::new(path)? };
         let mlir = unsafe { MlirApi::load(path)? };

@@ -1,7 +1,16 @@
+//! rocket-compiler: compile an imported model for the RK3588 NPU.
+//!
+//! A library with three entry points, [`compile`], [`audit`] and
+//! [`calibrate`], each taking its options as plain data ([`options`]). The
+//! Python package's `rocket` command is the front end: it parses the command
+//! line and calls them through its extension module (`rocket-compiler-py`),
+//! after naming the package's directory with [`set_package_dir`], because
+//! `/proc/self/exe` is the Python interpreter rather than a binary beside
+//! the compiler library.
+
 mod audit;
 mod bindings;
 mod calibrate;
-mod cli;
 mod compiler;
 mod cpu_target;
 mod decisions;
@@ -9,6 +18,7 @@ mod devices;
 mod identity;
 mod layout;
 mod numerics;
+pub mod options;
 mod ort_bindings;
 mod placement;
 mod precision;
@@ -24,102 +34,73 @@ use std::{
     error::Error,
     fs,
     path::{Path, PathBuf},
-    process::ExitCode,
+    sync::OnceLock,
 };
-
-use clap::Parser;
 
 use compiler::{Invocation, Library, Output, Pipeline, Session, Source};
 
-fn main() -> ExitCode {
-    let cli = cli::Cli::parse();
-    let result = match &cli.command {
-        cli::Command::Compile(args) => run_compile(args),
-        cli::Command::Audit(args) => run_audit(args),
-        cli::Command::Calibrate(args) => calibrate::run(args),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
-        }
-    }
+pub use cpu_target::{FloatDataTiling, Int8DataTiling};
+pub use options::{AuditArgs, CalibrateArgs, CommonArgs, CompileArgs, DataType, QuantizeArgs};
+
+/// Compiles `args.common.input`, an import `rocket import` wrote, to a
+/// `.vmfb` at `args.output`. The compiler library can be loaded once per
+/// process, so so can this, [`audit`] or [`calibrate`] run.
+pub fn compile(args: &CompileArgs) -> Result<(), String> {
+    run_compile(args).map_err(|err| err.to_string())
 }
 
-/// Where the unpacked nightly tarball keeps things, relative to the
-/// directory holding `bin/rocket-compiler`. The `iree-compile-x86_64` tarball
-/// is laid out this way (see `.github/workflows/iree-build.yml`): an unpacked
-/// copy compiles with no `--iree-compiler-lib`, no `IREE_COMPILER_LIB` and no
-/// `--transform-spec`.
-const PACKAGED_LIB: &str = "../lib/libIREECompiler.so";
-const PACKAGED_SPEC: &str = "../share/rocket/rocket_conv2d_transform_spec.mlir";
+/// Compiles as [`compile`] would, without writing a `.vmfb`, and prints
+/// where each convolution and matmul ran, and why.
+pub fn audit(args: &AuditArgs) -> Result<(), String> {
+    run_audit(args).map_err(|err| err.to_string())
+}
 
-const LIB_NAME: &str = "libIREECompiler.so";
-const SPEC_NAME: &str = "rocket_conv2d_transform_spec.mlir";
+/// Calibrates a float import for int8 with onnxruntime, writing a
+/// `ranges.json` for `--quantize-ranges`.
+pub fn calibrate(args: &CalibrateArgs) -> Result<(), String> {
+    calibrate::run(args).map_err(|err| err.to_string())
+}
 
-/// Absolute install directories baked in at build time, for a distribution
-/// package whose files do not sit in the tarball's `bin/ lib/ share/` shape
-/// (debian/rules sets both: the private library under
-/// `/usr/lib/<triplet>/rocket-compiler`, the spec under
-/// `/usr/share/rocket-compiler`). Unset for every other build.
-///
-/// Never in a test binary: the package build runs the tests with these set,
-/// and on a machine that already has the package installed they would
-/// otherwise read the installed spec instead of the checked-in one.
-#[cfg(not(test))]
-const INSTALLED_LIB_DIR: Option<&str> = option_env!("ROCKET_COMPILER_LIBDIR");
-#[cfg(not(test))]
-const INSTALLED_SPEC_DIR: Option<&str> = option_env!("ROCKET_COMPILER_DATADIR");
-#[cfg(test)]
-const INSTALLED_LIB_DIR: Option<&str> = None;
-#[cfg(test)]
-const INSTALLED_SPEC_DIR: Option<&str> = None;
+/// The directory a front end keeps the compiler in: `lib/` holds
+/// `libIREECompiler.so`, `share/rocket/` the transform spec, `bin/` iree-lld
+/// (the nightly tarball's layout, which the wheel's `_native/` copies). Once
+/// set, it stands in for the running executable's `..`. Returns false if a
+/// directory was already set.
+pub fn set_package_dir(dir: PathBuf) -> bool {
+    PACKAGE_DIR.set(dir).is_ok()
+}
 
-/// The spec in the source checkout this binary was built from. Right for
-/// `cargo run`; meaningless on any machine but the one that built it.
+static PACKAGE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where a package directory ([`set_package_dir`]) keeps the library and the
+/// spec: the nightly `iree-compile-x86_64` tarball's layout (see
+/// `.github/workflows/iree-build.yml`), which the wheel's `_native/` copies.
+const PACKAGED_LIB: &str = "lib/libIREECompiler.so";
+const PACKAGED_SPEC: &str = "share/rocket/rocket_conv2d_transform_spec.mlir";
+
+/// The spec in the source checkout this library was built from. Right for
+/// a source checkout; meaningless on any machine but the one that built it.
 fn source_tree_transform_spec_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../rocket-compiler-plugin/target/Rocket/rocket_conv2d_transform_spec.mlir")
 }
 
-/// `relative` resolved against the running executable's directory, if that
-/// file exists. `current_exe` is `/proc/self/exe` on Linux, so a symlink to
-/// the binary (say from `~/.local/bin`) still resolves inside the package.
-fn beside_executable(relative: &str) -> Option<PathBuf> {
-    let exe = env::current_exe().ok()?;
-    packaged_path(&exe, relative).filter(|path| path.is_file())
-}
-
-fn packaged_path(exe: &Path, relative: &str) -> Option<PathBuf> {
-    Some(exe.parent()?.join(relative))
-}
-
-/// `name` inside a build-time install directory, if one was configured and
-/// the file is there. A package that lost its library falls through to the
-/// tarball lookup and then to the "nothing to load" error, rather than
-/// failing on a path the user never chose.
-fn installed(dir: Option<&str>, name: &str) -> Option<PathBuf> {
-    Some(Path::new(dir?).join(name)).filter(|path| path.is_file())
-}
-
-/// Where this binary's own copy of the library lives, if it has one: the
-/// distribution install first (so a stray `/usr/lib/libIREECompiler.so`
-/// beside `/usr/bin` can never shadow the package's), then the tarball.
-fn installed_lib_path() -> Option<PathBuf> {
-    installed(INSTALLED_LIB_DIR, LIB_NAME).or_else(|| beside_executable(PACKAGED_LIB))
+/// `relative` in the package directory, if one was named and the file is
+/// there.
+fn packaged(relative: &str) -> Option<PathBuf> {
+    Some(PACKAGE_DIR.get()?.join(relative)).filter(|path| path.is_file())
 }
 
 fn resolve_lib_path(explicit: Option<&Path>) -> Result<PathBuf, Box<dyn Error>> {
     pick_lib_path(
         explicit,
         env::var_os("IREE_COMPILER_LIB").map(PathBuf::from),
-        installed_lib_path(),
+        packaged(PACKAGED_LIB),
     )
 }
 
-/// Flag, then environment, then the installed copy -- an explicit choice
-/// always beats the one the binary happens to ship with.
+/// Option, then environment, then the package's copy -- an explicit choice
+/// always beats the one the package happens to ship with.
 fn pick_lib_path(
     explicit: Option<&Path>,
     from_env: Option<PathBuf>,
@@ -134,26 +115,20 @@ fn pick_lib_path(
     if let Some(path) = installed {
         return Ok(path);
     }
-    let system = INSTALLED_LIB_DIR
-        .map(|dir| format!("{}, nor ", Path::new(dir).join(LIB_NAME).display()))
-        .unwrap_or_default();
     Err(format!(
         "no --iree-compiler-lib given, IREE_COMPILER_LIB is not set, and there is \
-         no {system}{PACKAGED_LIB} beside this executable"
+         no package directory with {PACKAGED_LIB} in it"
     )
     .into())
 }
 
-/// The installed spec (distribution package, then unpacked tarball), else the
-/// source checkout's. `--no-offload`, `--elementwise` and `--batch-matmul`
-/// all derive their specs from this one.
+/// The package's spec, else the source checkout's. `--no-offload`,
+/// `--elementwise` and `--batch-matmul` all derive their specs from this one.
 fn default_transform_spec_path() -> PathBuf {
-    installed(INSTALLED_SPEC_DIR, SPEC_NAME)
-        .or_else(|| beside_executable(PACKAGED_SPEC))
-        .unwrap_or_else(source_tree_transform_spec_path)
+    packaged(PACKAGED_SPEC).unwrap_or_else(source_tree_transform_spec_path)
 }
 
-fn transform_spec_path(common: &cli::CommonArgs) -> PathBuf {
+fn transform_spec_path(common: &options::CommonArgs) -> PathBuf {
     common
         .transform_spec
         .clone()
@@ -186,7 +161,7 @@ impl Drop for SpecFile {
 /// (`--iree-preprocessing-transform-spec-filename`); it is removed when the
 /// returned handle drops.
 fn resolve_transform_spec(
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     no_npu_marker: bool,
 ) -> Result<SpecFile, Box<dyn Error>> {
     let source = transform_spec_path(common);
@@ -281,7 +256,7 @@ fn resolve_transform_spec(
 /// `rocket-compiler --no-offload` found its own packaged spec by grepping for
 /// it here (`neutralize` used to print it).
 fn announce_no_npu(
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     lib_identity: &identity::LibraryIdentity,
     transform_spec: &Path,
 ) {
@@ -307,7 +282,7 @@ fn announce_no_npu(
 /// predates `npu_section` (the nightly a CI job borrows) still holds every
 /// rule whose nodes no unchecked matcher would claim.
 fn check_spec_reads_placement(
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     transform_spec: &Path,
     no_npu: bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -349,7 +324,7 @@ fn check_spec_reads_placement(
 
 /// The device-global renames this invocation's `--*-device-name` flags ask
 /// for, relative to the names the shipped transform spec hardcodes.
-fn device_renames(common: &cli::CommonArgs) -> Vec<(&'static str, String)> {
+fn device_renames(common: &options::CommonArgs) -> Vec<(&'static str, String)> {
     let mut renames = Vec::new();
     if common.rocket_device_name != spec::SPEC_ROCKET_DEVICE {
         renames.push((spec::SPEC_ROCKET_DEVICE, common.rocket_device_name.clone()));
@@ -360,7 +335,7 @@ fn device_renames(common: &cli::CommonArgs) -> Vec<(&'static str, String)> {
     renames
 }
 
-fn compile_flags(common: &cli::CommonArgs, transform_spec: &Path) -> Vec<String> {
+fn compile_flags(common: &options::CommonArgs, transform_spec: &Path) -> Vec<String> {
     let mut flags = vec![
         format!(
             "--iree-preprocessing-transform-spec-filename={}",
@@ -400,7 +375,7 @@ fn compile_flags(common: &cli::CommonArgs, transform_spec: &Path) -> Vec<String>
         ));
         // `host` leaves the flag off so IREE keeps its own host-triple
         // default, rather than us guessing a spelling for the host here.
-        if common.llvmcpu_target_triple != cli::HOST_TARGET_TRIPLE {
+        if common.llvmcpu_target_triple != options::HOST_TARGET_TRIPLE {
             flags.push(format!(
                 "--iree-llvmcpu-target-triple={}",
                 common.llvmcpu_target_triple
@@ -462,7 +437,7 @@ fn recorded_flags(flags: &[String]) -> Vec<String> {
 
 /// The passes this CLI runs itself between IREE's phases, which no IREE
 /// flag records.
-fn driver_passes(common: &cli::CommonArgs) -> String {
+fn driver_passes(common: &options::CommonArgs) -> String {
     let mut passes = Vec::new();
     if let Some(sections) = sections_pass(common) {
         passes.push(sections);
@@ -477,7 +452,7 @@ fn driver_passes(common: &cli::CommonArgs) -> String {
 
 /// The pin, told where GPU-section dispatches go when the GPU is a section
 /// device.
-fn pin_pass(common: &cli::CommonArgs) -> String {
+fn pin_pass(common: &options::CommonArgs) -> String {
     match &common.gpu_section_device {
         Some(gpu) => format!("{PIN_PASS}{{gpu-device={gpu}}}"),
         None => PIN_PASS.to_string(),
@@ -487,7 +462,7 @@ fn pin_pass(common: &cli::CommonArgs) -> String {
 /// `rocket-assign-sections` with its devices, when a `--place` rule can put
 /// a node on a GPU that is a section device; `None` otherwise, and the pass
 /// does not run.
-fn sections_pass(common: &cli::CommonArgs) -> Option<String> {
+fn sections_pass(common: &options::CommonArgs) -> Option<String> {
     let gpu = common.gpu_section_device.as_ref()?;
     if common.place.is_empty() {
         return None;
@@ -507,7 +482,7 @@ fn sections_pass(common: &cli::CommonArgs) -> Option<String> {
 /// "Determinism contract"): enough to reproduce the module, and nothing that
 /// depends on where or when it was built.
 fn build_record(
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     library: &Library,
     lib_identity: &identity::LibraryIdentity,
     transform_spec: &Path,
@@ -593,7 +568,7 @@ fn build_record(
 fn parse_with_identity(
     invocation: &Invocation,
     source: &Source,
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     record: &identity::BuildRecord,
     no_npu: bool,
 ) -> Result<placement::Graphs, Box<dyn Error>> {
@@ -611,14 +586,14 @@ fn parse_with_identity(
     Ok(graphs)
 }
 
-/// Phase 4 shape sets (`shapeset`): a module `tools/import_onnx.py` wrote
+/// Phase 4 shape sets (`shapeset`): a module ``rocket import`` wrote
 /// with a set-valued `--dim` holds one entry function per shape. Runs it to
 /// the `abi` phase, puts one dispatching entry point in front of the bodies,
 /// records the set, and leaves the invocation set to resume. `None`, and
 /// nothing run, for any other module.
 fn install_shape_set(
     invocation: &Invocation,
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
 ) -> Result<Option<shapeset::ShapeSet>, Box<dyn Error>> {
     let Some(set) = invocation.edit_module(shapeset::read)?? else {
         return Ok(None);
@@ -649,7 +624,7 @@ fn install_shape_set(
 
 /// Loads and resolves `--place` against the graph; `None` without rules.
 fn resolve_placement(
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     graph: &placement::Graph,
     set: devices::DeviceSet,
 ) -> Result<Option<placement::Resolution>, Box<dyn Error>> {
@@ -751,7 +726,7 @@ fn scan_symbol_refs(text: &str) -> impl Iterator<Item = &str> {
 /// renamed device is the rewritten copy -- so a rename the rewrite handled
 /// passes here, and only a name nothing creates is caught.
 fn check_spec_device_names(
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     transform_spec: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let spec = fs::read_to_string(transform_spec).map_err(|err| {
@@ -899,7 +874,7 @@ const PACK_WEIGHTS_PASS: &str = "rocket-pack-weights";
 fn pin_unclaimed_dispatches(
     library: &Library,
     invocation: &Invocation,
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     capture: bool,
 ) -> Result<layout::LayoutRecord, Box<dyn Error>> {
     invocation.set_compile_to_phase(PIN_PHASE);
@@ -927,7 +902,7 @@ fn pin_unclaimed_dispatches(
 /// invocation.
 fn assign_sections(
     invocation: &Invocation,
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
 ) -> Result<(), Box<dyn Error>> {
     if let Some(pass) = sections_pass(common) {
         invocation.run_pass_pipeline(&pass)?;
@@ -964,7 +939,7 @@ fn assert_nothing_offloaded(report: &report::PlacementReport) -> Result<(), Box<
 
 /// Whether this invocation has to stop at `executable-targets` to look at
 /// the module before finishing the compile.
-fn needs_placement_pass(common: &cli::CommonArgs) -> bool {
+fn needs_placement_pass(common: &options::CommonArgs) -> bool {
     // `--place` and `--strict` read the decision record for the planner's
     // reason when a node that should be on the NPU did not get there.
     !common.place.is_empty()
@@ -979,7 +954,7 @@ fn needs_placement_pass(common: &cli::CommonArgs) -> bool {
 /// Writes the machine-readable report when one was asked for, and applies
 /// the strict-offload gate.
 fn deliver_audit(
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     audit: &audit::PlacementAudit,
 ) -> Result<(), Box<dyn Error>> {
     if let Some(path) = &common.report_json {
@@ -1054,7 +1029,7 @@ fn refuse_unplaced(
 /// record.
 fn apply_placement(
     invocation: &Invocation,
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     graph: &placement::Graph,
     resolution: &placement::Resolution,
 ) -> Result<(), Box<dyn Error>> {
@@ -1100,7 +1075,7 @@ fn apply_placement(
 /// The int8 sections `--quantize-ranges` quantizes when `--place` makes them
 /// less than the whole model (`numerics::QuantizeScope`).
 fn quantize_scope(
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     graph: &placement::Graph,
     resolution: &placement::Resolution,
 ) -> Option<numerics::QuantizeScope> {
@@ -1128,7 +1103,7 @@ fn section_numerics(
 /// `abi` stop runs before `apply_placement` does.
 fn apply_quantize_sections(
     invocation: &Invocation,
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     graph: &placement::Graph,
     resolution: &placement::Resolution,
 ) -> Result<(), Box<dyn Error>> {
@@ -1164,7 +1139,7 @@ fn apply_quantize_sections(
 /// It reads node names, so a module without them is a failure of its own
 /// rather than a silent pass.
 fn strict_failure(
-    common: &cli::CommonArgs,
+    common: &options::CommonArgs,
     graph: &placement::Graph,
     resolution: Option<&placement::Resolution>,
     outcomes: &[sections::Outcome],
@@ -1177,7 +1152,7 @@ fn strict_failure(
     if npu_in_set && graph.nodes.iter().all(|node| node.name.is_empty()) {
         return Some(
             "--strict checks every ONNX node, and this module carries no node names: import \
-             it with tools/import_onnx.py, which keeps them (--strict-offload checks \
+             it with `rocket import`, which keeps them (--strict-offload checks \
              convolution and matmul candidates without names)"
                 .to_string(),
         );
@@ -1196,12 +1171,12 @@ fn strict_failure(
 /// both through would make the baseline arm fail on purpose.
 /// `--quantize-*` options name what `--quantize-ranges` quantizes, so they
 /// are refused without it rather than silently ignored.
-fn check_quantize_flags(common: &cli::CommonArgs) -> Result<(), Box<dyn Error>> {
+fn check_quantize_flags(common: &options::CommonArgs) -> Result<(), Box<dyn Error>> {
     quantize::validate(&common.quantize)?;
     Ok(())
 }
 
-fn check_offload_flags(common: &cli::CommonArgs) -> Result<(), Box<dyn Error>> {
+fn check_offload_flags(common: &options::CommonArgs) -> Result<(), Box<dyn Error>> {
     if common.no_offload && common.strict_offload {
         return Err(
             "--strict-offload and --no-offload are contradictory: the baseline arm \
@@ -1212,7 +1187,7 @@ fn check_offload_flags(common: &cli::CommonArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
+fn run_compile(args: &options::CompileArgs) -> Result<(), Box<dyn Error>> {
     let mut resolved = devices::resolve(&args.common)?;
     check_offload_flags(&resolved.common)?;
     check_quantize_flags(&resolved.common)?;
@@ -1340,7 +1315,7 @@ fn run_compile(args: &cli::CompileArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
+fn run_audit(args: &options::AuditArgs) -> Result<(), Box<dyn Error>> {
     let mut resolved = devices::resolve(&args.common)?;
     check_offload_flags(&resolved.common)?;
     check_quantize_flags(&resolved.common)?;
@@ -1464,8 +1439,8 @@ fn run_audit(args: &cli::AuditArgs) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
 
-    pub(crate) fn common_args(rocket: &str, cpu: &str, triple: &str) -> cli::CommonArgs {
-        cli::CommonArgs {
+    pub(crate) fn common_args(rocket: &str, cpu: &str, triple: &str) -> options::CommonArgs {
+        options::CommonArgs {
             iree_compiler_lib: None,
             input: PathBuf::from("model.mlir"),
             npu: false,
@@ -1493,7 +1468,7 @@ mod tests {
             module_name: identity::DEFAULT_MODULE_NAME.to_string(),
             iree_flags: Vec::new(),
             gpu_section_device: None,
-            quantize: cli::QuantizeArgs::default(),
+            quantize: options::QuantizeArgs::default(),
         }
     }
 
@@ -1535,53 +1510,6 @@ mod tests {
         assert!(err.to_string().contains("IREE_COMPILER_LIB"), "{err}");
     }
 
-    /// `bin/rocket-compiler` finds `lib/` and `share/` as siblings of `bin/`.
-    #[test]
-    fn packaged_paths_are_relative_to_the_bin_directory() {
-        let exe = Path::new("/opt/iree-compile-x86_64/bin/rocket-compiler");
-        let lib = packaged_path(exe, PACKAGED_LIB).unwrap();
-        let spec = packaged_path(exe, PACKAGED_SPEC).unwrap();
-        let normalize = |p: PathBuf| {
-            let mut out = PathBuf::new();
-            for c in p.components() {
-                match c {
-                    std::path::Component::ParentDir => {
-                        out.pop();
-                    }
-                    other => out.push(other),
-                }
-            }
-            out
-        };
-        assert_eq!(
-            normalize(lib),
-            PathBuf::from("/opt/iree-compile-x86_64/lib/libIREECompiler.so")
-        );
-        assert_eq!(
-            normalize(spec),
-            PathBuf::from(
-                "/opt/iree-compile-x86_64/share/rocket/rocket_conv2d_transform_spec.mlir"
-            )
-        );
-    }
-
-    /// A configured install directory counts only when the file is really
-    /// there; otherwise the lookup falls through to the tarball layout.
-    #[test]
-    fn an_install_directory_is_used_only_when_it_holds_the_file() {
-        let dir = env::temp_dir().join(format!("rocket-compiler-installed-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let dir_str = dir.to_str().unwrap();
-
-        assert_eq!(installed(Some(dir_str), LIB_NAME), None);
-        assert_eq!(installed(None, LIB_NAME), None);
-
-        fs::write(dir.join(LIB_NAME), b"").unwrap();
-        assert_eq!(installed(Some(dir_str), LIB_NAME), Some(dir.join(LIB_NAME)));
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
     /// A test binary is not in a package, so the default must still be the
     /// checked-in spec -- the other tests here read it.
     #[test]
@@ -1613,7 +1541,11 @@ mod tests {
     /// also insist everything reached the NPU would fail every time.
     #[test]
     fn strict_offload_and_no_offload_are_rejected_together() {
-        let mut args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
+        let mut args = common_args(
+            "rocket_device",
+            "cpu_device",
+            options::DEFAULT_TARGET_TRIPLE,
+        );
         args.strict_offload = true;
         check_offload_flags(&args).expect("strict offload alone is fine");
         args.no_offload = true;
@@ -1625,7 +1557,11 @@ mod tests {
     /// read what it produces; a plain compile must not pay for it.
     #[test]
     fn a_plain_compile_takes_no_report_detour() {
-        let mut args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
+        let mut args = common_args(
+            "rocket_device",
+            "cpu_device",
+            options::DEFAULT_TARGET_TRIPLE,
+        );
         assert!(!needs_placement_pass(&args));
         args.report_json = Some(PathBuf::from("report.json"));
         assert!(needs_placement_pass(&args));
@@ -1637,7 +1573,11 @@ mod tests {
     fn the_target_triple_defaults_to_the_board_and_host_is_opt_in() {
         let spec = PathBuf::from("spec.mlir");
         let flags = compile_flags(
-            &common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE),
+            &common_args(
+                "rocket_device",
+                "cpu_device",
+                options::DEFAULT_TARGET_TRIPLE,
+            ),
             &spec,
         );
         assert!(
@@ -1646,7 +1586,7 @@ mod tests {
         );
 
         let flags = compile_flags(
-            &common_args("rocket_device", "cpu_device", cli::HOST_TARGET_TRIPLE),
+            &common_args("rocket_device", "cpu_device", options::HOST_TARGET_TRIPLE),
             &spec,
         );
         assert!(
@@ -1665,7 +1605,11 @@ mod tests {
     fn the_board_build_data_tiles_int8_attention_and_float_matmuls_with_dotprod() {
         let spec = PathBuf::from("spec.mlir");
         let has = |flags: &[String], prefix: &str| flags.iter().any(|f| f.starts_with(prefix));
-        let board = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
+        let board = common_args(
+            "rocket_device",
+            "cpu_device",
+            options::DEFAULT_TARGET_TRIPLE,
+        );
         let flags = compile_flags(&board, &spec);
         assert!(
             flags.contains(&"--iree-llvmcpu-target-cpu-features=+dotprod".to_string()),
@@ -1694,7 +1638,7 @@ mod tests {
             "--iree-dispatch-creation-experimental-data-tiling-kinds"
         ));
 
-        let host = common_args("rocket_device", "cpu_device", cli::HOST_TARGET_TRIPLE);
+        let host = common_args("rocket_device", "cpu_device", options::HOST_TARGET_TRIPLE);
         let flags = compile_flags(&host, &spec);
         assert!(
             !has(&flags, "--iree-llvmcpu-target-cpu-features"),
@@ -1728,7 +1672,11 @@ mod tests {
     #[test]
     fn the_recorded_flags_carry_no_paths() {
         let spec = PathBuf::from("/tmp/rocket-compiler-no-offload-1234.mlir");
-        let mut args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
+        let mut args = common_args(
+            "rocket_device",
+            "cpu_device",
+            options::DEFAULT_TARGET_TRIPLE,
+        );
         args.iree_flags = vec![
             "--iree-llvmcpu-embedded-linker-path=/opt/iree/bin/iree-lld".to_string(),
             "--iree-opt-level=O2".to_string(),
@@ -1754,7 +1702,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let ranges = dir.join("ranges.json");
         fs::write(&ranges, "{}").unwrap();
-        let mut args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
+        let mut args = common_args(
+            "rocket_device",
+            "cpu_device",
+            options::DEFAULT_TARGET_TRIPLE,
+        );
         args.quantize.quantize_ranges = Some(ranges.clone());
         args.quantize.quantize_classifier = true;
         let flags = compile_flags(&args, Path::new("spec.mlir"));
@@ -1768,7 +1720,11 @@ mod tests {
         );
         // Without the flag nothing quantize-related reaches IREE.
         let plain = compile_flags(
-            &common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE),
+            &common_args(
+                "rocket_device",
+                "cpu_device",
+                options::DEFAULT_TARGET_TRIPLE,
+            ),
             Path::new("spec.mlir"),
         );
         assert!(!plain.iter().any(|f| f.contains("quantize")), "{plain:?}");
@@ -1777,7 +1733,11 @@ mod tests {
 
     #[test]
     fn driver_passes_name_the_weight_packer_only_when_it_runs() {
-        let mut args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
+        let mut args = common_args(
+            "rocket_device",
+            "cpu_device",
+            options::DEFAULT_TARGET_TRIPLE,
+        );
         assert_eq!(
             driver_passes(&args),
             "rocket-pin-unclaimed-dispatches,rocket-assign-layout,rocket-pack-weights"
@@ -1833,7 +1793,11 @@ mod tests {
     #[test]
     fn checked_in_spec_matches_the_default_device_names() {
         let spec = default_transform_spec_path();
-        let args = common_args("rocket_device", "cpu_device", cli::DEFAULT_TARGET_TRIPLE);
+        let args = common_args(
+            "rocket_device",
+            "cpu_device",
+            options::DEFAULT_TARGET_TRIPLE,
+        );
         check_spec_device_names(&args, &spec).expect("defaults must match the shipped spec");
     }
 
@@ -1849,7 +1813,7 @@ mod tests {
         // `--cpu-device-name` is the dangerous one: the spec refers to
         // @cpu_device only from attributes, which are not symbol-verified.
         let err = check_spec_device_names(
-            &common_args("rocket_device", "local", cli::DEFAULT_TARGET_TRIPLE),
+            &common_args("rocket_device", "local", options::DEFAULT_TARGET_TRIPLE),
             &spec,
         )
         .expect_err("a device the invocation will not create must be rejected");
@@ -1858,7 +1822,7 @@ mod tests {
         assert!(!message.contains("@rocket_device,"), "{message}");
 
         let err = check_spec_device_names(
-            &common_args("npu", "cpu_device", cli::DEFAULT_TARGET_TRIPLE),
+            &common_args("npu", "cpu_device", options::DEFAULT_TARGET_TRIPLE),
             &spec,
         )
         .expect_err("the same, for the Rocket device");

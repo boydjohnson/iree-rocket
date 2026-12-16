@@ -4,11 +4,10 @@ Upstream-Contact: Boyd Johnson <boyd@boundarybit.io>
 Source: https://github.com/boydjohnson/iree-rocket
 Comment:
  The orig tarball is assembled by debian/make-orig.sh: this repository, the
- IREE submodule (iree-build/iree-src) with only the five of its own
- submodules the compiler build uses (llvm-project, torch-mlir without its
- nested externals, flatcc, benchmark, googletest), and the Rust crates
- vendored under vendor/. The stanzas below cover the top-level license of
- each of those trees. LLVM and IREE carry a few further files under other
+ IREE submodule (iree-build/iree-src) with only the three of its own
+ submodules the runtime build uses (flatcc, benchmark, googletest), and the
+ Rust crates vendored under vendor/. The stanzas below cover the top-level
+ license of each of those trees. IREE carries a few further files under other
  permissive licenses (see their own LICENSE and NOTICE files); run
  licensecheck over the unpacked orig tarball before submitting this
  anywhere that audits it file by file.
@@ -25,14 +24,6 @@ License: Apache-2.0 with LLVM exception
 Files: rocket-compiler/vendor/onnxruntime/*
 Copyright: Microsoft Corporation
 License: Expat
-
-Files: iree-build/iree-src/third_party/llvm-project/*
-Copyright: LLVM Project contributors
-License: Apache-2.0 with LLVM exception
-
-Files: iree-build/iree-src/third_party/torch-mlir/*
-Copyright: Torch-MLIR Project contributors
-License: Apache-2.0 with LLVM exception
 
 Files: iree-build/iree-src/third_party/flatcc/*
 Copyright: 2015 Mikkel F. Jørgensen, dvide.com

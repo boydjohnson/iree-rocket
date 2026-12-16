@@ -3,9 +3,21 @@ name = "rocket-compiler"
 version = "0.1.0"
 edition = "2024"
 
+# A library: `rocket-compiler-py` builds it into the Python package's
+# extension module, and the `rocket` command is its only front end. No
+# doctests: bindgen copies the C headers' comments onto the generated
+# bindings, and rustdoc would compile them as Rust.
+[lib]
+doctest = false
+
+[features]
+# `FromPyObject` for the option structs (`options.rs`), for
+# rocket-compiler-py. Off for the crate's own tests, which need no Python.
+python = ["dep:pyo3"]
+
 [dependencies]
-clap = { version = "4", features = ["derive"] }
 libloading = "0.8"
+pyo3 = { version = "0.30", optional = true }
 rocket-plan-ffi = { path = "../rocket-plan-ffi" }
 serde_json = "1"
 sha2 = "0.10"

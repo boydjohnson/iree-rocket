@@ -24,7 +24,7 @@ nightly's job.
   --all-targets`, then `cargo build --workspace`, then `cargo test
   --workspace` over the whole Cargo workspace (`rocket-core`,
   `rocket-plan-ffi`, `rocket-schema`, `iree-rocket-hal`, `rocket-hal-driver`,
-  `rocket-compiler`). Installs `libclang-dev` first, because
+  `rocket-compiler`, `rocket-compiler-py`). Installs `libclang-dev` first, because
   `rocket-hal-driver` and `iree-rocket-hal` both run bindgen over C headers
   (`vendor/iree-headers`, `rkt_registers.h`) from `build.rs`. Stable Rust,
   with `Swatinem/rust-cache`. The hardware tests -- the ones that open
@@ -45,7 +45,7 @@ nightly's job.
   builds the default's bytes and `--cpu` builds `--no-offload`'s, `--npu`
   alone refuses by naming its leftover dispatches. Its `--gpu` and `--npu --gpu` rows need a
   `vulkan-spirv` compiler, which no shipped build has, so it runs locally (`--gpu-row`). Then
-  `rocket-compiler audit` on the fixture must name the ONNX nodes, and with
+  `rocket audit` on the fixture must name the ONNX nodes, and with
   three `--place` rules (`nodes:`, `op:`, `between:`) it must place each node
   by the last rule that matches it, report where each one ran, and reject a
   rule that matches nothing. A further row moves a node
@@ -70,9 +70,10 @@ nightly's job.
   #176).
   This workflow builds no IREE, so the job downloads `iree-compile-x86_64`
   from the latest successful nightly on `main` (`gh run download`, hence
-  `permissions: actions: read`) and copies this commit's debug
-  `rocket-compiler` into that tarball's `bin/`, where it finds the library,
-  `iree-lld` and the spec as a user's copy would. So it tests the *driver*
+  `permissions: actions: read`) and runs this commit's `tools/rocket` (with
+  the debug extension module built here) with `$ROCKET_PACKAGE_DIR` naming
+  the unpacked tarball, where it finds the library, `iree-lld` and the spec
+  as the wheel finds its `_native/`. So it tests the *driver*
   against the last nightly's plugin and spec: a PR whose driver needs a newer
   plugin cannot pass until a nightly has one, and a PR that changes only the
   plugin or the spec is not covered until after it merges. It fails, rather
@@ -100,27 +101,25 @@ ccache. `workflow_dispatch` takes a `retention-days` input, default 14.
 
 - **`compiler-host`** -- configures the vendored `iree-src` with the Rocket
   compiler target plugin (`iree-build/configure-compiler-host.sh`, Release,
-  `IREE_BUILD_TESTS=OFF`), builds it, then builds `rocket-compiler`
-  separately with cargo (it `dlopen`s `libIREECompiler.so` rather than linking
-  it). Packaging rewrites each tool's RUNPATH to `$ORIGIN/../lib` with
-  `patchelf`, so the tarball works unpacked anywhere, and then **smoke-tests
-  the packaged binary the way a user gets it**: untarred in a scratch
-  directory with `env -i`, compiling a model both with and without
-  `--no-offload`, with the checkout's own copy of the transform spec moved
-  aside so a broken packaged lookup cannot hide behind it. Uploads
-  `iree-compile-x86_64` (`bin/rocket-compiler`, `bin/iree-compile`,
+  `IREE_BUILD_TESTS=OFF`), builds it, then builds the wheel's extension
+  module (`rocket-compiler-py`) separately with cargo (it `dlopen`s
+  `libIREECompiler.so` rather than linking it). Packaging rewrites each
+  tool's RUNPATH to `$ORIGIN/../lib` with `patchelf`, so the tarball works
+  unpacked anywhere, and then **smoke-tests the tarball as a package
+  directory**: untarred in a scratch directory, the checkout's `tools/rocket`
+  run under `env -i` with only `$ROCKET_PACKAGE_DIR` naming it, compiling a
+  model both with and without `--no-offload`, with the checkout's own copy of
+  the transform spec moved aside so a broken packaged lookup cannot hide
+  behind it. Uploads `iree-compile-x86_64` (`bin/iree-compile`,
   `bin/iree-lld`, `lib/libIREECompiler.so`, `share/rocket/<spec>`) and
   `iree-host-tools` (the full host `tools/` dir, for the next job). Then
-  builds the `rocket-compiler` .deb from the same IREE build
-  (`.github/scripts/build-debs.sh compiler`: `ROCKET_IREE_BUILD_DIR`, the
-  `pkg.iree-rocket.noruntime` profile, a version naming the commit and the
-  IREE pin), installs it with apt, runs `debian/tests/smoke` against it and
-  uploads `rocket-compiler-deb-amd64`. It also builds the same compiler as a
-  pip wheel (`tools/build_wheel.py`, `pip/`), smoke-tests it, and uploads
-  `rocket-compiler-wheel-x86_64`. Default timeout 330 min -- deliberately under GitHub's 6 h ceiling, so a build that
+  builds the pip wheel from that tarball (`tools/build_wheel.py`, `pip/`),
+  smoke-tests it, and uploads `rocket-compiler-wheel-x86_64`. (0.1.0's
+  `rocket-compiler` binary and its `.deb` are gone: the wheel's `rocket`
+  command is the compiler.) Default timeout 330 min -- deliberately under GitHub's 6 h ceiling, so a build that
   runs long still reaches its ccache save step.
 - **No `compiler-aarch64`.** A native arm64 compiler job
-  (`iree-compile-aarch64`, `rocket-compiler-deb-arm64`) ran briefly in
+  (`iree-compile-aarch64`, and an arm64 compiler `.deb`) ran briefly in
   2026-11 and was dropped: its cold LLVM build on `ubuntu-24.04-arm` took
   2h40m+, the runner died near the end in two of three runs (likely memory
   starvation, not the 330 min timeout), and a dead runner never reaches the
@@ -144,8 +143,8 @@ ccache. `workflow_dispatch` takes a `retention-days` input, default 14.
   last two with a `RUN.md` saying how to run them on the board. Timeout
   120 min: no LLVM here.
 - **`runtime-deb`** (`ubuntu-24.04-arm`) -- the runtime's Debian packages,
-  natively: `.github/scripts/build-debs.sh runtime`, the
-  `pkg.iree-rocket.nocompiler` profile. The checkout takes only the three IREE
+  natively: `.github/scripts/build-debs.sh runtime` (debian/ builds only
+  the runtime). The checkout takes only the three IREE
   submodules the runtime reads (flatcc, benchmark, googletest), so no LLVM is
   cloned or built. debian/rules runs a VMVX function through
   `rocket-run-module`, static and shared; the job then installs the three
@@ -168,7 +167,8 @@ input and the zip round-trip drops the executable bit. Each carries a
 Issue #218 scopes what a release ships: the `rocket-compiler` wheel (PyPI),
 the runtime's `libiree-rocket-runtime<N>` and `-dev` `.deb`s (on the GitHub
 release), and the `rocket-runtime-sys` / `rocket-runtime` crates
-(crates.io). Not the `rocket-compiler` or `iree-rocket-tools` `.deb`s.
+(crates.io). Not the `iree-rocket-tools` `.deb`; and since 0.1.0 there is
+no compiler `.deb` at all.
 
 - `version` checks the tag (or the dry run's input) is every package's
   version: `rocket-compiler/Cargo.toml`, the crates' workspace,

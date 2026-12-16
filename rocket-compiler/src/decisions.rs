@@ -270,7 +270,7 @@ fn parse_decision(function: &str, entry: &str, aliases: &BTreeMap<String, String
 /// `unknown`.
 ///
 /// - `loc("/features/features.0/Conv")`, with or without a child location
-///   (`"name"(#loc2)`): the name. That is what `tools/import_onnx.py` gives
+///   (`"name"(#loc2)`): the name. That is what `rocket import` gives
 ///   every op.
 /// - `loc("model.mlir":42:7)`: `model.mlir:42:7`.
 /// - `loc(callsite(CALLEE at CALLER))`: the caller first. A dispatch the
@@ -687,7 +687,7 @@ mod tests {
         assert_eq!(record.decisions[1].location, "mnv2.mlir:166:11");
     }
 
-    /// A name-preserving import (`tools/import_onnx.py`) gives each op its
+    /// A name-preserving import (`rocket import`) gives each op its
     /// ONNX node's name; the audit has to print that, inline or aliased, and
     /// whether or not the name carries a child location.
     #[test]

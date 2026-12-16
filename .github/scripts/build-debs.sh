@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# Builds one half of the iree-rocket Debian packages from the CI checkout and
-# collects the .debs into OUTDIR:
+# Builds the iree-rocket Debian packages from the CI checkout and collects
+# the .debs into OUTDIR:
 #
-#   build-debs.sh compiler OUTDIR   rocket-compiler, packaging the IREE build
-#                                   already in iree-build/build
-#                                   (ROCKET_IREE_BUILD_DIR), so no second
-#                                   LLVM build
 #   build-debs.sh runtime OUTDIR    libiree-rocket-runtime<N>, -dev and
 #                                   iree-rocket-tools, built natively
 #                                   (arm64 only)
+#
+# `runtime` is the only half since the compiler's .deb was dropped for the
+# pip wheel; the argument stays so a caller says what it builds.
 #
 # The checked-in changelog names the release being prepared. Each nightly .deb gets
 # its own version instead, so apt sees every nightly as newer than the last:
@@ -18,8 +17,7 @@
 # changes.
 #
 # Binary-only, and never `debian/rules clean` first (--no-pre-clean): clean
-# runs dh_clean over the whole tree, submodules included, and the IREE build
-# it would package lives in that tree.
+# runs dh_clean over the whole tree, submodules included.
 set -euo pipefail
 
 HALF="$1"
@@ -28,15 +26,9 @@ ROOT="$(git rev-parse --show-toplevel)"
 cd "${ROOT}"
 
 case "${HALF}" in
-  compiler)
-    PROFILE=pkg.iree-rocket.noruntime
-    export ROCKET_IREE_BUILD_DIR="${ROOT}/iree-build/build"
-    ;;
-  runtime)
-    PROFILE=pkg.iree-rocket.nocompiler
-    ;;
+  runtime) ;;
   *)
-    echo "usage: $0 compiler|runtime OUTDIR" >&2
+    echo "usage: $0 runtime OUTDIR" >&2
     exit 2
     ;;
 esac
@@ -98,7 +90,7 @@ rm -f ../*.deb ../*.ddeb ../*.changes ../*.buildinfo
 # -d: Build-Depends name the distribution's cargo and rustc, and CI uses the
 # pinned rustup toolchain instead.
 DEB_BUILD_OPTIONS="parallel=$(nproc) ${DEB_BUILD_OPTIONS:-}" \
-  dpkg-buildpackage -b -us -uc -d --no-pre-clean -P"${PROFILE}"
+  dpkg-buildpackage -b -us -uc -d --no-pre-clean
 
 mkdir -p "${OUTDIR}"
 mv ../*.deb "${OUTDIR}/"

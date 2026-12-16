@@ -8,7 +8,7 @@
 # It is deliberately NOT ../build. Two reasons:
 #
 #   * `build/` is the compiler everything else in this repository depends on
-#     (rocket-compiler loads its libIREECompiler.so, the aarch64 runtime
+#     (rocket loads its libIREECompiler.so, the aarch64 runtime
 #     build points IREE_HOST_BIN_DIR at its tools). Turning a target backend
 #     on there triggers a ~7400-step rebuild of all of it to gain a backend
 #     only this spike uses.
@@ -20,7 +20,7 @@
 # ~52 minutes on 16 cores with no ccache, 8144 steps. Afterwards:
 #
 #   export IREE_COMPILER_LIB=iree-build/build-vulkan/lib/libIREECompiler.so
-#   cargo run -p rocket-compiler -- compile --input m.mlir --output m.vmfb \
+#   tools/rocket compile m.mlir --output m.vmfb \
 #     --cpu-device-name=gpu_device --cpu-device-backend=vulkan \
 #     --iree-flag=--iree-vulkan-target=valhall3
 #

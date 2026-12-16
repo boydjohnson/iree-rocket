@@ -107,7 +107,7 @@ pub fn validate(graph: &Graph, resolution: &Resolution, quantizing: bool) -> Res
                 problems.push(format!(
                     "{}: `{rule}` asks for int8 on {} node(s) that are not quantized ({}{}): \
                      rocket-quantize quantizes a float section from calibrated ranges. Run \
-                     `rocket-compiler calibrate` with the same --place rules and pass its file \
+                     `calibrate` with the same --place rules and pass its file \
                      as --quantize-ranges, or drop `int8` from the rule",
                     rule.origin,
                     unquantized.len(),
@@ -444,7 +444,7 @@ mod tests {
     fn int8_on_a_float_section_needs_ranges() {
         let r = resolution(&["npu int8 nodes: /f/*"]);
         let err = validate(&graph(), &r, false).unwrap_err();
-        assert!(err.contains("rocket-compiler calibrate"), "{err}");
+        assert!(err.contains("`calibrate` with the same --place"), "{err}");
         assert!(err.contains("--quantize-ranges"), "{err}");
         assert!(err.contains("/f/Add"), "{err}");
         validate(&graph(), &r, true).unwrap();

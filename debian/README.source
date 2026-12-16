@@ -4,14 +4,8 @@ iree-rocket for Debian and Armbian
 What the packages are
 ---------------------
 
-One source package, iree-rocket, and four binary packages:
-
-  rocket-compiler (amd64, arm64)
-    /usr/bin/rocket-compiler                                Rust, dlopens:
-    /usr/lib/<triplet>/rocket-compiler/libIREECompiler.so   IREE + LLVM +
-                                                            the Rocket plugin
-    /usr/lib/<triplet>/rocket-compiler/iree-lld             RUNPATH $ORIGIN
-    /usr/share/rocket-compiler/rocket_conv2d_transform_spec.mlir
+One source package, iree-rocket, and three binary packages, all the
+runtime's:
 
   libiree-rocket-runtime314 (arm64)
     /usr/lib/aarch64-linux-gnu/libiree_rocket_runtime.so.314*
@@ -28,18 +22,12 @@ One source package, iree-rocket, and four binary packages:
     /usr/bin/iree-rocket-run-module           IREE's tools, Rocket driver
     /usr/bin/iree-rocket-benchmark-module     linked in statically
 
-Why one source: a .vmfb only runs on a runtime with the IREE version and
-rocket-schema it was compiled against, so the compiler and the runtime ship
-from one upstream version.
-
-The compiler's libIREECompiler.so is a private library on purpose. Its
-SONAME is bare (`libIREECompiler.so`), it is a custom build carrying this
-project's target plugin, and the transform spec only parses with the IREE it
-was written against. So it lives in the package's own directory, and the
-binary, library and spec always ship and upgrade together. rocket-compiler
-finds them through absolute paths baked in at build time
-(ROCKET_COMPILER_LIBDIR / ROCKET_COMPILER_DATADIR, read with option_env! in
-rocket-compiler/src/main.rs).
+The compiler is not packaged here. It ships as the rocket-compiler pip
+wheel (pip/, tools/build_wheel.py), whose `rocket` command imports ONNX
+models and compiles them in one process; 0.1.0 also shipped a
+rocket-compiler .deb, which the wheel replaced. A .vmfb only runs on a
+runtime with the IREE version and rocket-schema it was compiled against, so
+use a wheel and runtime packages of the same upstream version.
 
 The runtime library is public, and its SONAME follows IREE:
 libiree_rocket_runtime.so.<major><minor, two digits>, so .so.314 for IREE
@@ -77,14 +65,12 @@ Not packaged here, on purpose
 The orig tarball
 ----------------
 
-debian/make-orig.sh builds iree-rocket_<upstream>.orig.tar.xz (about 3 GB
-unpacked) from git objects. It contains:
+debian/make-orig.sh builds iree-rocket_<upstream>.orig.tar.xz from git
+objects. It contains:
 
   - this repository without debian/;
-  - IREE at the recorded submodule commit, with only the five IREE
-    submodules the builds read: llvm-project, torch-mlir (without its nested
-    externals/), flatcc, benchmark and googletest. The runtime build needs
-    only the last three;
+  - IREE at the recorded submodule commit, with only the three IREE
+    submodules the runtime build reads: flatcc, benchmark and googletest;
   - every crate in Cargo.lock, vendored under vendor/.
 
 debian/rules builds with `cargo --offline` whenever vendor/ is present, so
@@ -92,7 +78,7 @@ the build works with no network, as sbuild and Armbian's builders require.
 
   git submodule update --init iree-build/iree-src
   git -C iree-build/iree-src submodule update --init \
-      third_party/{llvm-project,torch-mlir,flatcc,benchmark,googletest}
+      third_party/{flatcc,benchmark,googletest}
   debian/make-orig.sh                    # writes ../iree-rocket_*.orig.tar.xz
 
 In a git worktree whose submodules are not initialized, point it at another
@@ -102,52 +88,31 @@ uncommitted edits for a trial build.
 Building
 --------
 
-The two halves build independently, and two build profiles pick one:
+The runtime builds with no LLVM: minutes, not hours.
 
-  pkg.iree-rocket.nocompiler   runtime packages only. No LLVM: minutes, not
-                               hours. Armbian's arm64 builders want this.
-  pkg.iree-rocket.noruntime    rocket-compiler only. The runtime is also
-                               skipped automatically off arm64.
+  dpkg-buildpackage -b
 
-  dpkg-buildpackage -b                                       # everything
-  dpkg-buildpackage -b -Ppkg.iree-rocket.nocompiler         # runtime only
-
-A runtime-only build can also be cross-built from amd64. It needs a
-build-arch IREE tools/ directory for the code generators (iree-flatcc-cli,
-iree-c-embed-data) that the cross build cannot run, which any compiler-host
-build has:
+It can also be cross-built from amd64. That needs a build-arch IREE tools/
+directory for the code generators (iree-flatcc-cli, iree-c-embed-data) that
+the cross build cannot run, which any compiler-host build has:
 
   IREE_HOST_BIN_DIR=/path/to/iree-build/build/tools \
-    dpkg-buildpackage -a arm64 -b -Ppkg.iree-rocket.nocompiler,nocheck
+    dpkg-buildpackage -a arm64 -b -Pnocheck
 
-The compiler cannot be cross-built (that would mean cross-building LLVM);
-rules refuses to try.
-
-Two shortcuts for the compiler that do not change the package's contents:
-
-  ROCKET_IREE_BUILD_DIR=/path/to/iree-build/build
-      Package an existing compiler-host build (lib/libIREECompiler.so and
-      tools/iree-lld) instead of building IREE. This is the nightly CI's
-      build. In a cross runtime build it also stands in for
-      IREE_HOST_BIN_DIR.
-
-  ROCKET_IREE_CMAKE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache ..."
-      Extra CMake arguments for the IREE configure steps.
+ROCKET_IREE_BUILD_DIR=/path/to/iree-build/build stands in for
+IREE_HOST_BIN_DIR (its tools/), and ROCKET_IREE_CMAKE_ARGS="..." adds CMake
+arguments to the configure step.
 
 What the build checks:
 
-  - compiler: the unit tests, then one model compiled with the library being
-    packaged. A spec the library cannot parse fails the build, not the user's
-    first compile.
-  - runtime (native builds only): a VMVX function
+  - native builds only: a VMVX function
     (rocket-runtime/rust/rocket-runtime/tests/data/cpu_ops.vmvx.vmfb) run on
     the CPU device through rocket-run-module, statically and against the
     shared library. A buildd has no NPU.
   - SONAME: matches the library package's name.
 
-The nightly builds all of them: rocket-compiler from both compiler jobs'
-existing IREE builds, the runtime packages in a native arm64 job (see
-agent-docs/ci.md, .github/scripts/build-debs.sh). Each nightly .deb is
+The nightly builds them in a native arm64 job (see agent-docs/ci.md,
+.github/scripts/build-debs.sh). Each nightly .deb is
 versioned <base>~git<commit time, UTC>.<sha>+iree<IREE version>-1, installed with
 apt on the runner and run through debian/tests. A release (.github/workflows/
 release.yml) keeps the changelog's own <version>-1 instead, and build-debs.sh
@@ -180,12 +145,8 @@ and publish each .deb to that suite's component of the apt repository.
 Known lintian tags
 ------------------
 
-  spelling-error-in-binary (libIREECompiler.so)    LLVM and IREE's strings;
-                                                   overridden
-  executable-in-usr-lib (iree-lld)                 private helper; overridden
   hardening-no-fortify-functions                   usual for Rust code
-  debug-file-with-no-debug-symbols                 iree-lld (a 16 KB wrapper)
-                                                   and rocket-run-module (C,
+  debug-file-with-no-debug-symbols                 rocket-run-module (C,
                                                    built without -g like all
                                                    the C and C++ here)
   package-has-long-file-name                       the snapshot version

@@ -1,9 +1,9 @@
-# `rocket-quantize-prepare`
+# `rocket prepare`
 
-Writes the calibration samples `rocket-compiler compile --data-type int8
+Writes the calibration samples `rocket compile --data-type int8
 --calibration-file` reads, and can write the prepared model for the
 calibrate-separately recipe. It does not quantize anything:
-[`rocket-compiler`](rocket-compiler.md) does.
+[`rocket compile`](rocket.md) does.
 
 Calibration needs a few hundred representative inputs, preprocessed exactly
 as the model expects. This command makes them from:
@@ -25,26 +25,26 @@ per `.npy`, of the model's input shape, read in name order.
 
 ```sh
 # Images, for a torchvision classifier
-rocket-quantize-prepare --calibration-dir images/ \
-    --torchvision-weights ResNet50_Weights.DEFAULT --calibration-out model/calib
-rocket-import-onnx model.f32.onnx --out-dir model --for-int8
-rocket-compiler compile --input model/model.f32.mlir --output model.int8.vmfb \
-    --data-type int8 --calibration-file model/calib
+rocket prepare --calibration-dir images/ \
+    --torchvision-weights ResNet50_Weights.DEFAULT --calibration-out calib
+rocket compile model.f32.onnx --output model.int8.vmfb \
+    --data-type int8 --calibration-file calib
 
 # Text, for a BERT-style model at sequence length 128
-rocket-quantize-prepare --calibration-text sentences.txt \
+rocket prepare --calibration-text sentences.txt \
     --tokenizer google-bert/bert-base-uncased --sequence-length 128 \
     --calibration-out bert/calib
 ```
 
 `--input model.onnx --output model.prepared.onnx` also writes the prepared
 model (batch pinned to 1, onnxruntime's `quant_pre_process` applied). You
-need that only to calibrate as a separate step with `rocket-compiler
-calibrate`; `rocket-import-onnx --for-int8` prepares the model itself, with
-the same bytes.
+need that only to calibrate as a separate step with `rocket calibrate`;
+`rocket compile --data-type int8` and `rocket import --for-int8` prepare the
+model themselves, with the same bytes.
 
-`--print-onnxruntime-lib` prints this Python's `libonnxruntime.so`. The
-wheel's `rocket-compiler` already finds it on its own.
+`--print-onnxruntime-lib` prints this Python's `libonnxruntime.so`. `rocket`
+already finds it on its own; this is for naming it to another tool
+(`--onnxruntime-lib`, `$ORT_DYLIB_PATH`).
 
 ## Full help
 
@@ -52,18 +52,18 @@ The `--help` output of the installed command, verbatim.
 
 <!-- BEGIN GENERATED HELP: tools/cli_docs.py rewrites everything down to the END marker -->
 
-### `rocket-quantize-prepare`
+### `rocket prepare`
 
 ```text
-usage: rocket-quantize-prepare [-h] [--calibration-out DIR]
+usage: rocket prepare [-h] [--calibration-out DIR]
        [--calibration-dir IMAGES | --calibration-npy ARRAY |
         --calibration-text FILE | --synthetic-calibration N]
        [--calibration-count N] [--torchvision-weights ENUM.MEMBER]
        [--tokenizer NAME] [--sequence-length N]
        [--input INPUT] [--output OUTPUT] [--print-onnxruntime-lib]
 
-Write the calibration samples that `rocket-compiler compile --data-type int8
---calibration-file DIR` reads. It does not quantize anything: rocket-compiler
+Write the calibration samples that `rocket compile --data-type int8
+--calibration-file DIR` reads. It does not quantize anything: `rocket compile`
 does that, from these samples.
 
 Calibration needs a few hundred representative inputs, preprocessed exactly as
@@ -84,16 +84,15 @@ name order.
 
 --input and --output also write the prepared model (batch pinned to 1,
 onnxruntime's quant_pre_process applied). You need it only to calibrate as a
-separate step with `rocket-compiler calibrate`; `rocket-import-onnx
+separate step with `rocket calibrate`; `rocket import
 --for-int8` prepares the model itself, to the same bytes.
 
 options:
   -h, --help            show this help message and exit
   --print-onnxruntime-lib
                         print this Python's libonnxruntime.so and exit;
-                        rocket-compiler finds it on its own, so this is for a
-                        rocket-compiler from outside the wheel (--onnxruntime-
-                        lib or $ORT_DYLIB_PATH)
+                        `rocket` finds it on its own, so this is for naming it
+                        to another tool (--onnxruntime-lib or $ORT_DYLIB_PATH)
 
 calibration samples:
   --calibration-out DIR
@@ -134,25 +133,25 @@ the prepared model, for calibrating as its own step:
 
 examples:
   # images, for a torchvision classifier
-  rocket-quantize-prepare --calibration-dir images/ \
+  rocket prepare --calibration-dir images/ \
       --torchvision-weights ResNet50_Weights.DEFAULT --calibration-out m/calib
-  rocket-import-onnx m.f32.onnx --out-dir m --for-int8
-  rocket-compiler compile --input m/m.f32.mlir --output m.int8.vmfb \
+  rocket import m.f32.onnx --out-dir m --for-int8
+  rocket compile m/m.f32.mlir --output m.int8.vmfb \
       --data-type int8 --calibration-file m/calib
 
   # text, for a BERT-style model imported at sequence length 128
-  rocket-quantize-prepare --calibration-text sentences.txt \
+  rocket prepare --calibration-text sentences.txt \
       --tokenizer google-bert/bert-base-uncased --sequence-length 128 \
       --calibration-out bert/calib
 
   # calibration as its own step
-  rocket-quantize-prepare --input m.f32.onnx --output m/m.prepared.onnx \
+  rocket prepare --input m.f32.onnx --output m/m.prepared.onnx \
       --calibration-dir images/ --torchvision-weights ResNet50_Weights.DEFAULT \
       --calibration-out m/calib
-  rocket-import-onnx m/m.prepared.onnx --out-dir m --skip-oracle
-  rocket-compiler calibrate --input m/m.prepared.mlir --onnx m/m.prepared.onnx \
+  rocket import m/m.prepared.onnx --out-dir m --skip-oracle
+  rocket calibrate m/m.prepared.mlir --onnx m/m.prepared.onnx \
       --calibration-inputs m/calib --output m/m.ranges.json
-  rocket-compiler compile --input m/m.prepared.mlir \
+  rocket compile m/m.prepared.mlir \
       --quantize-ranges m/m.ranges.json --output m.int8.vmfb
 ```
 

@@ -19,7 +19,6 @@ use std::{
 use crate::{
     audit::json_string,
     calibrate::{self, ranges::TapOptions},
-    cli::{CommonArgs, DataType, QuantizeArgs},
     compiler::{
         Library,
         mlir::{MlirApi, MlirOperation, MlirStringRef},
@@ -27,6 +26,7 @@ use crate::{
     decisions::{balanced, leading_integer, top_level_groups, top_level_split, unquote},
     devices::DeviceSet,
     identity,
+    options::{CommonArgs, DataType, QuantizeArgs},
 };
 
 const DECISIONS_ATTR: &str = "rocket.quantize_decisions";
@@ -104,6 +104,9 @@ pub fn validate(args: &QuantizeArgs) -> Result<(), String> {
         ("--ranges-out", args.ranges_out.is_some()),
         ("--recalibrate", args.recalibrate),
     ];
+    if args.quantize_matmul && args.no_quantize_matmul {
+        return Err("--quantize-matmul and --no-quantize-matmul are contradictory".to_string());
+    }
     if args.no_quantize_matmul && args.data_type != Some(DataType::Int8) {
         return Err(
             "--no-quantize-matmul goes with --data-type int8, where --quantize-matmul \
@@ -232,7 +235,7 @@ pub fn settle_matmul(common: &mut CommonArgs) -> Result<(), Box<dyn Error>> {
 /// the module has no such attribute.
 pub fn source_onnx(mlir: &Path) -> Result<Option<(PathBuf, String)>, String> {
     let file = fs::File::open(mlir).map_err(|e| format!("{}: {e}", mlir.display()))?;
-    // `tools/import_onnx.py` writes the attribute on the `module` line, and
+    // ``rocket import`` writes the attribute on the `module` line, and
     // an import can run to hundreds of megabytes, so stop there.
     let line = BufReader::new(file)
         .lines()
@@ -272,7 +275,7 @@ pub fn source_onnx(mlir: &Path) -> Result<Option<(PathBuf, String)>, String> {
     Ok(Some((path, field("sha256")?)))
 }
 
-/// `tools/import_onnx.py`'s module attribute naming the ONNX it imported.
+/// ``rocket import``'s module attribute naming the ONNX it imported.
 const SOURCE_ONNX_ATTR: &str = "rocket.source_onnx";
 
 /// The ONNX model `--calibration-file` runs: `--onnx`, else the import's
@@ -285,14 +288,14 @@ fn calibration_onnx(args: &QuantizeArgs, input: &Path) -> Result<PathBuf, String
         (None, None) => {
             return Err(format!(
                 "--calibration-file: {} does not say which ONNX model it was imported from \
-                 (no {SOURCE_ONNX_ATTR}); re-import it with tools/import_onnx.py, or pass \
+                 (no {SOURCE_ONNX_ATTR}); re-import it with `rocket import`, or pass \
                  --onnx with the model it was made from",
                 input.display()
             ));
         }
     };
     if let Some(expected) = expected {
-        // The record's form is `sha256:<hex>`; `tools/import_onnx.py`
+        // The record's form is `sha256:<hex>`; ``rocket import``
         // writes the bare hex.
         let actual = identity::sha256_file(&path)?;
         let actual = actual
@@ -818,7 +821,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("m")).unwrap();
         let onnx = dir.join("m/model \"q\".pinned.onnx");
         std::fs::write(&onnx, b"not really onnx").unwrap();
-        // Bare hex, as `tools/import_onnx.py`'s `file_sha256` writes it.
+        // Bare hex, as ``rocket import``'s `file_sha256` writes it.
         let hash = {
             use sha2::{Digest, Sha256};
             format!("{:x}", Sha256::digest(b"not really onnx"))
@@ -1033,6 +1036,19 @@ mod tests {
             assert_eq!(c.quantize.quantize_matmul, expect);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quantize_matmul_and_its_negation_are_refused_together() {
+        let err = validate(&QuantizeArgs {
+            data_type: Some(DataType::Int8),
+            calibration_file: vec![PathBuf::from("a.npy")],
+            quantize_matmul: true,
+            no_quantize_matmul: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.contains("contradictory"), "{err}");
     }
 
     #[test]

@@ -2,12 +2,12 @@
 # One-command int8 gate (agent-docs/compile-issues.md, issue 10): for an
 # import made with `tools/import_onnx.py --for-int8`, the one-command build
 #
-#   rocket-compiler compile --data-type int8 --calibration-file CALIB ...
+#   rocket compile --data-type int8 --calibration-file CALIB ...
 #
 # must write the same ranges file and the same .vmfb, byte for byte, as the
 # separate build
 #
-#   rocket-compiler calibrate ... --output R && rocket-compiler compile --quantize-ranges R ...
+#   rocket calibrate ... --output R && rocket compile --quantize-ranges R ...
 #
 # and a second one-command compile must reuse its ranges file (issue 6) and
 # build the same bytes again. The build must quantize at least one
@@ -15,8 +15,11 @@
 # `audit --strict-precision` must report every candidate the quantizer asked
 # for at int8 as running at int8 (agent-docs/onnx-quantization-dx.md).
 #
-# usage: tools/check_int8_one_command.sh ROCKET_COMPILER INPUT.mlir \
+# usage: tools/check_int8_one_command.sh ROCKET INPUT.mlir \
 #          [--quantize OPTION]... [-- COMPILE_FLAGS...]
+#
+# ROCKET is a `rocket` command: an installed one, or tools/rocket in a source
+# checkout.
 #
 # --quantize options (e.g. --quantize --quantize-classifier) go to both
 # `calibrate` and `compile`; COMPILE_FLAGS go to `compile` only (a
@@ -82,11 +85,11 @@ EOF
 
 log() { local name=$1; shift; "$@" >"${work}/${name}.log" 2>&1 || { cat "${work}/${name}.log"; echo "error: ${name} failed" >&2; exit 3; }; }
 
-log calibrate "${compiler}" calibrate --input "${input}" --onnx "${onnx_model}" \
+log calibrate "${compiler}" calibrate "${input}" --onnx "${onnx_model}" \
   --calibration-inputs "${work}/calib" --output "${work}/two/m.ranges.json" "${quantize[@]}"
-log two "${compiler}" compile --input "${input}" --output "${work}/two/m.vmfb" \
+log two "${compiler}" compile "${input}" --output "${work}/two/m.vmfb" \
   --quantize-ranges "${work}/two/m.ranges.json" "${quantize[@]}" "${compile_flags[@]}"
-log one "${compiler}" compile --input "${input}" --output "${work}/one/m.vmfb" \
+log one "${compiler}" compile "${input}" --output "${work}/one/m.vmfb" \
   --data-type int8 --calibration-file "${work}/calib" "${quantize[@]}" "${compile_flags[@]}"
 
 status=0
@@ -101,14 +104,14 @@ cmp "${work}/two/m.vmfb" "${work}/one/m.vmfb" \
   || { echo "FAIL: the modules differ" >&2; status=1; }
 
 cp "${work}/one/m.vmfb" "${work}/first.vmfb"
-log again "${compiler}" compile --input "${input}" --output "${work}/one/m.vmfb" \
+log again "${compiler}" compile "${input}" --output "${work}/one/m.vmfb" \
   --data-type int8 --calibration-file "${work}/calib" "${quantize[@]}" "${compile_flags[@]}"
 grep -q '^reusing ' "${work}/again.log" \
   || { echo "FAIL: the second compile did not reuse its ranges file" >&2; grep -E '^(calibrat|reusing)' "${work}/again.log" >&2 || true; status=1; }
 cmp "${work}/first.vmfb" "${work}/one/m.vmfb" \
   || { echo "FAIL: the reused build differs" >&2; status=1; }
 
-log precision "${compiler}" audit --input "${input}" --data-type int8 \
+log precision "${compiler}" audit "${input}" --data-type int8 \
   --calibration-file "${work}/calib" --ranges-out "${work}/audit.ranges.json" \
   --strict-precision "${quantize[@]}" "${compile_flags[@]}"
 grep -Eq '^Precision: ([1-9][0-9]*) candidate\(s\) asked for int8; \1 run at int8, 0 do not$' \

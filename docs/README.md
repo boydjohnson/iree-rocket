@@ -10,32 +10,29 @@ don't need them to use the tools.
 On an x86_64 Linux host, with `pip install rocket-compiler`:
 
 1. **Export** your model to ONNX, with a batch of 1.
-2. **Import** it: [`rocket-import-onnx`](cli/rocket-import-onnx.md) writes
-   the MLIR, a reference output and the input it was made from. Each symbolic
+2. **Compile** it: [`rocket compile model.onnx --output model.vmfb`](cli/rocket.md)
+   imports the model and writes a `.vmfb` for the board. Each symbolic
    dimension is pinned, bounded (`--dim height=128:256`, with the extent
-   chosen at run time) or given a set of shapes.
-3. **Compile** it: [`rocket-compiler compile`](cli/rocket-compiler.md) writes
-   a `.vmfb` for the board. `rocket-compiler audit` shows where each
-   convolution and matmul went and why.
-4. **Run** it on the board through the runtime library
+   chosen at run time) or given a set of shapes. `--work-dir DIR` keeps the
+   import, a reference output and the input it was made from.
+   `rocket audit` shows where each convolution and matmul went and why.
+3. **Run** it on the board through the runtime library
    ([C/C++](../rocket-runtime/README.md), [Rust](../rocket-runtime/rust/README.md)),
    which the `libiree-rocket-runtime314` package installs.
 
-For int8, import the float32 model with `rocket-import-onnx --for-int8`, make
-calibration samples with [`rocket-quantize-prepare`](cli/rocket-quantize-prepare.md),
-and compile with `--data-type int8 --calibration-file`.
+For int8, make calibration samples with [`rocket prepare`](cli/rocket-prepare.md)
+and compile the float32 model with `--data-type int8 --calibration-file`.
 
 ## Command reference
 
-The `rocket-compiler` wheel installs four commands. Each page explains what
-the command is for, then gives its full `--help`.
+The `rocket-compiler` wheel installs one command, `rocket`. Each page explains
+what its commands are for, then gives their full `--help`.
 
 | Command | What it does |
 |---|---|
-| [`rocket-compiler`](cli/rocket-compiler.md) | Compile a model to a `.vmfb` (`compile`), explain where each op went (`audit`), calibrate for int8 (`calibrate`) |
-| [`rocket-import-onnx`](cli/rocket-import-onnx.md) | Import an ONNX model to MLIR: pin its shapes, write a reference output, keep node names |
-| [`rocket-quantize-prepare`](cli/rocket-quantize-prepare.md) | Write int8 calibration samples from images, text or an array |
-| [`rocket-qoperator-expand`](cli/rocket-qoperator-expand.md) | Rewrite an ONNX Runtime QOperator model to QDQ; `rocket-import-onnx` already does this on its own |
+| [`rocket compile`, `audit`, `calibrate`](cli/rocket.md) | Compile an ONNX model (or an import) to a `.vmfb`, explain where each op went, calibrate for int8 as its own step |
+| [`rocket import`](cli/rocket-import.md) | Import an ONNX model to MLIR: pin its shapes, write a reference output, keep node names |
+| [`rocket prepare`](cli/rocket-prepare.md) | Write int8 calibration samples from images, text or an array |
 
 ## Elsewhere in the repository
 
@@ -53,7 +50,7 @@ the command is for, then gives its full `--help`.
 
 The `--help` blocks are generated. `tools/cli_docs.py --bin-dir <venv>/bin`
 rewrites them from the installed commands, and `tools/cli_docs.py --source`
-from this checkout's (after `cargo build -p rocket-compiler`, under a Python
-with onnx and numpy). `--check` exits 1 if a page is stale, and CI runs it, so
-a change to a command's help needs its page regenerated in the same PR. Edit
-the prose around the blocks by hand.
+from this checkout's pip/src (under a Python with onnx and numpy; the help
+needs no compiler build). `--check` exits 1
+if a page is stale, and CI runs it, so a change to a command's help needs its
+page regenerated in the same PR. Edit the prose around the blocks by hand.

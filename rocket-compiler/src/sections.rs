@@ -486,7 +486,7 @@ pub struct Devices {
 }
 
 impl Devices {
-    pub fn of(common: &crate::cli::CommonArgs, set: crate::devices::DeviceSet) -> Self {
+    pub fn of(common: &crate::options::CommonArgs, set: crate::devices::DeviceSet) -> Self {
         Devices {
             rocket: common.rocket_device_name.clone(),
             fallback: if set.gpu && !set.cpu { "gpu" } else { "cpu" }.to_string(),

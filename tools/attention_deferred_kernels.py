@@ -15,7 +15,7 @@ Writes q.bin / kt.bin / v.bin (raw, for --input=...=@file) and an f64
 reference ref.npy into the output directory.
 
 Then, per form: `iree-import-onnx attn_X.onnx -o attn_X.mlir`,
-`rocket-compiler compile --input attn_X.mlir --output attn_X.vmfb
+`rocket compile attn_X.mlir --output attn_X.vmfb
 --llvmcpu-target-triple aarch64-linux-gnu`, and on the board
 `iree-benchmark-module --module=attn_X.vmfb --function=X --device=local-task
 --task_topology_cpu_ids=4,5,6,7 --input=1x12x577x64xf16=@q.bin

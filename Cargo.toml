@@ -5,7 +5,7 @@ members = [
     "rocket-plan-ffi",
     "rocket-schema",
     "iree-rocket-hal",
-    "rocket-hal-driver", "rocket-compiler",
+    "rocket-hal-driver", "rocket-compiler", "rocket-compiler-py",
 ]
 # Its own workspace: building it needs the installed IreeRocketRuntime package,
 # which `cargo test --workspace` here (and ci.yml) does not have.

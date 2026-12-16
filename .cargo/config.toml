@@ -1,0 +1,7 @@
+# rocket-compiler-py is a Python extension module: built against the
+# interpreter's symbols at load time, never linked to libpython. Without this
+# PyO3 would link it to the build machine's libpython, which a
+# `cargo build --workspace` on a host without libpython3.X.so (or a cross
+# build) cannot find. Only PyO3's build script reads it.
+[env]
+PYO3_BUILD_EXTENSION_MODULE = "1"

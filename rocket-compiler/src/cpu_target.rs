@@ -32,7 +32,7 @@
 //! producer, which otherwise splits unevenly across workers
 //! ([`ENCODING_OUT_OF_CONVOLUTIONS_FLAG`]).
 
-use clap::ValueEnum;
+use crate::options::named_enum;
 
 /// `--llvmcpu-target-cpu-features`'s default: [`AARCH64_FEATURES`] for an
 /// aarch64 triple, nothing for any other.
@@ -60,7 +60,7 @@ pub fn resolved_features(requested: &str, triple: &str) -> Option<String> {
 }
 
 /// Which CPU matmuls IREE data-tiles (`--int8-data-tiling`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Int8DataTiling {
     /// `attention` on an aarch64 triple, `off` on any other: an x86 host has
     /// no `+dotprod` tile, so data tiling would only add pack dispatches.
@@ -75,6 +75,13 @@ pub enum Int8DataTiling {
     Off,
 }
 
+named_enum!(Int8DataTiling {
+    Auto => "auto",
+    Attention => "attention",
+    All => "all",
+    Off => "off",
+});
+
 impl Int8DataTiling {
     /// `Auto` made concrete for `triple`.
     pub fn resolve(self, triple: &str) -> Self {
@@ -85,14 +92,9 @@ impl Int8DataTiling {
         }
     }
 
-    /// The name the build record and the CLI use.
+    /// The name the build record and the command line use.
     pub fn as_str(self) -> &'static str {
-        match self {
-            Int8DataTiling::Auto => "auto",
-            Int8DataTiling::Attention => "attention",
-            Int8DataTiling::All => "all",
-            Int8DataTiling::Off => "off",
-        }
+        self.name()
     }
 
     /// The IREE flags that select it alone, once resolved for `triple`:
@@ -152,7 +154,7 @@ const ENCODING_OUT_OF_CONVOLUTIONS_FLAG: &str =
     "--iree-dispatch-creation-fuse-encoding-into-convolutions=false";
 
 /// Which float CPU matmuls IREE data-tiles (`--float-data-tiling`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FloatDataTiling {
     /// `matmul` on an aarch64 triple, `off` on any other: the measurements
     /// are the RK3588's, and a host build keeps IREE's default.
@@ -165,6 +167,12 @@ pub enum FloatDataTiling {
     Off,
 }
 
+named_enum!(FloatDataTiling {
+    Auto => "auto",
+    Matmul => "matmul",
+    Off => "off",
+});
+
 impl FloatDataTiling {
     /// `Auto` made concrete for `triple`.
     pub fn resolve(self, triple: &str) -> Self {
@@ -175,13 +183,9 @@ impl FloatDataTiling {
         }
     }
 
-    /// The name the build record and the CLI use.
+    /// The name the build record and the command line use.
     pub fn as_str(self) -> &'static str {
-        match self {
-            FloatDataTiling::Auto => "auto",
-            FloatDataTiling::Matmul => "matmul",
-            FloatDataTiling::Off => "off",
-        }
+        self.name()
     }
 }
 

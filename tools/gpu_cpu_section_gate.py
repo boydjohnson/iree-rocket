@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The GPU + CPU board gate: GPU sections beside a CPU fallback.
 
-`rocket-compiler --gpu --cpu --place 'gpu ...'` puts the nodes a rule names
+`rocket compile --gpu --cpu --place 'gpu ...'` puts the nodes a rule names
 on the Mali (through Vulkan) and leaves everything else on the CPU
 (agent-docs/device-placement-design.md, Phase 4, contract 3's "gpu + cpu"
 row). This gate builds one small ONNX model four ways and runs each on the
@@ -211,7 +211,7 @@ def parse_args() -> argparse.Namespace:
         help="libIREECompiler.so with vulkan-spirv and rocket, and this branch's plugin",
     )
     parser.add_argument(
-        "--rocket-compiler", type=Path, default=REPO / "target/release/rocket-compiler"
+        "--rocket", type=Path, default=REPO / "tools/rocket"
     )
     parser.add_argument(
         "--board-runtime",
@@ -271,12 +271,12 @@ def main() -> None:
         # module itself has no llvm-cpu executable.
         cpu_flags = linker
         run(
-            [str(args.rocket_compiler), "compile", f"--input={mlir}", f"--output={vmfb}",
+            [str(args.rocket), "compile", str(mlir), f"--output={vmfb}",
              *arm.flags, *cpu_flags],
             env=env,
         )
         report = capture_both(
-            [str(args.rocket_compiler), "audit", f"--input={mlir}", *arm.flags, *cpu_flags],
+            [str(args.rocket), "audit", str(mlir), *arm.flags, *cpu_flags],
             env=env,
         )
         (work / f"{arm.name}.audit.txt").write_text(report)

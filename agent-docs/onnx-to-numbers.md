@@ -42,10 +42,18 @@ tar -xzf iree-runtime-aarch64/iree-runtime-aarch64.tar.gz
 ```
 
 That is ~99 MB and ~9 MB respectively. `iree-compile-x86_64/` holds
-`bin/rocket-compiler`, `bin/iree-compile`, `bin/iree-lld`,
-`lib/libIREECompiler.so` and the transform spec under `share/rocket/`;
-`rocket-compiler` finds all three relative to its own executable, so no
-environment variable is needed. `iree-runtime-aarch64/bin/` holds
+`bin/iree-compile`, `bin/iree-lld`, `lib/libIREECompiler.so` and the
+transform spec under `share/rocket/`. This checkout's `tools/rocket` compiles
+with them once the extension module is built and `$ROCKET_PACKAGE_DIR` names
+the directory:
+
+```sh
+cargo build -p rocket-compiler-py --release
+export ROCKET_PACKAGE_DIR=$PWD/iree-compile-x86_64
+```
+
+(The `rocket-compiler` wheel bundles the same library, and its `rocket` takes
+the same commands with nothing to set.) `iree-runtime-aarch64/bin/` holds
 `iree-run-module` and `iree-benchmark-module` with the Rocket HAL driver
 statically linked.
 
@@ -119,19 +127,19 @@ slower** on NCHW MobileNetV2. Every NPU-vs-CPU number this repo quoted before
 2026-09-04 was measured against that slower build (ISSUES.md M4).
 
 ```sh
-C=iree-compile-x86_64/bin/rocket-compiler
+C=tools/rocket
 M=mnv2/mobilenet_v2.fp16
 
-"$C" compile --input "$M.mlir" --output "$M.npu.vmfb" \
+"$C" compile "$M.mlir" --output "$M.npu.vmfb" \
     --llvmcpu-target-triple aarch64-linux-gnu
-"$C" compile --input "$M.mlir" --output "$M.cpu.vmfb" --no-offload \
+"$C" compile "$M.mlir" --output "$M.cpu.vmfb" --no-offload \
     --llvmcpu-target-triple aarch64-linux-gnu
 ```
 
 Before running anything, ask where the model went and why:
 
 ```sh
-"$C" audit --input "$M.mlir" --report-json "$M.placement.json"
+"$C" audit "$M.mlir" --report-json "$M.placement.json"
 ```
 
 `audit` prints one line per convolution and matmul candidate -- shape,
@@ -276,7 +284,7 @@ either:
 
 ```sh
 tools/model_survey.py run --model mobilenet_v2 --board orangepi \
-    --rocket-compiler "$PWD/iree-compile-x86_64/bin/rocket-compiler" \
+    --rocket "$PWD/tools/rocket" \
     --compiler-lib "$PWD/iree-compile-x86_64/lib/libIREECompiler.so" \
     --board-runtime "$PWD/iree-runtime-aarch64/bin/iree-run-module" \
     --board-benchmark "$PWD/iree-runtime-aarch64/bin/iree-benchmark-module"
@@ -304,13 +312,13 @@ The steps above compile a float model; the NPU runs it at fp16. To run it at
 int8, import the f32 model with `--for-int8` and let `compile` calibrate it:
 
 ```sh
-C=iree-compile-x86_64/bin/rocket-compiler
+C=tools/rocket
 tools/export_onnx.py resnet50 --out-dir models --precision f32
 tools/quantize_prepare.py --calibration-dir calib-images/ \
     --torchvision-weights ResNet50_Weights.DEFAULT --calibration-out r50/calib
 tools/import_onnx.py models/resnet50.f32.onnx --out-dir r50 --for-int8
 export ORT_DYLIB_PATH=$(tools/quantize_prepare.py --print-onnxruntime-lib)
-"$C" compile --input r50/resnet50.f32.mlir --output r50/resnet50.int8.npu.vmfb \
+"$C" compile r50/resnet50.f32.mlir --output r50/resnet50.int8.npu.vmfb \
     --data-type int8 --calibration-file r50/calib \
     --quantize-residual-skip --quantize-classifier \
     --llvmcpu-target-triple aarch64-linux-gnu
@@ -344,26 +352,26 @@ option sets (`calibrate --also-output`) or keeping calibration off the
 compile machine. One Python step
 stays, because it is tensor I/O rather than quantization: pinning the batch,
 running onnxruntime's `quant_pre_process`, and writing the calibration inputs
-as `.npy`. Then `rocket-compiler calibrate` runs the model through
+as `.npy`. Then `rocket calibrate` runs the model through
 onnxruntime's own C library to get every range, and `compile
 --quantize-ranges` quantizes the import with them. For ResNet50, with the
 flags the [accuracy gate](accuracy-gate-imagenet.md) recommends:
 
 ```sh
-C=iree-compile-x86_64/bin/rocket-compiler
+C=tools/rocket
 tools/quantize_prepare.py --input models/resnet50.f32.onnx --output r50/resnet50.prepared.onnx \
     --calibration-dir calib-images/ --torchvision-weights ResNet50_Weights.DEFAULT \
     --calibration-out r50/calib
 tools/import_onnx.py r50/resnet50.prepared.onnx --out-dir r50
 export ORT_DYLIB_PATH=$(tools/quantize_prepare.py --print-onnxruntime-lib)
-"$C" calibrate --input r50/resnet50.prepared.mlir --onnx r50/resnet50.prepared.onnx \
+"$C" calibrate r50/resnet50.prepared.mlir --onnx r50/resnet50.prepared.onnx \
     --calibration-inputs r50/calib --output r50/resnet50.ranges.json \
     --quantize-residual-skip --quantize-classifier
 M=r50/resnet50.prepared
-"$C" compile --input "$M.mlir" --output "$M.int8.npu.vmfb" \
+"$C" compile "$M.mlir" --output "$M.int8.npu.vmfb" \
     --quantize-ranges r50/resnet50.ranges.json --quantize-residual-skip --quantize-classifier \
     --llvmcpu-target-triple aarch64-linux-gnu
-"$C" compile --input "$M.mlir" --output "$M.int8.cpu.vmfb" --no-offload \
+"$C" compile "$M.mlir" --output "$M.int8.cpu.vmfb" --no-offload \
     --quantize-ranges r50/resnet50.ranges.json --quantize-residual-skip --quantize-classifier \
     --llvmcpu-target-triple aarch64-linux-gnu
 ```
@@ -424,7 +432,7 @@ logits' spread: int8 moves logits by tenths, not thousandths.
   tools/quantize_prepare.py --calibration-text sentences.txt \
       --tokenizer google-bert/bert-base-uncased --sequence-length 128 --calibration-out bert/calib
   tools/import_onnx.py models/bert_base.f32.onnx --out-dir bert
-  "$C" compile --input bert/bert_base.f32.mlir --output bert/bert.int8.npu.vmfb \
+  "$C" compile bert/bert_base.f32.mlir --output bert/bert.int8.npu.vmfb \
       --data-type int8 --quantize-matmul --calibration-file bert/calib \
       --llvmcpu-target-triple aarch64-linux-gnu
   ```

@@ -1,0 +1,19 @@
+[package]
+name = "rocket-compiler-py"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The rocket-compiler library as the Python package's extension module"
+
+# `rocket_compiler/_compiler.abi3.so` in the wheel: one build for every
+# Python from 3.10 on (the stable ABI), loaded by the `rocket` command.
+# tools/build_wheel.py builds it; nothing links against it.
+[lib]
+name = "_compiler"
+crate-type = ["cdylib"]
+doctest = false
+test = false
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
+rocket-compiler = { path = "../rocket-compiler", features = ["python"] }

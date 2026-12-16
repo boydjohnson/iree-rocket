@@ -31,10 +31,11 @@ use std::{
 use serde_json::Value as Json;
 
 use crate::{
-    cli::CalibrateArgs,
     compiler::{Invocation, Library, Session, Source},
     devices::DeviceSet,
-    numerics, placement,
+    numerics,
+    options::CalibrateArgs,
+    placement,
 };
 
 use self::{
@@ -483,7 +484,7 @@ fn model_inputs<'g>(graph: &'g onnx::Graph<'_>) -> Result<Vec<&'g onnx::ValueInf
         return Err(format!(
             "this import is fp16 (its input {:?} is float16), and calibration quantizes from \
              an f32 model: export it as f32 (tools/export_onnx.py --precision f32) and import \
-             that with tools/import_onnx.py --for-int8",
+             that with `rocket import` --for-int8",
             half.name
         ));
     }

@@ -10,7 +10,7 @@ bert_base_sst2`), scored on SST-2's 872 validation sentences.
 
 Arms: f32 onnxruntime; onnxruntime's own int8 (`quantize_static` QDQ, S8S8,
 per-channel, MatMul and Gemm, calibrated on the same samples ours is); and
-any compiled module run on the board (`rocket-compiler compile --data-type
+any compiled module run on the board (`rocket compile --data-type
 int8 --quantize-matmul --calibration-file WORK/calib`, or the f32 import).
 
     sst2_gate.py data  --work W [--calibration-count 500]

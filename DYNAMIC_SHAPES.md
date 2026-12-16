@@ -386,7 +386,7 @@ the actual defect instead of one of its symptoms.
 
 Two smaller consequences of moving the decision to runtime:
 
-- **`rocket-compiler audit`** reports executable and dispatch-site counts. With
+- **`rocket audit`** reports executable and dispatch-site counts. With
   symbolic extents those counts stay meaningful (a site is a site), but "did
   this shape offload" is no longer answerable from the module alone. Worth
   saying so in the audit output rather than letting the number be read the old
@@ -404,7 +404,7 @@ Two smaller consequences of moving the decision to runtime:
   any new admission spelling needs its `no_offload` twin in `neutralize`
   before it lands. Since
   2026-09-09 there is a second, mechanism-independent guard:
-  `rocket-compiler compile --no-offload` checks the placed module for Rocket
+  `rocket compile --no-offload` checks the placed module for Rocket
   executables and refuses to write one that has any, so a port that misses a
   matcher fails loudly at the module rather than skewing a measurement.
 

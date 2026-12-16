@@ -1,17 +1,19 @@
 name: Nightly artifacts
 
-# Builds the things this repo exists to produce -- the compiler
-# (rocket-compiler plus iree-compile, sharing a libIREECompiler.so with the
-# Rocket target plugin), iree-run-module/iree-benchmark-module for the RK3588
+# Builds the things this repo exists to produce -- the compiler (the
+# rocket-compiler wheel's `rocket` command, and iree-compile, sharing a
+# libIREECompiler.so with the Rocket target plugin),
+# iree-run-module/iree-benchmark-module for the RK3588
 # board, the embeddable runtime library for programs that run models
 # themselves, and the board test binaries -- and attaches them to the run.
 #
 # Artifacts (each a single .tar.gz, so executable bits survive, except the
 # .debs and the wheel, which carry their own permissions):
-#   iree-compile-x86_64        bin/rocket-compiler, bin/iree-compile,
-#                              bin/iree-lld, lib/libIREECompiler.so,
-#                              share/rocket/<transform spec>; unpack anywhere
-#                              and run bin/rocket-compiler, no env needed.
+#   iree-compile-x86_64        bin/iree-compile, bin/iree-lld,
+#                              lib/libIREECompiler.so,
+#                              share/rocket/<transform spec>: what the wheel
+#                              is built from, and a $ROCKET_PACKAGE_DIR for a
+#                              source checkout's tools/rocket.
 #   iree-host-tools            the full host tools/ dir, for the aarch64 job.
 #   iree-runtime-aarch64       iree-run-module, iree-benchmark-module.
 #   iree-rocket-runtime-aarch64  the embeddable runtime: rocket/runtime.h,
@@ -19,11 +21,9 @@ name: Nightly artifacts
 #                              CMake package files (rocket-runtime/).
 #   rocket-cts-aarch64         rocket HAL CTS binaries.
 #   rocket-rust-tests-aarch64  the crates' libtest binaries.
-#   rocket-compiler-deb-amd64  the rocket-compiler .deb, from compiler-host's
-#                              IREE build.
-#   rocket-compiler-wheel-x86_64  the same compiler as a pip wheel, with the
-#                              ONNX import tools and iree-base-compiler pinned
-#                              to the matching IREE release (pip/).
+#   rocket-compiler-wheel-x86_64  the compiler as a pip wheel: the `rocket`
+#                              command, with iree-base-compiler pinned to the
+#                              matching IREE release (pip/).
 #   iree-rocket-runtime-debs-arm64  libiree-rocket-runtime<N>, -dev and
 #                              iree-rocket-tools (see debian/README.source).
 # All are built on a pinned runner image and need glibc 2.39 at most (the
@@ -37,8 +37,8 @@ name: Nightly artifacts
 # build (IREE_HOST_BIN_DIR); see iree-build.yml for how they are handed over.
 # runtime-deb needs nothing and runs alongside.
 #
-# There is no native arm64 compiler job (iree-compile-aarch64,
-# rocket-compiler-deb-arm64). It was dropped in 2026-11: a cold LLVM build on
+# There is no native arm64 compiler job (iree-compile-aarch64). It was
+# dropped in 2026-11: a cold LLVM build on
 # the 4-core ubuntu-24.04-arm runner took 2h40m+, the runner died before the
 # end in two of three runs ("lost communication" / "shutdown signal" at
 # 8347/8543, consistent with memory starvation), and a run that dies never
@@ -75,9 +75,9 @@ jobs:
       target: compiler-host
       retention-days: ${{ fromJSON(inputs.retention-days || '14') }}
 
-  # The runtime's .debs, built natively on arm64 with no LLVM (the
-  # pkg.iree-rocket.nocompiler profile), then installed and tested on the
-  # CPU device. Minutes, not hours.
+  # The runtime's .debs, built natively on arm64 with no LLVM (debian/
+  # builds only the runtime), then installed and tested on the CPU device.
+  # Minutes, not hours.
   runtime-deb:
     uses: ./.github/workflows/iree-build.yml
     with:

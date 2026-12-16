@@ -30,7 +30,7 @@
 //! IREE drops a device nothing is placed on: a `--no-offload` module has no
 //! `rocket` reference left and runs with `--device=local-task` alone.
 
-use crate::{cli::CommonArgs, sections::Dispatch};
+use crate::{options::CommonArgs, sections::Dispatch};
 
 /// The Vulkan target the GPU profile fixes: the Mali-G610 is a Valhall
 /// (G710-family) part (agent-docs/vulkan-panvk-spike.md).
@@ -233,21 +233,28 @@ mod tests {
         }
     }
 
+    /// The options `extra` spells, over the defaults: the device flags and
+    /// the old spellings these tests compare them with.
     fn parse(extra: &[&str]) -> CommonArgs {
-        use clap::Parser;
-        let mut argv = vec![
-            "rocket-compiler",
-            "compile",
-            "--input",
-            "m.mlir",
-            "--output",
-            "m.vmfb",
-        ];
-        argv.extend_from_slice(extra);
-        match crate::cli::Cli::try_parse_from(argv).unwrap().command {
-            crate::cli::Command::Compile(args) => args.common,
-            _ => unreachable!(),
+        let mut common = crate::tests::common_args(
+            "rocket_device",
+            "cpu_device",
+            crate::options::DEFAULT_TARGET_TRIPLE,
+        );
+        for arg in extra {
+            let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
+            match name {
+                "--npu" => common.npu = true,
+                "--cpu" => common.cpu = true,
+                "--gpu" => common.gpu = true,
+                "--no-offload" => common.no_offload = true,
+                "--cpu-device-backend" => common.cpu_device_backend = value.to_string(),
+                "--cpu-device-name" => common.cpu_device_name = value.to_string(),
+                "--iree-flag" => common.iree_flags.push(value.to_string()),
+                other => panic!("parse: {other} is not one this test spells"),
+            }
         }
+        common
     }
 
     /// Each set resolves to the very arguments its old spelling parses to;

@@ -8,7 +8,7 @@ pipeline agent-docs/developer-tools.md documents, and reports three things
 that only a real model
 can say.
 
-**Where the model ran**, from `rocket-compiler --report-json`: candidates,
+**Where the model ran**, from `rocket compile --report-json`: candidates,
 accepted, dispatch sites on each side, and the reason code for every candidate
 that stayed on the CPU. This is the survey's real product. A wall-clock number
 says one model got faster; a reason histogram aggregated over a dozen models
@@ -87,7 +87,7 @@ import npu_quiet  # tools/, beside this script
 ROOT = Path(__file__).resolve().parent.parent
 STAGES = ("export", "import", "compile", "run", "bench")
 
-# An arm is a name and the `rocket-compiler` flags that build it. `cpu` is the
+# An arm is a name and the `rocket compile` flags that build it. `cpu` is the
 # only correct baseline: same pipeline, same device topology, same placement
 # pin, every matcher declining under rocket.no_npu. The two opt-in arms exist because
 # agent-docs/developer-tools.md says to measure them rather than argue about
@@ -519,7 +519,6 @@ def stage_compile(
                 [
                     *compiler,
                     "compile",
-                    "--input",
                     str(mlir),
                     "--output",
                     str(vmfb),
@@ -919,9 +918,10 @@ def main() -> None:
         default=ROOT / "iree-build/build/lib/libIREECompiler.so",
     )
     survey.add_argument(
-        "--rocket-compiler",
-        default="cargo run -p rocket-compiler --release --",
-        help="how to invoke rocket-compiler",
+        "--rocket",
+        default=str(ROOT / "tools/rocket"),
+        help="how to invoke `rocket` (default: this checkout's tools/rocket, "
+        "with the extension cargo built)",
     )
     survey.add_argument(
         "--board-runtime",
@@ -1000,7 +1000,7 @@ def main() -> None:
         work,
         stem,
         arms,
-        shlex.split(args.rocket_compiler),
+        shlex.split(args.rocket),
         args.compiler_lib,
         args.triple,
     )
