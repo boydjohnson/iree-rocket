@@ -183,15 +183,31 @@ jobs:
           "${RC}" compile "${FIXTURE}" --output strict.vmfb --strict \
             --place 'cpu op: GlobalAveragePool Softmax'
 
+      # The node table is drawn with tabulate, which the wheel depends on and
+      # the runner's Python lacks, hence the venv.
       - name: The audit names ONNX nodes
         run: |
           set -euo pipefail
-          tools/rocket audit tools/fixtures/determinism/tiny_cnn.mlir \
+          python3 -m venv "${RUNNER_TEMP}/table"
+          "${RUNNER_TEMP}/table/bin/pip" install --quiet tabulate
+          PYTHON="${RUNNER_TEMP}/table/bin/python" tools/rocket audit \
+            tools/fixtures/determinism/tiny_cnn.mlir --report-json audit.json \
             | tee audit.txt
-          for node in /stem/Conv /proj/Conv /head/Gemm; do
-            grep -q " at ${node} -> " audit.txt \
-              || { echo "::error::the audit does not name ${node}"; exit 1; }
-          done
+          # The node table: each node with the planner's decision on it and
+          # the dispatches that run it.
+          grep -q '^| /stem/Conv ' audit.txt \
+            || { echo "::error::the audit drew no node table grid"; exit 1; }
+          python3 - audit.json <<'EOF'
+          import json, sys
+          nodes = {n["name"]: n for n in json.load(open(sys.argv[1]))["nodes"]}
+          for node in ("/stem/Conv", "/proj/Conv", "/head/Gemm"):
+              assert nodes[node]["decisions"], f"the audit has no decision on {node}"
+          def ran(node, device, prefix=""):
+              return any(d["device"] == device and d["executable"].startswith(prefix)
+                         for d in nodes[node]["dispatches"])
+          assert ran("/stem/Conv", "npu", "rocket_"), nodes["/stem/Conv"]
+          assert ran("/head/Softmax", "cpu"), nodes["/head/Softmax"]
+          EOF
 
       # Phase 2: --place rules resolve on the ONNX graph, the last matching
       # rule wins, a rule that matches nothing is an error, and a rule that

@@ -142,9 +142,13 @@ Before running anything, ask where the model went and why:
 "$C" audit "$M.mlir" --report-json "$M.placement.json"
 ```
 
-`audit` prints one line per convolution and matmul candidate -- shape,
-precision rung, the decision and the decisive reason -- then the dispatch-site
-counts and a reconciliation of the two. Three counts, deliberately kept apart:
+`audit` prints one grid row per ONNX node: its device; for a convolution or
+matmul candidate, the planner's decision -- shape, precision rung, the
+verdict and the decisive reason; the dispatches that run it (NPU executable,
+or CPU export and the IREE microkernels it calls); and how each NPU input is
+laid out. See [developer-tools.md](developer-tools.md#compiling-a-model).
+Below the grid come the totals: candidates, dispatch-site counts and a
+reconciliation of the two. Three counts, deliberately kept apart:
 **candidates** are original operations, **dispatch sites** are what actually
 ran where (the number that answers "how much of the model ran on the NPU"),
 and **hardware jobs** are standalone NPU jobs, since one tiled dispatch
@@ -163,7 +167,7 @@ on any node that fell back; see
 for several input shapes, import with a shape set or a `--dim NAME=LO:HI` range
 and see [runtime-shapes-design.md](runtime-shapes-design.md).
 
-Sanity check worth running once per model: `audit --input "$M.mlir"
+Sanity check worth running once per model: `audit "$M.mlir"
 --no-offload` must report `0 dispatch site(s) -> rocket`.
 
 ## 5. Run both on the board

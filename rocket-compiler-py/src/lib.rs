@@ -112,12 +112,34 @@ mod _compiler {
     /// Print where each convolution and matmul runs, and why, compiling as
     /// `compile` would without writing a .vmfb. `options` holds every field
     /// of `AuditArgs`.
+    ///
+    /// With `nodes`, the node table is not printed: `nodes` is called with
+    /// it as a JSON string (`nodes` and `unattributed_dispatches`, as in
+    /// `--report-json`) where it would have been, to show it itself. An
+    /// exception it raises ends the audit.
     #[pyfunction]
-    fn audit(py: Python<'_>, options: &Bound<'_, PyDict>) -> PyResult<()> {
+    #[pyo3(signature = (options, nodes=None))]
+    fn audit(
+        py: Python<'_>,
+        options: &Bound<'_, PyDict>,
+        nodes: Option<Py<PyAny>>,
+    ) -> PyResult<()> {
         check_keys(options, AuditArgs::FIELDS, "audit")?;
         check_common(&nested(options, "common")?)?;
         let args: AuditArgs = options.extract()?;
-        run(py, args, rocket_compiler::audit)
+        let Some(nodes) = nodes else {
+            return run(py, args, rocket_compiler::audit);
+        };
+        run(py, args, move |args| {
+            rocket_compiler::audit_with_nodes(args, &mut |json| {
+                Python::attach(|py| {
+                    nodes
+                        .call1(py, (json,))
+                        .map(drop)
+                        .map_err(|err| format!("showing the node table: {err}"))
+                })
+            })
+        })
     }
 
     /// Calibrate a float import for int8, writing a ranges.json. `options`

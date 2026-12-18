@@ -223,6 +223,93 @@ any CPU dispatch whose export name says it is running a convolution or a
 matmul. It cannot see an operation IREE fused into a larger element-wise
 dispatch, so a pass means "nothing observably left on the CPU", not a proof.
 
+Before all of that, `audit` prints the **node table**: every ONNX node, its
+device, and under it each dispatch that runs it. This joins the model to the
+module by name rather than by count. Every dispatch carries its ONNX node
+names in its location: a Rocket dispatch carries the matched op's name, and an
+IREE-formed dispatch carries its root op's name, plus the names of the ops
+fused into its body.
+
+```text
+Nodes (8 ONNX node(s): 3 on the NPU, 2 on the CPU, 3 folded into a neighbour's dispatch; 0 constant-only node(s) not listed):
++-------------------------+-------------------+--------------+------------------------------------------------+------+----------------------------------------------------------------------------+----------------------------------------+
+| Node                    | Op                | Runs on      | Decision                                       | On   | Dispatches                                                                 | Layout in                              |
++=========================+===================+==============+================================================+======+============================================================================+========================================+
+| /stem/Conv              | Conv              | npu          | Rocket, direct [fp16]                          | cpu  | tiny_cnn$async_dispatch_0_elementwise_transpose_16x1024_f32xf16            | [0] from cpu: dense (the producer is a |
+|                         |                   |              | dense_conv2d nhwc 34x34 Cin 16 Cout 32 k3x3 s1 | npu  | rocket_dynamic_pad1_relu_executable_packed::rocket_dynamic_conv2d          | CPU dispatch)                          |
+|                         |                   |              | cbuf 2/10                                      |      |                                                                            |                                        |
++-------------------------+-------------------+--------------+------------------------------------------------+------+----------------------------------------------------------------------------+----------------------------------------+
+| /stem/Relu              | Relu              | npu (folded) |                                                |      |                                                                            |                                        |
++-------------------------+-------------------+--------------+------------------------------------------------+------+----------------------------------------------------------------------------+----------------------------------------+
+| /proj/Conv              | Conv              | npu          | Rocket, direct [fp16]                          | npu  | rocket_dynamic_relu_executable_packed::rocket_dynamic_conv2d               | [0] from npu: packed                   |
+|                         |                   |              | dense_conv2d nhwc 32x32 Cin 32 Cout 64 k1x1 s1 | cpu  | tiny_cnn$async_dispatch_1_reduction_64x1024_f32  (fused in)                |                                        |
+|                         |                   |              | cbuf 2/10                                      |      |                                                                            |                                        |
++-------------------------+-------------------+--------------+------------------------------------------------+------+----------------------------------------------------------------------------+----------------------------------------+
+...
+```
+
+Each row also carries what the rest of the audit says about that node,
+joined by the same names:
+- **Decision.** The planner's verdict when the node was a convolution or
+  matmul candidate: direct, tiled (with its job and column counts),
+  deferred, or CPU with the refusal's status. Then its kind, layout and shape,
+  and the reason or tile plan. A contraction no matcher reads says `not a
+  candidate`.
+- **Layout in.** Each input edge of the node's Rocket dispatches: its binding,
+  where it comes from (`npu`, `cpu`, `argument`), and whether the dispatch
+  reads the producer's cube in place (`packed`) or packs it first (`dense`,
+  with the reason).
+- **Microkernels.** Appears when some CPU dispatch calls one, with a `-` for a
+  dispatch that calls none.
+
+A column that no row fills is left out. Because the grid carries the
+decisions, the layout edges and every dispatch, the sections below it shrink
+to their totals: candidate and job counts, the `Precision:` line, each
+backend's executable and dispatch-site counts, and the layout summary. They
+also keep any candidate or edge whose location names no node (an import
+without node names).
+
+The grid is drawn with `tabulate`, a dependency of the wheel. Where it is not
+installed (a source checkout's bare `python3`), the compiler prints the node
+table as indented plain text, without the Decision and Layout in columns, and
+keeps the full sections.
+
+How to read the rows:
+- **Device.** A node's device is `npu`, `cpu` or `gpu` when a dispatch names
+  it.
+- **Folded nodes.** A node with no dispatch was folded into a neighbour's,
+  such as a ReLU into its convolution's epilogue, a Q/DQ pair, or a reshape.
+  It is shown on its producers' device, or with a `?` when that had to be
+  guessed from a consumer.
+- **Constant-only nodes** (a weight's `Cast` in an fp16 export) are folded at
+  compile time. They are counted, not listed.
+- **Dispatch names.** A Rocket dispatch is shown as `executable::export`,
+  because the export name is the same for every shape and the executable
+  names the variant (epilogue, stride, packed weights). A CPU export name
+  already says what it computes.
+- **Annotations on a dispatch line:**
+  - `(fused in)`: the node is inside a dispatch rooted at another node.
+  - `(at load)`: the dispatch is in an initializer, so it runs once.
+  - `xN`: N identical sites.
+  - `ukernels: iree_uk_mmt4d`: the CPU executable calls IREE's hand-written
+    microkernels, as against code IREE generated.
+- **Dispatches that name no node** are listed after the table.
+- **Shape sets** get one table per body.
+- **Limits:**
+  - The Rocket matchers keep only the matched op's location, so a node fused
+    into an NPU dispatch (a ReLU6 `Clip`, a residual `Add`) shows as folded.
+  - IREE deduplicates identical dispatches into one executable, whose body
+    keeps the names of one site only. So a `(fused in)` line on a shared
+    executable is listed once and names one site's node, while the other
+    sites' fused nodes go unnamed.
+
+`--report-json` carries the table as `nodes`: one entry per node, constant
+ones included, with `body`, `device`, `folded`, `guessed`, `constant`, its
+`dispatches`, its `decisions` (each with its index into `candidates` or
+`uncovered`) and its `layout` edges (each with its index into
+`layout.edges`). The dispatches that name no node are in
+`unattributed_dispatches`.
+
 For a quantized model the audit also says which candidates the model asked
 to run at int8 and which do not (`Precision: N candidate(s) asked for int8;
 M run at int8, K do not`, then one line per downgrade, and a line under each

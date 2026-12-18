@@ -49,6 +49,8 @@ dependencies = [
     "onnx>=1.17",
     "onnxruntime>=1.20",
     "numpy>=1.26",
+    # `rocket audit` draws its node table as an ASCII grid.
+    "tabulate>=0.9",
 ]
 
 [project.urls]
