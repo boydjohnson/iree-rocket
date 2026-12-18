@@ -171,9 +171,9 @@ def _source_build() -> Path | None:
     return max(built, key=lambda path: path.stat().st_mtime) if built else None
 
 
-def run_native(function: str, options: dict) -> int:
+def run_native(function: str, options: dict, **hooks) -> int:
     """Runs the compiler's `function` (`compile`, `audit`, `calibrate`) on
-    `options` in this process; returns the exit code."""
+    `options` in this process, passing it `hooks`; returns the exit code."""
     compiler = native()
     _point_at_onnxruntime()
     sys.stdout.flush()
@@ -183,13 +183,24 @@ def run_native(function: str, options: dict) -> int:
     # Ctrl-C ends the process instead.
     previous = signal.signal(signal.SIGINT, signal.SIG_DFL)
     try:
-        getattr(compiler, function)(options)
+        getattr(compiler, function)(options, **hooks)
     except compiler.CompileError as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
     finally:
         signal.signal(signal.SIGINT, previous)
     return 0
+
+
+def _node_table() -> dict:
+    """The audit's hook for drawing its node table, or none -- the compiler
+    then prints it as plain text -- where tabulate is not installed, as in a
+    source checkout's bare interpreter."""
+    try:
+        from . import node_table
+    except ImportError:
+        return {}
+    return {"nodes": node_table.show}
 
 
 def _point_at_onnxruntime() -> None:
@@ -323,7 +334,7 @@ def compile_or_audit(command: str, argv: list[str]) -> int:
     def run(model: Path) -> int:
         if command == "compile":
             return run_native("compile", options.compile_options(args, str(model)))
-        return run_native("audit", options.audit_options(args, str(model)))
+        return run_native("audit", options.audit_options(args, str(model)), **_node_table())
 
     model: Path = args.model
     import_given = [

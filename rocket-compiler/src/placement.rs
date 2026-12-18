@@ -1283,6 +1283,8 @@ mod tests {
             boundaries: vec![],
             body: Some(name.to_string()),
             dispatches: vec![],
+            dispatch_ran_on: vec![],
+            constant: vec![],
         };
         let outcomes = [
             body(

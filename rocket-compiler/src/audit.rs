@@ -24,7 +24,9 @@
 //! the transform spec splices a handful of fixed executables across every
 //! matched shape -- and a CPU dispatch's name encodes its own loop ranges,
 //! not the candidate's logical shape. So the join is by count and by op
-//! *kind*, and every statement below is one those two support.
+//! *kind*, and every statement below is one those two support. The per-node
+//! view is the node table (`nodes.rs`), which joins by the ONNX node names
+//! the dispatches' locations carry instead.
 
 use crate::layout::LayoutRecord;
 use std::fmt;
@@ -71,6 +73,13 @@ pub struct PlacementAudit {
     pub node_placement_json: Option<String>,
     /// What `--quantize-ranges` quantized, one line per tap.
     pub quantize: QuantizeRecord,
+    /// Every ONNX node and the dispatches that run it (`nodes.rs`); one
+    /// table per shape-set body.
+    pub nodes: Vec<crate::nodes::NodeTable>,
+    /// The node table was drawn with each node's decisions and layout edges
+    /// (`rocket audit` through its front end): the text keeps only totals,
+    /// and the candidates, contractions and edges no node carries.
+    pub merged: bool,
 }
 
 impl PlacementAudit {
@@ -84,6 +93,8 @@ impl PlacementAudit {
             layout,
             placement,
             node_placement_json: None,
+            nodes: Vec::new(),
+            merged: false,
             quantize: QuantizeRecord::default(),
         }
     }
@@ -349,6 +360,10 @@ impl PlacementAudit {
             out.push_str(",\n");
             out.push_str(nodes);
         }
+        if !self.nodes.is_empty() {
+            out.push_str(",\n");
+            out.push_str(&crate::nodes::to_json(&self.nodes));
+        }
         if !self.quantize.is_empty() {
             out.push_str(",\n");
             out.push_str(&self.quantize.to_json());
@@ -378,6 +393,20 @@ pub(crate) fn json_string(value: &str) -> String {
 impl fmt::Display for PlacementAudit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let r = self.reconciliation();
+        // What the node table already shows, when it was drawn with it.
+        let shown = self.merged.then(|| crate::nodes::attributed(&self.nodes));
+        let listed = |set: fn(&crate::nodes::Attributed) -> &std::collections::HashSet<usize>,
+                      i: usize| {
+            shown.as_ref().is_none_or(|a| !set(a).contains(&i))
+        };
+        let candidate = |i| listed(|a| &a.candidates, i);
+        let uncovered_listed = |i| listed(|a| &a.uncovered, i);
+        let edge_listed = |i| listed(|a| &a.edges, i);
+        let in_table = if self.merged {
+            "; each is on its node's row in the table above"
+        } else {
+            ""
+        };
         if !self.quantize.is_empty() {
             write!(f, "{}", self.quantize)?;
         }
@@ -394,7 +423,7 @@ impl fmt::Display for PlacementAudit {
                     f,
                     "Placement decisions ({} candidate(s) at selection time, in {} functions: a \
                      shape set's bodies share every location, so each candidate is listed \
-                     under its own):",
+                     under its own{in_table}):",
                     r.candidates,
                     functions.len()
                 )?;
@@ -411,17 +440,29 @@ impl fmt::Display for PlacementAudit {
                         own.count_of("deferred"),
                         own.hardware_jobs(),
                     )?;
-                    for decision in &own.decisions {
+                    for (_, decision) in self
+                        .decisions
+                        .decisions
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, d)| d.function == *function && candidate(*i))
+                    {
                         write!(f, "{decision}")?;
                     }
                 }
             } else {
                 writeln!(
                     f,
-                    "Placement decisions ({} candidate(s) at selection time):",
+                    "Placement decisions ({} candidate(s) at selection time{in_table}):",
                     r.candidates
                 )?;
-                for decision in &self.decisions.decisions {
+                for (_, decision) in self
+                    .decisions
+                    .decisions
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| candidate(*i))
+                {
                     write!(f, "{decision}")?;
                 }
             }
@@ -450,11 +491,17 @@ impl fmt::Display for PlacementAudit {
             writeln!(
                 f,
                 "Contraction-shaped ops that are not candidates ({}): no matcher reads their op \
-                 kind, so the planner was never asked and they run on the CPU:",
+                 kind, so the planner was never asked and they run on the CPU{in_table}:",
                 r.uncovered
             )?;
             let several = self.decisions.functions().len() > 1;
-            for uncovered in &self.decisions.uncovered {
+            for (_, uncovered) in self
+                .decisions
+                .uncovered
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| uncovered_listed(*i))
+            {
                 if several {
                     writeln!(f, "  @{}:", uncovered.function)?;
                 }
@@ -462,7 +509,11 @@ impl fmt::Display for PlacementAudit {
             }
         }
         writeln!(f)?;
-        write!(f, "{}", self.placement)?;
+        if self.merged {
+            write!(f, "{}", self.placement.counts())?;
+        } else {
+            write!(f, "{}", self.placement)?;
+        }
         writeln!(f)?;
         writeln!(f, "Reconciliation:")?;
         let deferred = self.decisions.count_of("deferred");
@@ -543,20 +594,28 @@ impl fmt::Display for PlacementAudit {
                 // body's edges are listed under it, the way its candidates are.
                 writeln!(
                     f,
-                    "Layout ({}, in {} functions):",
+                    "Layout ({}, in {} functions{in_table}):",
                     summary(&self.layout),
                     functions.len()
                 )?;
                 for function in functions {
                     let own = self.layout.of_function(function);
                     writeln!(f, "  @{function}: {}", summary(&own))?;
-                    for edge in own.npu_edges() {
+                    for (_, edge) in self.layout.edges.iter().enumerate().filter(|(i, e)| {
+                        e.function == *function && e.npu_to_npu() && edge_listed(*i)
+                    }) {
                         write!(f, "  {edge}")?;
                     }
                 }
             } else {
-                writeln!(f, "Layout ({}):", summary(&self.layout))?;
-                for edge in self.layout.npu_edges() {
+                writeln!(f, "Layout ({}{in_table}):", summary(&self.layout))?;
+                for (_, edge) in self
+                    .layout
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, e)| e.npu_to_npu() && edge_listed(*i))
+                {
                     write!(f, "{edge}")?;
                 }
             }
@@ -665,6 +724,48 @@ mod tests {
         assert_eq!(r.unclaimed(), 0);
         assert_eq!(r.beyond_candidates(), 0);
         assert_eq!(r.contraction_cpu_dispatches, 1);
+    }
+
+    /// Drawn with the node table, the audit leaves out what a row carries --
+    /// here the tiled candidate -- and keeps the rest and every total.
+    #[test]
+    fn a_merged_audit_lists_only_what_no_node_carries() {
+        let mut audit = audit();
+        audit.nodes = vec![crate::nodes::NodeTable {
+            body: None,
+            fallback: "cpu".to_string(),
+            rows: vec![crate::nodes::Row {
+                name: "/stem/Conv".to_string(),
+                op_type: "Conv".to_string(),
+                ran_on: crate::sections::Effective {
+                    device: crate::sections::RanOn::Npu,
+                    folded: false,
+                    guessed: false,
+                },
+                constant: false,
+                sites: vec![],
+                decisions: vec![crate::nodes::NodeDecision {
+                    candidate: Some(0),
+                    uncovered: None,
+                    lines: vec![],
+                }],
+                layout: vec![],
+            }],
+            unattributed: vec![],
+        }];
+        audit.merged = true;
+        let text = audit.to_string();
+        assert!(!text.contains("-> Rocket, tiled into 6"), "{text}");
+        assert!(text.contains("-> CPU [invalid_shape] [fp16]"), "{text}");
+        assert!(
+            text.contains("each is on its node's row in the table above"),
+            "{text}"
+        );
+        assert!(text.contains("dispatch site(s) -> rocket\n"), "{text}");
+        assert!(
+            !text.contains(" dispatch site(s))\n"),
+            "no executable list: {text}"
+        );
     }
 
     #[test]

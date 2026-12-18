@@ -122,6 +122,10 @@ pub struct Dispatch {
     pub device: String,
     /// The export it calls (`@name`).
     pub entry_point: String,
+    /// The executable that export is in, without the `@`. A Rocket export's
+    /// name is the same for every matched shape; the executable says which
+    /// kernel variant (epilogue, stride, packed weights) it runs.
+    pub executable: String,
     /// The ONNX node names in its location.
     pub nodes: Vec<String>,
     /// The ONNX node names in its outlined body's op locations, for a
@@ -234,17 +238,26 @@ pub fn read_dispatches(api: &MlirApi, module: MlirOperation) -> Vec<Dispatch> {
                 let entry = unsafe {
                     (api.mlirOperationGetAttributeByName)(op, MlirStringRef::new("entry_points"))
                 };
-                let entry_point = if entry.is_null() {
-                    "?".to_string()
+                let (executable, entry_point) = if entry.is_null() {
+                    (String::new(), "?".to_string())
                 } else {
                     // `[@executable::@export]`: the export alone names it.
                     let printed = print_attribute(api, entry);
                     let inner = printed.trim_matches(|c| c == '[' || c == ']');
-                    inner.rsplit("::").next().unwrap_or(inner).to_string()
+                    let executable = inner
+                        .split("::")
+                        .next()
+                        .unwrap_or_default()
+                        .trim_start_matches('@')
+                        .trim_matches('"')
+                        .to_string();
+                    let export = inner.rsplit("::").next().unwrap_or(inner).to_string();
+                    (executable, export)
                 };
                 let mut dispatch = Dispatch {
                     device,
                     entry_point,
+                    executable,
                     nodes: Vec::new(),
                     body_nodes: Vec::new(),
                     positions: Vec::new(),
@@ -445,6 +458,10 @@ pub struct Outcome {
     /// The dispatches it was read from: the body's own, plus those outside
     /// every body (an initializer's).
     pub dispatches: Vec<Dispatch>,
+    /// Where each of `dispatches` runs, in the same order.
+    pub dispatch_ran_on: Vec<RanOn>,
+    /// Per node: computed from constants alone and folded at compile time.
+    pub constant: Vec<bool>,
 }
 
 impl Outcome {
@@ -468,7 +485,7 @@ impl Outcome {
     }
 }
 
-fn in_body(function: &str, body: &str) -> bool {
+pub(crate) fn in_body(function: &str, body: &str) -> bool {
     function
         .strip_prefix(body)
         .is_some_and(|rest| rest.is_empty() || rest == "$async")
@@ -582,6 +599,17 @@ pub fn outcome(graph: &Graph, dispatches: &[Dispatch], devices: &Devices) -> Out
                 .unwrap_or(RanOn::Folded)
         })
         .collect();
+    // A node computed from constants alone (a Cast of a Clip's bound, say)
+    // was folded at compile time: it runs nowhere, so it says nothing about
+    // where its consumers ran.
+    let mut constant = vec![false; graph.nodes.len()];
+    for (i, node) in graph.nodes.iter().enumerate() {
+        constant[i] = own[i] == RanOn::Folded
+            && node.operands.iter().all(|o| match o {
+                crate::placement::Source::Node(p, _) => constant[*p],
+                crate::placement::Source::Input(_) => false,
+            });
+    }
     // Program order is topological: a forward pass settles every folded node
     // with a placed producer, a backward one the rest from their consumers.
     let mut device = own.clone();
@@ -593,8 +621,8 @@ pub fn outcome(graph: &Graph, dispatches: &[Dispatch], devices: &Devices) -> Out
             .operands
             .iter()
             .filter_map(|o| match o {
-                crate::placement::Source::Node(p, _) => Some(device[*p]),
-                crate::placement::Source::Input(_) => None,
+                crate::placement::Source::Node(p, _) if !constant[*p] => Some(device[*p]),
+                _ => None,
             })
             .collect();
         if let Some(&first) = producers.first()
@@ -672,6 +700,8 @@ pub fn outcome(graph: &Graph, dispatches: &[Dispatch], devices: &Devices) -> Out
         boundaries,
         body: None,
         dispatches: dispatches.to_vec(),
+        dispatch_ran_on: dispatches.iter().map(|d| devices.ran_on(d)).collect(),
+        constant,
     }
 }
 
@@ -1030,6 +1060,7 @@ mod tests {
         Dispatch {
             device: device.to_string(),
             entry_point: entry.to_string(),
+            executable: String::new(),
             nodes: nodes.iter().map(|n| n.to_string()).collect(),
             body_nodes: vec![],
             positions: vec![],

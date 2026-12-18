@@ -355,6 +355,7 @@ mod tests {
         let named = Dispatch {
             device: "cpu_device".to_string(),
             entry_point: "@main$async_dispatch_3_softmax_10xf32".to_string(),
+            executable: String::new(),
             nodes: vec!["/head/Softmax".to_string()],
             body_nodes: vec![],
             positions: vec![],
@@ -363,6 +364,7 @@ mod tests {
         let bare = Dispatch {
             device: "cpu_device".to_string(),
             entry_point: "@d".to_string(),
+            executable: String::new(),
             nodes: vec![],
             body_nodes: vec![],
             positions: vec![],

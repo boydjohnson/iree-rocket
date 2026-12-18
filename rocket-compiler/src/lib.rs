@@ -17,6 +17,7 @@ mod decisions;
 mod devices;
 mod identity;
 mod layout;
+mod nodes;
 mod numerics;
 pub mod options;
 mod ort_bindings;
@@ -33,6 +34,7 @@ use std::{
     env,
     error::Error,
     fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -52,7 +54,20 @@ pub fn compile(args: &CompileArgs) -> Result<(), String> {
 /// Compiles as [`compile`] would, without writing a `.vmfb`, and prints
 /// where each convolution and matmul ran, and why.
 pub fn audit(args: &AuditArgs) -> Result<(), String> {
-    run_audit(args).map_err(|err| err.to_string())
+    run_audit(args, None).map_err(|err| err.to_string())
+}
+
+/// What [`audit_with_nodes`] hands the node table to: a JSON object with
+/// `nodes` and `unattributed_dispatches`, the same members `--report-json`
+/// writes. An error ends the audit.
+pub type NodesHook<'a> = &'a mut dyn FnMut(&str) -> Result<(), String>;
+
+/// [`audit`], handing the node table to `nodes` to show at the point where
+/// [`audit`] prints its own rendering: before the rest of the report, and
+/// even when a `--strict-*` check then fails the audit. Rust's stdout is
+/// flushed first, so a hook that prints lands in order.
+pub fn audit_with_nodes(args: &AuditArgs, nodes: NodesHook<'_>) -> Result<(), String> {
+    run_audit(args, Some(nodes)).map_err(|err| err.to_string())
 }
 
 /// Calibrates a float import for int8 with onnxruntime, writing a
@@ -1299,7 +1314,17 @@ fn run_compile(args: &options::CompileArgs) -> Result<(), Box<dyn Error>> {
         if common.no_offload {
             assert_nothing_offloaded(&placement)?;
         }
+        let tables = nodes::build(
+            &graphs,
+            &outcomes,
+            &placement,
+            nodes::Records {
+                decisions: &record,
+                layout: &layout,
+            },
+        );
         let mut audit = audit::PlacementAudit::new(record, layout, placement);
+        audit.nodes = tables;
         audit.quantize = quantized;
         audit.quantize.calibration = calibration_summary;
         deliver_audit(common, &audit)?;
@@ -1315,7 +1340,10 @@ fn run_compile(args: &options::CompileArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run_audit(args: &options::AuditArgs) -> Result<(), Box<dyn Error>> {
+fn run_audit(
+    args: &options::AuditArgs,
+    nodes_hook: Option<NodesHook<'_>>,
+) -> Result<(), Box<dyn Error>> {
     let mut resolved = devices::resolve(&args.common)?;
     check_offload_flags(&resolved.common)?;
     check_quantize_flags(&resolved.common)?;
@@ -1413,6 +1441,15 @@ fn run_audit(args: &options::AuditArgs) -> Result<(), Box<dyn Error>> {
         &record,
     );
     let quantized_nodes = quantized.nodes.clone();
+    let tables = nodes::build(
+        &graphs,
+        &outcomes,
+        &placement,
+        nodes::Records {
+            decisions: &record,
+            layout: &layout,
+        },
+    );
     let mut audit = audit::PlacementAudit::new(record, layout, placement);
     audit.quantize = quantized;
     audit.quantize.calibration = calibration_summary;
@@ -1423,6 +1460,18 @@ fn run_audit(args: &options::AuditArgs) -> Result<(), Box<dyn Error>> {
         }
         audit.node_placement_json = Some(resolution.to_json(graph, &outcomes, &quantized_nodes));
     }
+    match nodes_hook {
+        Some(hook) => {
+            io::stdout().flush()?;
+            hook(&format!("{{\n{}\n}}\n", nodes::to_json(&tables)))?;
+            // The front end drew each node's decisions and layout edges into
+            // its table; the sections below keep only their totals and what
+            // no node carries.
+            audit.merged = true;
+        }
+        None => print!("{}", nodes::render(&tables)),
+    }
+    audit.nodes = tables;
     print!("{audit}");
     refuse_unplaced(&dispatches, &resolved)?;
     if let Some(Err(problems)) = checked {

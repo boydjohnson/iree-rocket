@@ -25,7 +25,8 @@ use std::{
 /// handful of fixed executable names (`rocket_dynamic_executable`,
 /// `rocket_dynamic_depthwise_executable`, their stride and int8 variants)
 /// across every matched shape, so there is no comparable per-op naming
-/// signal for Rocket-routed ops.
+/// signal for Rocket-routed ops in the executable names. (Their locations do
+/// carry one: the node table, `nodes.rs`, reads it off the dispatches.)
 ///
 /// That is exactly why `dispatches` is counted separately. An executable
 /// count alone badly misreports Rocket placement in both directions: the
@@ -39,6 +40,10 @@ pub struct PlacementExecutable {
     pub name: String,
     pub exports: Vec<String>,
     pub dispatches: usize,
+    /// The IREE microkernels its code calls (`iree_uk_mmt4d`), in first-call
+    /// order. Empty for a Rocket executable, and for CPU code IREE generated
+    /// whole.
+    pub ukernels: Vec<String>,
 }
 
 #[derive(Default)]
@@ -94,6 +99,7 @@ impl PlacementReport {
                     name,
                     exports: Vec::new(),
                     dispatches: 0,
+                    ukernels: Vec::new(),
                 });
                 current = Some(is_rocket);
             } else if trimmed.starts_with("hal.executable.variant ") {
@@ -101,6 +107,14 @@ impl PlacementReport {
                     && let Some(backend) = variant_backend(trimmed)
                 {
                     report.cpu_backends.insert(backend.to_string());
+                }
+            } else if current == Some(false)
+                && let Some(ukernel) = ukernel_call(trimmed)
+            {
+                if let Some(exec) = report.cpu_executables.last_mut()
+                    && !exec.ukernels.iter().any(|u| u == ukernel)
+                {
+                    exec.ukernels.push(ukernel.to_string());
                 }
             } else if trimmed.starts_with("hal.executable.export ")
                 && let (Some(is_rocket), Some(name)) = (current, extract_symbol_name(line))
@@ -125,6 +139,16 @@ impl PlacementReport {
         }
 
         report
+    }
+
+    /// The microkernels a CPU executable calls, by its name; empty for any
+    /// other executable.
+    pub fn ukernels_of(&self, executable: &str) -> &[String] {
+        self.cpu_executables
+            .iter()
+            .find(|e| e.name == executable)
+            .map(|e| e.ukernels.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn rocket_dispatches(&self) -> usize {
@@ -193,6 +217,18 @@ impl PlacementExecutable {
     pub fn is_contraction(&self) -> bool {
         self.kinds().iter().any(|kind| is_contraction_kind(kind))
     }
+}
+
+/// The microkernel a `llvm.call @iree_uk_mmt4d(...)` line calls (or a
+/// `func.call`, before LLVM lowering): IREE's hand-written CPU kernels, as
+/// against code it generated for the dispatch.
+fn ukernel_call(line: &str) -> Option<&str> {
+    let at = line.find("call @iree_uk_")?;
+    let name = &line[at + "call @".len()..];
+    let end = name
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(name.len());
+    Some(&name[..end])
 }
 
 /// Pulls the executable symbol out of a
@@ -298,6 +334,24 @@ fn is_contraction_kind(kind: &str) -> bool {
         kind,
         "conv" | "conv_2d" | "depthwise_conv" | "matmul" | "matmul_like" | "batch_matmul"
     )
+}
+
+impl PlacementReport {
+    /// The report without its executable lists: each bucket's executable and
+    /// dispatch-site counts, for an audit whose node table names every
+    /// dispatch.
+    pub fn counts(&self) -> String {
+        format!(
+            "Placement report (every dispatch is on its node's row in the table above):\n  \
+             {} executable(s), {} dispatch site(s) -> rocket\n  \
+             {} executable(s), {} dispatch site(s) -> {}\n",
+            self.rocket_executables.len(),
+            self.rocket_dispatches(),
+            self.cpu_executables.len(),
+            self.cpu_dispatches(),
+            self.cpu_label()
+        )
+    }
 }
 
 impl fmt::Display for PlacementReport {
@@ -418,6 +472,38 @@ mod tests {
         assert_eq!(
             report.rocket_executables[0].exports,
             vec!["rocket_dynamic_conv2d"]
+        );
+    }
+
+    /// A CPU executable's microkernels are the calls in its code, once
+    /// each; the declaration is not a call.
+    #[test]
+    fn ukernel_calls_are_read_per_cpu_executable() {
+        let ir = r#"
+  hal.executable private @main_graph$async_dispatch_3 attributes {rocket.final = "cpu"} {
+    hal.executable.variant public @embedded_elf_arm_64 target(<"llvm-cpu", "embedded-elf-arm_64">) {
+      hal.executable.export public @main_graph$async_dispatch_3_mmt4d_1x4x8x16_f32 ordinal(0) layout(#layout)
+      builtin.module {
+        llvm.func @iree_uk_mmt4d(!llvm.ptr, i64) -> i32 attributes {hal.import.bitcode = true}
+        llvm.func @main_graph$async_dispatch_3_mmt4d_1x4x8x16_f32() {
+          %1 = llvm.call @iree_uk_mmt4d(%a, %b) : (!llvm.ptr, i64) -> i32
+          %2 = llvm.call @iree_uk_mmt4d(%a, %b) : (!llvm.ptr, i64) -> i32
+          %3 = llvm.call @iree_uk_pack(%a, %b) : (!llvm.ptr, i64) -> i32
+        }
+      }
+    }
+  }
+"#;
+        let report = PlacementReport::scan(&format!("{IR}{ir}"));
+        assert_eq!(
+            report.ukernels_of("main_graph$async_dispatch_3"),
+            ["iree_uk_mmt4d", "iree_uk_pack"]
+        );
+        assert!(report.ukernels_of("main_graph$async_dispatch_7").is_empty());
+        assert!(
+            report
+                .ukernels_of("rocket_dynamic_int8_executable")
+                .is_empty()
         );
     }
 

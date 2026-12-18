@@ -64,6 +64,9 @@ test -s cpu.vmfb
 grep -q 'site-packages/rocket_compiler/_native/.*rocket_conv2d_transform_spec.mlir' \
   no-offload.log || { echo "smoke: --no-offload did not use the packaged spec" >&2; exit 1; }
 logged audit.log rocket audit model.mlir
+# The node table is drawn by the wheel's tabulate dependency, not the
+# compiler's plain-text fallback.
+grep -q '^| Node ' audit.log || { echo "smoke: the audit drew no node table grid" >&2; exit 1; }
 # The model after an option that takes a value, and an option the compiler
 # does not have: the first must compile, the second be refused by name.
 logged order.log rocket compile --output order.vmfb --no-offload model.mlir
