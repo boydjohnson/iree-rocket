@@ -73,6 +73,9 @@ Signed-off-by: gregordinary <33880035+gregordinary@users.noreply.github.com>
 [Boyd Johnson: carried to Armbian 7.3.6-edge-rockchip64, 2026-11-27.
  The hunks are unchanged and apply to 7.3.5 and 7.3.6 alike; only the
  index line moved, since it is now taken on top of 0001.]
+
+[Boyd Johnson: applies unchanged to Armbian 7.3.8-edge-rockchip64,
+ 2026-12-18, on top of 0006.]
 ---
  drivers/accel/rocket/rocket_job.c | 20 +++++++++++++++++---
  1 file changed, 17 insertions(+), 3 deletions(-)
