@@ -1460,7 +1460,10 @@ fn run_audit(
         }
         audit.node_placement_json = Some(resolution.to_json(graph, &outcomes, &quantized_nodes));
     }
-    match nodes_hook {
+    // No table without node names (MLIR written by hand, or imported by a
+    // tool that drops them): then the sections stay whole.
+    let named = tables.iter().any(|t| !t.rows.is_empty());
+    match nodes_hook.filter(|_| named) {
         Some(hook) => {
             io::stdout().flush()?;
             hook(&format!("{{\n{}\n}}\n", nodes::to_json(&tables)))?;
