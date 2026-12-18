@@ -19,13 +19,18 @@ this checkout, unless `--extension` names one already built. It is the
 rocket-compiler library, so build it from the commit the compiler library
 was built from, as the nightly job does.
 
-Staged into pip/src/rocket_compiler/ (all untracked, replaced on every run):
+Staged into pip/src/rocket_compiler/ for the build, and removed again once
+it is done, failed or not (`unstage`):
 
     _compiler.abi3.so                the extension module
     _native/bin/iree-lld             the tarball layout, which the extension
     _native/lib/libIREECompiler.so   resolves (`rocket_compiler::
     _native/share/rocket/<spec>      set_package_dir`, PACKAGED_*)
     _version.py
+
+plus pip/LICENSE and pip/LLVM-exception.txt. Left behind, the staged
+extension would shadow the checkout's own cargo build: `tools/rocket`
+imports `rocket_compiler._compiler` before it looks in target/.
 
 Then checks, before building anything:
 
@@ -271,6 +276,14 @@ def stage(inputs: Inputs, version: str, strip: bool) -> None:
         f'# Written by tools/build_wheel.py.\n__version__ = "{version}"\n')
 
 
+def unstage() -> None:
+    """Removes what `stage` put into the source tree."""
+    shutil.rmtree(PACKAGE / "_native", ignore_errors=True)
+    for path in (PACKAGE / "_compiler.abi3.so", PACKAGE / "_version.py",
+                 PIP / "LICENSE", PIP / "LLVM-exception.txt"):
+        path.unlink(missing_ok=True)
+
+
 def build(platform: str, out: Path) -> Path:
     out.mkdir(parents=True, exist_ok=True)
     before = set(out.glob("*.whl"))
@@ -318,9 +331,13 @@ def main() -> None:
         platform = platform_tag([inputs.extension, inputs.lld, inputs.lib])
         pin = check_iree_pin(inputs, iree_src, args.require_pin_check)
         version = args.version or f"{cargo_version()}.dev{inputs.built:%Y%m%d}"
-        stage(inputs, version, strip=not args.no_strip)
-    print(f"build_wheel: rocket-compiler {version}, {platform}, iree-base-compiler=={pin}")
-    wheel = build(platform, args.out.resolve())
+        try:
+            stage(inputs, version, strip=not args.no_strip)
+            print(f"build_wheel: rocket-compiler {version}, {platform}, "
+                  f"iree-base-compiler=={pin}")
+            wheel = build(platform, args.out.resolve())
+        finally:
+            unstage()
     size = wheel.stat().st_size
     print(f"build_wheel: {wheel} ({size / 2**20:.1f} MiB)")
     if size > PYPI_FILE_LIMIT:

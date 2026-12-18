@@ -64,9 +64,6 @@ test -s cpu.vmfb
 grep -q 'site-packages/rocket_compiler/_native/.*rocket_conv2d_transform_spec.mlir' \
   no-offload.log || { echo "smoke: --no-offload did not use the packaged spec" >&2; exit 1; }
 logged audit.log rocket audit model.mlir
-# The node table is drawn by the wheel's tabulate dependency, not the
-# compiler's plain-text fallback.
-grep -q '^| Node ' audit.log || { echo "smoke: the audit drew no node table grid" >&2; exit 1; }
 # The model after an option that takes a value, and an option the compiler
 # does not have: the first must compile, the second be refused by name.
 logged order.log rocket compile --output order.vmfb --no-offload model.mlir
@@ -111,6 +108,11 @@ test -s out/tiny.oracle.npy
 logged tiny-mlir.log rocket compile out/tiny.mlir --output tiny-mlir.vmfb --strict-offload
 cmp tiny.vmfb tiny-mlir.vmfb \
   || { echo "smoke: compiling the .onnx and its import gave different modules" >&2; exit 1; }
+# The node table needs the ONNX node names an import carries, and is drawn
+# by the wheel's tabulate dependency, not the compiler's plain-text fallback.
+logged tiny-audit.log rocket audit out/tiny.mlir
+grep -q '^| conv0 ' tiny-audit.log \
+  || { cat tiny-audit.log; echo "smoke: the audit drew no node table grid" >&2; exit 1; }
 
 echo "== int8: compile --data-type int8 --calibration-file"
 logged prepare.log rocket prepare --input tiny.onnx --output q/tiny.prepared.onnx \
