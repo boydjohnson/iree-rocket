@@ -96,6 +96,7 @@ set(_ROCKET_SRCS
   "RocketDeferSoftmaxNormalizationPass.cpp"
   "RocketFoldConvPadPass.cpp"
   "RocketFoldNeutralInitPass.cpp"
+  "RocketKeepConstDispatchesAtRuntimePass.cpp"
   "RocketFuseConvRelu6Pass.cpp"
   "RocketFuseInt8RequantEpiloguePass.cpp"
   "RocketFuseInt8QdqPass.cpp"
@@ -136,6 +137,8 @@ set(_ROCKET_DEPS
   iree::compiler::Dialect::HAL::Target
   iree::compiler::Dialect::LinalgExt::IR
   iree::compiler::Dialect::Stream::IR
+  iree::compiler::Dialect::Util::Analysis::Constant
+  iree::compiler::Dialect::Util::IR
   iree::compiler::Dialect::TensorExt::IR
   iree::compiler::PluginAPI
   iree::compiler::Utils
