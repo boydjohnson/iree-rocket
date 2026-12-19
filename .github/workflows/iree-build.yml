@@ -632,7 +632,14 @@ jobs:
           cargo test --workspace --release \
             --target aarch64-unknown-linux-gnu --no-run \
             --message-format=json > cargo-tests.json
-          jq -r 'select(.reason == "compiler-artifact" and .target.test == true and .executable != null) | .executable' \
+          # rocket-compiler's tests (and rocket-compiler-py's) stay out of the
+          # board archive: the compiler is a host tool whose tests run in
+          # ci.yml, and seven of them read the transform spec at this
+          # runner's checkout path (env!("CARGO_MANIFEST_DIR")), which does
+          # not exist on the board. They are still cross-compiled here.
+          jq -r 'select(.reason == "compiler-artifact" and .target.test == true and .executable != null)
+                 | select(.manifest_path | test("/rocket-compiler(-py)?/Cargo\\.toml$") | not)
+                 | .executable' \
             cargo-tests.json > rust-test-binaries.txt
           echo "Built $(wc -l < rust-test-binaries.txt) test binaries:"
           cat rust-test-binaries.txt
@@ -698,20 +705,36 @@ jobs:
           # Rust test binaries (aarch64 / RK3588)
 
           `cargo test --workspace --release --target aarch64-unknown-linux-gnu
-          --no-run` output for `rocket-schema`, `iree-rocket-hal` and
-          `rocket-hal-driver`. Each file in `bin/` is a standalone libtest
-          binary; the filename suffix is cargo's build hash.
+          --no-run` output for the board-side crates (`rocket-core`,
+          `rocket-plan-ffi`, `rocket-schema`, `iree-rocket-hal`,
+          `rocket-hal-driver`). Each file in `bin/` is a standalone libtest
+          binary; the filename suffix is cargo's build hash. The host
+          compiler's tests (`rocket-compiler`, `rocket-compiler-py`) are left
+          out: they run in CI, and some read files from the build checkout.
 
           The hardware tests -- the ones that actually touch
           `/dev/accel/accel0` -- are all `#[ignore]`d, so a plain run only
-          covers the host-safe unit tests. On the board, run both:
+          covers the host-safe unit tests. Run hardware tests one at a time
+          (`--test-threads=1`): they share the one NPU. On the board, run
+          both:
 
           ```sh
           for t in bin/*; do
             echo "== $t"
-            "./$t"            || echo "FAILED: $t"
-            "./$t" --ignored  || echo "FAILED (hardware): $t"
+            "./$t"                               || echo "FAILED: $t"
+            "./$t" --ignored --test-threads=1    || echo "FAILED (hardware): $t"
           done
+          ```
+
+          One probe is opt-in: `depthwise_7x7_int8_accumulator_convnext`
+          (in `depthwise_7x7_int8_probe_hw-*`) is a known hardware fault that
+          wedges the NPU until a reboot (an rk_iommu stall storm, after which
+          every later hardware test fails). Under `--ignored` alone it prints
+          why and passes. To run it on purpose, last and expecting to reboot:
+
+          ```sh
+          ROCKET_RUN_WEDGING_PROBES=1 ./bin/depthwise_7x7_int8_probe_hw-* \
+            --ignored --test-threads=1 --nocapture depthwise_7x7_int8_accumulator_convnext
           ```
           EOF
           tar -C dist -czf rocket-rust-tests-aarch64.tar.gz rocket-rust-tests-aarch64
