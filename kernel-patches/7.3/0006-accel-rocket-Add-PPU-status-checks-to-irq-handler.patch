@@ -7,6 +7,9 @@ Subject: [PATCH 6/7] accel/rocket: Add PPU status checks to irq handler
  and the RK3576 series, 2026-11-27. Unchanged in substance: the submit
  hunk's trailing context is the task_con_16bit TASK_CON branch on this
  base. Original: patch 1 of a local series on drm-misc-next.]
+
+[Boyd Johnson: applies unchanged to Armbian 7.3.8-edge-rockchip64,
+ 2026-12-18, where Armbian already carries 0001-0005.]
 ---
  drivers/accel/rocket/rocket_job.c | 8 +++++---
  1 file changed, 5 insertions(+), 3 deletions(-)
