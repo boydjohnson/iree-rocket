@@ -19,7 +19,15 @@
 //! into the input as zeros), so what passes here is what the compiled module
 //! would submit.
 //!
-//!     ./depthwise_7x7_int8_probe_hw-<hash> --ignored --nocapture --test-threads=1
+//!     ROCKET_RUN_WEDGING_PROBES=1 \
+//!       ./depthwise_7x7_int8_probe_hw-<hash> --ignored --nocapture --test-threads=1
+//!
+//! The accumulator test only runs with `ROCKET_RUN_WEDGING_PROBES=1`; without
+//! it, it prints why and passes. It is a known hardware fault, not a
+//! regression check: on 2026-12-18 a nightly board run of it wedged the NPU
+//! (an rk_iommu stall storm) and every hardware test after it failed until a
+//! reboot. A plain `--ignored` loop over the nightly's test binaries must not
+//! be able to do that. The requant test needs no opt-in.
 //!
 //! `ROCKET_DW_STAGE=stage1..4` runs one stage per process and
 //! `ROCKET_DW_KERNEL=3|5` another kernel; run `conv_depthwise_requant_hw` as
@@ -88,6 +96,10 @@ use iree_rocket_hal::rocket::{
 const DEVICE_PATH: &str = "/dev/accel/accel0";
 const PAGE_BYTES: usize = 4096;
 const SENTINEL: u8 = 0xa5;
+
+/// Opt-in for hardware tests that are known to leave the NPU wedged until a
+/// reboot. `--ignored` alone runs every other hardware test.
+const WEDGING_PROBES_ENV: &str = "ROCKET_RUN_WEDGING_PROBES";
 
 /// ConvNeXt-T's depthwise stages: the padded input side (56+6, 28+6, 14+6,
 /// 7+6) and the channel count.
@@ -536,6 +548,15 @@ fn probe(form: Form, name: &str) {
 #[test]
 #[ignore = "needs /dev/accel/accel0 -- cross-compile for aarch64 and run on the RK3588 board"]
 fn depthwise_7x7_int8_accumulator_convnext() {
+    // Known to wedge the NPU until a reboot (see the module doc), so
+    // `--ignored` alone is not enough: the caller has to ask for it.
+    if std::env::var_os(WEDGING_PROBES_ENV).is_none_or(|v| v != "1") {
+        eprintln!(
+            "skipped: the int8 accumulator form above 3x3 can wedge the NPU until a \
+             reboot; set {WEDGING_PROBES_ENV}=1 to run it"
+        );
+        return;
+    }
     probe(Form::Accumulator, "accumulator");
 }
 

@@ -111,10 +111,12 @@ Two of the nightly's artifacts exist for this, and both run on the board with
 no host involvement:
 
 ```sh
-# The crates' own tests, including the hardware ones (all #[ignore]d by default).
+# The crates' own tests, including the hardware ones (all #[ignore]d by
+# default; one at a time, they share the NPU). The 7x7 int8 accumulator probe,
+# which wedges the NPU until a reboot, skips unless ROCKET_RUN_WEDGING_PROBES=1.
 for t in rocket-rust-tests-aarch64/bin/*; do
   "./$t" || echo "FAILED: $t"
-  "./$t" --ignored || echo "FAILED (hardware): $t"
+  "./$t" --ignored --test-threads=1 || echo "FAILED (hardware): $t"
 done
 
 # IREE's HAL CTS against the real rocket driver.
