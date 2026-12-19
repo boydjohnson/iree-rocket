@@ -1,4 +1,4 @@
-# Kernel patches, 7.3 series — Armbian `7.3.6-edge-rockchip64`
+# Kernel patches, 7.3 series — Armbian `7.3.8-edge-rockchip64`
 
 This directory is the 7.3 series this project tracks; see
 [`../README.md`](../README.md) for the layout. It holds the **patch set
@@ -8,9 +8,25 @@ on it, with the NPU at 1 GHz. `0008` was added afterwards, on 2026-12-02. It
 changes nothing for a buffer under 2 GiB, which is every buffer the release
 allocated.
 
-The board needs all of it: eight patches to the `rocket` module, a
-devicetree overlay with the NPU's operating points, and a udev rule that
-sets the devfreq governor. None of the patches is upstream. On a stock
+> ### Since 2026-12-18 the board runs Armbian 7.3.8
+>
+> Armbian's 7.3.8 kernel already carries the DVFS series: `0001` is in
+> upstream stable 7.3.8, Armbian applies `0002`-`0005` itself
+> (`rk3588-npu-dvfs-v2.patch`), and Armbian's base devicetree has the same
+> OPP table and NPU cooling map as the overlay. **On 7.3.8, apply only
+> `0006`-`0008`.** Armbian still lacks those three, so its stock module
+> watchdog-kills every pooling job. `0006` and `0007` apply unchanged.
+> `0008` is rebased, because upstream 7.3.8 moved the per-file IOMMU
+> domain into `struct rocket_vm`. The 7.3.6 version of `0008` is at tag
+> [`v0.1.0-rc5`](https://github.com/boydjohnson/iree-rocket/tree/v0.1.0-rc5/kernel-patches/7.3).
+> `0001`-`0005` stay here unchanged for Armbian 7.3.6, which does not
+> carry them. See *When Armbian bumps the kernel* for what changed.
+
+The board needs all of it: eight patches to the `rocket` module (on 7.3.8,
+the three the kernel lacks), a devicetree overlay with the NPU's operating
+points (on 7.3.8, Armbian's devicetree has them already), and a udev rule
+that sets the devfreq governor. Only `0001` has reached upstream, in
+7.3.8 stable. On a stock
 module the stack does not merely run slower: every pooling job is killed by
 the watchdog, so most models fail outright. If you are bringing up a board,
 read [`agent-docs/board-setup.md`](../../agent-docs/board-setup.md)
@@ -32,11 +48,11 @@ alongside this.
 
 | File | What it is | Without it |
 |---|---|---|
-| `0001`-`0005` | Igor Paunovic's DVFS series: stable core numbering, clock-rate restore, devfreq, and a devfreq cooling device | The NPU stays at its 200 MHz boot rate. Outputs are bit-identical at every clock; ResNet50 fp16 runs about 2x slower |
+| `0001`-`0005` | Igor Paunovic's DVFS series: stable core numbering, clock-rate restore, devfreq, and a devfreq cooling device. **Already in Armbian 7.3.8**; apply them only on 7.3.6 | The NPU stays at its 200 MHz boot rate. Outputs are bit-identical at every clock; ResNet50 fp16 runs about 2x slower |
 | `0006-…PPU-status-checks…` | Unconditional PPU completion (this project) | Armbian's module arms only the DPU interrupts, so **every pooling job is watchdog-killed at ~500 ms**. A single-tile pool still returns the right answer; a tiled one does not, because only its first task runs before the kill |
 | `0007-…reset-the-NPU-before-detaching…` | Reset before IOMMU detach (Greg Tomko) | A job timeout detaches the IOMMU group while the core is still mid-DMA, the `rk_iommu` stall handshake times out, and in-flight DMA can land in pages the kernel has already reused -- observed as page-table corruption in the submitting process after a burst of timeouts |
 | `0008-…Fix-BO-creation-failing-for-buffers-of-2-GiB…` | Buffers of 2 GiB and over (this project) | **Every buffer of 2 GiB or more fails with `ENOMEM`**, and the next buffer on that file descriptor fails with `EADDRINUSE`, whatever its size. A model whose NPU weights pack into one buffer that large, such as Gemma 4 E2B fp16 at 3.28 GiB, cannot load |
-| [`rocket-npu-dvfs.dts`](rocket-npu-dvfs.dts) | The OPP table (200 MHz to 1 GHz, nine OPPs, voltage coupled) and NPU passive cooling, as an Armbian user overlay | The driver registers no devfreq and the NPU stays at 200 MHz |
+| [`rocket-npu-dvfs.dts`](rocket-npu-dvfs.dts) | The OPP table (200 MHz to 1 GHz, nine OPPs, voltage coupled) and NPU passive cooling, as an Armbian user overlay. Armbian 7.3.8's own devicetree carries the same values, so there the overlay restates them; the board still loads it | The driver registers no devfreq and the NPU stays at 200 MHz |
 | [`70-rocket-npu-devfreq.rules`](70-rocket-npu-devfreq.rules) | udev rule: the `performance` governor at boot | The driver's default `simple_ondemand` samples every 50 ms, too slowly for 10-50 ms inferences |
 | [`npu-freq`](npu-freq) | Root helper: pin or release the OPP, set the governor, read the CRU witness, `bench-setup` | The udev rule calls it; nothing else needs it |
 | [`opp-sweep.sh`](opp-sweep.sh), [`thermal-soak.sh`](thermal-soak.sh) | The measurement scripts behind the tables below | -- |
@@ -67,7 +83,7 @@ the base files came from `raw.githubusercontent.com/torvalds/linux/8ef59ee7…`.
 | `0005-…register-a-devfreq-cooling-device` | v2 10/11 | clean |
 | `0006-…PPU-status-checks…` | this project's PPU change (the old `0001`) | unchanged |
 | `0007-…reset-the-NPU-before-detaching…` | Greg Tomko's `088` | hand-merged: the reset path now also calls `rocket_devfreq_record_idle` |
-| `0008-…Fix-BO-creation-failing…` | this project, written against drm-misc-next `28f286b0df` | applies unchanged |
+| `0008-…Fix-BO-creation-failing…` | this project, written against drm-misc-next `28f286b0df` | applied unchanged to 7.3.6; rebased for 7.3.8, where the mapping call names `vm->domain` |
 
 **`0006`, PPU completion.** Two hunks, five lines: `rocket_job_hw_submit`
 unmasks and clears `PPU_0`/`PPU_1` alongside `DPU_0`/`DPU_1`, and
@@ -100,8 +116,8 @@ mapping succeeds, but the count goes negative and the ioctl returns
 removes the `drm_mm` node but leaves the IOMMU mapping in place. The next
 `CREATE_BO` on that file is given the same IOVA and fails with
 `-EADDRINUSE` (`size=-98`). The fix keeps the count in an `ssize_t`. The
-bug is present in Linux 7.1, Armbian 7.3.6 and drm-misc-next as of
-2026-12-01, and dates from the commit that added the driver, `658ebeac3351`.
+bug is present in Linux 7.1, Armbian 7.3.6 and 7.3.8, and drm-misc-next
+as of 2026-12-01, and dates from the commit that added the driver, `658ebeac3351`.
 
 The per-file NPU address space is still 4 GiB, because `rockchip-iommu` sets
 `aperture_end = DMA_BIT_MASK(32)`. A 2026-12-02 probe on the board called
@@ -122,12 +138,13 @@ compile with `--iree-flag=--iree-stream-resource-max-allocation-size=1073741824`
 
 ## Applying and building
 
-Against a stock Armbian `7.3.6-edge-rockchip64` kernel source tree, apply
-all eight with plain `git apply` from the kernel root, or `git apply -p4`
-inside `drivers/accel/rocket/`:
+Against a stock Armbian `7.3.8-edge-rockchip64` kernel source tree, apply
+`0006`-`0008` with plain `git apply` from the kernel root, or `git apply -p4`
+inside `drivers/accel/rocket/`. On 7.3.6, use `0*.patch` instead, all
+eight, with `0008` from tag `v0.1.0-rc5`:
 
 ```sh
-for p in /path/to/kernel-patches/7.3/0*.patch; do
+for p in /path/to/kernel-patches/7.3/000[678]-*.patch; do
   git apply --check "$p" && git apply "$p" || { echo "FAILED: $p"; break; }
 done
 ```
@@ -142,7 +159,8 @@ make -C /lib/modules/$(uname -r)/build M=$PWD W=1 modules
 ```
 
 The build is clean with `W=1`. The module has 61 FUNC symbols and no module
-parameters. Armbian's `7.3.6-edge-rockchip64` config already has
+parameters. For 7.3.8 the board passes `CONFIG_DRM_ACCEL_ROCKET=m` on the
+`make` line as well. Armbian's `7.3.6-edge-rockchip64` config already has
 `PM_DEVFREQ=y`, `DEVFREQ_GOV_SIMPLE_ONDEMAND=y`, `DEVFREQ_THERMAL=y` and
 `PM_OPP=y`. The `userspace` and `performance` governors are modules (`=m`).
 
@@ -221,11 +239,20 @@ Expect the governor `performance` and the CRU selector on the PVTPLL.
 
 ### The module on the board
 
-**Status (2026-12-02): `0001`-`0008` installed on the board
-(`updates/rocket.ko` sha256 `70ea31b4…`, overlay via
-`user_overlays=rocket-npu-dvfs`).** From 2026-11-30 to 2026-12-02 the board
-ran `0001`-`0007` (sha256 `e4b8f4d0…`). Every measurement below is on that
-build.
+**Status (2026-12-18): Armbian `7.3.8-edge-rockchip64` with `0006`-`0008`
+installed (`updates/rocket.ko` sha256 `637701a4…`, overlay still loaded via
+`user_overlays=rocket-npu-dvfs`).** The build is Armbian's 7.3.8 driver tree
+plus `0006`-`0008`. Compared with the stock module, only three functions
+change size (`rocket_ioctl_create_bo`, `rocket_job_cleanup`, `rocket_reset`),
+and the interrupt mask is `0xf00` instead of `0x300`. The 2026-12-18
+nightly's runtime tests pass on it: the HAL CTS and every hardware test.
+The exceptions are the 7x7 int8 depthwise accumulator probe, a known
+hardware fault that wedges the NPU until a reboot, and seven compiler unit
+tests that look for a file at its path on the CI runner.
+
+From 2026-12-02 to 2026-12-18 the board ran 7.3.6 with `0001`-`0008`
+(sha256 `70ea31b4…`). From 2026-11-30 to 2026-12-02 it ran `0001`-`0007`
+(sha256 `e4b8f4d0…`). Every measurement below is on that build.
 
 - devfreq comes up as `fdab0000.npu` with all nine OPPs, and the cooling device
   is `devfreq-fdab0000.npu`, bound to `npu-thermal`.
@@ -354,8 +381,12 @@ soak did not cover a hot enclosure or a CPU-heavy load running beside it
   **silent**: `clk_set_rate` reports success. Check the CRU, not
   `cur_freq`. 900 MHz hard-locked this board once, when the voltage was not
   coupled to the frequency. The OPP table now couples them.
-- Only Armbian 7.3.6 was checked. The old three-patch set also applied to
-  7.3.5; this set has not been tried there.
+- Only Armbian 7.3.6 and 7.3.8 were checked; 7.3.7 was never on the board.
+  The old three-patch set also applied to 7.3.5; this set has not been
+  tried there.
+- On 7.3.8, the board has not booted without the overlay. Armbian's
+  devicetree has the same OPP table and cooling map, so the overlay should
+  be redundant there, but that is not verified.
 - `simple_ondemand` has not been measured under the survey method.
 
 ## When Armbian bumps the kernel
@@ -365,7 +396,11 @@ with **no `updates/`**, so the board silently boots the stock module again.
 The symptom is unmistakable: pooling dispatches take ~500 ms and the HAL
 refuses them at its hung-job floor, so MobileNetV2 fails while a model
 without NPU pooling (ViT-B/16) still runs. That is how 7.3.6 was found on
-2026-11-27.
+2026-11-27. 7.3.8 was found on 2026-12-18 by repeated `NPU job timed out`
+messages, about every 13 s, during the nightly's hardware tests. Two checks
+confirm a stock module: `modinfo -n rocket` names `kernel/drivers/`, and
+`objdump -d` of the module masks the interrupt status with `#0x300`; with
+`0006` it is `#0xf00`.
 
 1. **Diff the stable tags for the driver.** Fetch each file under
    `drivers/accel/rocket/` at both tags from
@@ -379,10 +414,15 @@ without NPU pooling (ViT-B/16) still runs. That is how 7.3.6 was found on
 3. **Confirm the base is stock.** The unpatched rebuild must match the
    `rocket.ko` Armbian ships for the new kernel, function for function:
    `readelf -sW` on both, compare every `FUNC` symbol's size. For 7.3.6 all
-   48 matched. A mismatch means the base is wrong; do not patch on top of it.
-4. **Apply the eight patches** with the loop above. If a patch stops
-   applying, rebase it and add a bracketed note recording the new kernel. A
-   stable bump within 7.3 updates the files here in place; a new series
+   48 matched; for 7.3.8 all 61 did. A mismatch means the base is wrong; do
+   not patch on top of it.
+4. **Apply the patches the kernel lacks** with the loop above. Check first
+   whether the new kernel already carries any of them. `git apply -R
+   --check` succeeds on a patch that is already in. A patch whose context
+   moved fails that check anyway, so then look for its added lines in the
+   tree. If a patch stops applying, rebase it and add a bracketed note
+   recording the new kernel. A stable bump within 7.3 updates the files
+   here in place; a new series
    (7.4) gets its own directory, as [`../README.md`](../README.md) describes.
 5. **Build the patched module.** When checking it against an earlier build,
    compare sections or FUNC sizes, not sha256 (see above).
@@ -398,6 +438,30 @@ did not change. `rocket_gem.c` adds `#include <drm/drm_timeout.h>`, because
 `rocket_job.c` drops `drm_sched_fini(&core->sched);` from
 `rocket_job_init`'s `err_sched` error path.
 
+What changed from 7.3.6 to 7.3.8, the second worked example:
+
+- **Upstream stable** made two changes. First, it moved the per-file IOMMU
+  domain, the `drm_mm` and its lock into a refcounted `struct rocket_vm`.
+  `rocket_iommu_domain_get/put` became `rocket_vm_get/put`, and a BO and a
+  job each hold a `vm` reference. This is why `0008` needed a rebase.
+  Second, it took `0001`'s core numbering by devicetree position
+  (`rocket_core_hw_index`), with shorter comments.
+- **Armbian** added Igor Paunovic's DVFS v2 series as
+  `rk3588-npu-dvfs-v2.patch`: `0002`-`0005`, the dt-binding, and the OPP
+  table and NPU cooling in `rk3588-opp.dtsi` and `rk3588-base.dtsi`. Its
+  `rocket_devfreq.c` and `rocket_devfreq.h` are byte-identical to ours.
+  `0003`-`0005` reverse-apply cleanly to Armbian's tree. `0001` and `0002`
+  do not, because the `rocket_vm` rename moved their context. Their code is
+  present, with upstream's shorter comments in `0001`'s case.
+- **The RK3576 series** (`rk3576-npu-v14.patch`) did not change.
+
+The tree was Armbian `build` at `9e77f02396`, whose package was built on
+2026-12-12. Armbian's main branch has since queued `rocket-rk356x-03`,
+`-04`, `-10` and `-11`: reset before IOMMU detach (the same fix as `0007`),
+keeping the domain attached across jobs, returning a failed submit's error,
+and changing the NPU rate only between jobs. At the next bump, expect
+`0007` to be redundant or to conflict.
+
 ## Provenance, licence and upstream status
 
 The patches are **GPL-2.0**, as derivative works of Linux, and this
@@ -412,14 +476,16 @@ confirm:
 | `0001`-`0005`, `rocket-npu-dvfs.dts` | **Igor Paunovic** | The v2 DVFS series on linux-rockchip (above), rebased onto Armbian 7.3.6 |
 | `0006` | this project's author | Patch 1 of a local series on top of `drm-misc-next`, rebased onto Armbian |
 | `0007` | **Greg Tomko** | [`gregordinary/patches`](https://github.com/gregordinary/patches), `rocket/088-rocket-drv-reset-before-iommu-detach.patch` (2026-07-31), rebased onto Armbian and hand-merged with the DVFS series |
-| `0008` | this project's author | Written against `drm-misc-next` `28f286b0df`; applies to Armbian unchanged |
+| `0008` | this project's author | Written against `drm-misc-next` `28f286b0df`; applied to Armbian 7.3.6 unchanged, rebased onto 7.3.8 |
 
 Each rebased file carries its author's original `From:`, `Date:`,
 `Subject:`, commit message and `Signed-off-by:`, with the rebase recorded as
 a bracketed note above the diff, so `git am` credits the right author.
 
-**None of the eight is upstream.** The DVFS series is posted to
-linux-rockchip (v2, 2026-09-22) and not merged; `0006` exists only on local branches of a `drm-misc-next` checkout;
+**Only `0001` is upstream**, in 7.3.8 stable. The rest of the DVFS series
+is posted to linux-rockchip (v2, 2026-09-22) and not merged, though Armbian
+carries it from 7.3.8; `0006` exists only on local branches of a
+`drm-misc-next` checkout;
 `0007` is out of tree; `0008` is not yet posted. Getting the PPU change upstream, and the DVFS series
 merged, is the most useful thing anyone working on this driver could do for
 this project.
