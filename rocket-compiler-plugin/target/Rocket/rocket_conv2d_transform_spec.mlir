@@ -14240,7 +14240,17 @@ module attributes {transform.with_named_sequence} {
         "rocket-tabulate-int8-elementwise" to %softmax_module
       : (!transform.any_op) -> !transform.any_op
 
-    transform.apply_dce to %tabulated_module : !transform.any_op
+    // A Rocket dispatch over constants alone (SigLIP's pooling probe through
+    // its query projection, DETR's object queries) is const-expr now that the
+    // shims are inlined, and const-eval would JIT it for the host, where
+    // @rocket_device does not exist. A barrier on one operand leaves it to
+    // run on the NPU; only those dispatches are touched. Last, so no rewrite
+    // above sees the barrier. See RocketKeepConstDispatchesAtRuntimePass.cpp.
+    %runtime_module = transform.apply_registered_pass
+        "rocket-keep-const-dispatches-at-runtime" to %tabulated_module
+      : (!transform.any_op) -> !transform.any_op
+
+    transform.apply_dce to %runtime_module : !transform.any_op
     transform.yield
   }
 }
