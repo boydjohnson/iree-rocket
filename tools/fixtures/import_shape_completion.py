@@ -43,7 +43,8 @@ Each case checks:
 
 It also checks the large-model path (the skeleton that leaves weights
 behind): with PROTOBUF_LIMIT forced to 0, `complete_shapes` gives the same
-types and `upgrade_opset` the same graph and weights as the direct path.
+types and `upgrade_opset` the same graph and weights as the direct path,
+and `check_model` passes the model and still refuses a broken one.
 
 Exit status 0 when every check passes. Run it with the Python that has
 `iree.compiler`, onnx and onnxruntime (the rocket-compiler wheel's venv);
@@ -282,9 +283,36 @@ def skeleton_case(np, onnx) -> bool:
         import_onnx.PROTOBUF_LIMIT, import_onnx.SKELETON_PAYLOAD = 0, 0
         up_skel, _ = import_onnx.upgrade_opset(weighted(), onnx)
         same_graph = up_direct.SerializeToString() == up_skel.SerializeToString()
-        ok = same_types and same_graph
+        # check_model: the skeleton (weights as graph inputs) passes a sound
+        # model and still refuses a broken one (a node reading a missing value).
+        import_onnx.check_model(weighted(), onnx)
+        broken = weighted()
+        broken.graph.node[0].input[1] = "missing"
+        try:
+            import_onnx.check_model(broken, onnx)
+            checked = False
+        except onnx.checker.ValidationError:
+            checked = True
+        # After onnx.save(save_as_external_data=True) the in-memory model
+        # names a side file instead of holding the bytes; the checker,
+        # handed it directly, refuses. check_model treats those as weights.
+        import tempfile
+        import_onnx.PROTOBUF_LIMIT, import_onnx.SKELETON_PAYLOAD = old_limit, old_payload
+        saved = weighted()
+        with tempfile.TemporaryDirectory() as tmp:
+            onnx.save(saved, f"{tmp}/m.onnx", save_as_external_data=True,
+                      all_tensors_to_one_file=True, location="m.onnx_data", size_threshold=0)
+        try:
+            import_onnx.check_model(saved, onnx)
+            external_ok = True
+        except onnx.checker.ValidationError as error:
+            print(f"   check_model on a saved-external model: {error}")
+            external_ok = False
+        checked = checked and external_ok
+        ok = same_types and same_graph and checked
         print(f"== skeleton path: complete_shapes {'same' if same_types else 'DIFFERS'} "
-              f"({n_skel} typed); upgrade_opset {'same bytes' if same_graph else 'DIFFERS'}")
+              f"({n_skel} typed); upgrade_opset {'same bytes' if same_graph else 'DIFFERS'}; "
+              f"check_model {'refuses a broken graph' if checked else 'MISSED a broken graph'}")
     finally:
         import_onnx.PROTOBUF_LIMIT, import_onnx.SKELETON_PAYLOAD = old_limit, old_payload
     print(f"   {'PASS' if ok else 'FAIL'}")

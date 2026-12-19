@@ -1569,6 +1569,40 @@ def fits_in_protobuf(model) -> bool:
     return serialized_size(model) < PROTOBUF_LIMIT
 
 
+def check_model(model, onnx) -> None:
+    """`onnx.checker.check_model`, on the skeleton when the model is past protobuf's limit.
+
+    The checker serializes what it is given, so a model of 2 GiB or more fails
+    with `EncodeError: Failed to serialize proto` (21 graphs of the 2026-12
+    onnx-community survey, EXAONE-3.5-2.4B to PaliGemma2-3B). The skeleton's
+    weights have no bytes, which the checker refuses ("one and only one value
+    field"), so they become graph inputs of the same type and shape: the
+    structure checked is the model's, only the weights' bytes go unread. So
+    do tensors stored externally, which `onnx.save(save_as_external_data=True)`
+    leaves the in-memory model holding.
+    """
+    stored = onnx.TensorProto.EXTERNAL
+    if fits_in_protobuf(model) and all(t.data_location != stored for t in model.graph.initializer):
+        onnx.checker.check_model(model)
+        return
+    skel, hollow = skeleton(model, onnx)
+    graph = skel.graph
+    # A tensor already saved to a side file is a weight like a hollow one:
+    # the in-memory checker cannot read its bytes either.
+    weight = lambda t: t.name in hollow or t.data_location == stored  # noqa: E731
+    kept = [t for t in graph.initializer if not weight(t)]
+    weights = [t for t in graph.initializer if weight(t)]
+    del graph.initializer[:]
+    graph.initializer.extend(kept)
+    declared = {value.name for value in graph.input}
+    graph.input.extend(
+        onnx.helper.make_tensor_value_info(t.name, t.data_type, list(t.dims))
+        for t in weights
+        if t.name not in declared
+    )
+    onnx.checker.check_model(skel)
+
+
 def static_shape(value) -> bool:
     tensor = value.type.tensor_type
     return tensor.HasField("shape") and all(d.HasField("dim_value") for d in tensor.shape.dim)
@@ -2742,7 +2776,7 @@ def run(args: argparse.Namespace) -> None:
         model, _ = complete_shapes(model, onnx, strict=True, symbolic=bool(ranges))
         if ranges:
             model = infer_symbolic_shapes(model)
-        onnx.checker.check_model(model)
+        check_model(model, onnx)
 
     if unresolved:
         raise SystemExit(
@@ -2754,12 +2788,17 @@ def run(args: argparse.Namespace) -> None:
         )
 
     pinned = args.out_dir / f"{stem}.pinned.onnx"
+    # A contrib graph's weights go to a side file (the importer reads them
+    # from there), and so must any model past protobuf's 2 GiB limit. Measured
+    # once, here: saving with external data also empties the in-memory
+    # tensors, so the model looks small from then on.
+    external = contrib or not fits_in_protobuf(model)
     onnx.save(
         model,
         str(pinned),
-        save_as_external_data=contrib,
+        save_as_external_data=external,
         all_tensors_to_one_file=True,
-        location=f"{stem}.pinned.onnx_data" if contrib else None,
+        location=f"{stem}.pinned.onnx_data" if external else None,
     )
 
     # The opset upgrade goes into the rewritten file like the rewrites below,
@@ -2811,7 +2850,7 @@ def run(args: argparse.Namespace) -> None:
             model, _ = complete_shapes(model, onnx, strict=True, symbolic=bool(ranges))
             if ranges:
                 model = infer_symbolic_shapes(model)
-            onnx.checker.check_model(model)
+            check_model(model, onnx)
         elif upgraded or decomposed:
             # The converter rewrites nodes (an Unsqueeze's axes become an
             # input) and their results need types like every other; so do
@@ -2824,9 +2863,9 @@ def run(args: argparse.Namespace) -> None:
         onnx.save(
             model,
             str(imported),
-            save_as_external_data=contrib,
+            save_as_external_data=external,
             all_tensors_to_one_file=True,
-            location=f"{stem}.rewritten.onnx_data" if contrib else None,
+            location=f"{stem}.rewritten.onnx_data" if external else None,
         )
 
     untyped = blocking_untyped(model, contrib=contrib, symbolic=bool(ranges))
@@ -2899,9 +2938,10 @@ def run(args: argparse.Namespace) -> None:
     ]
     if args.opset_version:
         command += ["--opset-version", str(args.opset_version)]
-    if contrib:
+    if external:
         # onnx.checker rejects SimplifiedLayerNormalization in the default
-        # domain; --large-model is what skips it.
+        # domain, and both it and shape inference serialize the whole model,
+        # which fails past 2 GiB; --large-model is what skips them.
         command.append("--large-model")
     subprocess.run(command, check=True)
     if ranges:
