@@ -16,9 +16,9 @@ and all of it looks like a bug in this stack.
 | | What was measured |
 |---|---|
 | SoC | RK3588. One board under two names: `planck` (its name in older measurements, when it ran 7.1.0-edge) is the host now reached as `ssh orangepi`. Only the `orangepi` alias exists, so every command below uses it. |
-| OS | Armbian `7.3.6-edge-rockchip64` (since 2026-11-27; earlier measurements are 7.3.5). Debian 13 userland, glibc 2.41, which is above the release's and the nightly artifacts' 2.39 floor. |
-| Kernel driver | Mainline `rocket` (`drivers/accel/rocket`), as Armbian ships it -- upstream plus Armbian's RK3576 series -- **plus the seven patches in [`kernel-patches/7.3/`](../kernel-patches/7.3/README.md)**, the set approved for v0.1.0. |
-| Device tree | The [`rocket-npu-dvfs`](../kernel-patches/7.3/rocket-npu-dvfs.dts) user overlay: the NPU's OPP table (200 MHz to 1 GHz) and passive cooling. |
+| OS | Armbian `7.3.8-edge-rockchip64` (since 2026-12-18; from 2026-11-27 it was 7.3.6, and earlier measurements are 7.3.5). Debian 13 userland, glibc 2.41, which is above the release's and the nightly artifacts' 2.39 floor. |
+| Kernel driver | Mainline `rocket` (`drivers/accel/rocket`), as Armbian ships it -- upstream plus Armbian's RK3576 series and, from 7.3.8, Armbian's copy of the DVFS series -- **plus the patches in [`kernel-patches/7.3/`](../kernel-patches/7.3/README.md)** that the kernel lacks, from the set approved for v0.1.0: all eight on 7.3.6, `0006`-`0008` on 7.3.8. |
+| Device tree | The [`rocket-npu-dvfs`](../kernel-patches/7.3/rocket-npu-dvfs.dts) user overlay: the NPU's OPP table (200 MHz to 1 GHz) and passive cooling. Armbian 7.3.8's own devicetree has the same table and cooling map; the board still loads the overlay. |
 | Device node | `/dev/accel/accel0`. The driver opens it once per worker context. |
 | NPU clock | 1 GHz requested (about 850 MHz delivered): devfreq on the `performance` governor, set at boot by [`70-rocket-npu-devfreq.rules`](../kernel-patches/7.3/70-rocket-npu-devfreq.rules). Mainline boots it pinned at 200 MHz. Results before the 0.1.0 release survey were taken at 600 MHz on the earlier three-patch module (`rocket_npu_clk_hz=600000000`). |
 | Governor | `performance` on all three CPU clusters. |
@@ -34,8 +34,9 @@ with instructions for applying them, the overlay and the udev rule, and that
 directory's README is the detailed account, including authorship: `0001`-`0005`
 are Igor Paunovic's DVFS series, `0006` and `0008` are this project's, and `0007` is
 Greg Tomko's, from the external
-[`gregordinary/patches`](https://github.com/gregordinary/patches) series. None
-of them is upstream.
+[`gregordinary/patches`](https://github.com/gregordinary/patches) series. Only
+`0001` is upstream, in 7.3.8 stable, and Armbian's 7.3.8 kernel carries
+`0002`-`0005` itself, so on 7.3.8 only `0006`-`0008` are applied.
 
 | Change | What it does | Without it |
 |---|---|---|
@@ -48,7 +49,7 @@ Two traps when installing a module by hand: `updates/` only wins over
 `kernel/drivers/` after `depmod -a`, so a `.ko` dropped there without it is
 inert; and an Armbian kernel bump installs a fresh `/lib/modules/<version>/` with
 **no `updates/`**, so the board silently boots the stock module again -- how
-7.3.6 was found on 2026-11-27 (rebuild it for the new kernel:
+7.3.6 was found on 2026-11-27, and 7.3.8 on 2026-12-18 (rebuild it for the new kernel:
 [`kernel-patches/7.3/README.md`](../kernel-patches/7.3/README.md#when-armbian-bumps-the-kernel)).
 A board moving from the earlier three-patch module must also drop
 `rocket_npu_clk_hz` from `/etc/modprobe.d/`: the two clock mechanisms must not

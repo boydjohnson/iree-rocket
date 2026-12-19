@@ -2,7 +2,8 @@
 
 Every measured result in this repository runs mainline `accel/rocket` plus
 out-of-tree patches: unconditional PPU completion, NPU clock control, and
-reset before IOMMU detach. None of them is upstream. On a stock module,
+reset before IOMMU detach. Only one of them, stable core numbering, is
+upstream (7.3.8). On a stock module,
 every pooling job is killed by the watchdog, so most models fail outright.
 
 The patches live in one directory per kernel series. This project tracks
@@ -10,7 +11,7 @@ one series at a time, and each holds one approved patch set:
 
 | Directory | Series | Kernel the board runs | Approved set | Status |
 |---|---|---|---|---|
-| [`7.3/`](7.3/README.md) | 7.3 | Armbian `7.3.6-edge-rockchip64` | Igor Paunovic's NPU DVFS series (v2) plus this project's PPU, reset and large-buffer fixes: eight patches, a devicetree overlay, a udev rule. NPU at 1 GHz | **Tracked; approved for v0.1.0** |
+| [`7.3/`](7.3/README.md) | 7.3 | Armbian `7.3.8-edge-rockchip64` (since 2026-12-18; 7.3.6 before) | Igor Paunovic's NPU DVFS series (v2) plus this project's PPU, reset and large-buffer fixes: eight patches, a devicetree overlay, a udev rule. NPU at 1 GHz. Armbian 7.3.8 carries the DVFS series itself, so there only `0006`-`0008` are applied | **Tracked; approved for v0.1.0** |
 
 Until 2026-12-01, `7.3/` held an earlier three-patch set (PPU completion,
 the clock as a module parameter up to 600 MHz, reset before detach). Results
